@@ -1,4 +1,5 @@
 import { App, TFile } from "obsidian";
+import { inSecureFolder } from "./secure-write-guard";
 
 /** One captured version of a note's BODY (frontmatter excluded). Short keys keep
  *  the JSONL small: t=timestamp(ms), a=authorId, n=authorName, b=body. */
@@ -151,6 +152,9 @@ export class NoteHistoryStore {
    *  the cap. Best-effort — a failure never blocks the edit that triggered it. */
   async capture(folder: string, id: string, body: string, author: { id: string; name: string } | null): Promise<void> {
     if (!folder || !id) return;
+    // 0.620.1: history versions are plain copies of the body. A secure
+    // folder's history is a later, encrypted feature (design §11).
+    if (inSecureFolder(folder)) return;
     // 0.346.0: cheap in-memory guard BEFORE any disk I/O — if this body matches
     // the last one we captured for this note, it's a no-op, so skip read + write.
     // 0.597.2: compare WITHOUT trailing whitespace. An in-app save captures the

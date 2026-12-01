@@ -12,6 +12,8 @@ import { stageEntriesToFolder, importStagedFolder, writeXvFolderPointer, readXvF
 import { normalizeSnippet } from "./snippets";
 import { StashpadTrashView, openTrashView } from "./trash-view";
 import { ReEncryptScheduler } from "./reencrypt-scheduler";
+import { LiveRefresh } from "./live-refresh";
+import { REREAD_EVENT, arrivedFromElsewhere, noteArrivalFailed, noteArrivalPending, noteArrived, renameArrived } from "./arrived-elsewhere";
 import { StashpadAggregateView, openAggregateView } from "./aggregate-view";
 import { cmdExportLockedBlob } from "./commands/io-cmds";
 import { STASHPAD_TRASH_VIEW_TYPE, STASHPAD_AGGREGATE_VIEW_TYPE, STASHPAD_KANBAN_VIEW_TYPE, STASHPAD_FOCUS_VIEW_TYPE, STASHPAD_SHOWCASE_VIEW_TYPE, STASHPAD_LOG_VIEW_TYPE, STASHPAD_NOTIFICATIONS_VIEW_TYPE, RESERVED_FRONTMATTER } from "./types";
@@ -26,9 +28,9 @@ import { TaskReviewModal } from "./task-review-modal";
 import { StashpadFolderPanelView, openFolderPanelView } from "./folder-panel-view";
 // 0.301.0: searchable modal to jump to any Stashpad view.
 import { ViewLauncherModal } from "./view-launcher";
-import { EncryptionService, defaultEncryptionConfig } from "./encryption-service";
+import { EncryptionService, defaultEncryptionConfig, StaleSecureMarkerError } from "./encryption-service";
 import { lockSubtree, unlockBundle, readLockedMeta, STASHENC_EXT, type LockResult, deleteEncryptSubtree, restoreDeleted, listDeletedBlobs, readDeletedMeta, deletedRestoreDest, restoreRawTrash, purgeDeletedBlob, OBSIDIAN_TRASH_DIR, type DeletedMeta, collectSubtree, readFolderSubtreeNodes, type SubtreeNode, trashSubfolderOf, perFolderTrashDirOf, lockRawFolder, unlockRawFolder, rawFolderBlobIn, listRawFolderBlobs, deletePlaintextSubtree, restorePlaintextDeleted, listPlaintextTrashBundles, STASHPACK_EXT, lockLooseFile } from "./encryption-ops";
-import { DEFAULT_TIME_PRESETS, RecentLinksModal, ComposerDraftsModal, EncryptionPasswordModal, ConfirmModal, ReEncryptReviewModal, EncryptAllModal, OpenDeepLinkModal, NoteWorkbenchView, WORKBENCH_VIEW_TYPE, type WorkbenchCommandCallbacks, type WorkbenchState , DuplicateIdsModal, type DuplicateIdGroup, DueDatePickerModal, type DuePickResult, SettingsBackupModal} from "./modals";
+import { DEFAULT_TIME_PRESETS, RecentLinksModal, ComposerDraftsModal, EncryptionPasswordModal, RecoveryKeyModal, ConfirmModal, ReEncryptReviewModal, EncryptAllModal, OpenDeepLinkModal, NoteWorkbenchView, WORKBENCH_VIEW_TYPE, type WorkbenchCommandCallbacks, type WorkbenchState , DuplicateIdsModal, type DuplicateIdGroup, DueDatePickerModal, type DuePickResult, SettingsBackupModal} from "./modals";
 import { WelcomeModal, shouldShowWelcome, DEFAULT_STASHPAD_FOLDER, type OnboardingChoice } from "./onboarding";
 import { seedDemoContent } from "./demo-content";
 import { preferredStashpadLeaf, preferredStashpadLeafOnFolder, anyStashpadLeafOnFolder } from "./leaf-lookup";
@@ -45,10 +47,22 @@ import { siftRank } from "./suggest-match";
 import { runFoldFlow, retargetMergesIntoMovedFolder } from "./folder-fold";
 import { moveFolderFlow } from "./folder-menu";
 import { remindPendingEncryption } from "./folder-encryption-move";
+import { secureFolderOf, secureTrashNameRefusal } from "./secure-folder-rules";
+import {
+  HOME_SECURE_KEY, SECURE_HOME_EXPLAINER, addHeldFolders, cleanKeyId, cleanRemembered, dropRemembered, heldPrefs, homeBodyIsDefault,
+  homeMarkFromText, homeMarkOf, isHomeText, markerKeyIdOf, pruneRemembered, remapRemembered, replaceHomeBody,
+  secureHomeText, splitFrontmatter as splitHomeFrontmatter, type RememberedMarks,
+} from "./secure-home-mark";
+import { SECURE_NOTE_EXT, SECURE_TRASH_DIR, isSecureNotePath, secureTrashOwner, secureTrashPath } from "./secure-note-format";
+import { SecureNoteStore, isSecureNoteStagingFile } from "./secure-note-store";
+import { SecureSession, bodyCacheCap, type SecureSessionDeps } from "./secure-session";
+import { setSecureWriteGuard } from "./secure-write-guard";
+import { cleanIdleRecords, idleLimitMin, idleVerdict, startVerdict, type IdleRecords } from "./secure-idle";
+import { markRecoveryKeySaved, remindUnsavedRecoveryKeys } from "./secure-key-reminder";
 import type { FolderPlacement } from "./types";
 import { openFolderSetup } from "./folder-setup-modal";
 import { runUnfoldFlow } from "./folder-split";
-import { DEFAULT_CONTEXT_SUBMENUS, CONTEXT_DEFAULT_ORDER, LEGACY_ROW_BUTTONS, DEFAULT_ROW_BUTTONS, defaultContextOrder, insertMissingDefaults, missingContextBuiltins, reconcileZapDefaults, seedRowOnlyButtons } from "./note-actions";
+import { DEFAULT_CONTEXT_SUBMENUS, CONTEXT_DEFAULT_ORDER, LEGACY_ROW_BUTTONS, DEFAULT_ROW_BUTTONS, defaultContextOrder, insertMissingDefaults, missingContextBuiltins, reconcileZapDefaults, seedRowOnlyButtons, cleanMenuPlatforms } from "./note-actions";
 import { getActiveView, onActiveViewChange } from "./active-view";
 import { importStashZip, buildStashZip, resolveNoteAttachmentFiles, STASH_EXT, splitFrontmatter } from "./stash-package";
 import { writeXvClipboard, readXvAck, writeXvAck, XV_MAX_BYTES } from "./cross-vault-clipboard";
@@ -78,9 +92,26 @@ import { formatGroupedPaths } from "./notification-text";
 import { visibleDrafts } from "./drafts";
 import { applyTombstones, diskNeedsDraftRewrite, draftTimes, mergeDraftsNewest, mergeTombstones, normalizeTombstones, recordDraftDeletions, type DraftTombstones } from "./draft-tombstones";
 import { changedIconFolders, cleanIconState, cleanIcons, cleanStamps, iconStateKey, mergeFolderIcons, stampIconEdits, type FolderIconState, type FolderIcons } from "./folder-icon-merge";
+import { applyMarkerState, cleanMarkerState, markerMapOf, mergeMarkerStates, ourMarkerState, prefsKeySansMarkers, resultCopyKey, storedCopyKey, storedStamps, storedStampsKey, type MarkerMap, type MarkerState } from "./secure-marker-merge";
 /** Where quick-switcher shortcut stubs live. One folder so they never mix
  *  with real notes and are trivial to delete en masse. */
 const SHORTCUT_DIR = "Stashpad Shortcuts";
+
+/** 0.620.6: the only view commands the dispatcher runs on a secure folder's
+ *  tab (open, locked or on the hold). Each touches no plain note or file:
+ *  Lock, the folder picker, a second tab on the same folder. */
+const SECURE_ALLOWED_METHODS = new Set(["cmdLockSecureFolder", "cmdOpenFolderPicker", "cmdCloneStashpadTab", "secureListCommand"]);
+/** 0.623.0 (step 4c): view commands that a secure folder's tab runs its own
+ *  way (sealed, memory-only undo) instead of refusing: the normal ones write
+ *  plain text. Value: the secure list's own command (view.secureListCommand). */
+const SECURE_METHOD_ROUTES = new Map<string, "edit" | "editZoomed" | "delete" | "undo" | "redo">([
+  ["cmdEditQueue", "edit"],
+  ["beginComposerEdit", "edit"],
+  ["cmdEditParent", "editZoomed"],
+  ["cmdDelete", "delete"],
+  ["cmdUndo", "undo"],
+  ["cmdRedo", "redo"],
+]);
 
 import { PreviewCache } from "./link-preview/store";
 import { enrichFile, scanBackfill, estimateSeconds, humanDuration } from "./link-preview/service";
@@ -97,6 +128,7 @@ import { settleNewTab, buildHomeFilename, splitIntoChunks } from "./view-helpers
 import { makeNestChecker, nestBlockMessage, nestBlockReason, normalizeNestPath, headClaimsFolder, trivialNestVerdict, withReservedRule, rootRedirectName, redirectMessage, redirectWhy, type NestVerdict, type NewStashpadVerdict, type NewStashpadTarget, type NewStashpadResult } from "./nest-guard";
 import { returnToOriginOnClose } from "./leaf-return";
 import { resolveObscureAll } from "./obscure-scope";
+import { KEY_COPY_NAME, KEYSTORE_FILE_NAMES } from "./folder-keystore";
 
 /** 0.89.1: localStorage key — set right before an update-triggered app reload so
  *  the next load knows to un-ghost the deferred Stashpad tabs. */
@@ -133,6 +165,12 @@ const PEER_RENDER_KEYS = new Set([
   "hideChildlessNotes", "hideCompletedNotes", "attachmentsOnlyNotes",
 ]);
 
+/** A settings baseline string back to its value (undefined if it isn't JSON). */
+function parseJsonOr(s: string | undefined): unknown {
+  if (s === undefined) return undefined;
+  try { return JSON.parse(s) as unknown; } catch { return undefined; }
+}
+
 /** Where a deep link ended up, and by which of `openDeepLinkTarget`'s three
  *  routes. The route is the difference between "a tab opened" and "a tab was
  *  already showing this and nothing moved" — the same distinction the link log
@@ -157,6 +195,10 @@ export default class StashpadPlugin extends Plugin {
   /** 0.276.0: per-file timestamp of the last logged "open", for 60s dedupe. */
   private lastOpenLogged = new Map<string, number>();
   private reEncryptScheduler: ReEncryptScheduler | null = null;
+  /** 0.624.0: re-reads notes other computers changed on a network drive (setting `liveRefresh`). */
+  private liveRefresher: LiveRefresh | null = null;
+  /** Public: re-apply the live refresh settings (called by the settings tab). */
+  restartLiveRefresh(): void { this.liveRefresher?.restart(); }
   /** Dedup-at-creation index: every note id currently in the vault. Built lazily
    *  on the first mintNoteId(), then kept current by the metadataCache `changed`
    *  handler in onload — so minting never scans the vault per call, and stays
@@ -1004,14 +1046,14 @@ export default class StashpadPlugin extends Plugin {
    *  every cursor/selection mutation; the right-side detail panel
    *  subscribes so it re-renders to match. Generic registry so future
    *  surfaces (other detail views, status bar) can also subscribe. */
-  private stashpadSelectionListeners = new Set<() => void>();
+  private stashpadSelectionListeners = new Set<(source?: unknown) => void>();
   /** 0.74.6: content-change listeners. Distinct from selection
    *  listeners — these fire on every Stashpad render() (reorder,
    *  edit, child added, color change) WITHOUT implying the user
    *  picked a different note. The detail panel re-renders on these
    *  but keeps showing the same locked note, so a background reorder
    *  doesn't yank the panel to whatever the live cursor became. */
-  private stashpadContentListeners = new Set<() => void>();
+  private stashpadContentListeners = new Set<(source?: unknown) => void>();
   /** Plugin-level notification service. Routes all toasts through one
    *  pipe so history + per-category mute + multiplayer filters work
    *  uniformly across views. Instantiated lazily on first access in
@@ -1187,6 +1229,11 @@ export default class StashpadPlugin extends Plugin {
   }
 
   async onunload(): Promise<void> {
+    // 0.620.2: every open secure folder locks (saves in flight finish first,
+    // then each session zeroes its key copy and drops what it held). Quitting
+    // is not a lock (0.620.7): only when each was last used is recorded.
+    this.persistSecureIdle();
+    void this.lockAllSecureFolders();
     // 0.537.1: the shared sync-burst notice is persistent (duration 0).
     if (this.syncBurstHideTimer !== null) { window.clearTimeout(this.syncBurstHideTimer); this.syncBurstHideTimer = null; }
     this.syncBurstNotice?.hide();
@@ -1361,7 +1408,7 @@ export default class StashpadPlugin extends Plugin {
   }
 
   /** The create half of createNewStashpad, for a path already judged. */
-  private async createStashpadAt(folder: string): Promise<void> {
+  private async createStashpadAt(folder: string, opts: { secure?: { keyId: string } } = {}): Promise<void> {
     const cleaned = folder;
     // Reject "." / ".." segments before any mkdir. Paths here are joined against
     // the vault root, and 0.208.0 wired this to a free-text field in the
@@ -1376,6 +1423,18 @@ export default class StashpadPlugin extends Plugin {
     // 0.525.0: also refuses a folder inside one Stashpad keeps for itself.
     const nest = this.checkCreateStashpadFolder(cleaned);
     if (!nest.ok) throw new Error(nestBlockMessage(nest));
+    // 0.618.0: a leftover secure marker on this name (or a folder above it)
+    // whose folder isn't here would put the new, normal folder on the secure
+    // hold. Only the folder picker asks what to do about it
+    // (confirmForgetStaleSecureMarker); every other way in (Settings → Create,
+    // the welcome window, split-out) stops here and says where to go.
+    if (!opts.secure) {
+      const at = this.secureFolderOf(cleaned);
+      if (at && !this.app.vault.getAbstractFileByPath(at)) {
+        const n = at.split("/").pop() || at;
+        throw new Error(`“${n}” was a secure folder before (it may still be syncing from another device). To use that name for a normal folder, create it from the folder picker, which asks what to do.`);
+      }
+    }
     const adapter = this.app.vault.adapter;
     // mkdir intermediates.
     const parts = cleaned.split("/").filter(Boolean);
@@ -1409,7 +1468,9 @@ export default class StashpadPlugin extends Plugin {
       return;
     }
     const created = new Date().toISOString();
-    const body = [
+    // 0.620.0: a secure folder's Home carries the secure mark (its key id) and
+    // the fixed explainer line (Q10-A, Q5-B): src/secure-home-mark.ts.
+    const body = opts.secure ? secureHomeText(opts.secure.keyId, created) : [
       "---",
       `id: ${ROOT_ID}`,
       "parent: null",
@@ -1418,6 +1479,9 @@ export default class StashpadPlugin extends Plugin {
       "Home",
     ].join("\n");
     await this.app.vault.create(homePath, body);
+    // 0.618.0: a secure folder gets no author stubs: they'd be plain notes in
+    // it (names, roles). Its Home body is the fixed line above, nothing more.
+    if (opts.secure) return;
     // 0.77.7: seed the local user's author page into the new folder so
     // their links resolve everywhere from the start.
     try { await this.seedLocalAuthorStub(cleaned); } catch { /* ignore */ }
@@ -1478,6 +1542,10 @@ export default class StashpadPlugin extends Plugin {
     if (t.redirect?.existing === "stashpad") {
       await this.openFolderInStashpad(t.folder, opts);
     } else {
+      // 0.618.0: an old secure marker on the folder this will make (after any
+      // vault-root redirect) would put the new, normal folder on the secure
+      // hold; ask before forgetting it.
+      if (!(await this.confirmForgetStaleSecureMarker(t.folder))) return null;
       if (!(await this.app.vault.adapter.exists(t.folder))) await this.app.vault.createFolder(t.folder);
       // 0.541.1: an explicit "create" — never treat it as a moved folder's shell.
       this.allowRecreate(t.folder);
@@ -1918,7 +1986,14 @@ export default class StashpadPlugin extends Plugin {
    *  not, so a stale setting can never block anything. See nest-guard.ts. */
   nestGuard(): (path: string) => NestVerdict {
     // With no exclude prefixes the discovery memo IS the unfiltered scan.
-    const claims = this.importExcludePrefixList().length ? this.scanClaimFolders(false) : this.discoverStashpadFolders();
+    const found = this.importExcludePrefixList().length ? this.scanClaimFolders(false) : this.discoverStashpadFolders();
+    // 0.618.0: a secure folder counts as a Stashpad from the moment its marker
+    // is saved, before its Home is written or parsed (and on a device whose
+    // files haven't synced yet, the marker is all there is). Only folders that
+    // exist: a leftover marker on a deleted folder must not block its parent
+    // or neighbours for good.
+    const markers = this.secureMarkerFolders().filter((f) => this.app.vault.getAbstractFileByPath(f) instanceof TFolder);
+    const claims = markers.length ? [...new Set([...found, ...markers])] : found;
     const check = makeNestChecker(claims);
     return (path: string): NestVerdict => {
       const v = check(path);
@@ -2010,6 +2085,819 @@ export default class StashpadPlugin extends Plugin {
    *  reserved folders through so the Archived view's "Open" still works. */
   checkCreateStashpadFolder(path: string): NewStashpadVerdict {
     return withReservedRule(this.checkNewStashpadFolder(path), path);
+  }
+
+  /** 0.618.0: the secure folder `path` is, or sits inside, by the synced
+   *  markers (src/secure-folder-rules.ts), or null. What the pre-step-4 hold
+   *  keys off: the marker, not the key file, because a device whose key file
+   *  hasn't synced must not write plain notes there either. */
+  secureFolderOf(path: string): string | null {
+    return secureFolderOf(path, this.heldMarkerPrefs());
+  }
+
+  /** 0.618.0: every folder with a secure marker (vault root excluded).
+   *  0.620.0: including the ones known only from their Home note. */
+  secureMarkerFolders(): string[] {
+    return Object.entries(this.heldMarkerPrefs() ?? {})
+      .filter(([f, v]) => !!v?.secure && !!f.replace(/^\/+|\/+$/g, ""))
+      .map(([f]) => f.replace(/^\/+|\/+$/g, ""));
+  }
+
+  // ── 0.620.0: the secure mark on the Home note (src/secure-home-mark.ts) ──
+  // Every reader of the hold goes through heldMarkerPrefs: the synced markers
+  // plus this device's remembered Home marks (Q10-A / Q14-A).
+
+  private static readonly HOME_MARKS_KEY = "stashpad-secure-home-marks";
+  /** This device's remembered Home marks (folder → key id). Local storage only. */
+  private homeMarks: RememberedMarks = {};
+  private heldPrefsMemo: { prefs: unknown; stamps: unknown; marks: RememberedMarks; sealed: number; live: RememberedMarks; value: StashpadSettings["folderEncPrefs"] } | null = null;
+  private homeMarksPruneTimer: number | null = null;
+  /** Folders whose Home this run already checked and repaired (or warned about). */
+  private homeRepairDone = new Set<string>();
+  private homeRepairInFlight = new Set<string>();
+  /** Folders whose Home was looked for on disk this run (learnHomeMarkFromDisk). */
+  private homeDiskChecked = new Set<string>();
+
+  private loadHomeMarks(): void {
+    try { this.homeMarks = cleanRemembered(this.app.loadLocalStorage(StashpadPlugin.HOME_MARKS_KEY)); }
+    catch { this.homeMarks = {}; }
+  }
+  private setHomeMarks(next: RememberedMarks): void {
+    const before = this.secureMarkerFolders().sort().join("\n");
+    this.homeMarks = next;
+    this.heldPrefsMemo = null;
+    try { this.app.saveLocalStorage(StashpadPlugin.HOME_MARKS_KEY, next); } catch { /* best-effort; it holds for this run */ }
+    // A folder went on (or off) the hold: open tabs repaint.
+    if (before !== this.secureMarkerFolders().sort().join("\n")) setSettings(this.settings, true);
+  }
+
+  /** The per-folder prefs the hold reads: the synced markers, plus every
+   *  remembered Home mark they don't already hold, minus the remembered marks
+   *  a synced removal of the same key covers. */
+  heldMarkerPrefs(): StashpadSettings["folderEncPrefs"] {
+    return this.heldMarkerState().value;
+  }
+  private heldMarkerState(): { live: RememberedMarks; value: StashpadSettings["folderEncPrefs"] } {
+    const prefs = this.settings.folderEncPrefs;
+    const stamps = this.settings.secureMarkerStamps;
+    const memo = this.heldPrefsMemo;
+    if (memo && memo.prefs === prefs && memo.stamps === stamps && memo.marks === this.homeMarks && memo.sealed === this.sealedVersion) return memo;
+    const pruned = pruneRemembered(this.homeMarks, stamps, Date.now(), this.keepHomeMark);
+    // A removed mark stops holding at once, but the stored copy is deleted
+    // only if the removal still stands a few seconds later: renaming a folder
+    // back to its old name briefly shows the old name's removal record (the
+    // synced settings are remapped after this device's local state).
+    if (pruned.changed) this.scheduleHomeMarksPrune();
+    const live = pruned.marks;
+    let value = Object.keys(live).length ? (heldPrefs(prefs, live) as StashpadSettings["folderEncPrefs"]) : prefs;
+    // 0.620.1 (Q15-A): a folder with encrypted notes in it holds by itself.
+    if (this.sealedFolders.size) value = addHeldFolders(value, this.sealedFolders.keys()) as StashpadSettings["folderEncPrefs"];
+    this.heldPrefsMemo = { prefs, stamps, marks: this.homeMarks, sealed: this.sealedVersion, live, value };
+    return this.heldPrefsMemo;
+  }
+
+  // ── 0.620.1 (Q15-A): folders that hold encrypted notes ──
+  // Every `.stashsec` file the vault knows, and per folder how many sit
+  // directly in it. Kept from the vault's own events (create / delete /
+  // rename) plus a full recount at load and at layout-ready; a set of paths,
+  // so a create event for a file the recount already saw counts once.
+
+  private sealedPaths = new Set<string>();
+  /** folder → number of `.stashsec` files directly in it (only folders with some). */
+  private sealedFolders = new Map<string, number>();
+  private sealedVersion = 0;
+
+  private sealedParent(path: string): string {
+    const i = path.lastIndexOf("/");
+    return i < 0 ? "" : path.slice(0, i);
+  }
+  /** Add or remove one `.stashsec` path. Returns whether a folder started or
+   *  stopped holding encrypted notes. */
+  private noteSealedPath(path: string, present: boolean): boolean {
+    if (!isSecureNotePath(path)) return false;
+    if (present === this.sealedPaths.has(path)) return false;
+    // 0.623.0: a deleted note in `<folder>/_trash/` counts for its secure
+    // folder, not for `_trash` (which would otherwise become a secure folder
+    // of its own, with no key). A folder whose only encrypted notes are in
+    // its trash still holds.
+    const folder = secureTrashOwner(path) ?? this.sealedParent(path);
+    const n = this.sealedFolders.get(folder) ?? 0;
+    if (present) { this.sealedPaths.add(path); this.sealedFolders.set(folder, n + 1); }
+    else {
+      this.sealedPaths.delete(path);
+      if (n <= 1) this.sealedFolders.delete(folder); else this.sealedFolders.set(folder, n - 1);
+    }
+    const flipped = present ? n === 0 : n <= 1;
+    if (flipped && folder) { this.sealedVersion++; this.heldPrefsMemo = null; }
+    return flipped && !!folder;
+  }
+  private recountSealed(): void {
+    const paths = new Set(this.app.vault.getFiles().filter((f) => f.extension === SECURE_NOTE_EXT).map((f) => f.path));
+    const before = [...this.sealedFolders.keys()].sort().join("\n");
+    this.sealedPaths = new Set();
+    this.sealedFolders = new Map();
+    for (const p of paths) this.noteSealedPath(p, true);
+    this.sealedVersion++;
+    this.heldPrefsMemo = null;
+    if (before !== [...this.sealedFolders.keys()].sort().join("\n")) setSettings(this.settings, true);
+  }
+  /** Whether `folder`, or a folder inside it, holds encrypted notes. */
+  hasSealedNotes(folder: string): boolean {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "").toLowerCase();
+    if (!f) return false;
+    for (const k of this.sealedFolders.keys()) {
+      const kl = k.toLowerCase();
+      if (kl === f || kl.startsWith(`${f}/`)) return true;
+    }
+    return false;
+  }
+  private registerSealedNoteTracking(): void {
+    const changed = (): void => { setSettings(this.settings, true); };
+    this.registerEvent(this.app.vault.on("create", (f) => {
+      if (f instanceof TFile && this.noteSealedPath(f.path, true)) changed();
+    }));
+    this.registerEvent(this.app.vault.on("delete", (f) => {
+      if (f instanceof TFile && this.noteSealedPath(f.path, false)) changed();
+    }));
+    this.registerEvent(this.app.vault.on("rename", (f, oldPath) => {
+      if (!(f instanceof TFile)) return;
+      const a = this.noteSealedPath(oldPath, false);
+      const b = this.noteSealedPath(f.path, true);
+      if (a || b) changed();
+    }));
+    this.recountSealed();
+    this.app.workspace.onLayoutReady(() => this.recountSealed());
+  }
+
+  // ── 0.620.2: open secure folders (src/secure-session.ts) ──
+  // One session per unlocked secure folder: its key copy, header index,
+  // problems list and capped body cache. Views read from it (later 4b
+  // commits); nothing here writes plain files.
+
+  private secureSessions = new Map<string, SecureSession>();
+  private secureNoteStoreInst: SecureNoteStore | null = null;
+  private get secureNoteStore(): SecureNoteStore {
+    return this.secureNoteStoreInst ??= new SecureNoteStore(this.app);
+  }
+  private secureSessionDeps(): SecureSessionDeps {
+    const store = this.secureNoteStore;
+    return {
+      listNotes: (folder) => {
+        const tf = this.app.vault.getAbstractFileByPath(folder);
+        if (!(tf instanceof TFolder)) return [];
+        return tf.children.filter((c): c is TFile => c instanceof TFile && c.extension === SECURE_NOTE_EXT).map((c) => c.path);
+      },
+      notePath: (folder, id) => store.notePath(folder, id),
+      inspect: (p) => store.inspect(p),
+      readHeader: (p, k) => store.readHeader(p, k),
+      read: (p, k) => store.read(p, k),
+      write: (folder, k, note) => store.write(folder, k, note),
+      // 0.623.0: the edit autosave's timer (window's, not a pop-out's: a
+      // pop-out's timers stop when it closes, and the save must still run).
+      setTimer: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimer: (h) => window.clearTimeout(h),
+      // 0.623.0: deleted notes move, still sealed, into <folder>/_trash/.
+      trashPath: (folder, id) => secureTrashPath(folder, id),
+      move: (from, to) => store.move(from, to),
+    };
+  }
+
+  /** The session for exactly this secure folder (opening or open), or null. */
+  secureSessionFor(folder: string): SecureSession | null {
+    const s = this.secureSessions.get((folder ?? "").replace(/^\/+|\/+$/g, ""));
+    return s && !s.isLocked ? s : null;
+  }
+
+  /** Open `folder` (a secure folder whose own key file is the secure key on
+   *  this device): unlock its key (from the keychain; with `prompt`, the
+   *  password / recovery-key window if the keychain can't), then read every
+   *  note's header. Resolves with the session, or null when it can't be
+   *  opened (not secure here, no key, prompt cancelled). An open session is
+   *  returned as is. */
+  private secureOpening = new Map<string, Promise<SecureSession | null>>();
+  async openSecureSession(folder: string, opts: { prompt: boolean; onProgress?: () => void }): Promise<SecureSession | null> {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    if (!f) return null;
+    const existing = this.secureSessionFor(f);
+    if (existing?.isOpen) return existing;
+    // One open at a time per folder: a second caller waits for the first
+    // instead of getting a half-read index (blind review). A quiet open that
+    // failed may be retried with a prompt.
+    const running = this.secureOpening.get(f);
+    if (running) {
+      const s = await running;
+      if (s || !opts.prompt) return s;
+    }
+    const p = this.openSecureSessionNow(f, opts);
+    this.secureOpening.set(f, p);
+    try { return await p; } finally {
+      if (this.secureOpening.get(f) === p) this.secureOpening.delete(f);
+      this.refreshSecureTabs(f);                       // tabs waiting on "Opening…" move on
+    }
+  }
+  private async openSecureSessionNow(f: string, opts: { prompt: boolean; onProgress?: () => void }): Promise<SecureSession | null> {
+    const existing = this.secureSessionFor(f);
+    if (existing?.isOpen) return existing;
+    const at = this.secureFolderOf(f);
+    if (!at || at.replace(/^\/+|\/+$/g, "").toLowerCase() !== f.toLowerCase()) return null;   // the marker's own folder only
+    const enc = this.encryption;
+    await enc.whenKeysReady();
+    if (!enc.hasOwnFolderKey(f) || !enc.isSecureFolderKey(f)) return null;
+    // 0.620.7: a quiet open (no prompt) checks this device's record first:
+    // locked on purpose since last use, idle past the limit (time counted
+    // across restarts), or a clock that moved back → the Locked screen.
+    if (!opts.prompt) {
+      const v = startVerdict(this.secureIdle[f], Date.now(), idleLimitMin(this.settings.secureIdleLockMin));
+      if (v !== "open") {
+        // Any key the encryption service already holds for it goes too.
+        this.lockOwnFolderKey(f);
+        this.setSecureLockedHere(f, true);
+        return null;
+      }
+    }
+    if (!enc.isFolderUnlocked(f)) {
+      if (opts.prompt) {
+        const dek = await this.ensureFolderUnlocked(f);
+        if (dek) dek.fill(0);                          // a copy; the session takes its own below
+        else return null;
+      } else if (!(await enc.tryAutoUnlockFolder(f))) {
+        return null;
+      }
+    }
+    // Opened meanwhile (another path): use it. A leftover unfinished one is
+    // locked (its key copy zeroed) before it's replaced.
+    const raced = this.secureSessionFor(f);
+    if (raced?.isOpen) return raced;
+    if (raced) await raced.lock();
+    const key = enc.getSecureKey(f);
+    if (!key) return null;
+    const session = new SecureSession(f, key, this.secureSessionDeps(), bodyCacheCap(Platform.isMobile));
+    key.dek.fill(0);                                   // the session copied it
+    this.secureSessions.set(f, session);
+    await session.open(opts.onProgress);
+    if (session.isLocked) return null;
+    this.markSecureUsed(f, { opened: true });         // opening counts as use
+    // 0.622.1: every window went to the background while it was opening (a
+    // phone switched apps during "Unlocking"): the background lock skipped it
+    // then, so it locks now (blind review).
+    if (this.settings.secureLockOnBackground && this.secureAllWindowsHidden()) {
+      this.lockSecureByPolicy(f, "background");
+      return null;
+    }
+    return session;
+  }
+
+  /** Lock one secure folder: its session (waits for saves in flight, zeroes
+   *  its key copy, drops everything in memory) and the encryption service's
+   *  key for it. NOT plugin.lockFolder, which encrypts a lockable folder. */
+  async lockSecureFolder(folder: string): Promise<void> {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    const s = this.secureSessions.get(f);
+    this.secureSessions.delete(f);
+    // The service's key first, synchronously (the session keeps its own copy
+    // for saves in flight): a rename handler that runs after this one moves
+    // the key to the new path (blind review). Only the folder's OWN key: on a
+    // folder without one, lockFolder would lock a keyed parent's.
+    this.lockOwnFolderKey(f);
+    if (s) {
+      await s.lock();
+      // 0.623.0: the lock saved an edit in progress as a new note (its note had
+      // changed elsewhere, or was deleted). Folder name only: notices are kept.
+      if (s.rescuedEdit) {
+        const name = f.split("/").pop() || f;
+        notify(`“${name}” locked. Your edit was saved as a new note, because the note had been ${s.rescuedEdit === "gone" ? "deleted" : "changed somewhere else"}.`);
+      }
+    }
+    this.refreshSecureTabs(f);
+  }
+  private lockOwnFolderKey(f: string): void {
+    const enc = this.encryption;
+    if (f && enc?.hasOwnFolderKey?.(f)) enc.lockFolder(f);
+  }
+
+  /** Lock every open secure folder. */
+  async lockAllSecureFolders(): Promise<void> {
+    for (const f of [...this.secureSessions.keys()]) await this.lockSecureFolder(f);
+  }
+
+  // ── 0.620.7: the idle lock and the background lock (src/secure-idle.ts) ──
+  // Per secure folder, in THIS device's local storage only (never synced):
+  // when its tab was last used and when it was last locked on purpose.
+
+  private static readonly SECURE_IDLE_KEY = "stashpad-secure-idle";
+  /** Written at most this often while a folder is in use. */
+  private static readonly SECURE_IDLE_PERSIST_MS = 30_000;
+  private secureIdle: IdleRecords = {};
+  private secureIdleDirty = false;
+  private secureIdlePersistedAt = 0;
+
+  private persistSecureIdle(): void {
+    this.secureIdleDirty = false;
+    this.secureIdlePersistedAt = Date.now();
+    try { this.app.saveLocalStorage(StashpadPlugin.SECURE_IDLE_KEY, this.secureIdle); } catch { /* best-effort: it holds for this run */ }
+  }
+
+  /** The folder's tab was used (a key, click, scroll, typing) or it opened.
+   *  0.622.1: a use first checks the time since the LAST use: past the idle
+   *  limit, or with the clock moved back, the folder locks instead and this
+   *  returns false (blind review: a Mac waking from sleep with the window
+   *  still showing fires no visibility event, so the first click before the
+   *  30 s check reset the clock and the folder stayed open). */
+  markSecureUsed(folder: string, opts: { opened?: boolean } = {}): boolean {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    if (!f) return true;
+    const now = Date.now();
+    if (!opts.opened && this.secureSessions.get(f)?.isOpen) {
+      const v = idleVerdict(this.secureIdle[f]?.lastUsedAt, now, idleLimitMin(this.settings.secureIdleLockMin));
+      if (v !== "keep") { this.lockSecureByPolicy(f, v); return false; }
+    }
+    this.secureIdle[f] = { ...this.secureIdle[f], lastUsedAt: now };
+    this.secureIdleDirty = true;
+    if (opts.opened || now - this.secureIdlePersistedAt >= StashpadPlugin.SECURE_IDLE_PERSIST_MS) this.persistSecureIdle();
+    return true;
+  }
+
+  private recordSecureLocked(f: string): void {
+    if (!f) return;
+    this.secureIdle[f] = { ...this.secureIdle[f], lockedAt: Date.now() };
+    this.persistSecureIdle();
+  }
+
+  /** Lock by policy (idle, clock, background): as if the person pressed Lock. */
+  private lockSecureByPolicy(f: string, why: "idle" | "clock-back" | "background"): void {
+    this.setSecureLockedHere(f, true);
+    void this.lockSecureFolder(f);
+    const name = f.split("/").pop() || f;
+    if (why === "idle") notify(`“${name}” locked after ${idleLimitMin(this.settings.secureIdleLockMin)} min without use.`);
+    else if (why === "clock-back") notify(`“${name}” locked because this device's clock moved back.`);
+  }
+
+  /** Every 30 s, and on coming back from the background: lock each open
+   *  secure folder that has been idle past the limit (this also catches a
+   *  computer waking from sleep), or whose clock moved back. */
+  checkSecureIdle(): void {
+    this.lockIdleSecureNow();
+    if (this.secureIdleDirty) this.persistSecureIdle();
+  }
+
+  /** Lock each open secure folder idle past the limit (or whose clock moved
+   *  back). Returns the folders it locked. Writes nothing itself. */
+  private lockIdleSecureNow(): Set<string> {
+    const locked = new Set<string>();
+    if (!this.secureSessions.size) return locked;
+    const now = Date.now();
+    const limit = idleLimitMin(this.settings.secureIdleLockMin);
+    for (const [f, s] of [...this.secureSessions]) {
+      if (!s.isOpen) continue;
+      const v = idleVerdict(this.secureIdle[f]?.lastUsedAt, now, limit);
+      if (v !== "keep") { this.lockSecureByPolicy(f, v); locked.add(f); }
+    }
+    return locked;
+  }
+
+  private registerSecureIdleLock(): void {
+    try { this.secureIdle = cleanIdleRecords(this.app.loadLocalStorage(StashpadPlugin.SECURE_IDLE_KEY)); }
+    catch { this.secureIdle = {}; }
+    this.registerInterval(window.setInterval(() => this.checkSecureIdle(), 30_000));
+    // "Background" = EVERY Obsidian window hidden: the main one and each
+    // pop-out (blind review: watching the main window alone locked a folder
+    // in use in a pop-out when the main window was minimized).
+    const onVisibility = (): void => {
+      if (this.secureAllWindowsHidden()) {
+        if (this.secureIdleDirty) this.persistSecureIdle();
+        if (this.settings.secureLockOnBackground) {
+          for (const [f, s] of [...this.secureSessions]) if (s.isOpen) this.lockSecureByPolicy(f, "background");
+        }
+      } else {
+        this.checkSecureIdle();
+      }
+    };
+    // 0.622.1 (third blind review): ANY key or press, anywhere in Obsidian,
+    // checks the idle time first. Obsidian's own hotkeys run before any
+    // Stashpad key handler, so after a sleep Cmd+P could open the palette and
+    // split or clone the open folder's tab before the next 30 s check. This
+    // locks idle folders at the first input instead; an input aimed at a
+    // secure screen is then dropped (it was meant for what just locked).
+    const early = (e: Event): void => {
+      if (!this.secureSessions.size) return;
+      // The secure folder the input is aimed at (its tab's open list carries
+      // it), found BEFORE locking: the lock redraws that tab at once,
+      // detaching the element (a focused link) from it.
+      const t = e.target as HTMLElement | null;
+      const aimed = t?.closest?.(".stashpad-view")?.querySelector<HTMLElement>(".stashpad-secure-view")?.dataset.secureFolder ?? null;
+      const locked = this.lockIdleSecureNow();
+      // Dropped only when it was meant for a folder THIS input just locked
+      // (fourth review: a key typed into folder A was lost because idle
+      // folder B locked). stopImmediatePropagation: Stashpad's own window key
+      // handler (registered later on the same window) mustn't act on it.
+      if (aimed !== null && locked.has(aimed)) { e.preventDefault(); e.stopImmediatePropagation(); }
+    };
+    // Listeners per window, removed when the window closes (a closed pop-out
+    // must not be kept in memory until the plugin unloads).
+    const unwatch = new Map<Document, () => void>();
+    const watch = (d: Document): void => {
+      if (this.secureWatchedDocs.has(d)) return;
+      this.secureWatchedDocs.add(d);
+      const w = d.defaultView;
+      d.addEventListener("visibilitychange", onVisibility);
+      w?.addEventListener("keydown", early, { capture: true });
+      w?.addEventListener("pointerdown", early, { capture: true });
+      unwatch.set(d, () => {
+        d.removeEventListener("visibilitychange", onVisibility);
+        w?.removeEventListener("keydown", early, { capture: true });
+        w?.removeEventListener("pointerdown", early, { capture: true });
+      });
+    };
+    const forget = (d: Document): void => {
+      unwatch.get(d)?.();
+      unwatch.delete(d);
+      this.secureWatchedDocs.delete(d);
+    };
+    this.register(() => { for (const d of [...unwatch.keys()]) forget(d); });
+    watch(window.document);
+    // 0.622.1: pop-outs already open when this runs (a plugin reload after a
+    // deploy; possibly at start) never fire window-open, so they're picked up
+    // from the leaves they hold, now and once the layout is ready (blind
+    // review: the main window alone looked "every window" and locked a folder
+    // in use in a pop-out).
+    const sweep = (): void => {
+      this.app.workspace.iterateAllLeaves((l) => { const d = l.view?.containerEl?.ownerDocument; if (d) watch(d); });
+    };
+    sweep();
+    this.app.workspace.onLayoutReady(sweep);
+    this.registerEvent(this.app.workspace.on("window-open", (_w, win) => watch(win.document)));
+    // Closing the last visible window (a pop-out, with the main one
+    // minimized) fires no visibility change: check here too.
+    this.registerEvent(this.app.workspace.on("window-close", (_w, win) => { forget(win.document); onVisibility(); }));
+  }
+  /** The documents of every open Obsidian window (main + pop-outs). */
+  private readonly secureWatchedDocs = new Set<Document>();
+  /** Every Obsidian window is hidden (minimized, behind, or the app is in
+   *  the background on a phone). */
+  private secureAllWindowsHidden(): boolean {
+    for (const d of this.secureWatchedDocs) {
+      // A closed pop-out's document no longer has a window: not counted.
+      if (!d.defaultView || d.defaultView.closed) { this.secureWatchedDocs.delete(d); continue; }
+      if (d.visibilityState !== "hidden") return false;
+    }
+    return true;
+  }
+
+  /** Vault changes to `.stashsec` files reach the session of their folder; a
+   *  renamed or deleted folder with a session is locked (its paths moved). */
+  private registerSecureSessionEvents(): void {
+    const route = (kind: "create" | "modify" | "delete" | "rename", path: string, oldPath?: string): void => {
+      // Each session the event touches, once (a note moved between two open
+      // secure folders leaves one and arrives in the other).
+      const seen = new Set<SecureSession>();
+      for (const p of [path, oldPath]) {
+        if (!p || !isSecureNotePath(p)) continue;
+        const s = this.secureSessions.get(this.sealedParent(p));
+        if (!s || s.isLocked || seen.has(s)) continue;
+        seen.add(s);
+        void s.fileEvent(kind, path, oldPath);
+      }
+    };
+    const lockUnder = (old: string, to?: string): void => {
+      const o = old.replace(/^\/+|\/+$/g, "");
+      const n = (to ?? "").replace(/^\/+|\/+$/g, "");
+      // 0.620.4: a lock the person set follows the folder to its new name
+      // (blind review: the tab followed the rename and opened it quietly).
+      if (n) {
+        for (const f of [...this.secureLockedHere]) {
+          if (f !== o && !f.startsWith(`${o}/`)) continue;
+          this.secureLockedHere.delete(f);
+          this.secureLockedHere.add(n + f.slice(o.length));
+        }
+        // 0.620.7: and so does this device's idle record, so a restart after
+        // the rename still sees the lock / the time since last use (blind review).
+        let movedRec = false;
+        for (const f of Object.keys(this.secureIdle)) {
+          if (f !== o && !f.startsWith(`${o}/`)) continue;
+          this.secureIdle[n + f.slice(o.length)] = this.secureIdle[f];
+          delete this.secureIdle[f];
+          movedRec = true;
+        }
+        if (movedRec) this.persistSecureIdle();
+      } else {
+        // Deleted: its record goes too. The lock set here stays for this run
+        // (0.622.1, second blind review): a deleted folder that comes BACK
+        // (put back from the system trash, a sync restore) must not open
+        // quietly; a new folder with the same name starting out Locked is the
+        // safe side of that trade.
+        let gone = false;
+        for (const f of Object.keys(this.secureIdle)) {
+          if (f === o || f.startsWith(`${o}/`)) { delete this.secureIdle[f]; gone = true; }
+        }
+        if (gone) this.persistSecureIdle();
+      }
+      for (const f of [...this.secureSessions.keys()]) {
+        if (f !== o && !f.startsWith(`${o}/`)) continue;
+        void this.lockSecureFolder(f);
+        if (!n) continue;
+        // The key may already have moved to the new name (renameFolderPath ran
+        // first), or move there after this handler: lock it there now and
+        // once more after the other handlers.
+        const moved = n + f.slice(o.length);
+        this.lockOwnFolderKey(moved);
+        window.setTimeout(() => this.lockOwnFolderKey(moved), 0);
+      }
+    };
+    this.registerEvent(this.app.vault.on("create", (file) => { if (file instanceof TFile) route("create", file.path); }));
+    this.registerEvent(this.app.vault.on("modify", (file) => { if (file instanceof TFile) route("modify", file.path); }));
+    this.registerEvent(this.app.vault.on("delete", (file) => {
+      if (file instanceof TFile) route("delete", file.path);
+      else if (file instanceof TFolder) lockUnder(file.path);
+    }));
+    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+      if (file instanceof TFile) route("rename", file.path, oldPath);
+      else if (file instanceof TFolder) lockUnder(oldPath, file.path);
+    }));
+  }
+
+  /** A remembered mark is never released by a removal while THIS device has
+   *  that very key file in the folder (a removal pressed on a device without
+   *  the key must not release the device that can open the folder), nor
+   *  before the key-file index is complete (it can't tell yet). */
+  private keepHomeMark = (folder: string, keyId: string): boolean => {
+    const enc = this.encryption;
+    if (!enc) return true;
+    if (!enc.keysIndexed?.()) return true;
+    return enc.ownKeyFileId?.(folder) === keyId;
+  };
+  /** The key-file index finished. Every synced marker whose key file this
+   *  device holds is remembered too, so a removal pressed on a device without
+   *  the key can't release this one even before its Home note carries the mark
+   *  (a folder made before 0.620 that hasn't been opened since). Then marks
+   *  kept only because the index wasn't complete are judged again. */
+  private onKeysIndexedForHold(): void {
+    let next = this.homeMarks;
+    for (const [folder, p] of Object.entries(this.settings.folderEncPrefs ?? {})) {
+      const f = folder.replace(/^\/+|\/+$/g, "");
+      const k = cleanKeyId(p?.secure?.keyId);
+      if (!f || !k || next[f] === k || this.encryption?.ownKeyFileId?.(f) !== k) continue;
+      if (next === this.homeMarks) next = { ...this.homeMarks };
+      next[f] = k;
+    }
+    if (next !== this.homeMarks) this.setHomeMarks(next);
+    // 0.620.4: also whenever any secure folder exists: a tab on one showed the
+    // hold panel while it couldn't yet tell the key file was here, and now
+    // opens the folder instead.
+    if (!Object.keys(this.homeMarks).length && !this.secureMarkerFolders().length) return;
+    this.heldPrefsMemo = null;
+    this.heldMarkerPrefs();
+    setSettings(this.settings, true);
+  }
+
+  /** 0.620.4: secure folders the person locked this run (Lock button,
+   *  command, idle). Their tabs show the Locked screen until Unlock, instead
+   *  of the quiet keychain open (Q3-B: quiet only on the first open after
+   *  start). Commit 8 keeps this across restarts. Change it through
+   *  setSecureLockedHere so every tab on the folder redraws. */
+  readonly secureLockedHere = new Set<string>();
+  setSecureLockedHere(folder: string, locked: boolean): void {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    // 0.620.7: a lock on purpose (button, command, idle, background) is
+    // remembered on this device, so the next start shows Locked too.
+    if (locked) this.recordSecureLocked(f);
+    const had = this.secureLockedHere.has(f);
+    if (locked) this.secureLockedHere.add(f); else this.secureLockedHere.delete(f);
+    if (had !== locked) this.refreshSecureTabs(f);
+  }
+
+  /** Redraw every loaded Stashpad tab showing `folder` (a secure folder opened,
+   *  locked or unlocked in one tab: the others follow; blind review). */
+  refreshSecureTabs(folder: string): void {
+    const fl = (folder ?? "").replace(/^\/+|\/+$/g, "").toLowerCase();
+    for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
+      const v = leaf.view as unknown as { noteFolder?: string; render?: () => void };
+      if (typeof v?.render !== "function") continue;      // a deferred tab draws when shown
+      if ((v.noteFolder ?? "").replace(/^\/+|\/+$/g, "").toLowerCase() !== fl) continue;
+      try { v.render(); } catch (e) { console.warn("[Stashpad] secure tab redraw failed", e); }
+    }
+  }
+  private scheduleHomeMarksPrune(): void {
+    if (this.homeMarksPruneTimer !== null) return;
+    this.homeMarksPruneTimer = window.setTimeout(() => {
+      this.homeMarksPruneTimer = null;
+      const p = pruneRemembered(this.homeMarks, this.settings.secureMarkerStamps, Date.now(), this.keepHomeMark);
+      if (p.changed) this.setHomeMarks(p.marks);
+      // A folder may have come off the hold without a repaint.
+      setSettings(this.settings, true);
+    }, 5000);
+  }
+
+  /** The key id `folder` is marked secure with (synced marker first, else its
+   *  remembered Home mark), or null. */
+  secureMarkerKeyId(folder: string): string | null {
+    return markerKeyIdOf(folder, this.settings.folderEncPrefs, this.heldMarkerState().live);
+  }
+
+  /** A Home note marked `keyId` was seen in `folder`: remember it here. */
+  private rememberHomeMark(folder: string, keyId: string): void {
+    const f = folder.replace(/^\/+|\/+$/g, "");
+    const cur = this.homeMarks[f];
+    if (!f || cur === keyId) return;
+    // The Home now names another key, but this device holds the folder's key
+    // file for the remembered one: the key file is the proof, so keep it. The
+    // Home is NOT rewritten: another device may hold that other key (a folder
+    // re-made there), and two devices rewriting it would never stop.
+    if (cur && this.encryption?.ownKeyFileId?.(f) === cur) return;
+    const next = { ...this.homeMarks, [f]: keyId };
+    // A removal of this key already synced here: nothing to remember.
+    if (pruneRemembered(next, this.settings.secureMarkerStamps, Date.now(), this.keepHomeMark).marks[f] !== keyId) return;
+    this.setHomeMarks(next);
+  }
+
+  /** "Not a secure folder?" removed a Home mark here: folder (lower case) →
+   *  the key id removed. Until the metadata cache shows that Home without the
+   *  mark, a cached copy that still has it is stale and must not bring the
+   *  hold straight back. */
+  private homeMarkForgotten = new Map<string, string>();
+
+  /** A Home note's frontmatter, parsed (metadata cache) or read from disk. */
+  private noteHomeFrontmatter(file: TFile, fm: unknown): void {
+    const folder = file.parent?.path ?? "";
+    if (!folder || folder === "/") return;
+    const k = homeMarkOf(fm);
+    const fl = folder.toLowerCase();
+    if (k && this.homeMarkForgotten.get(fl) === k) return;   // stale cache after a forget
+    if (!k && (fm as { id?: unknown } | null)?.id === ROOT_ID) this.homeMarkForgotten.delete(fl);
+    if (k) { this.rememberHomeMark(folder, k); return; }
+    // A Home in a held folder that lost its mark (edited in Obsidian, or a
+    // sync from a device that doesn't write it): put it back, where allowed.
+    if ((fm as { id?: unknown } | null)?.id === ROOT_ID && this.secureFolderOf(folder)) {
+      this.homeRepairDone.delete(folder);
+      if (this.app.workspace.layoutReady) void this.repairSecureHome(folder);
+    }
+  }
+
+  /** Every Home note the metadata cache has parsed: remember their marks. */
+  private learnHomeMarksFromCache(): void {
+    for (const f of this.app.vault.getMarkdownFiles()) {
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
+      if (fm && fm.id === ROOT_ID && fm[HOME_SECURE_KEY] !== undefined) this.noteHomeFrontmatter(f, fm);
+    }
+  }
+
+  /** The Home notes directly in `folder` (by the metadata cache), plus files
+   *  that may be one but aren't parsed yet. */
+  private homeCandidates(folder: string): { parsed: TFile[]; unparsed: TFile[] } {
+    const parsed: TFile[] = [], unparsed: TFile[] = [];
+    const tf = this.app.vault.getAbstractFileByPath(folder);
+    if (!(tf instanceof TFolder)) return { parsed, unparsed };
+    for (const c of tf.children) {
+      if (!(c instanceof TFile) || c.extension !== "md") continue;
+      const cache = this.app.metadataCache.getFileCache(c);
+      if (cache) { if (cache.frontmatter?.id === ROOT_ID) parsed.push(c); }
+      else if (/^home\b.*\.md$/i.test(c.name) && c.stat.size <= 64 * 1024) unparsed.push(c);
+    }
+    return { parsed, unparsed };
+  }
+
+  /** Before a tab opens `folder`, when nothing marks it secure yet: a Home
+   *  note that synced in but isn't parsed yet may carry the mark, and the tab
+   *  would otherwise treat the folder as a normal Stashpad. Reads only such
+   *  unparsed Home files (small), once per folder per run. */
+  async learnHomeMarkFromDisk(folder: string): Promise<void> {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    if (!f || this.secureFolderOf(f) || this.homeDiskChecked.has(f)) return;
+    this.homeDiskChecked.add(f);
+    const { parsed, unparsed } = this.homeCandidates(f);
+    for (const file of parsed) this.noteHomeFrontmatter(file, this.app.metadataCache.getFileCache(file)?.frontmatter);
+    let paths = unparsed.map((p) => p.path);
+    // Not in the vault index at all yet (the folder itself just synced in):
+    // its Home-named Markdown files on disk (a renamed folder's Home keeps its
+    // old name, so not only the canonical one).
+    if (!parsed.length && !paths.length && !(this.app.vault.getAbstractFileByPath(f) instanceof TFolder)) {
+      try {
+        if (await this.app.vault.adapter.exists(f)) {
+          const listing = await this.app.vault.adapter.list(f);
+          paths = listing.files.filter((p) => /^home\b.*\.md$/i.test(p.split("/").pop() ?? ""));
+        }
+      } catch { /* not there */ }
+    }
+    for (const p of paths) {
+      let text: string;
+      try { text = await this.app.vault.adapter.read(p); } catch { continue; }
+      const k = homeMarkFromText(text.slice(0, 64 * 1024));
+      if (k) this.rememberHomeMark(f, k);
+    }
+  }
+
+  /** 0.620.0 (Q14-A): put the secure mark back into a secure folder's Home
+   *  note when it's missing or names another key, and the explainer line in
+   *  when the body is Stashpad's own (Q11-A: the person's own text is kept,
+   *  with a one-time warning that the Home note isn't encrypted). A missing
+   *  Home note is written again. Only on a device whose own key file in the
+   *  folder IS the secure key, so a stale remembered mark can't spread to a
+   *  normal folder. Once per folder per run, unless the Home changes. */
+  async repairSecureHome(folder: string): Promise<void> {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    if (!f || this.homeRepairDone.has(f) || this.homeRepairInFlight.has(f)) return;
+    const at = this.secureFolderOf(f);
+    if (!at || at.replace(/^\/+|\/+$/g, "").toLowerCase() !== f.toLowerCase()) return;   // the marker's own folder only
+    const enc = this.encryption;
+    if (!enc?.hasOwnFolderKey?.(f) || !enc?.isSecureFolderKey?.(f)) return;
+    const keyId = this.secureMarkerKeyId(f);
+    if (!keyId) return;
+    this.homeRepairInFlight.add(f);
+    try {
+      const { parsed, unparsed } = this.homeCandidates(f);
+      if (unparsed.length) return;                      // can't tell yet; the next open or "changed" retries
+      if (parsed.length > 1) { this.homeRepairDone.add(f); return; }   // two Homes: not ours to pick
+      let home: TFile | null = parsed[0] ?? null;
+      if (!home) {
+        // No Home note at all. Write one only when nothing is at its name on
+        // disk either (an unindexed file there would become a duplicate).
+        if (!(this.app.metadataCache as unknown as { initialized?: boolean }).initialized) return;
+        const p = `${f}/${buildHomeFilename(f)}`;
+        if (await this.app.vault.adapter.exists(p)) return;
+        await this.app.vault.create(p, secureHomeText(keyId, new Date().toISOString()));
+        this.homeRepairDone.add(f);
+        return;
+      }
+      // Only a MISSING (or malformed) mark is filled in. One naming another key
+      // is left: another device may hold that key, and rewriting it would make
+      // two devices overwrite each other for ever (second blind review).
+      if (homeMarkOf(this.app.metadataCache.getFileCache(home)?.frontmatter) === null) {
+        await this.app.fileManager.processFrontMatter(home, (fm: Record<string, unknown>) => {
+          if (cleanKeyId(fm[HOME_SECURE_KEY]) === null) fm[HOME_SECURE_KEY] = keyId;
+        });
+      }
+      home = this.app.vault.getAbstractFileByPath(home.path) as TFile | null;
+      if (home) {
+        const text = await this.app.vault.read(home);
+        const body = splitHomeFrontmatter(text)?.body ?? null;
+        if (body !== null && homeBodyIsDefault(body)) {
+          if (body.trim() !== SECURE_HOME_EXPLAINER) {
+            await this.app.vault.process(home, (t) => {
+              const b = splitHomeFrontmatter(t)?.body;
+              return b !== undefined && homeBodyIsDefault(b) ? (replaceHomeBody(t, SECURE_HOME_EXPLAINER) ?? t) : t;
+            });
+          }
+        } else if (body !== null) {
+          this.warnHomeTextNotEncrypted(f);
+        }
+      }
+      this.homeRepairDone.add(f);
+    } catch (e) {
+      console.warn("[Stashpad] couldn't repair a secure folder's Home note", e);
+    } finally {
+      this.homeRepairInFlight.delete(f);
+    }
+  }
+
+  /** Q11-A: once per folder per device. */
+  private warnHomeTextNotEncrypted(folder: string): void {
+    const key = "stashpad-secure-home-text-warned";
+    let warned: string[] = [];
+    try { const raw = this.app.loadLocalStorage(key) as unknown; if (Array.isArray(raw)) warned = raw.filter((x): x is string => typeof x === "string"); } catch { /* none */ }
+    if (warned.includes(folder)) return;
+    try { this.app.saveLocalStorage(key, [...warned, folder]); } catch { /* best-effort */ }
+    const name = folder.split("/").pop() || folder;
+    this.notifications.show({
+      message: `The Home note of the secure folder **${name}** has text of its own. Only the notes in a secure folder are encrypted: anyone who can open the vault can read its Home note.`,
+      kind: "warning", category: "system", folder, duration: 0,
+    });
+  }
+
+  /** "Not a secure folder?" and the other ways a marker is dropped: the
+   *  remembered Home mark goes too, and with `editHome` any mark in the Home
+   *  note itself (whatever key it names), so the next look at the Home doesn't
+   *  bring the hold straight back. Resolves once the metadata cache shows the
+   *  Home without it (or after 3 s), so a caller that bootstraps the folder
+   *  next doesn't read the stale cached mark. (A device that HAS the folder's
+   *  key never gets here: forgetSecureMarker refuses there, and it keeps its
+   *  remembered mark through a removal made elsewhere: keepHomeMark.) */
+  private async dropHomeMark(folder: string, editHome: boolean): Promise<void> {
+    const f = folder.replace(/^\/+|\/+$/g, "");
+    const d = dropRemembered(this.homeMarks, f);
+    if (d.changed) this.setHomeMarks(d.marks);
+    this.homeRepairDone.delete(f);
+    if (!editHome) return;
+    for (const home of this.homeCandidates(f).parsed) {
+      const k = this.app.metadataCache.getFileCache(home)?.frontmatter?.[HOME_SECURE_KEY] as unknown;
+      if (k === undefined) continue;
+      if (typeof k === "string") this.homeMarkForgotten.set(f.toLowerCase(), k.trim());
+      const parsed = new Promise<void>((resolve) => {
+        const ref = this.app.metadataCache.on("changed", (file) => {
+          if (file.path !== home.path) return;
+          this.app.metadataCache.offref(ref);
+          window.clearTimeout(timer);
+          resolve();
+        });
+        const timer = window.setTimeout(() => { this.app.metadataCache.offref(ref); resolve(); }, 3000);
+      });
+      try {
+        await this.app.fileManager.processFrontMatter(home, (fm: Record<string, unknown>) => { delete fm[HOME_SECURE_KEY]; });
+        await parsed;
+      } catch (e) {
+        // The mark is still in the Home: don't keep ignoring it.
+        this.homeMarkForgotten.delete(f.toLowerCase());
+        console.warn("[Stashpad] couldn't remove the secure mark from a Home note", e);
+      }
+    }
   }
 
   /** 0.522.0: the same check, plus a look at the disk before saying no. Used
@@ -2253,6 +3141,8 @@ export default class StashpadPlugin extends Plugin {
       if (n) { ids[n] = ids[k]; delete ids[k]; idsChanged = true; }
     }
     if (idsChanged) writeFolderIdMap(this.app, ids);
+    // 0.620.0: the remembered Home marks follow the folder.
+    { const r = remapRemembered(this.homeMarks, from, to); if (r.changed) this.setHomeMarks(r.marks); }
     for (const key of [this.LAST_CURSOR_LS_KEY, this.LAST_SELECTION_LS_KEY]) {
       try {
         const raw = window.localStorage.getItem(key);
@@ -2560,6 +3450,10 @@ export default class StashpadPlugin extends Plugin {
     const all = this.discoverStashpadFolders();
     const filtered = all.filter((f) => {
       if (autoExcluded.has(f)) return false;
+      // 0.618.0: a secure folder is never a search source or a move/send
+      // target from elsewhere (its notes aren't readable as plain files, and
+      // a plain note sent there would stay plain).
+      if (this.secureFolderOf(f)) return false;
       if (allowed.size > 0) return allowed.has(f);
       return !excluded.has(f);
     });
@@ -2589,6 +3483,7 @@ export default class StashpadPlugin extends Plugin {
   async maybeSweepFolder(folder: string): Promise<void> {
     const f = (folder || "").trim().replace(/\/+$/, "");
     if (!f || this.sweptFolders.has(f)) return;
+    if (this.secureFolderOf(f)) return;   // 0.618.0: the secure hold (not memoised)
     this.sweptFolders.add(f);
     window.setTimeout(() => { void this.runSweep(f, { silent: true }); }, 3000);
   }
@@ -2914,6 +3809,7 @@ export default class StashpadPlugin extends Plugin {
    *  long enough that it only lands once you have stopped. */
   private queueAutoPreview(file: TFile): void {
     if (!this.settings.linkPreviewAuto) return;
+    if (this.secureFolderOf(file.path)) return;   // 0.618.0: the secure hold (it rewrites the note)
     const recent = this.autoPreviewSelfWrites.get(file.path);
     if (recent && Date.now() - recent < 10_000) return;   // our own write, echoing back
     const dir = file.parent?.path?.replace(/\/+$/, "") ?? "";
@@ -2937,6 +3833,9 @@ export default class StashpadPlugin extends Plugin {
       const f = this.app.vault.getAbstractFileByPath(p);
       if (!(f instanceof TFile)) continue;
       try {
+        // 0.624.0: a note that arrived from another computer is enriched there,
+        // by the Stashpad that made the edit; rewriting it here would race it.
+        if (arrivedFromElsewhere(p, await this.app.vault.cachedRead(f))) continue;
         const r = await enrichFile(this.app, this.previewCache, f, {
           calloutType: this.settings.linkPreviewCallout,
           collapsed: this.settings.linkPreviewCollapsed,
@@ -3119,6 +4018,12 @@ export default class StashpadPlugin extends Plugin {
   }
 
   private async runSweep(folder: string, opts: { silent: boolean }): Promise<void> {
+    // 0.620.1: the action log is plain JSON (paths, parents). The integrity
+    // check command reached here without the hold check maybeSweepFolder has.
+    if (this.secureFolderOf(folder)) {
+      if (!opts.silent) notify("Not available in secure folders yet.");
+      return;
+    }
     try {
       const log = this.newLog();
       // Build the current snapshot directly from the vault + metadataCache.
@@ -3505,6 +4410,19 @@ export default class StashpadPlugin extends Plugin {
     // loadSettings so the data.json move is in place when we read.
     await this.migrateLegacyPaths();
     await this.loadSettings();
+    // 0.620.0: the Home marks this device has seen, before any view or
+    // background pass asks whether a folder is on the secure hold.
+    this.loadHomeMarks();
+    // 0.620.1 (Q15-A): folders holding encrypted notes hold by themselves.
+    this.registerSealedNoteTracking();
+    // 0.620.2: vault changes reach the open secure folders' sessions.
+    this.registerSecureSessionEvents();
+    this.registerSecureIdleLock();
+    // 0.620.1: every plain-file writer (order, sort, snapshot, history, render
+    // cache, recovery links, author pages) asks the hold first
+    // (src/secure-write-guard.ts). Not removed at unload: a flush during
+    // unload must still be refused, and a reload re-evaluates the module.
+    setSecureWriteGuard((p) => !!this.secureFolderOf(p));
     // 0.416.0: point the notify() shorthand at the notification log, so every
     // toast routed through it is recorded + persisted (see src/notify.ts).
     setNotifySink(this.notifications);
@@ -3551,7 +4469,16 @@ export default class StashpadPlugin extends Plugin {
       // satisfies the v2 identity fields (they read as null until set up).
       () => ({ ...defaultEncryptionConfig(), ...(this.settings.encryption ?? {}) }),
       async (cfg) => { this.settings.encryption = cfg; await this.saveSettings(); },
+      // 0.617.0: secure folders. The marker lives in the synced per-folder prefs
+      // and names the key it belongs to, so a folder whose key was replaced (or a
+      // stale marker after a folder was re-created) isn't treated as secure.
+      // 0.620.0: or, without a synced marker, the folder's Home mark.
+      (folder, keyId) => this.secureMarkerKeyId(folder) === keyId,
     );
+    // 0.618.0: typing a secure folder's recovery key to unlock it (a second
+    // device, a reinstall) proves the key was saved, so its reminder stops
+    // (step-3 Q4-A). Only the password prompts reach this.
+    this.encryption.onRecoveryKeyTyped = (folder) => { void markRecoveryKeySaved(this, folder, "checked"); };
     // Load the `.stashkey` index (+ any legacy keyfile folderKeys) into the
     // service's cache. (0.143.0: no vault auto-unlock on load — each folder key
     // auto-unlocks lazily from the keychain the first time its content is accessed,
@@ -3569,6 +4496,54 @@ export default class StashpadPlugin extends Plugin {
     // 0.139.0: peek auto-re-encrypt scheduler (opt-in; no-ops until a delay is set).
     this.reEncryptScheduler = new ReEncryptScheduler(this);
     this.reEncryptScheduler.start();
+    // 0.624.0: live refresh for network drives. The timer starts after layout-ready (below).
+    const liveRefresher = new LiveRefresh(this);
+    this.liveRefresher = liveRefresher;
+    this.register(() => liveRefresher.stop());
+    // 0.624.0: a note re-read because it changed on another computer (by live
+    // refresh here, or by the Shared Drive Refresh plugin, which fires the same
+    // event) is remembered with its text, so this computer never stamps,
+    // versions or renames that edit as its own (arrived-elsewhere.ts). Listens
+    // whether or not this device's live refresh setting is on.
+    const recordArrival = (f: TFile): void => {
+      const token = noteArrivalPending(f.path);
+      void this.app.vault.cachedRead(f).then((raw) => noteArrived(f.path, raw, token), () => noteArrivalFailed(f.path, token));
+    };
+    this.registerEvent((this.app.workspace as unknown as Events).on(REREAD_EVENT, (path: unknown, text: unknown) => {
+      if (typeof path !== "string") return;
+      // Only notes in Stashpad folders: nothing else here stamps or rewrites
+      // them, and with Shared Drive Refresh on a whole vault this saves a read
+      // of every other changed note.
+      const folders = this.discoverStashpadFolders().map((d) => d.replace(/\/+$/, ""));
+      const inStashpad = (p: string) => folders.some((d) => d === "" || p.startsWith(d + "/"));
+      const target = this.app.vault.getAbstractFileByPath(path);
+      if (target instanceof TFile) {
+        if (target.extension !== "md" || !inStashpad(target.path)) return;
+        // The live refresh sends the text it read from disk in the same step as
+        // the re-read: exact, unlike a later read, which could return older
+        // text a local save left in Obsidian's cache.
+        if (typeof text === "string") noteArrived(target.path, text, noteArrivalPending(target.path));
+        else recordArrival(target);
+        return;
+      }
+      // A whole folder arrived (created, moved or renamed on another computer):
+      // the event names only the folder, so record every note inside it.
+      if (target instanceof TFolder) {
+        let n = 0;
+        const walk = (folder: TFolder): void => {
+          for (const c of folder.children) {
+            if (n >= 1000) return;
+            if (c instanceof TFolder) walk(c);
+            else if (c instanceof TFile && c.extension === "md" && inStashpad(c.path)) {
+              n++;
+              recordArrival(c);
+            }
+          }
+        };
+        walk(target);
+      }
+    }));
+    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => renameArrived(oldPath, file.path)));
     // Reconcile the locked-subtree registry from on-disk `.stashmeta` sidecars
     // (recovers placeholder placement after a settings desync or cross-device
     // sync). Deferred to onLayoutReady (below) so it runs AFTER the vault has
@@ -3653,6 +4628,12 @@ export default class StashpadPlugin extends Plugin {
     // A frontmatter change in a listed folder is a no-op ONLY while the file
     // still carries a claiming signature (it might otherwise have been the last
     // claimant, so losing the signature must recompute).
+    // 0.620.0: a Home note's secure mark (src/secure-home-mark.ts). Its own
+    // listener, ahead of the memo's early returns below.
+    this.registerEvent(this.app.metadataCache.on("changed", (f, _data, cache) => {
+      const fm = cache?.frontmatter;
+      if (f.extension === "md" && fm && fm.id === ROOT_ID) this.noteHomeFrontmatter(f, fm);
+    }));
     this.registerEvent(this.app.metadataCache.on("changed", (f, _data, cache) => {
       if (f.extension === "md" && this.memoIgnoresDir(f.parent?.path)) return;
       if (f.extension === "md") {
@@ -3673,6 +4654,7 @@ export default class StashpadPlugin extends Plugin {
       // memoized; this is the first call that is allowed to memoize.
       this.invalidateStashpadFoldersMemo();
       this.refreshSettingsIfStashpadsChanged();
+      this.learnHomeMarksFromCache();   // 0.620.0
       // 0.291.0 (perf): layoutReady does NOT mean the metadata cache has
       // finished indexing, so the FIRST "resolved" after it drops the memo once
       // — that guarantees at least one recompute against a fully-resolved
@@ -3681,7 +4663,7 @@ export default class StashpadPlugin extends Plugin {
       let firstResolved = true;
       this.registerEvent(
         this.app.metadataCache.on("resolved", () => {
-          if (firstResolved) { firstResolved = false; this.invalidateStashpadFoldersMemo(); }
+          if (firstResolved) { firstResolved = false; this.invalidateStashpadFoldersMemo(); this.learnHomeMarksFromCache(); }
           this.refreshSettingsIfStashpadsChanged();
         }),
       );
@@ -3764,6 +4746,7 @@ export default class StashpadPlugin extends Plugin {
       if (!(f instanceof TFile) || f.extension !== "md") return;
       const dir = f.parent?.path?.replace(/\/+$/, "") ?? "";
       if (!dir || !this.discoverStashpadFolders().includes(dir)) return;
+      if (this.secureFolderOf(dir)) return;   // 0.618.0: the secure hold
       const id = parseIdFromFilename(f.basename);
       if (id) void this.history.restoreHistory(dir, id);
     }));
@@ -3868,6 +4851,9 @@ export default class StashpadPlugin extends Plugin {
       // during onload. Starting twice is a no-op (the second call joins the
       // first). Discovery itself is unchanged: EVERY directory is still walked,
       // so a key dropped in by sync is still found.
+      // 0.620.0: remembered Home marks kept only because the key-file index
+      // wasn't complete yet are re-judged now (keepHomeMark).
+      void this.encryption.whenKeysReady().then(() => this.onKeysIndexedForHold(), () => { /* stays held */ });
       void this.encryption.whenKeysReady().then(async () => {
         // keyfile-removal Phase 3: transparently relocate any legacy keyfile folder
         // keys into per-folder `.stashkey` files (additive; keyfile kept as backup).
@@ -3877,6 +4863,14 @@ export default class StashpadPlugin extends Plugin {
           const n = await this.encryption.migrateKeyfileToStashKeys();
           if (n > 0) notify(`Stashpad: moved ${n} folder key${n === 1 ? "" : "s"} to the new per-folder format.`);
         } catch (e) { console.warn("[Stashpad] folder-key migration failed (keyfile still works)", e); }
+        // 0.615.0: give every folder key a VISIBLE copy (`_stashpad-key.stashkey`)
+        // that Obsidian Sync can carry; it never syncs the hidden `.stashkey`.
+        // Copies only: `.stashkey` is read, never changed or removed. After the
+        // migration above so legacy keys get their copy in the same start.
+        try {
+          const r = await this.encryption.backfillKeyCopies();
+          if (r.created || r.repaired) this.trace("keys:copies", { created: r.created, repaired: r.repaired });
+        } catch (e) { console.warn("[Stashpad] folder key sync copies failed (the .stashkey files are untouched)", e); }
       });
       // 0.136.0/0.137.0: one-time migrations to per-folder archive + trash
       // subfolders, then (B5) prune any zombie legacy entries.
@@ -3902,6 +4896,9 @@ export default class StashpadPlugin extends Plugin {
       // is reminded about on every start until it is encrypted again or the user
       // says stop (folder gear menu / Encryption settings).
       window.setTimeout(() => remindPendingEncryption(this), 9000);
+      // 0.618.0: secure folders whose recovery key wasn't saved yet (§5
+      // "Remind me later"). Waits for the key index itself.
+      window.setTimeout(() => void remindUnsavedRecoveryKeys(this), 9000);
       // 0.99.19: fire reminders for tasks that came due while Obsidian was
       // closed (delay so the metadata cache is populated), then re-check on an
       // interval so tasks coming due while it's open also surface.
@@ -3961,6 +4958,16 @@ export default class StashpadPlugin extends Plugin {
           stashKeyRewalkTimer = window.setTimeout(() => { if (this.maintenanceAllowed("stashKeyIndex")) void this.encryption.refreshStashKeyIndex(); }, 60 * 1000);
         }),
       );
+      // 0.615.1: the visible key copy is an ordinary vault file, so Obsidian DOES
+      // fire create/modify for it (unlike `.stashkey`). Re-read that folder's key
+      // at once, so a password changed on another device takes effect here as soon
+      // as its copy lands, not at the next re-walk. One known folder, two small
+      // reads; not gated by the maintenance window, since unlock depends on it.
+      const onKeyCopy = (file: TAbstractFile): void => {
+        if (file instanceof TFile && file.name === KEY_COPY_NAME) void this.encryption.reloadFolderKey(file.parent?.path ?? "");
+      };
+      this.registerEvent(this.app.vault.on("create", onKeyCopy));
+      this.registerEvent(this.app.vault.on("modify", onKeyCopy));
       window.setTimeout(() => { if (this.maintenanceAllowed("authorStubs")) void this.seedLocalAuthorStubsEverywhere(); }, 4000);
       // 0.79.12: register each Stashpad folder's _archive in Obsidian's
       // "Excluded files" so native search / quick switcher / graph / link
@@ -3972,6 +4979,9 @@ export default class StashpadPlugin extends Plugin {
       // never looks like a mass "drop".
       window.setTimeout(() => this.importService.setArmed(true), 2500);
       window.setTimeout(() => { this.teamNotifyArmed = true; this.startTeamNotifyPoll(); }, 3000);
+      // 0.624.0: after the team notifier is armed, so a teammate's note picked
+      // up by the first check notifies like any live one.
+      window.setTimeout(() => this.liveRefresher?.restart(), 3500);
       // 0.84.11: retroactive auto-import — a startup sweep (after arming) so
       // items added while Obsidian was closed get imported, plus a 5-min
       // interval so external Finder copies that never fired a vault event are
@@ -4636,6 +5646,15 @@ export default class StashpadPlugin extends Plugin {
       // commands (paste, import, …) — they would write notes into it.
       const blocked = v?.nestBlockHere?.() as NestVerdict | null | undefined;
       if (blocked) { this.explainNestBlock(blocked); return; }
+      // 0.618.0: nor on a secure folder (open, locked or on the hold), apart
+      // from the few commands that touch no plain note or file (0.620.6).
+      const hold = v?.secureHoldHere?.() as string | null | undefined;
+      const route = hold ? SECURE_METHOD_ROUTES.get(method) : undefined;
+      if (hold && route && v && typeof v.secureListCommand === "function") { v.secureListCommand(route); return; }
+      if (hold && !SECURE_ALLOWED_METHODS.has(method)) {
+        notify(`“${hold.split("/").pop() || hold}” is a secure folder. That command isn't available in it yet.`);
+        return;
+      }
       if (v && typeof v[method] === "function") v[method](...args);
     };
 
@@ -4643,6 +5662,24 @@ export default class StashpadPlugin extends Plugin {
       id: "stashpad-toggle-split",
       name: "Toggle split-on-newlines",
       callback: () => call("toggleSplit"),
+    });
+    // 0.620.6: secure folders step 4b, commit 7.
+    this.addCommand({
+      id: "stashpad-lock-secure-folder",
+      name: "Lock this secure folder",
+      callback: () => call("cmdLockSecureFolder"),
+    });
+    this.addCommand({
+      id: "stashpad-lock-all-secure-folders",
+      name: "Lock all secure folders",
+      callback: async () => {
+        const open = [...this.secureSessions.keys()];
+        if (!open.length) { notify("No secure folder is open."); return; }
+        // Locked by the person: each folder's tabs show Locked, not a quiet reopen.
+        for (const f of open) this.setSecureLockedHere(f, true);
+        await this.lockAllSecureFolders();
+        notify(open.length === 1 ? "Locked 1 secure folder." : `Locked ${open.length} secure folders.`);
+      },
     });
     this.addCommand({
       id: "stashpad-fork-version",
@@ -4730,6 +5767,8 @@ export default class StashpadPlugin extends Plugin {
       name: "Open aggregated Trash view",
       callback: () => this.openEncryptedTrash(),
     });
+    // (0.618.0: the 0.617.0 developer command "create a test secure folder" is
+    // gone: the folder picker's "Create “X” as a secure folder" replaces it.)
     // Per-folder overhaul (Phase A): the on-the-fly aggregate tabs.
     this.addCommand({
       id: "stashpad-open-all-encrypted",
@@ -5550,6 +6589,12 @@ export default class StashpadPlugin extends Plugin {
       name: "Stashpad: open / switch / create folder…",
       callback: () => this.openFolderPicker(),
     });
+    // 0.624.0: one live refresh check now, with the setting on or off.
+    this.addCommand({
+      id: "check-folders-on-disk",
+      name: "Check for notes changed on other computers",
+      callback: () => void this.liveRefresher?.checkWithNotice(),
+    });
     this.addCommand({
       id: "stashpad-run-integrity-check",
       name: "Run integrity check on active Stashpad folder",
@@ -5962,6 +7007,8 @@ export default class StashpadPlugin extends Plugin {
     // "<stashpadFolder>/<dropSub>/" path gets auto-imported into that <stashpadFolder>.
     const onMaybeDrop = (file: TFile) => {
       if (file.extension !== STASH_EXT) return;
+      // 0.618.0: a .stash import writes plain notes; never into a secure folder.
+      if (this.secureFolderOf(file.path)) return;
       const dropSub = (this.settings.importDropFolder || "").trim().replace(/^\/+|\/+$/g, "");
       const exportSub = (this.settings.exportFolder || "").trim().replace(/^\/+|\/+$/g, "");
       const parent = file.parent?.path || "";
@@ -5972,6 +7019,9 @@ export default class StashpadPlugin extends Plugin {
         if (exportSub && parent.endsWith(`/${exportSub}`)) return;
         // Destination = the parent of the dropSub (i.e. the actual Stashpad folder).
         const destFolder = parent.slice(0, parent.length - dropSub.length).replace(/\/+$/, "") || this.settings.folder;
+        // 0.618.0: the DESTINATION too: a root-level drop folder imports into
+        // the default folder, which may be a secure one.
+        if (this.secureFolderOf(destFolder)) return;
         void this.autoImportStash(file, destFolder);
         return;
       }
@@ -6024,6 +7074,7 @@ export default class StashpadPlugin extends Plugin {
         return !!readId(fm?.id)?.trim() && !!fm && "parent" in fm;
       })) return;
       if (!this.discoverStashpadFolders().includes(dir)) return;
+      if (this.secureFolderOf(dir)) return;   // 0.618.0: the secure hold
       // Defer to give metadataCache time to parse the frontmatter.
       window.setTimeout(() => { void this.fixOrphanParentForFile(file); }, 800);
     };
@@ -6042,6 +7093,7 @@ export default class StashpadPlugin extends Plugin {
       // Stashpad folder is the parent of the dropSub.
       const stashFolder = parent.slice(0, parent.length - dropSub.length).replace(/\/+$/, "");
       if (!stashFolder || !this.discoverStashpadFolders().includes(stashFolder)) return;
+      if (this.secureFolderOf(stashFolder)) return;   // 0.618.0: the secure hold
       // Defer to let the metadataCache parse the file, then move it
       // up + run the orphan-fix path. Picks a unique filename if a
       // name collision exists at the destination.
@@ -6069,7 +7121,8 @@ export default class StashpadPlugin extends Plugin {
     // present, just invalid here), so re-home such notes to Home. Gated on a
     // real cross-folder move, so in-folder reparents/renames are untouched.
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
-      if (file instanceof TFile) this.maybeReHomeOnCrossFolderMove(file, oldPath);
+      // 0.618.0: never rewrite a plain file that landed in a secure folder.
+      if (file instanceof TFile && !this.secureFolderOf(file.path)) this.maybeReHomeOnCrossFolderMove(file, oldPath);
     }));
 
     // 0.98.25 (Phase 4): archive folders — a note MOVED into a marked folder is
@@ -6141,6 +7194,9 @@ export default class StashpadPlugin extends Plugin {
     // autoImport toggle (the deliberate exception the user asked for). Otherwise
     // fall through to the normal root auto-import (gated on autoImport).
     const onLooseFileEvent = (file: TAbstractFile): void => {
+      // 0.618.0: nothing is imported into a secure folder before step 4 (the
+      // import would write plain notes there). Leave the file, say so (Q5-A).
+      if (this.secureFolderOf(file.path)) { this.warnPlainFileInSecureFolder(file); return; }
       if (file instanceof TFile) {
         if (this.importService.isDropInboxLooseFile(file)) { void this.importService.importDropInboxFile(file); return; }
         this.importService.enqueue(file);
@@ -6172,6 +7228,8 @@ export default class StashpadPlugin extends Plugin {
     // 0.201.1: cross-vault cut handshake — returning to this vault after
     // pasting the cut elsewhere surfaces the "delete the originals?" modal.
     this.registerDomEvent(window, "focus", () => void this.checkXvCutAck());
+    // 0.624.0: live refresh checks at once when you come back to Obsidian.
+    this.registerDomEvent(window, "focus", () => this.liveRefresher?.onFocus());
     // 0.209.3: ALSO poll for the ack while a cut is pending. Focus-only meant the
     // "delete the originals?" modal never appeared until the user clicked back
     // into the source window — with two vaults side by side, the natural flow is
@@ -6800,6 +7858,7 @@ export default class StashpadPlugin extends Plugin {
   }
 
   private async autoImportStash(file: TFile, destFolder: string): Promise<void> {
+    if (this.secureFolderOf(destFolder)) return;   // 0.618.0: the secure hold (writes plain notes)
     try {
       const raw = new Uint8Array(await this.app.vault.readBinary(file));
       // 0.84.16: an encrypted .stash arriving via the live drop-watcher is NOT
@@ -7561,7 +8620,7 @@ export default class StashpadPlugin extends Plugin {
    *  fire whenever a Stashpad view's cursor/selection mutates. The
    *  detail panel uses this to re-render in lock-step with the user
    *  arrow-keying through the list. Returns an unsubscribe handle. */
-  onStashpadSelectionChange(fn: () => void): () => void {
+  onStashpadSelectionChange(fn: (source?: unknown) => void): () => void {
     this.stashpadSelectionListeners.add(fn);
     return () => this.stashpadSelectionListeners.delete(fn);
   }
@@ -7571,9 +8630,9 @@ export default class StashpadPlugin extends Plugin {
    *  mutation site (selectCursor, handleRowClick, Escape collapse,
    *  navigate). Listener exceptions are swallowed so one broken
    *  subscriber can't break the rest. */
-  notifyStashpadSelectionChanged(): void {
+  notifyStashpadSelectionChanged(source?: unknown): void {
     for (const fn of this.stashpadSelectionListeners) {
-      try { fn(); } catch (e) { console.warn("[Stashpad] selection listener failed", e); }
+      try { fn(source); } catch (e) { console.warn("[Stashpad] selection listener failed", e); }
     }
   }
 
@@ -7581,16 +8640,16 @@ export default class StashpadPlugin extends Plugin {
    *  isn't a deliberate selection change). The detail panel uses this
    *  to refresh its body + children list while staying pinned to the
    *  same note. Returns an unsubscribe handle. */
-  onStashpadContentChange(fn: () => void): () => void {
+  onStashpadContentChange(fn: (source?: unknown) => void): () => void {
     this.stashpadContentListeners.add(fn);
     return () => this.stashpadContentListeners.delete(fn);
   }
 
   /** 0.74.6: fired from StashpadView.render() — "something repainted,
    *  but the user didn't necessarily switch notes." */
-  notifyStashpadContentChanged(): void {
+  notifyStashpadContentChanged(source?: unknown): void {
     for (const fn of this.stashpadContentListeners) {
-      try { fn(); } catch (e) { console.warn("[Stashpad] content listener failed", e); }
+      try { fn(source); } catch (e) { console.warn("[Stashpad] content listener failed", e); }
     }
   }
 
@@ -7616,8 +8675,13 @@ export default class StashpadPlugin extends Plugin {
   }
 
   getActiveStashpadSelection(): { folder: string; id: StashpadId; file: TFile } | null {
-    const leaf = this.activeStashpadLeafIfOpen();
-    const view = leaf?.view as any;
+    return this.selectionOfView(this.activeStashpadLeafIfOpen()?.view ?? null);
+  }
+
+  /** 0.612.0: the cursored (else first selected) note of one Stashpad view —
+   *  the split pane's detail panel reads its own view through this. */
+  selectionOfView(v: unknown): { folder: string; id: StashpadId; file: TFile } | null {
+    const view = v as any;
     if (!view || view.getViewType?.() !== STASHPAD_VIEW_TYPE) return null;
     const folder = (view.noteFolder as string | undefined) ?? "";
     if (!folder) return null;
@@ -8437,7 +9501,8 @@ export default class StashpadPlugin extends Plugin {
       | { kind: "open-anyway"; folder: string; label: string; icon: string }
       | { kind: "switch-current"; folder: string; label: string; icon: string }
       // 0.528.0: `preview` replaces the folder line (the vault-root redirect).
-      | { kind: "create"; folder: string; label: string; icon: string; preview?: string }
+      // 0.618.0: `secure` = "Create “X” as a secure folder" (design §3).
+      | { kind: "create"; folder: string; label: string; icon: string; preview?: string; secure?: boolean }
       | { kind: "convert"; folder: string; label: string; icon: string }
       // 0.522.0: a create/convert that would nest one Stashpad in another.
       // 0.525.0: or that sits in a folder Stashpad keeps for its own files.
@@ -8730,6 +9795,15 @@ export default class StashpadPlugin extends Plugin {
                   icon: rootHit ? "folder-open" : "folder-plus",
                   preview: `${redirectWhy(nest)}, so it goes at the top of your vault`,
                 });
+                // 0.618.0: only a NEW folder can start secure (an existing one
+                // may already have plain copies: that's conversion, §10).
+                if (!rootHit && plugin.settings.securePreview === true) filtered.push({
+                  kind: "create", secure: true,
+                  folder: cased,
+                  label: `+ Create “${rootName}” as a secure folder at the vault root`,
+                  icon: "shield",
+                  preview: `${redirectWhy(nest)}, so it goes at the top of your vault. Always encrypted.`,
+                });
               } else {
                 filtered.push({ kind: "blocked", folder: cased, label: `Can't create “${cased}”`, icon: "ban", verdict: nest });
               }
@@ -8739,6 +9813,15 @@ export default class StashpadPlugin extends Plugin {
               label: `+ Create new Stashpad “${cased}”`,
               icon: "folder-plus",
             } : { kind: "blocked", folder: cased, label: `Can't create “${cased}”`, icon: "ban", verdict: nest });
+            // 0.618.0: the second button (design §3), while secure folders are
+            // a preview (Settings → Encryption, off by default; step-3 Q1-A).
+            if (!alt && nest.ok && plugin.settings.securePreview === true) filtered.push({
+              kind: "create", secure: true,
+              folder: cleaned,
+              label: `+ Create “${cased}” as a secure folder`,
+              icon: "shield",
+              preview: "Always encrypted. Preview: it can't hold notes until a later version.",
+            });
           }
         }
         // No folder matched → the notes that do, under the create offer.
@@ -8813,6 +9896,10 @@ export default class StashpadPlugin extends Plugin {
           // whatever the user was looking at.
           try {
             const properCased = properCaseFolderPath(item.folder);
+            // 0.618.0: the secure-folder button (design §3, §5).
+            if (item.secure) { await plugin.createSecureStashpadAndOpen(properCased); return; }
+            // (0.618.0: createOrRedirectAndOpen asks about a leftover secure
+            // marker on the folder it will actually make, after any redirect.)
             // 0.522.0: re-check now (the row was judged when the picker opened)
             // and BEFORE createFolder, so a refusal leaves no empty folder.
             // 0.525.0: plus the reserved-folder rule (activateViewForFolder
@@ -9084,6 +10171,387 @@ export default class StashpadPlugin extends Plugin {
     return out;
   }
 
+  /** 0.617.0: make `folder` (which must exist) a secure folder: a generated
+   *  recovery key locks a new folder key, it's unlocked and saved in this
+   *  device's keychain, and the secure marker goes into the synced per-folder
+   *  prefs. Returns the recovery key for the caller to SHOW (step 3's §5
+   *  screen); it is never logged or put in a notice. Throws like
+   *  setupFolderKey (the folder or a parent already has a key, …); a throw
+   *  means no key was made.
+   *
+   *  0.617.1: the marker is saved FIRST, naming a key id chosen here, and the
+   *  key is then minted with that id. A marker does nothing until a key with
+   *  exactly that id exists (isSecureFolder compares ids), so:
+   *  - a crash between the two steps leaves an inert marker, never a key with
+   *    no marker (0.617.0 order: that folder would silently become a lockable
+   *    folder whose generated password nobody was ever shown);
+   *  - a failed save stops before any key exists;
+   *  - other devices can learn the folder is secure before its key file
+   *    arrives, so they use the secure keychain name from the first unlock.
+   *  Refusals happen BEFORE anything is written (0.617.1 review):
+   *  - settings that couldn't be read at load: guardedSave then silently skips
+   *    every save, so the marker would never reach disk;
+   *  - this folder, a parent or a subfolder is already being made secure
+   *    (a double submit would otherwise race two mints, and one call's rollback
+   *    could remove the other's marker);
+   *  - every key refusal (assertFolderCanGetKey: own, inherited, on-disk). A
+   *    WORKING marker always has its key file, so it is never overwritten;
+   *  - an existing marker WITHOUT a key file, unless `replaceStaleMarker`:
+   *    StaleSecureMarkerError. Its key may still be syncing from another
+   *    device (overwriting would split the folder's keys: fourth blind
+   *    review), or it may be a leftover (refusing for good would block the
+   *    folder: third blind review). Only the person can tell, so the caller
+   *    asks and retries with `replaceStaleMarker: true` to start over. Only
+   *    THIS folder's marker is checked: a pending marker on a parent or
+   *    subfolder isn't (known, see security-findings.md 0.617.1).
+   *  After the checks, a mint failure removes the marker again, but only if
+   *  it is still the one this call wrote. */
+  private secureCreatesInFlight = new Set<string>();
+  async createSecureFolder(folder: string, opts: { replaceStaleMarker?: boolean } = {}): Promise<{ recoveryKey: string; savedToKeychain: boolean; keyId: string }> {
+    const f = folder.replace(/\/+$/, "");
+    if (this.store.loadFailed()) throw new Error("Stashpad couldn't read its settings file when it started, so it can't save the secure folder's settings. Fix or restore that file and restart first.");
+    const trashName = secureTrashNameRefusal(f);
+    if (trashName) throw new Error(trashName);
+    // Same folder, a parent, a subfolder; the vault root ("") overlaps everything.
+    const overlaps = (g: string): boolean => g === f || g === "" || f === "" || g.startsWith(`${f}/`) || f.startsWith(`${g}/`);
+    for (const g of this.secureCreatesInFlight) {
+      if (overlaps(g)) throw new Error("A secure folder is already being made here. Wait for it to finish.");
+    }
+    this.secureCreatesInFlight.add(f);
+    try {
+      await this.encryption.assertFolderCanGetKey(f);
+      if ((this.settings.folderEncPrefs ?? {})[f]?.secure && !opts.replaceStaleMarker) throw new StaleSecureMarkerError();
+      const keyId = newId(8);
+      const hadEntry = Object.prototype.hasOwnProperty.call(this.settings.folderEncPrefs ?? {}, f);
+      const prevSecure = (this.settings.folderEncPrefs ?? {})[f]?.secure;   // a stale marker, if any (inert)
+      const setMarker = (v: { keyId: string } | undefined): void => {
+        const prefs = { ...(this.settings.folderEncPrefs ?? {}) };
+        const cur = { ...(prefs[f] ?? {}) };
+        if (v) cur.secure = v; else delete cur.secure;
+        if (!hadEntry && Object.keys(cur).length === 0) delete prefs[f]; else prefs[f] = cur;
+        this.settings.folderEncPrefs = prefs;
+      };
+      /** Undo OUR marker only: never remove a marker another write put there. */
+      const rollback = (): void => {
+        if ((this.settings.folderEncPrefs ?? {})[f]?.secure?.keyId === keyId) setMarker(prevSecure);
+      };
+      setMarker({ keyId });
+      try { await this.saveSettings(); }
+      catch (e) {
+        rollback();
+        throw new Error(`Couldn't save Stashpad's settings, so no secure folder was made (${(e as Error).message}).`);
+      }
+      try {
+        const { recoveryKey, savedToKeychain } = await this.encryption.createSecureFolderKey(f, keyId);
+        return { recoveryKey, savedToKeychain, keyId };
+      } catch (e) {
+        rollback();
+        // If this save fails, the marker left on disk names the key id chosen
+        // above, which no key file has: inert (isSecureFolder compares ids), and
+        // the next create of this folder overwrites it.
+        try { await this.saveSettings(); } catch { /* inert, see above */ }
+        throw e;
+      }
+    } finally {
+      this.secureCreatesInFlight.delete(f);
+    }
+  }
+
+  /** 0.618.0: secure folders step 3 — the folder picker's "Create “X” as a
+   *  secure folder" (design §3). In order, so a refusal leaves nothing behind:
+   *  1. where it goes (resolveNewStashpadTarget: nest + reserved rules, the
+   *     vault-root redirect). Only a NEW folder: making an existing folder
+   *     secure is conversion (§10), because it may already have plain copies;
+   *  2. a leftover secure marker on that name: ask "wait for sync" or "start
+   *     over here" (0.617.1, StaleSecureMarkerError);
+   *  3. every key refusal (assertFolderCanGetKey), before any mkdir;
+   *  4. mkdir, then createSecureFolder (marker, then key: 0.617.1);
+   *  5. the Home note, AFTER the marker, so the folder is never discoverable
+   *     as a normal Stashpad (no author stubs: they'd be plain notes);
+   *  6. the §5 recovery key screen, awaited;
+   *  7. open it (the hold panel until step 4), the setup window, the one-time
+   *     Obsidian Sync note, the vault-root redirect message.
+   *  Returns the folder opened, or null. */
+  async createSecureStashpadAndOpen(path: string, opts: { replaceStaleMarker?: boolean } = {}): Promise<string | null> {
+    const t = await this.resolveNewStashpadTarget(path);
+    if (!t.ok) { this.explainNestBlock(t.verdict, { modal: true }); return null; }
+    const f = t.folder;
+    const name = f.split("/").pop() || f;
+    const trashName = secureTrashNameRefusal(f);
+    if (trashName) { notify(trashName); return null; }
+    if ((t.redirect && t.redirect.existing !== "none") || (await this.app.vault.adapter.exists(f))) {
+      notify(`“${name}” already exists. Only a new folder can start as a secure folder.`);
+      return null;
+    }
+    if (this.settings.folderEncPrefs?.[f]?.secure && !opts.replaceStaleMarker) {
+      return this.askAboutStaleSecureMarker(f, () => this.createSecureStashpadAndOpen(path, { replaceStaleMarker: true }));
+    }
+    try { await this.encryption.assertFolderCanGetKey(f); }
+    catch (e) { notify(`Can't make “${name}” a secure folder: ${(e as Error).message}`); return null; }
+    try { await this.app.vault.createFolder(f); }
+    catch (e) { notify(`Couldn't create “${name}”: ${(e as Error).message}`); return null; }
+    this.allowRecreate(f);
+    let made: { recoveryKey: string; savedToKeychain: boolean; keyId: string };
+    try {
+      made = await this.createSecureFolder(f, { replaceStaleMarker: opts.replaceStaleMarker });
+    } catch (e) {
+      // createSecureFolder made nothing (0.617.1). Take back the empty folder.
+      const gone = await this.removeFolderIfEmpty(f);
+      if (e instanceof StaleSecureMarkerError) {
+        return this.askAboutStaleSecureMarker(f, () => this.createSecureStashpadAndOpen(path, { replaceStaleMarker: true }));
+      }
+      notify(`Couldn't make “${name}” a secure folder: ${(e as Error).message} ${gone ? "Nothing was kept." : `The empty folder “${name}” is still there; delete it if you don't want it.`}`);
+      return null;
+    }
+    // The key exists now: from here on, always show it, whatever fails.
+    // 0.620.0: the Home note carries the mark too (Q10-A), written last, so
+    // the order stays settings marker → key → Home. A crash before the Home
+    // leaves the synced marker holding; the next open writes the Home.
+    try { await this.createStashpadAt(f, { secure: { keyId: made.keyId } }); }
+    catch (e) { console.warn("[Stashpad] secure folder Home note failed", e); }
+    this.rememberHomeMark(f, made.keyId);
+    const choice = await this.askToSaveRecoveryKey(f, made);
+    if (choice === "removed") return null;
+    if (!(await this.activateViewForFolder(f, { folderSwitch: true }))) return null;
+    if (this.settings.folderSetupOnCreate !== false) openFolderSetup(this, f, { mode: "new" });
+    this.maybeShowSecureSyncNote();
+    if (t.redirect) this.notifications.show({ message: t.redirect.message, kind: "info", category: "system", folder: f });
+    return f;
+  }
+
+  /** 0.618.0: the §5 screen right after creating a secure folder. Resolves
+   *  with the person's choice. When the key isn't in this device's keychain,
+   *  closing the screen without "I saved it" asks to remove the (still empty)
+   *  folder or go back to the key (step-3 Q3-A). */
+  private askToSaveRecoveryKey(f: string, made: { recoveryKey: string; savedToKeychain: boolean }): Promise<"saved" | "later" | "skipped" | "removed"> {
+    const name = f.split("/").pop() || f;
+    return new Promise((resolve) => {
+      const open = (): void => {
+        new RecoveryKeyModal(this.app, name, async () => made.recoveryKey, {
+          canSkip: made.savedToKeychain,
+          onChoice: (choice) => {
+            if (choice === "saved" || choice === "skipped") {
+              void markRecoveryKeySaved(this, f, choice === "saved" ? "checked" : "skipped");
+              resolve(choice);
+            } else if (choice === "later") {
+              resolve("later");
+            } else {
+              new ConfirmModal(this.app, "The recovery key isn't saved anywhere",
+                `Stashpad couldn't save it in this device's keychain, so that screen was the only place it existed. Without it, “${name}” can't be opened again. Go back and save it, or remove the folder (it has no notes yet).`,
+                "Remove the folder",
+                (ok) => {
+                  if (!ok) { open(); return; }
+                  // Not removed (something else is in it, or the trash refused):
+                  // the key still exists only on that screen, so show it again.
+                  void this.removeNewSecureFolder(f).then((gone) => { if (gone) resolve("removed"); else open(); });
+                }, "Back to the key").open();
+            }
+          },
+        }).open();
+      };
+      open();
+    });
+  }
+
+  /** 0.618.0: a secure marker on `f` without a key file here: another device
+   *  may have made it secure (wait for its key to sync), or it's a leftover
+   *  (start over). Only the person can tell (0.617.1). */
+  private askAboutStaleSecureMarker(f: string, startOver: () => Promise<string | null>): Promise<string | null> {
+    const name = f.split("/").pop() || f;
+    return new Promise((resolve) => {
+      new ConfirmModal(this.app, `“${name}” was a secure folder before`,
+        `A secure folder called “${name}” was made before, but its key isn't on this device. If you made it on another device, wait for sync to finish and it will appear here. If not, you can start over: that makes a new secure folder with a new recovery key.`,
+        "Start over here",
+        (ok) => { if (!ok) { resolve(null); return; } void startOver().then(resolve); },
+        "Wait for sync").open();
+    });
+  }
+
+  /** 0.618.0: the normal "Create new Stashpad" row, when a secure marker sits
+   *  on that name (or a folder above it) whose folder doesn't exist here: a
+   *  leftover, or a secure folder still syncing from another device. Left as
+   *  is, the new normal folder would be put on the secure hold. True to go on
+   *  (the marker is then forgotten), false to stop. */
+  async confirmForgetStaleSecureMarker(path: string): Promise<boolean> {
+    const at = this.secureFolderOf(path);
+    if (!at || this.app.vault.getAbstractFileByPath(at)) return true;   // none, or the nest rule answers
+    const name = at.split("/").pop() || at;
+    return new Promise((resolve) => {
+      new ConfirmModal(this.app, `“${name}” was a secure folder`,
+        `A secure folder called “${name}” was made before, but it isn't in this vault on this device. If it's still syncing from another device, wait for it instead. Otherwise Stashpad forgets it and makes a normal folder.`,
+        "Forget it and create",
+        (ok) => {
+          if (!ok) { resolve(false); return; }
+          // 0.620.0: a remembered Home mark too (the folder isn't here, so
+          // there's no Home note to edit).
+          void this.dropHomeMark(at, false);
+          if (!this.settings.folderEncPrefs?.[at]?.secure) { resolve(true); return; }
+          const prefs = { ...(this.settings.folderEncPrefs ?? {}) };
+          const cur = { ...(prefs[at] ?? {}) };
+          delete cur.secure;
+          if (Object.keys(cur).length === 0) delete prefs[at]; else prefs[at] = cur;
+          this.settings.folderEncPrefs = prefs;
+          void this.saveSettings().then(() => resolve(true), () => resolve(false));
+        }, "Wait for sync").open();
+    });
+  }
+
+  /** 0.618.0: the way out of a LEFTOVER secure marker on a folder that exists
+   *  but has no key file here (a deleted secure folder's name reused, a folder
+   *  made in the file explorer, a key still syncing). Asks first, because
+   *  another device may have made it secure; on yes the marker is dropped and
+   *  the folder is a normal one. Resolves whether it was forgotten. Offered
+   *  from the hold panel and the folder's encryption settings. */
+  forgetSecureMarker(folder: string): Promise<boolean> {
+    const f = folder.replace(/^\/+|\/+$/g, "");
+    const name = f.split("/").pop() || f;
+    // 0.620.0: the marker may be known only from the Home note here (Q14-A).
+    const keyId = this.secureMarkerKeyId(f);
+    const synced = !!this.settings.folderEncPrefs?.[f]?.secure;
+    if (!synced && !keyId) return Promise.resolve(false);
+    // Refused only for a REAL secure folder (its own key file here names the
+    // marker's key). A leftover marker on a folder with an ordinary key (a
+    // lockable folder renamed onto the old name) can be forgotten.
+    if (this.encryption?.hasOwnFolderKey?.(f) && this.encryption?.isSecureFolderKey?.(f)) { notify(`“${name}” has its key on this device, so it is a secure folder.`); return Promise.resolve(false); }
+    // 0.620.1 (Q15-A): nor one with encrypted notes in it, whatever its marks say.
+    if (this.hasSealedNotes(f)) { notify(`“${name}” has encrypted notes in it, so it is a secure folder. To use it as a normal folder, move them out first.`); return Promise.resolve(false); }
+    return new Promise((resolve) => {
+      new ConfirmModal(this.app, `Treat “${name}” as a normal folder?`,
+        "Only do this if no device made this folder secure, or that secure folder was deleted. If another device made it secure and its key is still syncing, forgetting it here lets Stashpad write normal, unencrypted notes into it.",
+        "Forget the marker",
+        (ok) => {
+          if (!ok) { resolve(false); return; }
+          const done = (): void => {
+            // 0.620.0: the remembered Home mark and the Home note's own mark go
+            // too, or the next look at the Home would hold the folder again.
+            void this.dropHomeMark(f, true).finally(() => { notify(`“${name}” is a normal folder now.`); resolve(true); });
+          };
+          if (!synced) { done(); return; }
+          const all = { ...(this.settings.folderEncPrefs ?? {}) };
+          const cur = { ...(all[f] ?? {}) };
+          delete cur.secure;
+          if (Object.keys(cur).length === 0) delete all[f]; else all[f] = cur;
+          this.settings.folderEncPrefs = all;
+          void this.saveSettings().then(done, () => resolve(false));
+        }).open();
+    });
+  }
+
+  /** 0.618.0: "Remove the folder" when the key was never saved: the folder is
+   *  only Home.md and its two key files, and nobody can open it. To the trash
+   *  (recoverable), marker and session dropped. Anything else in it (a file
+   *  that synced in meanwhile) and it's left alone, with a notice. Returns
+   *  whether it's gone: the caller shows the key again when it isn't. */
+  private async removeNewSecureFolder(f: string): Promise<boolean> {
+    const name = f.split("/").pop() || f;
+    // `.DS_Store` (macOS Finder) carries nothing of the folder's.
+    const allowed = new Set([buildHomeFilename(f), ...KEYSTORE_FILE_NAMES, ".DS_Store"]);
+    let listing: { files: string[]; folders: string[] } = { files: [], folders: [] };
+    try { listing = await this.app.vault.adapter.list(f); } catch { /* gone already */ }
+    const extra = listing.folders.length > 0 || listing.files.some((p) => !allowed.has(p.split("/").pop() ?? ""));
+    if (extra) { notify(`“${name}” has other files in it now, so it was left in place. Save the key before closing.`); return false; }
+    const tf = this.app.vault.getAbstractFileByPath(f);
+    if (tf) {
+      try { await trashVaultFile(this.app, tf); }
+      catch (e) { notify(`Couldn't remove “${name}”: ${(e as Error).message}. Save the key before closing.`); return false; }
+    }
+    if (await this.app.vault.adapter.exists(f)) { notify(`Couldn't remove “${name}”. Save the key before closing.`); return false; }
+    this.encryption.lockFolder(f);
+    void this.dropHomeMark(f, false);   // 0.620.0: the folder (and its Home note) is in the trash
+    const prefs = { ...(this.settings.folderEncPrefs ?? {}) };
+    if (prefs[f]?.secure) {
+      const cur = { ...prefs[f] };
+      delete cur.secure;
+      if (Object.keys(cur).length === 0) delete prefs[f]; else prefs[f] = cur;
+      this.settings.folderEncPrefs = prefs;
+      try { await this.saveSettings(); } catch { /* the marker is inert without its folder */ }
+    }
+    notify(`“${name}” was moved to the trash.`);
+    return true;
+  }
+
+  /** 0.618.0: a file appeared inside a secure folder (dropped in Obsidian's
+   *  file explorer, synced, copied by another app). Before step 4 Stashpad
+   *  can't import it, and the design's auto-import (§10b) waits for step 4, so
+   *  it's left exactly as it is, as a plain file, and the person is told once
+   *  per folder per minute. Stashpad's own files there (the Home note, the two
+   *  key files) and the startup replay of existing files say nothing. */
+  private secureDropWarnedAt = new Map<string, number>();
+  warnPlainFileInSecureFolder(file: TAbstractFile): void {
+    if (!this.app.workspace.layoutReady) return;
+    const at = this.secureFolderOf(file.path);
+    if (!at) return;
+    // The secure folder itself appearing (created, synced in) isn't a drop.
+    if (file.path.replace(/\/+$/, "").toLowerCase() === at.replace(/^\/+|\/+$/g, "").toLowerCase()) return;
+    // 0.623.0: nor is its trash subfolder (made by the first delete).
+    if (file.path.replace(/\/+$/, "") === `${at.replace(/^\/+|\/+$/g, "")}/${SECURE_TRASH_DIR}`) return;
+    const name = file.name;
+    if (file instanceof TFile && file.parent?.path === at
+      && (name === buildHomeFilename(at) || KEYSTORE_FILE_NAMES.includes(name))) return;
+    // 0.620.1: an encrypted note (or its hidden staging copy) isn't a plain file.
+    if (file instanceof TFile && (isSecureNotePath(file.path) || isSecureNoteStagingFile(file.path))) return;
+    // 0.620.0: a renamed secure folder's Home keeps its old file name; it is
+    // still the Home note (id __root__), not a dropped-in file. On a rename
+    // the index may not have the moved file yet, so a small Markdown file at
+    // the folder's top level is read before warning.
+    if (file instanceof TFile && file.extension === "md" && file.parent?.path === at) {
+      const cache = this.app.metadataCache.getFileCache(file);
+      if (cache?.frontmatter?.id === ROOT_ID) return;
+      if (!cache && file.stat.size <= 64 * 1024) {
+        void this.app.vault.cachedRead(file).then(
+          (t) => { if (!isHomeText(t)) this.showPlainFileWarning(at, name); },
+          () => this.showPlainFileWarning(at, name),
+        );
+        return;
+      }
+    }
+    this.showPlainFileWarning(at, name);
+  }
+  private showPlainFileWarning(at: string, name: string): void {
+    const now = Date.now();
+    if (now - (this.secureDropWarnedAt.get(at) ?? 0) < 60_000) return;
+    this.secureDropWarnedAt.set(at, now);
+    const folderName = at.split("/").pop() || at;
+    this.notifications.show({
+      message: `“${name}” was added to the secure folder **${folderName}** as a plain, unencrypted file. Stashpad can't import files into a secure folder yet, so it left it as it is. Move it out, or delete it if it shouldn't be readable.`,
+      kind: "warning", category: "system", folder: at, duration: 0,
+    });
+  }
+
+  /** 0.618.0: take back the folder this flow just made, when the key couldn't
+   *  be, if nothing is in it. To the trash, not rmdir: on desktop the adapter's
+   *  non-recursive rmdir fails on any folder (EISDIR, found in live testing),
+   *  and the trash keeps a file that synced in at that moment recoverable.
+   *  Returns whether it's gone, so the notice doesn't claim otherwise. */
+  private async removeFolderIfEmpty(f: string): Promise<boolean> {
+    try {
+      const l = await this.app.vault.adapter.list(f);
+      if (l.files.length || l.folders.length) return false;
+      const tf = this.app.vault.getAbstractFileByPath(f);
+      if (tf) await trashVaultFile(this.app, tf);
+      return !(await this.app.vault.adapter.exists(f));
+    } catch { return false; }
+  }
+
+  /** 0.618.0: once per vault, after creating a secure folder with Obsidian
+   *  Sync on: its files aren't Markdown, so Sync copies them only with "Sync
+   *  all other types" turned on (design §6, §6a). */
+  private maybeShowSecureSyncNote(): void {
+    if (this.settings.secureSyncNoteShown) return;
+    let on = false;
+    try {
+      on = !!(this.app as unknown as { internalPlugins?: { plugins?: Record<string, { enabled?: boolean }> } })
+        .internalPlugins?.plugins?.sync?.enabled;
+    } catch { on = false; }
+    if (!on) return;
+    this.settings.secureSyncNoteShown = true;
+    void this.saveSettings();
+    this.notifications.show({
+      message: "🔄 **Secure folders and Obsidian Sync.** A secure folder's files aren't Markdown, so Obsidian Sync copies them only when “Sync all other types” is on (Sync settings → Selective sync). Turn it on on every device that should open this folder.",
+      kind: "info", category: "system", duration: 0,
+    });
+  }
+
   /** Ensure the key for `folder` is unlocked, prompting for the folder password if
    *  needed, and return the DEK to use. (0.143.0: strictly per-folder — a folder
    *  with no key of its own (or an inherited one) is not encrypted, so this returns
@@ -9107,11 +10575,19 @@ export default class StashpadPlugin extends Plugin {
     if (this.encryption.isFolderUnlocked(folder)) return this.encryption.getFolderKey(folder);
     if (await this.encryption.tryAutoUnlockFolder(folder)) return this.encryption.getFolderKey(folder);
     const name = folder.split("/").pop() || folder;
+    // 0.617.0: a secure folder opened for the first time on this device (phone,
+    // new computer, reinstall) takes its password OR its recovery key.
+    const secure = this.encryption.isSecureFolderKey(folder);
     const ok = await new Promise<boolean>((resolve) => {
       new EncryptionPasswordModal(this.app, {
         mode: "unlock", offerKeychain: true,
         title: `Unlock “${name}”`,
-        intro: "Enter this folder's password.",
+        // 0.617.1: mention the checkbox only when it's shown (no keychain → no box).
+        intro: !secure ? "Enter this folder's password."
+          : this.encryption.keychainAvailable()
+            ? "Enter this folder's password or recovery key. You only need to do this once on this device if you keep “Remember on this device” ticked."
+            : "Enter this folder's password or recovery key.",
+        currentPlaceholder: secure ? "Password or recovery key" : undefined,
         onSubmit: async ({ current, remember }) => {
           const okPw = await this.encryption.unlockFolder(folder, current!, remember);
           if (!okPw) return "Wrong password. Try again.";
@@ -9907,6 +11383,19 @@ export default class StashpadPlugin extends Plugin {
     // (setupFolderKey / encryptRawFolder below) is self-contained and can be the
     // FIRST encryption in the vault.
     const name = folder.split("/").pop() || folder;
+    // 0.618.0: a secure folder (or a folder inside one) is already encrypted;
+    // this path would treat it as a lockable or raw folder.
+    const secureAt = this.secureFolderOf(folder);
+    if (secureAt) { notify(`“${secureAt.split("/").pop() || secureAt}” is a secure folder: it's always encrypted.`); return; }
+    // Nor a folder that CONTAINS one: giving it a key would nest the secure
+    // folder's key under it, and bundling would lock its Home into the parent.
+    // Only markers whose folder exists: a deleted secure folder's leftover
+    // marker must not block encrypting its parent for good (same rule as nestGuard).
+    const fClean = folder.replace(/^\/+|\/+$/g, "");
+    const inner = this.secureMarkerFolders()
+      .filter((m) => this.app.vault.getAbstractFileByPath(m) instanceof TFolder)
+      .find((m) => fClean === "" || m.toLowerCase().startsWith(`${fClean.toLowerCase()}/`));
+    if (inner) { notify(`“${name}” contains the secure folder “${inner.split("/").pop() || inner}”, so it can't be encrypted as a whole.`); return; }
 
     // Gap 2: route on CONTENT, not key-presence. A folder previously raw-encrypted then
     // decrypted still owns a key, but it's not a Stashpad-notes folder, so it must route
@@ -10753,6 +12242,7 @@ export default class StashpadPlugin extends Plugin {
   private onOkfFileEvent(path: string): void {
     if (!this.settings.okfEnabled) return;
     if (!path.toLowerCase().endsWith(".md")) return;
+    if (this.secureFolderOf(path)) return;   // 0.618.0: the secure hold (it writes an index.md)
     const slash = path.lastIndexOf("/");
     const folder = (slash >= 0 ? path.slice(0, slash) : "").replace(/\/+$/, "");
     const name = slash >= 0 ? path.slice(slash + 1) : path;
@@ -11036,6 +12526,13 @@ export default class StashpadPlugin extends Plugin {
     destParent: StashpadId, mode: "cut" | "copy",
   ): Promise<{ rootIds: StashpadId[]; noteCount: number; idRemap: Record<string, StashpadId>; undo: () => Promise<void>; redo: () => Promise<void> } | null> {
     const cleanDest = destFolder.replace(/\/+$/, "");
+    // 0.618.0: plain notes never go into (or come out of) a secure folder: the
+    // paste writes plain copies, and it backs split-out and merge as well.
+    const secureAt = this.secureFolderOf(cleanDest) ?? this.secureFolderOf(srcFolder);
+    if (secureAt) {
+      notify(`“${secureAt.split("/").pop() || secureAt}” is a secure folder. Notes can't be pasted or moved into or out of it until a later version of Stashpad.`);
+      return null;
+    }
     if (this.isArchiveFolder(cleanDest)) {
       // 0.134.4 (B4): archives default to plaintext now — the block stays (paste
       // bypasses the archive flow entirely) but the copy shouldn't claim encryption.
@@ -11607,6 +13104,10 @@ export default class StashpadPlugin extends Plugin {
    *  capture and the Focus picker's "Create new". Notifies and returns null on
    *  failure. */
   private async captureViewFor(folder: string): Promise<StashpadView | null> {
+    // 0.618.0: quick capture / Focus "Create new" into a secure folder would
+    // import attachments as plain files before createNoteUnder refuses the note.
+    const secureAt = this.secureFolderOf(folder);
+    if (secureAt) { notify(`“${secureAt.split("/").pop() || secureAt}” is a secure folder. Nothing can be added to it until a later version of Stashpad.`); return null; }
     let leaf = await this.findStashpadLeafForFolder(folder);
     if (!leaf) leaf = await this.activateViewForFolder(folder);
     if (!leaf) { notify(`Couldn't open “${folder}”.`); return null; }
@@ -13154,6 +14655,7 @@ export default class StashpadPlugin extends Plugin {
    *  (under any name). Also registers the author. */
   async ensureAuthorStubFor(folder: string, id: string, name: string): Promise<boolean> {
     if (!id || !name) return false;
+    if (this.secureFolderOf(folder)) return false;   // 0.618.0: stubs are plain notes
     this.authorRegistry.record({ id, name });
     const dir = `${folder.replace(/\/+$/, "")}/_authors`;
     const exists = this.app.vault.getMarkdownFiles().some(
@@ -14319,6 +15821,7 @@ export default class StashpadPlugin extends Plugin {
    *  touched. No-op if your name isn't set or a stub for your id already
    *  exists in that folder (under any name). */
   async seedLocalAuthorStub(folder: string): Promise<boolean> {
+    if (this.secureFolderOf(folder)) return false;   // 0.618.0: stubs are plain notes
     const id = (this.settings.authorId ?? "").trim();
     const name = (this.settings.authorName ?? "").trim();
     if (!id || !name) return false;
@@ -14649,6 +16152,13 @@ export default class StashpadPlugin extends Plugin {
       zapSubmenus: (data?.zapSubmenus && typeof data.zapSubmenus === "object" && !Array.isArray(data.zapSubmenus))
         ? Object.fromEntries(Object.entries(data.zapSubmenus).filter(([, v]: [string, any]) => v && typeof v.name === "string").map(([k, v]: [string, any]) => [k, { name: String(v.name), icon: typeof v.icon === "string" ? v.icon : "folder", items: Array.isArray(v.items) ? v.items.filter((x: unknown): x is string => typeof x === "string") : [] }])) as Record<string, { name: string; icon: string; items: string[] }>
         : {},
+      // 0.621.0: per-item device choices for the ⚡ / ⭐ menus, and the device-
+      // limited actions forced back on.
+      zapMenuPlatforms: cleanMenuPlatforms(data?.zapMenuPlatforms),
+      quickMenuPlatforms: cleanMenuPlatforms(data?.quickMenuPlatforms),
+      forceDeviceActions: Array.isArray(data?.forceDeviceActions)
+        ? data.forceDeviceActions.filter((x: unknown): x is string => typeof x === "string")
+        : [],
       dueQuickAdjusts: Array.isArray(data?.dueQuickAdjusts)
         ? data.dueQuickAdjusts.filter((x: unknown): x is string => typeof x === "string")
         : ["5m", "15m", "30m", "1h", "1d", "1w"],
@@ -14681,6 +16191,18 @@ export default class StashpadPlugin extends Plugin {
     this.iconStampBase = cleanIcons(this.settings.folderIcons);
     const iconsAtLoad = this.reconcileFolderIcons(this.loadLocalIconState(Date.now()));
     if (iconsAtLoad.changed) void this.persistSettingsQuiet("folder-icons-load");
+    // 0.619.0: the same for the secure-folder markers (secure-marker-merge.ts):
+    // what we loaded is the stamp base, then this device's own copy is merged
+    // in, so a marker a stale file dropped while we were closed comes back.
+    // The baseline stays what the file said, so the write-back counts as OUR
+    // edit of folderEncPrefs and the save below writes it (re-baselining to the
+    // result would make that save adopt the file's map and tell the person
+    // another device changed their settings).
+    this.secureMarkerBase = markerMapOf(this.settings.folderEncPrefs);
+    {
+      const r = this.applySecureMarkers(this.mergeSecureMarkers(this.loadLocalSecureMarkerCopy()));
+      if (r.changed) void this.persistSettingsQuiet("secure-markers-load");
+    }
     // 0.586.0: if the file we just loaded lags behind this device's deletion
     // records (another device's stale copy replaced it while we were closed),
     // write the repaired state back now instead of waiting for some later save.
@@ -15218,6 +16740,10 @@ export default class StashpadPlugin extends Plugin {
       const tombs = this.collectDraftTombstones(disk.deletedDrafts);
       if (JSON.stringify(tombs) !== JSON.stringify(s.deletedDrafts)) { s.deletedDrafts = tombs; anyChanged = true; }
       this.saveLocalTombstones(tombs);
+      // 0.619.0: secure-folder markers, merged BEFORE the per-key pass below
+      // (which may adopt the file's whole folderEncPrefs) and written back
+      // after it. Same order as guardedSave.
+      const markerMerge = this.mergeSecureMarkers({ prefs: disk.folderEncPrefs, stamps: disk.secureMarkerStamps });
       // 0.211.1: pick up EVERY key a synced write changed, not just the protected
       // eight. This is the live watcher; if it ignores a key, our in-memory copy
       // stays stale and the next save writes that staleness back — which is how the
@@ -15230,10 +16756,20 @@ export default class StashpadPlugin extends Plugin {
         if (k === "settingsRev" || churn.has(k)) continue;
         if (k === "deletedDrafts" || k === "composerDrafts") continue; // 0.586.0: merged below
         if (k === "folderIcons" || k === "folderIconStamps") continue; // 0.607.0: merged above
+        if (k === "secureMarkerStamps") continue; // 0.619.0: merged above, applied below
         if (disk[k] === undefined) continue;
-        if (JSON.stringify(disk[k]) === JSON.stringify(s[k])) continue;
         const baseline = this.settingsBaseline[k];
-        if (baseline !== undefined && JSON.stringify(s[k]) !== baseline) continue; // ours is dirty — keep it
+        if (k === "folderEncPrefs") {
+          // 0.619.0: compared WITHOUT the secure markers, which markerMerge
+          // owns: a marker-only difference is neither "theirs changed" nor
+          // "ours is dirty".
+          const ok = prefsKeySansMarkers(s[k]);
+          if (prefsKeySansMarkers(disk[k]) === ok) continue;
+          if (baseline !== undefined && ok !== prefsKeySansMarkers(parseJsonOr(baseline))) continue; // ours is dirty — keep it
+        } else {
+          if (JSON.stringify(disk[k]) === JSON.stringify(s[k])) continue;
+          if (baseline !== undefined && JSON.stringify(s[k]) !== baseline) continue; // ours is dirty — keep it
+        }
         s[k] = disk[k];
         anyChanged = true;
         if (PEER_RENDER_KEYS.has(k)) forceRender = true;
@@ -15245,6 +16781,23 @@ export default class StashpadPlugin extends Plugin {
         // and the next save then let the file overwrite it. It runs on every
         // change of the file now (our own writes too), so that matters more.
         this.settingsBaseline[k] = JSON.stringify(s[k]);
+      }
+      // 0.619.0: the merged markers go back on top of whatever folderEncPrefs
+      // the pass left (the per-key pass compares it without its markers, so
+      // they never decide who edited it). The file doesn't carry exactly what
+      // we hold (it lost a marker, or predates the stamps): write ours back
+      // now, whoever wrote it (a phone may close before its next save, and
+      // 0.618 devices read only the map). Unlike drafts and icons there is no
+      // "is it our own pending edit?" exception: a file we didn't write can
+      // match our last write in these keys while we hold a marker merged in
+      // from a THIRD device since (second blind review), and markers change
+      // rarely, so an early write costs nothing. This path skips our own
+      // writes entirely (readCoreIfForeign), so it can't loop.
+      {
+        const r = this.applySecureMarkers(markerMerge);
+        if (r.changed) anyChanged = true;
+        if (r.heldChanged) forceRender = true;
+        if (markerMerge.otherLags) void this.persistSettingsQuiet("secure-markers");
       }
       // 0.586.0: drafts merge draft by draft (every draft on either side kept,
       // the later edit wins), then deletion records remove what they cover.
@@ -15406,6 +16959,79 @@ export default class StashpadPlugin extends Plugin {
     }
   }
 
+  /** 0.619.0: secure-folder markers across synced devices (see
+   *  secure-marker-merge.ts). `folderEncPrefs` stays ONE value for every other
+   *  pref, so the per-key rules may still adopt another device's whole map;
+   *  the markers inside it are merged folder by folder from their stamps and
+   *  written back on top.
+   *
+   *  `secureMarkerBase` is the marker map as of our last merge. Whatever
+   *  differs from it at the next merge was edited HERE (create, forget,
+   *  rollback, keySaved, the rename remap) and gets stamped, without each of
+   *  those writers having to remember to. */
+  private secureMarkerBase: MarkerMap = {};
+  /** A DEVICE-LOCAL copy (vault-scoped local storage, never synced): another
+   *  device's stale data.json can replace ours while this app is closed (a
+   *  phone); merged back in at load. Folder paths and key ids only. */
+  private static readonly LOCAL_SECURE_MARKERS_KEY = "stashpad-secure-markers";
+  private localSecureMarkersJson: string | null = null;
+  private loadLocalSecureMarkerCopy(): { prefs: unknown; stamps: unknown } | null {
+    try {
+      const raw = this.app.loadLocalStorage(StashpadPlugin.LOCAL_SECURE_MARKERS_KEY) as unknown;
+      if (typeof raw !== "string") return null;
+      const p = JSON.parse(raw) as { prefs?: unknown; stamps?: unknown } | null;
+      return p && typeof p === "object" ? { prefs: p.prefs, stamps: p.stamps } : null;
+    } catch { return null; }
+  }
+  private saveLocalSecureMarkerState(): void {
+    const prefs: Record<string, { secure: unknown }> = {};
+    for (const [f, p] of Object.entries(this.settings.folderEncPrefs ?? {})) if (p?.secure) prefs[f] = { secure: p.secure };
+    const json = JSON.stringify({ prefs, stamps: this.settings.secureMarkerStamps ?? {} });
+    if (json === this.localSecureMarkersJson) return;
+    this.localSecureMarkersJson = json;
+    try { this.app.saveLocalStorage(StashpadPlugin.LOCAL_SECURE_MARKERS_KEY, json); } catch { /* best-effort */ }
+  }
+
+  /** Stamp our local marker edits and merge `other` (the file's copy, or the
+   *  local-storage copy at load), both AS STORED. Reads the settings, changes
+   *  nothing: the result is applied by `applySecureMarkers`, AFTER the per-key
+   *  adoption rules have run. `otherLags`: the stored copy isn't exactly the
+   *  result (compared uncleaned, so a file whose map lost a marker its stamps
+   *  still hold counts too), so the file needs ours written back. `heldBefore`:
+   *  the marked folders as they were BEFORE the per-key pass, which may adopt
+   *  another device's map (and its markers) before the write-back. */
+  private mergeSecureMarkers(other: { prefs: unknown; stamps: unknown } | null, now = Date.now()): { result: MarkerState; otherLags: boolean; heldBefore: string } {
+    const s = this.settings;
+    const ours = ourMarkerState(this.secureMarkerBase, s.folderEncPrefs, s.secureMarkerStamps, now);
+    const result = mergeMarkerStates(ours, other ? cleanMarkerState(other.prefs, other.stamps, now) : { icons: {}, stamps: {} });
+    return {
+      result,
+      otherLags: !!other && storedCopyKey(other.prefs, other.stamps) !== resultCopyKey(result),
+      heldBefore: Object.keys(markerMapOf(s.folderEncPrefs)).sort().join("\n"),
+    };
+  }
+
+  /** Write a merge result into the live settings: each marker into
+   *  `folderEncPrefs[f].secure` (where every reader looks), the stamps into
+   *  `secureMarkerStamps`. `heldChanged`: the set of marked folders differs
+   *  from before the merge, so open views must repaint (a folder went on, or
+   *  off, the hold). */
+  private applySecureMarkers(merge: { result: MarkerState; heldBefore: string }): { changed: boolean; heldChanged: boolean } {
+    const s = this.settings;
+    const result = merge.result;
+    const r = applyMarkerState(s.folderEncPrefs, result);
+    const stamps = storedStamps(result.stamps);
+    const stampsChanged = storedStampsKey(s.secureMarkerStamps) !== storedStampsKey(stamps);
+    if (r.changed) s.folderEncPrefs = r.prefs;
+    if (stampsChanged) s.secureMarkerStamps = stamps;
+    this.secureMarkerBase = markerMapOf(s.folderEncPrefs);
+    this.saveLocalSecureMarkerState();
+    return {
+      changed: r.changed || stampsChanged,
+      heldChanged: merge.heldBefore !== Object.keys(this.secureMarkerBase).sort().join("\n"),
+    };
+  }
+
   private saveLocalTombstones(t: DraftTombstones): void {
     const json = JSON.stringify(t);
     if (json === this.localTombstonesJson) return;
@@ -15533,6 +17159,14 @@ export default class StashpadPlugin extends Plugin {
       if (r.otherLags && !iconsInCore) this.store.forgetBaseline(["folderIcons", "folderIconStamps"]);
       iconRepaint.push(...r.repaint);
     }
+    // 0.619.0: secure-folder markers. Our marker edits are stamped and merged
+    // with the file's copy HERE, before the per-key rules below; the result is
+    // written back AFTER them, because those rules may still adopt the file's
+    // whole folderEncPrefs (one value for every other pref) and the merge must
+    // win on markers. Applying it before would make our map look edited and
+    // keep it over the other device's unrelated pref changes.
+    const markerMerge = this.mergeSecureMarkers(disk ? { prefs: disk.folderEncPrefs, stamps: disk.secureMarkerStamps } : null);
+    let markersHeldChanged = false;
     const diskRev = typeof disk?.settingsRev === "number" ? (disk.settingsRev as number) : 0;
     // 0.140.2: adopt on CONTENT change, not just a higher rev. Two instances
     // that both loaded rev N and write near-simultaneously both stamp N+1, so a
@@ -15563,6 +17197,7 @@ export default class StashpadPlugin extends Plugin {
         if (k === "settingsRev" || churn.has(k)) continue;   // bookkeeping / per-device
         if (k === "deletedDrafts" || k === "composerDrafts") continue; // 0.586.0: merged below
         if (k === "folderIcons" || k === "folderIconStamps") continue; // 0.607.0: merged above
+        if (k === "secureMarkerStamps") continue; // 0.619.0: merged above, applied below
         if (disk[k] === undefined) continue;
         const baseline = this.settingsBaseline[k];
         if (baseline === undefined) {                        // never seen it — don't guess…
@@ -15584,8 +17219,14 @@ export default class StashpadPlugin extends Plugin {
         // behavior exactly).
         const oursStr = curStr.has(k) ? curStr.get(k) : JSON.stringify(ours[k]);
         const diskStr = JSON.stringify(disk[k]);
-        const oursChanged = oursStr !== baseline;
-        const diskChanged = diskStr !== baseline;
+        // 0.619.0: folderEncPrefs is compared WITHOUT its secure markers, which
+        // markerMerge owns (merged above, written back below): a marker-only
+        // difference must not make ours look edited (keeping our whole map
+        // over the other device's unrelated changes) or theirs adopted.
+        const sansMarkers = k === "folderEncPrefs";
+        const baseKey = sansMarkers ? prefsKeySansMarkers(parseJsonOr(baseline)) : baseline;
+        const oursChanged = (sansMarkers ? prefsKeySansMarkers(ours[k]) : oursStr) !== baseKey;
+        const diskChanged = (sansMarkers ? prefsKeySansMarkers(disk[k]) : diskStr) !== baseKey;
         if (!diskChanged) continue;
         if (!oursChanged) {
           ours[k] = disk[k];
@@ -15644,6 +17285,19 @@ export default class StashpadPlugin extends Plugin {
       }
       if (diskRev > this.lastSeenSettingsRev) this.lastSeenSettingsRev = diskRev;
     }
+    // 0.619.0: write the merged markers back over whatever folderEncPrefs the
+    // rules above left (see markerMerge). The file lags behind them (a stale
+    // copy dropped a marker, or it predates the stamps): write it even if
+    // nothing else changed, so the repair reaches the other devices.
+    {
+      const r = this.applySecureMarkers(markerMerge);
+      if (r.changed) {
+        curStr.set("folderEncPrefs", JSON.stringify(this.settings.folderEncPrefs));
+        curStr.set("secureMarkerStamps", JSON.stringify(this.settings.secureMarkerStamps));
+      }
+      if (markerMerge.otherLags) adoptedAny = true;
+      markersHeldChanged = r.heldChanged;
+    }
     // 0.607.0: the file is behind our icons (it lost some to a stale copy):
     // write, even if nothing else of ours changed, so the repair reaches it.
     if (iconRewrite) adoptedAny = true;
@@ -15684,6 +17338,10 @@ export default class StashpadPlugin extends Plugin {
     }
     this.snapshotSettingsBaseline(curStr);
     this.baselineDraftTimes = draftTimes(writtenDrafts);
+    // 0.619.0: a folder went on or off the hold through this merge (another
+    // device's marker or removal arrived): repaint every open view now. Quiet
+    // saves (persistSettingsQuiet) run no listeners otherwise.
+    if (markersHeldChanged) setSettings(this.settings, true);
   }
 
   async saveSettings(): Promise<void> {

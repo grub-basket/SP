@@ -93,6 +93,9 @@ export interface TreeNode {
   children: StashpadId[];
   file: TFile | null;
   created: string;
+  /** 0.620.3: a note in a secure folder, built from its sealed header (no
+   *  file: every path that needs one refuses or does nothing). */
+  secure?: boolean;
 }
 
 /** LEGACY time-filter keys. Superseded by the count+unit model
@@ -139,6 +142,9 @@ export const RESERVED_FRONTMATTER: readonly string[] = [
   // 0.541.0: the folder's identity, on its Home note (folder-identity.ts). A
   // template or clone copying it would make two folders claim one identity.
   "stashpadFolderId",
+  // 0.620.0: a secure folder's mark on its Home note (secure-home-mark.ts). A
+  // template or clone carrying it would put another folder on the secure hold.
+  "stashpadSecure",
   // 0.280.0 (teams): emoji reactions — `{ "👍": ["<authorId>", ...] }`.
   // Stashpad-managed multiplayer state; a clone/template must not carry someone
   // else's reactions.
@@ -320,8 +326,9 @@ export function attachmentLinkPath(entry: string): string {
 }
 
 /** File extensions Stashpad never surfaces in link/search (plugin-internal
- *  formats users don't link to). `.edtz` = Encrypted Templater. */
-export const IGNORED_FILE_EXTENSIONS: ReadonlySet<string> = new Set(["edtz"]);
+ *  formats users don't link to). `.edtz` = Encrypted Templater; `.stashsec`
+ *  (0.620.1) = a secure folder's encrypted note, named by its id only. */
+export const IGNORED_FILE_EXTENSIONS: ReadonlySet<string> = new Set(["edtz", "stashsec"]);
 export function isIgnoredFileExtension(path: string): boolean {
   const m = path.match(/\.([^./]+)$/);
   return !!m && IGNORED_FILE_EXTENSIONS.has(m[1].toLowerCase());

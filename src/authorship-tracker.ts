@@ -4,6 +4,8 @@ import { ConfirmModal } from "./modals";
 import { STASHPAD_VIEW_TYPE, type TreeNode } from "./types";
 import type { TreeIndex } from "./tree-index";
 import type StashpadPlugin from "./main";
+import { inSecureFolder } from "./secure-write-guard";
+import { arrivedFromElsewhere } from "./arrived-elsewhere";
 
 /** The view members the tracker calls back into. The live `StashpadView`
  *  satisfies this (it's passed as `this`), so `noteFolder` is always read
@@ -33,6 +35,18 @@ const stampedBodies = new Map<string, { body: string; at: number }>();
  *  DIFFERENT value was stamped where it was made (another device), so it isn't
  *  stamped again here. Aged out in pruneContribMaps. */
 const seenModified = new Map<string, { mod: string; at: number }>();
+
+/**
+ * 0.624.0: the body this computer last actually STAMPED as its own edit, per
+ * path. Separate from stampedBodies, which is set before the "already stamped
+ * on another device" check and so also holds bodies made elsewhere.
+ */
+const stampedHere = new Map<string, { body: string; at: number }>();
+
+/** 0.624.0: true when `body` is the text this computer last stamped as its own edit of `path`. */
+export function bodyStampedHere(path: string, body: string): boolean {
+  return stampedHere.get(path)?.body === body;
+}
 
 /** Owns the authorship / multiplayer-contribution subsystem extracted from
  *  StashpadView: retroactive claim stamping, lazy author-stub creation,
@@ -104,7 +118,7 @@ export class AuthorshipTracker {
     // them; the rest find nothing to move). A save re-slugs the file right after
     // writing it, so without this the stamp would look the note up by its new
     // name and find no history.
-    for (const map of [this.knownBodies, this.recentSelfWrites, this.lastExternalModify, stampedBodies, seenModified] as Map<string, unknown>[]) {
+    for (const map of [this.knownBodies, this.recentSelfWrites, this.lastExternalModify, stampedBodies, stampedHere, seenModified] as Map<string, unknown>[]) {
       if (map.has(oldPath)) { map.set(newPath, map.get(oldPath)!); map.delete(oldPath); }
     }
   }
@@ -170,6 +184,8 @@ export class AuthorshipTracker {
   private async ensureBotStub(link: { path: string; name: string; id: string }): Promise<void> {
     try {
       this.host.plugin.authorRegistry.record({ id: link.id, name: link.name, bot: true });
+      // 0.620.1: a bot's page is a plain note too (second blind review).
+      if (inSecureFolder(link.path) || inSecureFolder(this.host.noteFolder)) return;
       await this.host.ensureFolder(`${this.host.noteFolder}/_authors`);
       if (await this.host.app.vault.adapter.exists(link.path)) return;
       const content = this.host.plugin.buildAuthorStub(
@@ -185,6 +201,8 @@ export class AuthorshipTracker {
    *  to contributors rather than lost. */
   async attributeToBot(files: TFile[], bot: { id: string; name: string }, opts: { asAuthor: boolean }): Promise<void> {
     if (!files.length) { notify("No notes selected."); return; }
+    // 0.620.1: it writes plain frontmatter and a plain bot page.
+    if (inSecureFolder(this.host.noteFolder)) { notify("Not available in secure folders yet."); return; }
     const link = this.botAuthorLink(bot);
     const idTag = `-${bot.id}`;
     await this.ensureBotStub(link);
@@ -407,6 +425,8 @@ export class AuthorshipTracker {
       // 0.77.1: register the author in the rebuildable registry (recovery
       // cache + rename history). Cheap upsert; no-op if unchanged.
       if (info.id) this.host.plugin.authorRegistry.record({ id: info.id, name: info.name });
+      // 0.620.1: an author page is a plain note; none goes into a secure folder.
+      if (inSecureFolder(info.path) || inSecureFolder(this.host.noteFolder)) return;
       const folder = `${this.host.noteFolder}/_authors`;
       await this.host.ensureFolder(folder);
       if (await this.host.app.vault.adapter.exists(info.path)) return;
@@ -477,6 +497,9 @@ export class AuthorshipTracker {
     }
     // Long enough for every tab's tracker to have seen the edit (they park at
     // most a few quiescence windows); holds whole bodies, so don't keep forever.
+    for (const [path, e] of stampedHere) {
+      if (now - e.at > 5 * 60_000) stampedHere.delete(path);
+    }
     for (const [path, e] of stampedBodies) {
       if (now - e.at > 5 * 60_000) stampedBodies.delete(path);
     }
@@ -599,6 +622,10 @@ export class AuthorshipTracker {
     seenModified.set(file.path, { mod: curMod, at: Date.now() });
     if (prev === undefined) return;       // first sighting — no contribution
     if (prev === body) return;            // frontmatter-only write — skip
+    // 0.624.0: made on another computer and picked up by live refresh before
+    // that computer's own stamp arrived. It isn't this user's edit: no stamp,
+    // no history version (see arrived-elsewhere.ts).
+    if (arrivedFromElsewhere(file.path, raw)) return;
     // 0.79.19: never stamp during rebootstrap — its frontmatter writes and
     // the wikilink rewrites from slug-renames must not bump `modified` or
     // add contributors. knownBodies is already updated above, so the next
@@ -679,6 +706,7 @@ export class AuthorshipTracker {
         m.contributors = contributors;
       });
       seenModified.set(path, { mod: now, at: Date.now() }); // ours, so the next local edit still stamps
+      stampedHere.set(path, { body, at: Date.now() }); // 0.624.0: see bodyStampedHere
     } catch (e) {
       for (const v of views()) v.clearFmSelfWrite?.(path);
       console.warn("[Stashpad] maybeRecordContribution failed", e);

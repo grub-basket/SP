@@ -31,11 +31,13 @@
 import { trashVaultFile } from "./trash";
 import { Modal, Setting, SuggestModal, TFile, TFolder, type App } from "obsidian";
 import type StashpadPlugin from "./main";
+import { FolderKeystore } from "./folder-keystore";
 import { ROOT_ID, siftMatch, type FolderPlacement, type StashpadId } from "./types";
 import { readFolderSubtreeNodes } from "./encryption-ops";
 import { bodyToSlug, buildFilename, datePrefixFor } from "./slug-service";
 import { serializeNote, splitFrontmatter } from "./stash-package";
 import { notify } from "./notify";
+import { secureFoldRefusal } from "./secure-folder-rules";
 
 /** Where folded folders are parked. `_archive` is a reserved name, so nothing
  *  under it is ever discovered as a Stashpad, nest-checked, or searched. */
@@ -212,7 +214,9 @@ export function foldRefusal(plugin: StashpadPlugin, src: string, dest: string): 
   if (!(plugin.app.vault.getAbstractFileByPath(dest) instanceof TFolder)) return `“${dest}” no longer exists.`;
   if (plugin.isArchiveFolder(dest)) return `“${baseName(dest)}” is an archive folder — merge into a regular Stashpad.`;
   if (plugin.isArchiveFolder(src)) return `“${baseName(src)}” is an archive folder and can't be merged.`;
-  return null;
+  // 0.618.0 (secure folders §10b): a merge copies notes as plain files, in or out.
+  // 0.620.0: the hold's markers (synced + Home marks), not only the synced ones.
+  return secureFoldRefusal(src, dest, plugin.heldMarkerPrefs());
 }
 
 /** The fold engine. Returns null when refused or when it failed and rolled back
@@ -452,7 +456,9 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
         await app.vault.adapter.rename(shell, src);
         plugin.invalidateStashpadFoldersMemo();
         // Its key moved back too — re-find it (see the forward step's note).
-        if (await app.vault.adapter.exists(`${src}/.stashkey`)) {
+        // 0.615.0: hasFile() sees `.stashkey` OR its visible copy (an Obsidian
+        // Sync device may only have the copy).
+        if (await new FolderKeystore(app).hasFile(src)) {
           try { await plugin.encryption.forceFullKeyScan(); } catch (e) { console.warn("[Stashpad] fold undo: key re-scan failed", e); }
         }
       },
@@ -492,7 +498,7 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
     // A FULL scan, not refreshStashKeyIndex: the refresh's registry fast path only
     // re-reads folders it already knows, so it never finds the key at its new
     // path (seen live: the moved trash blob's keyId resolved to nothing).
-    if (await app.vault.adapter.exists(`${shell}/.stashkey`)) {
+    if (await new FolderKeystore(app).hasFile(shell)) {        // 0.615.0: .stashkey or its copy
       try { await plugin.encryption.forceFullKeyScan(); } catch (e) { console.warn("[Stashpad] fold: key re-scan failed", e); }
     }
     if (relock.plaintext.length) {

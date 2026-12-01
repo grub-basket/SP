@@ -9,6 +9,7 @@ import { parseFormatSpans, FORMAT_KINDS, type FormatSpan } from "./formatting-to
 import { buildTimePickerInto } from "./time-picker";
 import { siftMatch, ROOT_ID, type ComposerDraft } from "./types";
 import { generatePassphrase, estimatePasswordStrength } from "./passphrase";
+import { pasteBackVerdict } from "./secure-folder-rules";
 import { newId, readId } from "./id-service";
 import { collectMarkdown } from "./tree-index";
 import { REPEAT_MODES, parseRepeatMode, parseWeekdayList, withWeekdays, parseMonthDayList, withMonthDays, monthDayLabel, WEEKDAY_SHORT, WEEKDAY_INITIAL, parseRecurrence, parseDuration } from "./recurrence";
@@ -2619,6 +2620,9 @@ export interface EncryptionPromptOpts {
   title?: string;
   /** Override / add an intro paragraph (replaces the default setup blurb). */
   intro?: string;
+  /** 0.617.0: placeholder for the unlock/change "current password" field
+   *  (secure folders: "Password or recovery key"). */
+  currentPlaceholder?: string;
 }
 
 export class EncryptionPasswordModal extends Modal {
@@ -2687,7 +2691,7 @@ export class EncryptionPasswordModal extends Modal {
     let currentEl: HTMLInputElement | null = null;
     let nextEl: HTMLInputElement | null = null;
     let confirmEl: HTMLInputElement | null = null;
-    if (mode === "unlock" || mode === "change") currentEl = field("Current password");
+    if (mode === "unlock" || mode === "change") currentEl = field(this.opts.currentPlaceholder ?? "Current password");
     if (mode === "setup" || mode === "change") {
       nextEl = field(mode === "change" ? "New password" : "Password");
       confirmEl = field("Confirm password");
@@ -2819,6 +2823,8 @@ export class TypeToConfirmModal extends Modal {
     app: App,
     private opts: {
       title: string; body: string; phrase: string; confirmText: string;
+      /** 0.618.0: a list under `body` (the warnings for skipping a recovery key). */
+      bullets?: string[];
       /** When set, the user must ALSO enter a password that this verifies before
        *  the action runs (proves they know it, not just that the session's open). */
       requirePassword?: (pw: string) => Promise<boolean>;
@@ -2830,6 +2836,10 @@ export class TypeToConfirmModal extends Modal {
     this.modalEl.addClass("stashpad-export-modal", "stashpad-encryption-modal");
     this.titleEl.setText(this.opts.title);
     this.contentEl.createEl("p", { cls: "stashpad-export-desc", text: this.opts.body });
+    if (this.opts.bullets?.length) {
+      const ul = this.contentEl.createEl("ul", { cls: "stashpad-export-desc stashpad-confirm-bullets" });
+      for (const b of this.opts.bullets) ul.createEl("li", { text: b });
+    }
 
     let pwInput: HTMLInputElement | null = null;
     if (this.opts.requirePassword) {
@@ -6985,4 +6995,152 @@ export class BodySliceModal extends Modal {
   }
 
   onClose(): void { this.contentEl.empty(); }
+}
+
+/** 0.617.0: secure folders, "Show recovery key" (Settings → the folder). Step 3
+ *  grows this into the full recovery-key screen (design §5).
+ *
+ *  `load` finds the key in this device's keychain and checks it still opens the
+ *  folder (slow: one Argon2id run), so the modal opens at once and fills in.
+ *  The key starts hidden (user decision Q2-A, 2026-11-22: it can be on a shared
+ *  or recorded screen); Copy works without revealing it. The key is never put
+ *  in a notice, the log or settings: only the user's own Copy puts it anywhere. */
+/** 0.618.0: how the §5 screen ended.
+ *  - "saved": pasted back and matched;
+ *  - "later": Remind me later, or closed (Esc, ✕) while Skip was allowed;
+ *  - "skipped": typed the skip phrase;
+ *  - "closed-unsaved": closed while the key is NOT in this device's keychain
+ *    (no Skip and no Remind me later then, step-3 Q3-A): the caller asks
+ *    whether to remove the folder or go back to the key. */
+export type RecoveryKeyChoice = "saved" | "later" | "skipped" | "closed-unsaved";
+
+/** 0.618.0: turns the Show window into the §5 "save your recovery key" screen. */
+export interface RecoveryKeyAsk {
+  /** False when the key couldn't be saved in this device's keychain: the key
+   *  then exists only on this screen, so Skip and Remind me later are hidden. */
+  canSkip: boolean;
+  /** Called once, after the window has closed. */
+  onChoice: (choice: RecoveryKeyChoice) => void;
+}
+
+/** The type-to-confirm window behind Skip (design §5). Shared by the §5 screen
+ *  and Encryption settings' "Stop reminding…", so neither can skip the warnings.
+ *  The phrase was decided with the user (step-3 Q2-A). */
+export function openSkipRecoveryKeyConfirm(app: App, folderName: string, onConfirm: () => void | Promise<void>): void {
+  new TypeToConfirmModal(app, {
+    title: `Skip saving the recovery key for “${folderName}”?`,
+    body: "Only skip if you accept that this folder could become impossible to open:",
+    bullets: [
+      "This device's keychain can be erased without warning: an operating system reset, a reinstall, a new device, an IT change, or a bug in an update (Stashpad's or Obsidian's).",
+      "Without the recovery key, nobody can open this folder, not even Stashpad's developer.",
+      "A saved key doesn't protect against damaged files. Encrypted files are less forgiving than plain text: one damaged byte makes that whole note unreadable. Only backups protect against that.",
+      "After you skip, Stashpad stops reminding you. On a device that still has the key, the folder's encryption settings can show it again.",
+    ],
+    phrase: "no recovery key",
+    confirmText: "Skip",
+    onConfirm,
+  }).open();
+}
+
+export class RecoveryKeyModal extends Modal {
+  /** 0.618.0: set once the §5 screen has an answer, so onClose reports it once. */
+  private choice: RecoveryKeyChoice | null = null;
+  constructor(app: App, private folderName: string, private load: () => Promise<string | null>, private ask?: RecoveryKeyAsk) { super(app); }
+
+  onOpen(): void {
+    this.modalEl.addClass("stashpad-recovery-key-modal");
+    this.titleEl.setText(this.ask ? `Save the recovery key for “${this.folderName}”` : `Recovery key for “${this.folderName}”`);
+    const status = this.contentEl.createEl("p", { cls: "stashpad-export-desc", text: "Looking for the recovery key on this device…" });
+    void this.load().then(
+      (key) => { if (this.contentEl.isConnected) this.render(status, key); },
+      () => { status.setText("Couldn't read this device's keychain."); },
+    );
+  }
+
+  private render(status: HTMLElement, key: string | null): void {
+    if (!key) {
+      status.setText("This device doesn't have the recovery key saved. It's on the device that created this folder, or in your password manager.");
+      return;
+    }
+    status.setText("Save this in your password manager. It's the only way to open this folder on another device or after a reset.");
+    const masked = key.replace(/[^-]/g, "•");
+    // 0.617.1: no aria-label on the key. On a plain div it's either ignored or,
+    // where honoured, read INSTEAD of the text, so a screen reader would say
+    // "Recovery key" rather than the characters once revealed. While hidden the
+    // dots are hidden from screen readers (they'd be read as "bullet" 32
+    // times). The button's visible text ("Reveal key" / "Hide key") is its
+    // label and says the state; no aria-pressed on top, because a toggle whose
+    // label also changes reads as a contradiction ("Hide key, pressed").
+    const keyEl = this.contentEl.createEl("div", { cls: "stashpad-recovery-key", text: masked });
+    keyEl.setAttr("aria-hidden", "true");
+    const row = this.contentEl.createDiv({ cls: "stashpad-export-footer" });
+    let shown = false;
+    const reveal = row.createEl("button", { text: "Reveal key" });
+    reveal.onclick = () => {
+      shown = !shown;
+      keyEl.setText(shown ? key : masked);
+      if (shown) keyEl.removeAttribute("aria-hidden"); else keyEl.setAttr("aria-hidden", "true");
+      reveal.setText(shown ? "Hide key" : "Reveal key");
+    };
+    row.createEl("button", { cls: "mod-cta", text: "Copy" }).onclick = () => {
+      if (!navigator.clipboard) { notify("Couldn't access the clipboard."); return; }
+      void navigator.clipboard.writeText(key).then(
+        () => notify("Recovery key copied."),
+        () => notify("Couldn't access the clipboard."),
+      );
+    };
+    if (this.ask) this.renderAsk(key);
+  }
+
+  /** 0.618.0: the §5 choices under the key. "I saved it" opens a paste-back
+   *  field: a match proves the saved copy has no typo. The field is a password
+   *  input with autocomplete off, its value never logged, traced or stored;
+   *  the clipboard is never read (pasting from the copy just made proves
+   *  little, which the wording owns: "from where you saved it"). */
+  private renderAsk(key: string): void {
+    const ask = this.ask!;
+    if (!ask.canSkip) {
+      this.contentEl.createEl("p", { cls: "stashpad-export-desc stashpad-recovery-warn",
+        text: "Stashpad couldn't save this key in this device's keychain, so this screen is the only place it exists. Save it now: you'll need it to open the folder." });
+    }
+    const choices = this.contentEl.createDiv({ cls: "stashpad-export-footer stashpad-recovery-choices" });
+    const check = this.contentEl.createDiv({ cls: "stashpad-recovery-check" });
+    check.hide();
+    const saved = choices.createEl("button", { text: "I saved it" });
+    if (ask.canSkip) {
+      choices.createEl("button", { text: "Remind me later" }).onclick = () => { this.choice = "later"; this.close(); };
+      const skip = choices.createEl("button", { cls: "mod-warning", text: "Skip" });
+      skip.onclick = () => openSkipRecoveryKeyConfirm(this.app, this.folderName, () => { this.choice = "skipped"; this.close(); });
+    }
+
+    check.createEl("label", { cls: "stashpad-export-desc", text: "Paste the key from where you saved it:", attr: { for: "stashpad-recovery-paste" } });
+    const input = check.createEl("input", { type: "password", cls: "stashpad-export-name stashpad-encryption-field" });
+    input.id = "stashpad-recovery-paste";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.setAttr("autocapitalize", "off");
+    input.placeholder = "Recovery key";
+    const msg = check.createEl("p", { cls: "stashpad-export-desc", attr: { role: "status", "aria-live": "polite" } });
+    const go = check.createEl("button", { cls: "mod-cta", text: "Check" });
+    const run = (): void => {
+      const v = pasteBackVerdict(input.value, key);
+      if (v === "match") { input.value = ""; this.choice = "saved"; this.close(); return; }
+      msg.setText(v === "empty" ? "Paste the key first."
+        : v === "other" ? "That's a recovery key, but not this folder's. Check that you saved the right one."
+        : "That isn't this key: a character is wrong or missing. Copy it again and replace the saved copy.");
+    };
+    go.onclick = run;
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); run(); } });
+    saved.onclick = () => { check.show(); input.focus(); };
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+    if (!this.ask) return;
+    const choice = this.choice ?? (this.ask.canSkip ? "later" : "closed-unsaved");
+    this.choice = choice;
+    const ask = this.ask;
+    this.ask = undefined;       // report once, even if close runs twice
+    ask.onChoice(choice);
+  }
 }

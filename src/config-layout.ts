@@ -56,6 +56,12 @@ export const CONFIG_FILES: Record<string, readonly string[]> = {
     "commandIcons", "toolbarButtons",
     // 0.529.0: the ⚡ actions menu (new keys — nothing to migrate).
     "zapMenuOrder", "zapSubmenus",
+    // 0.621.0: per-item device choices for the ⚡ / ⭐ menus, and the device-
+    // limited actions forced on. They travel WITH the lists they describe (the
+    // toolbar's equivalent lives inside toolbarButtons, which is here too). An
+    // older build rewriting this file drops them; the worst case is an item
+    // showing on both kinds of device again, nothing deleted.
+    "zapMenuPlatforms", "quickMenuPlatforms", "forceDeviceActions",
     // (0.579.5: `zapDefaultsSeen` deliberately stays in data.json — an older build
     // rewriting this file drops keys it doesn't know, which would re-offer a
     // default the user removed; data.json keeps unknown keys. The "config folder

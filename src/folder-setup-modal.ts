@@ -32,7 +32,11 @@ export class FolderSetupModal extends Modal {
     const ob = s.obscureFolders?.[f];
     this.blur = ob === true ? "on" : ob === false ? "off" : "global";
     // Encryption only for a folder that has a key (setting one up is its own flow).
-    this.encrypt = plugin.encryption?.hasFolderKey?.(f) ? s.folderEncPrefs?.[f]?.encryptContent === true : null;
+    // 0.618.0: none for a secure folder (always encrypted; the toggle would
+    // lock/unlock it like a lockable folder). Judged by the synced marker, so
+    // it's hidden even on a device whose key file hasn't arrived.
+    this.encrypt = plugin.secureFolderOf(f) ? null
+      : plugin.encryption?.hasFolderKey?.(f) ? s.folderEncPrefs?.[f]?.encryptContent === true : null;
   }
 
   onOpen(): void {

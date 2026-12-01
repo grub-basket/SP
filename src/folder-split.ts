@@ -20,6 +20,7 @@ import { Modal, Setting, SuggestModal, TFile, TFolder, type App } from "obsidian
 import { buildHomeFilename } from "./view-helpers";
 import { openFolderSetup } from "./folder-setup-modal";
 import type StashpadPlugin from "./main";
+import { FolderKeystore } from "./folder-keystore";
 import { ROOT_ID, siftMatch, type StashpadId } from "./types";
 import { readFolderSubtreeNodes, readLockedMeta, type SubtreeNode } from "./encryption-ops";
 import { serializeNote, splitFrontmatter } from "./stash-package";
@@ -211,7 +212,7 @@ export async function unfoldStashpadFolder(plugin: StashpadPlugin, srcRaw: strin
   let noteCount = 0;
   let relocked = 0;
   const keyScanIf = async (folder: string): Promise<void> => {
-    if (await a.exists(`${folder}/.stashkey`)) {
+    if (await new FolderKeystore(app).hasFile(folder)) {        // 0.615.0: .stashkey or its copy
       try { await plugin.encryption.forceFullKeyScan(); } catch (e) { console.warn("[Stashpad] unfold: key re-scan failed", e); }
     }
   };

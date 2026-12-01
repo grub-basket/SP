@@ -4,6 +4,8 @@ import { FOCUS_DATE_KEY, FOCUS_DONE_KEY, dayKey, normFocusDate } from "./focus-t
 import { applyCompleteFm, applyUncompleteFm, finishCompletion, type CompletionPlan } from "./task-complete";
 import { openFocusView } from "./focus-view";
 import { addCopyTabLinkItem } from "./tab-link-menu";
+import { DetailPanel } from "./detail-view";
+import { PaneList } from "./pane-list";
 import {
   App, ItemView, Keymap, MarkdownRenderer, Menu, Modal, Notice, Platform,
   Scope, SuggestModal, TFile, TFolder, WorkspaceLeaf, debounce, type Debouncer,
@@ -38,7 +40,7 @@ import { preferredStashpadLeafOnFolder, stashpadLeaves } from "./leaf-lookup";
 import { bodyToSlug, buildFilename, buildAttachmentName, parseIdFromFilename, isNoteId, stripInlineMarkdown, DEFAULT_STOPWORDS, datePrefixFor, createdMsOf, reslugName, titleFromBasename } from "./slug-service";
 import { StashpadLog } from "./log";
 import { IntegrityWatcher } from "./integrity-watcher";
-import { getSettings, getTemplatesFormats, onSettingsChange, isWithinObscureSchedule } from "./settings";
+import { getSettings, getTemplatesFormats, onSettingsChange, isWithinObscureSchedule, COMMAND_META } from "./settings";
 import { StashpadSuggest } from "./note-picker";
 import { buildStashpadLink } from "./deep-link";
 import { populateLockedMenu } from "./locked-menu";
@@ -57,7 +59,7 @@ import { renderReactionChips, openReactionPicker, type ReactionMap } from "./rea
 // 0.296.0 (perf): per-document SVG sprite for the repeated note-row icons.
 import { rowIcon, refreshIconSprite, ensureIconSprite, type RowIconName } from "./icon-sprite";
 import { openAggregateView } from "./aggregate-view";
-import { AuthorshipTracker } from "./authorship-tracker";
+import { AuthorshipTracker, bodyStampedHere } from "./authorship-tracker";
 import { ViewDnD } from "./view-dnd";
 import { NoteBodyRenderer, OV_MEMO_VERSION } from "./note-body-renderer";
 import type { RenderEntry } from "./note-body-renderer";
@@ -94,9 +96,13 @@ import { importStashZip } from "./stash-package";
 import { MediaViewerModal, mediaItemsFor, viewerHandles, type MediaItem } from "./media-viewer";
 import { openShowcaseAtComment, openShowcaseView, renderFeedbackTargetChip, showcaseLanding, spotCommentsHook } from "./showcase-view";
 import { fileKindFor, isImageExt, pickRailMode, type RailMode } from "./file-kinds";
-import { QUICK_ACTION_CATALOG, QUICK_MENU_MORE, NOTE_ACTION_CATALOG, noteAction, defaultActionIcon, CONTEXT_LEAF_IDS, CONTEXT_EXTRA_ACTIONS, QUICK_MENU_EXTRA_IDS, DEFAULT_ROW_BUTTONS, ROW_ONLY_IDS, rowButtonsFor, ZAP_DEFAULT_ORDER, DEFAULT_ZAP_SUBMENUS, defaultContextOrder } from "./note-actions";
+import { QUICK_ACTION_CATALOG, QUICK_MENU_MORE, NOTE_ACTION_CATALOG, noteAction, defaultActionIcon, CONTEXT_LEAF_IDS, CONTEXT_EXTRA_ACTIONS, QUICK_MENU_EXTRA_IDS, DEFAULT_ROW_BUTTONS, ROW_ONLY_IDS, rowButtonsFor, ZAP_DEFAULT_ORDER, DEFAULT_ZAP_SUBMENUS, defaultContextOrder, actionRunsHere, menuItemShowsHere } from "./note-actions";
 import { guessCommandIcon } from "./icon-guess";
 import { nestBlockMessage, rootRedirectName, withReservedRule, type NestBlocked } from "./nest-guard";
+import { keySavePending } from "./secure-folder-rules";
+import { openSaveRecoveryKey } from "./secure-key-reminder";
+import { inSecureFolder } from "./secure-write-guard";
+import { SecureListView } from "./secure-view";
 import { setIconSafe, isAnyModalOpen, properCaseFolderPath, computeReorder, arraysEqual, splitIntoChunks, SPLIT_MODE_LABELS, settleNewTab, buildHomeFilename, type SplitMode, rankTags, TAG_FILTER_TAGGED, TAG_FILTER_UNTAGGED } from "./view-helpers";
 import { dedupeDrafts, draftHasContent, draftDedupKey } from "./drafts";
 import { normalizeForMatch, isLeftoverNormalized } from "./draft-match";
@@ -106,9 +112,19 @@ import { clipboardToMarkdownTable } from "./excel-paste";
 import { richClipboardToMarkdown } from "./rich-paste";
 import type { BotDef } from "./bots";
 import { ReblurTimers, reblurDelayMs } from "./obscure-reblur";
+import { arrivedFromElsewhere } from "./arrived-elsewhere";
 import type StashpadPlugin from "./main";
 
 const IMG_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"]);
+
+/** 0.620.6: the bindings onDocKeyDown fires even while typing in the composer
+ *  (the "VIEW-LEVEL global shortcuts" block). A secure tab stops these from
+ *  its composer; every other chord there is the text field's own. Keep in
+ *  step with that block. */
+const VIEW_GLOBAL_COMMANDS = [
+  "toggleSplit", "pickDestination", "search", "commandPalette", "lockSelection", "unlockAll",
+  "moveToArchive", "encryptDelete", "searchInParent", "findInList", "exportStash", "importStash",
+] as const;
 
 /** 0.190.0 — sync-storm detection for the render debounce.
  *
@@ -461,6 +477,19 @@ export class StashpadView extends ItemView {
    *  plugin's command dispatcher can refuse view commands here too. */
   nestBlockHere(): NestBlocked | null {
     return this.nestBlock && this.nestBlock.folder === this.noteFolder ? this.nestBlock.verdict : null;
+  }
+  /** 0.618.0: the secure folder this tab's folder is (or sits inside), by its
+   *  synced marker. Until step 4 can read and write `.stashsec` notes, such a
+   *  folder is on a HOLD: it shows a fixed panel and this view writes nothing
+   *  into it (no Home, subfolders, sidecars, notes, stamps or imports), the
+   *  same gates as a refused nest. */
+  secureHoldHere(): string | null {
+    return this.plugin.secureFolderOf(this.noteFolder);
+  }
+  /** 0.618.0: this tab must write nothing (refused nest, or the secure hold).
+   *  Public: the plugin's command dispatcher and the importer check it too. */
+  writesBlockedHere(): boolean {
+    return !!this.nestBlockHere() || !!this.secureHoldHere();
   }
   /** 0.488.0: set when THIS view's bootstrap is the one that created the folder, so
    *  the "Stashpad created the folder" notice fires exactly once even though the
@@ -935,6 +964,8 @@ export class StashpadView extends ItemView {
     this.plugin = plugin;
     this.tree = new TreeIndex(this.app);
     this.log = plugin.newLog();
+    // 0.620.1: nothing about a secure folder's notes goes into the plain log.
+    this.log.refuseWhen = () => !!this.secureHoldHere();
     this.integrity = new IntegrityWatcher(this.tree, this.log);
     this.order = new OrderStore(this.app);
     this.sortStore = new SortStore(this.app);
@@ -1071,6 +1102,10 @@ export class StashpadView extends ItemView {
   getDisplayText(): string {
     const folder = (this.noteFolder || "").trim();
     const name = folder.split("/").pop() || folder || "Stashpad";
+    // 0.620.1: a secure folder's tab shows the folder name only. Obsidian saves
+    // every tab title in a plain file (workspace.json), so a note title here
+    // would leave the folder in the clear.
+    if (this.secureHoldHere()) return name;
     // 0.279.11: when focused INTO a note, lead with the NOTE TITLE, then the
     // folder — "Note Title — FolderName". Every Stashpad tab used to start with the
     // folder name, so multiple tabs looked like duplicates in the tab bar; leading
@@ -1125,6 +1160,7 @@ export class StashpadView extends ItemView {
     this.viewRoot.setAttribute("tabindex", "0");
     this.installKeyboardTrace();
     this.installSqueezeWatch();
+    this.installSplitPane();
     // 0.299.0: drop the cross-folder dup-search cache when any note appears,
     // disappears, or is renamed anywhere in the vault (a rename changes a
     // filename-derived title). Cheap — just nulls a field; rebuilt on next use.
@@ -1441,6 +1477,9 @@ export class StashpadView extends ItemView {
     }));
     this.detachSettings = onSettingsChange((sig: string) => {
       this.loadConfig();
+      // 0.614.0: "open the side pane on wide screens" was just switched.
+      const splitAuto = getSettings().splitPaneAutoOpen === true;
+      if (splitAuto !== this.splitAutoSetting) { this.splitAutoSetting = splitAuto; this.syncSplitAutoOpen(true); }
       /** Set when the draft reconciliation below actually changes something the
        *  user can see, so a skipped render is never a skipped update. */
       let touched = false;
@@ -1670,7 +1709,7 @@ export class StashpadView extends ItemView {
     // Seeding is a no-op when the tracker already knows the note.
     this.registerEvent(this.app.workspace.on("file-open", (f) => {
       if (!f || f.extension !== "md" || !f.path.startsWith(this.noteFolder + "/")) return;
-      if (this.nestBlockHere()) return;
+      if (this.writesBlockedHere()) return;
       const path = f.path;
       void this.app.vault.cachedRead(f).then((raw) => this.authorship.seedKnownBody(path, this.stripFrontmatter(raw)), () => { /* unreadable: stay lazy */ });
     }));
@@ -1907,6 +1946,11 @@ export class StashpadView extends ItemView {
    *  over the same file set TreeIndex.rebuild walks — see the reconcile below
    *  for why reserved subfolders and id-less files are excluded. */
   private countNotesOnDisk(folder: string): number {
+    // 0.620.4: a secure folder's notes aren't Markdown files: its tree comes
+    // from the session (TreeIndex secure source), and only the Home is a file.
+    // Report the tree's own count so the reconciles never rebuild it from
+    // plain files (a plain note dropped in would otherwise trigger them).
+    if (this.tree.isSecure) return this.tree.fileBackedCount();
     const files = folder ? collectMarkdown(this.app, folder) : this.app.vault.getMarkdownFiles();
     let onDisk = 0;
     for (const f of files) {
@@ -2152,7 +2196,7 @@ export class StashpadView extends ItemView {
       const folder = this.noteFolder;
       // 0.522.0: no recovery sidecar for a refused folder — it isn't a
       // Stashpad, and its tree can be another Stashpad's notes.
-      if (!folder || this.nestBlockHere()) return;
+      if (!folder || this.writesBlockedHere()) return;
       // 0.294.0 (perf): hand the store a BUILDER. This runs on every metadata
       // event; building the ~400-entry Record (a titleForNode per node) here
       // meant a burst of 20 events did that work 20 times for one write. The
@@ -2188,6 +2232,7 @@ export class StashpadView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this.secureView?.detach();   // 0.620.4: let go of the secure session and tree source
     this.hideInstantTooltip();
     this.obscureReblur.clear(); // 0.587.0: no re-blur firing into a closed view
     this.floatingCapture?.close(); // 0.463.0: it lives on document.body, not our DOM
@@ -2313,6 +2358,9 @@ export class StashpadView extends ItemView {
       navForwardSnapshots: this.navForwardSnapshots,
       // 0.424.0: persist context mode so a reload keeps the narrowed view.
       context: this.contextView,
+      // 0.612.0: the side pane (open, layout, size) stays with the tab.
+      // 0.614.0: an automatically opened pane is saved as closed.
+      splitPane: { ...this.splitPane, open: this.splitPane.open && !this.splitAutoOpened },
     };
   }
   async setState(state: unknown, result: any): Promise<void> {
@@ -2333,6 +2381,21 @@ export class StashpadView extends ItemView {
     }) | null) ?? null;
     if (s) {
       if ("folderOverride" in s) this.folderOverride = s.folderOverride ?? null;
+      if ("splitPane" in s) {
+        // An auto-opened pane is saved as closed, so a state restored onto a
+        // live view (Obsidian's back/forward re-applies a saved state) must not
+        // shut it; otherwise the saved state is the user's own choice. The width
+        // memory is kept, so a pane the user hid on a wide tab stays hidden.
+        const raw = (s as { splitPane?: unknown }).splitPane;
+        if (raw && typeof raw === "object") { // a malformed value changes nothing
+          const wasAuto = this.splitAutoOpened;
+          this.readSplitPaneState(raw);
+          if (wasAuto && !this.splitPane.open) this.splitPane.open = true;
+          else this.splitAutoOpened = false;
+        }
+        this.applySplitPane();
+        this.syncSplitAutoOpen();
+      }
       this.applyTimeFilterState(s);
       if (s.focusId) this.focusId = s.focusId;
       // 0.132.0: a fresh tab opened "in context" from search carries the note id
@@ -2585,7 +2648,7 @@ export class StashpadView extends ItemView {
     // per-view. Mounting / switching Stashpad tabs no longer triggers it —
     // that was producing repeated false-missing entries when the tree was
     // mid-warm-up. See StashpadPlugin.maybeSweepFolder.
-    if (!this.nestBlockHere()) void this.plugin.maybeSweepFolder(this.noteFolder);
+    if (!this.writesBlockedHere()) void this.plugin.maybeSweepFolder(this.noteFolder);
     this.defaultCursorToLast();
     await this.loadDraftsForFolder();
     // Immediate (not debounced) layout save so folderOverride persists even if
@@ -3049,7 +3112,18 @@ export class StashpadView extends ItemView {
   // string did still works; what's new is that nothing is ever silently
   // overwritten — see .claude/TODO.md "editing model" for why.
   private draftPointerKey(folder: string): string { return `stashpad-active-draft:${folder}`; }
+  /** 0.620.1: the folder the composer textarea was built for. Its text belongs
+   *  there, even after the tab moves to another folder (a debounced or blur
+   *  save can run after the switch, under the new folder). */
+  private composerFolder: string | null = null;
+  /** 0.620.1: drafts, the drafts pointer and the last-sent text are synced
+   *  settings, in plain text: nothing is persisted while the tab is on a secure
+   *  folder, or when the composer's text was typed in one. */
+  private draftsRefusedHere(): boolean {
+    return !!this.secureHoldHere() || inSecureFolder(this.composerFolder);
+  }
   private setDraftPointer(id: string | null): void {
+    if (this.draftsRefusedHere()) return;   // 0.620.1: no draft is persisted for a secure folder
     try { this.app.saveLocalStorage(this.draftPointerKey(this.noteFolder), id); } catch { /* ignore */ }
   }
   private getDraftPointer(): string | null {
@@ -3104,6 +3178,10 @@ export class StashpadView extends ItemView {
   private newDraftId(): string { return `${this.plugin.deviceId()}.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`; }
 
   private async loadDraftsForFolder(): Promise<void> {
+    // 0.620.1: a secure folder's unsent text lives in memory only (Q7-A); no
+    // synced draft is bound to it. Checked before the memo, so a folder that
+    // leaves the hold binds its drafts on the next load.
+    if (this.secureHoldHere()) { this.activeDraftId = null; this.draftsLoadedFor = null; return; }
     if (this.draftsLoadedFor === this.noteFolder) return;
     this.draftsLoadedFor = this.noteFolder;
     const all = this.plugin.settings.composerDrafts ?? {};
@@ -3165,6 +3243,11 @@ export class StashpadView extends ItemView {
     // exactly the submit case (slot already empty, pending value not).
     // Calling cancel() from inside the debouncer's own callback is a no-op.
     this.debouncedSaveDraft?.cancel();
+    // 0.620.1: drafts are synced settings, in plain text. A secure folder's
+    // unsent text stays in memory only (Q7-A; the secure composer keeps it).
+    // Also refused when the text was typed in a secure folder and the tab has
+    // moved on since (a debounced or blur save landing after the switch).
+    if (this.draftsRefusedHere()) return;
     try {
       // Snapshot the folder we're saving for, in case noteFolder changes mid-await.
       const folder = this.noteFolder;
@@ -3235,6 +3318,7 @@ export class StashpadView extends ItemView {
   /** 0.319.0: persist a metadata-only change (reply target set/cleared) onto
    *  the bound draft without touching its text. No-op when nothing is bound. */
   private async persistDraftMeta(): Promise<void> {
+    if (this.draftsRefusedHere()) return;   // 0.620.1: the reply target's title and path
     const cur = this.activeDraft();
     if (!cur) return;
     const replyTo = this.replyTarget ? { id: this.replyTarget.id, title: this.replyTarget.title, path: this.replyTarget.path } : null;
@@ -3349,6 +3433,8 @@ export class StashpadView extends ItemView {
     // (⋮ menu, command palette, star menu). The ⋮ path already dismisses; this
     // covers the others.
     if (this.openPreviewModal) { this.openPreviewModal.close(); this.openPreviewModal = null; }
+    // 0.620.1: an edit draft copies the body into synced settings.
+    if (this.draftsRefusedHere()) { notify("Not available in secure folders yet."); return; }
     const target = node ?? this.resolveActionTarget();
     if (!target?.file) { notify("Pick a note to edit."); return; }
     const file = target.file;
@@ -3382,6 +3468,7 @@ export class StashpadView extends ItemView {
    *  to the folder's newest plain draft — i.e. whatever the composer held
    *  before the edit began comes back. */
   async cancelComposerEdit(): Promise<void> {
+    if (this.draftsRefusedHere()) return;   // 0.620.1: it writes the live text into settings
     const cur = this.activeDraft();
     if (cur?.kind !== "edit") return;
     const live = this.composerInputEl?.value ?? cur.text;
@@ -3521,6 +3608,7 @@ export class StashpadView extends ItemView {
    *  `text` CLEARS the folder's history — the edit cancel/restore paths pass ""
    *  precisely so a just-restored draft isn't then discarded by draftMatchesRecent. */
   private async recordLastSubmitted(text: string): Promise<void> {
+    if (this.draftsRefusedHere()) return;   // 0.620.1: synced settings, plain text
     try {
       const folder = this.noteFolder;
       const all = { ...(this.plugin.settings.lastSubmitted ?? {}) };
@@ -5056,6 +5144,18 @@ export class StashpadView extends ItemView {
     // 0.522.0: a refused folder gets an explanation, not a list or composer.
     const nest = this.nestBlockHere();
     if (nest) { this.renderNestBlocked(nest); return; }
+    // 0.620.6: the side pane is off on a secure folder's tab and back on
+    // leaving it (applySplitPane checks the folder).
+    if (this.secureHoldHere() ? !!this.splitPaneEl : (this.splitPane.open && !this.splitPaneEl)) this.applySplitPane();
+    // 0.620.4: an open secure folder (its own key file is the secure key on
+    // this device) gets its own screen: Unlocking / Locked / its list.
+    const secureAt = this.secureOpenTarget();
+    if (secureAt) { this.renderSecure(secureAt); return; }
+    this.secureView?.detach();
+    // 0.618.0: a secure folder, until step 4 (see secureHoldHere). Still for
+    // one with no key here, an ordinary key, or a subfolder of one.
+    const hold = this.secureHoldHere();
+    if (hold) { this.renderSecureHold(hold); return; }
     const root = this.viewRoot;
     const prevScroll = this.listEl?.scrollTop ?? 0;
     // 0.56.4: scroll anchoring. Capture the row whose top is closest to the
@@ -5320,11 +5420,11 @@ export class StashpadView extends ItemView {
     // while staying pinned to its displayed note. Genuine selection
     // changes fire from selectCursor / handleRowClick / navigateTo.
     if (this._renderT0 != null) { perf.record("render.total", performance.now() - this._renderT0); this._renderT0 = null; }
-    this.plugin.notifyStashpadContentChanged();
+    this.plugin.notifyStashpadContentChanged(this);
     // 0.79.9: when this render auto-selected a newly-created note, that's
     // a real selection change — notify so the detail panel unlocks and
     // follows it (content-changed alone keeps it pinned to the old note).
-    if (selectionMovedByRender) this.plugin.notifyStashpadSelectionChanged();
+    if (selectionMovedByRender) this.plugin.notifyStashpadSelectionChanged(this);
     if (this.focusComposerOnNextRender) {
       this.focusComposerOnNextRender = false;
       const caret = this.pendingComposerCaret;
@@ -6322,9 +6422,15 @@ export class StashpadView extends ItemView {
   private openMobileActionsMenu(anchor: HTMLElement): void {
     const menu = new Menu();
     const node = this.getActionTargets()[0] ?? null;
-    const saved = getSettings().zapMenuOrder ?? [];
+    const s = getSettings();
+    const saved = s.zapMenuOrder ?? [];
     const order = saved.length ? saved : ZAP_DEFAULT_ORDER;
-    for (const id of order) this.renderZapLeaf(menu, id, node, 0);
+    // 0.621.0: a top-level entry set to the other kind of device is skipped
+    // (device-limited actions are dropped everywhere by zapLeafVisible).
+    for (const id of order) {
+      if (id !== "sep" && !menuItemShowsHere(id, Platform.isMobile, s.zapMenuPlatforms, s.forceDeviceActions)) continue;
+      this.renderZapLeaf(menu, id, node, 0);
+    }
     const r = anchor.getBoundingClientRect();
     menu.showAtPosition({ x: r.left, y: r.bottom + 4 });
   }
@@ -6339,6 +6445,7 @@ export class StashpadView extends ItemView {
    *  uninstalled commands). Lets a submenu whose items all drop out vanish
    *  instead of opening empty. */
   private zapLeafVisible(id: string): boolean {
+    if (!this.actionRunsOnThisDevice(id)) return false;   // 0.621.0
     if (id === "forkVersion" || id === "markVersionFinal") return !!this.plugin.settings.enableSheetVersions;
     if (id.startsWith("cmd:")) return !!(this.app as any).commands?.commands?.[id.slice(4)];
     return true;
@@ -10536,8 +10643,13 @@ export class StashpadView extends ItemView {
   // ── 0.611.0: short-screen layout ("squeeze") ─────────────────────────────
   // The view's bars collapse in LAYERS as the visible height of the view
   // shrinks. Measured from the view's own box clipped to the visual viewport,
-  // so the keyboard, Obsidian's header, a small phone and a foldable's outer
-  // screen all count the same way: what matters is the pixels left over.
+  // so Obsidian's header, a small phone and a foldable's outer screen all count
+  // the same way: what matters is the pixels left over.
+  // 0.618.1 (user): the on-screen KEYBOARD does not count. Opening it on a
+  // regular phone collapsed the bars every time you typed; now the layer the
+  // screen had with the keyboard down is kept while it is up (see
+  // squeezeFree). A short screen (a foldable's outer screen, landscape) is
+  // still squeezed, keyboard or not.
   // Hiding chrome never changes the view's own box (contentEl is sized by the
   // leaf), so the measurement can't feed back on itself.
   //   layer 1 (< 600px): breadcrumb
@@ -10551,9 +10663,23 @@ export class StashpadView extends ItemView {
   private squeezeHeightLevel = 0;
   /** Level actually applied. */
   private squeezeLevel = 0;
+  /** 0.618.1: the layer measured with the keyboard DOWN, with the layout it
+   *  was measured in (squeezeLayoutKey) and the window size then. While the
+   *  keyboard is up this layer is used instead of the measurement, as long as
+   *  the layout is the same (a rotation, a fold or a stacked side pane opened
+   *  while typing is a different layout, so it is estimated afresh). */
+  private squeezeFree: { level: number; key: string; width: number; innerH: number } | null = null;
+  private squeezeKbTimer = 0;
+  /** Whether the keyboard was up at the last measurement. */
+  private squeezeKbWasUp = false;
+  /** Until this time (Date.now ms) a just-closed keyboard is still sliding
+   *  away and the view still growing: a measurement then asking for MORE
+   *  hiding is ignored, so the bars don't flash off on the way down. */
+  private squeezeKbSettleUntil = 0;
   /** Button override: "full" shows every bar, "squeezed" hides every layer.
-   *  Cleared as soon as the height crosses a threshold (keyboard opens/closes,
-   *  screen folds) or the setting changes, so the setting takes over again.
+   *  Cleared as soon as the height crosses a threshold (screen folds or
+   *  rotates; the keyboard doesn't count) or the setting changes, so the
+   *  setting takes over again.
    *  Ignored entirely while the setting is Off (the button is hidden then). */
   private squeezeOverride: { mode: "full" | "squeezed"; atHeight: number; atSetting: string } | null = null;
   private squeezeRaf = 0;
@@ -10569,7 +10695,9 @@ export class StashpadView extends ItemView {
 
   /** Pixels of this view the user can actually see. */
   private measureVisibleHeight(): number {
-    const r = this.contentEl.getBoundingClientRect();
+    // 0.612.0: the list's own box — with the side pane stacked, the list gets
+    // only part of the tab's height.
+    const r = this.viewRoot.getBoundingClientRect();
     if (r.height === 0) return 0; // hidden tab: no opinion
     const vv = window.visualViewport;
     let top = 0;
@@ -10582,6 +10710,34 @@ export class StashpadView extends ItemView {
     // keyboard twice wherever the window had also shrunk. The visual viewport
     // covers the case where Obsidian doesn't know about the keyboard.
     return Math.max(0, Math.min(r.bottom, bottom) - Math.max(r.top, top));
+  }
+
+  /** 0.618.1: is the on-screen keyboard up, and how tall is it (px; 0 when
+   *  up but its height can't be told). Obsidian's app sets
+   *  `Platform.mobileSoftKeyboardVisible` (not in the typings) and publishes
+   *  `--keyboard-height` on the root element. A keyboard that shrinks the
+   *  window itself shows as the height the window lost since the last
+   *  keyboard-down measurement at this width; one Obsidian doesn't know about
+   *  shows as a visual viewport much shorter than the window. */
+  private softKeyboard(): { up: boolean; px: number } {
+    if (!Platform.isMobile) return { up: false, px: 0 };
+    const flag = (Platform as unknown as { mobileSoftKeyboardVisible?: boolean }).mobileSoftKeyboardVisible;
+    const cssH = parseFloat(getComputedStyle(activeDocument.documentElement).getPropertyValue("--keyboard-height")) || 0;
+    const vv = window.visualViewport;
+    const covered = vv ? Math.max(0, window.innerHeight - vv.height) : 0;
+    const f = this.squeezeFree;
+    const shrunk = f && f.width === window.innerWidth ? Math.max(0, f.innerH - window.innerHeight) : 0;
+    if (flag === true) return { up: true, px: Math.max(cssH, covered, shrunk) };
+    if (cssH > 0) return { up: true, px: cssH };
+    return covered > 150 ? { up: true, px: covered } : { up: false, px: 0 };
+  }
+
+  /** 0.618.1: what decides the list's height apart from the keyboard: the
+   *  window width (rotating or folding changes it) and a stacked side pane's
+   *  size. A remembered keyboard-down layer only applies to the same key. */
+  private squeezeLayoutKey(): string {
+    const stacked = this.contentEl.hasClass("sp-split-col");
+    return `${window.innerWidth}|${stacked ? `${this.splitPane.frac.toFixed(2)}${this.splitPane.swapped ? "s" : ""}` : "-"}`;
   }
 
   private squeezeSetting(): "auto" | "always" | "off" {
@@ -10597,9 +10753,44 @@ export class StashpadView extends ItemView {
     if (Platform.isMobile) {
       const h = this.measureVisibleHeight();
       if (h > 0) { // 0 = not laid out / hidden tab: keep what we had
-        let level = 0;
-        for (const step of StashpadView.SQUEEZE_STEPS) if (h < step) level++;
-        this.squeezeHeightLevel = level;
+        const levelFor = (px: number): number => {
+          let n = 0;
+          for (const step of StashpadView.SQUEEZE_STEPS) if (px < step) n++;
+          return n;
+        };
+        const kb = this.softKeyboard();
+        const key = this.squeezeLayoutKey();
+        const now = Date.now();
+        if (this.squeezeKbWasUp && !kb.up) {
+          // Just closed: give it time to slide away, then measure once more.
+          // Its own timer: the focus handlers reset squeezeTimers.
+          this.squeezeKbSettleUntil = now + 900;
+          window.clearTimeout(this.squeezeKbTimer);
+          this.squeezeKbTimer = window.setTimeout(this.scheduleSqueeze, 950);
+        }
+        this.squeezeKbWasUp = kb.up;
+        const free = this.squeezeFree && this.squeezeFree.key === key ? this.squeezeFree : null;
+        const measured = levelFor(h);
+        if (kb.up) {
+          if (free) {
+            // Typing: keep the layer this layout has with the keyboard down.
+            this.squeezeHeightLevel = free.level;
+          } else if (kb.px > 0) {
+            // No such measurement (opened with the keyboard up, or the screen
+            // turned, folded, or the stacked pane changed while typing): best
+            // guess, the list's share of the keyboard's height given back.
+            const tabH = this.contentEl.getBoundingClientRect().height;
+            const listH = this.viewRoot.getBoundingClientRect().height;
+            const share = tabH > 0 ? Math.min(1, listH / tabH) : 1;
+            this.squeezeHeightLevel = levelFor(h + kb.px * share);
+          }
+          // else: up, but how tall can't be told: keep what we had.
+        } else if (free && now < this.squeezeKbSettleUntil && measured > free.level) {
+          this.squeezeHeightLevel = free.level; // still growing back
+        } else {
+          this.squeezeHeightLevel = measured;
+          this.squeezeFree = { level: measured, key, width: window.innerWidth, innerH: window.innerHeight };
+        }
       }
     }
     const auto = setting === "off" ? 0 : setting === "always" ? max : (Platform.isMobile ? this.squeezeHeightLevel : 0);
@@ -10654,6 +10845,7 @@ export class StashpadView extends ItemView {
       this.squeezeDisposed = true;
       for (const t of this.squeezeTimers) window.clearTimeout(t);
       this.squeezeTimers = [];
+      window.clearTimeout(this.squeezeKbTimer);
       if (this.squeezeRaf) window.cancelAnimationFrame(this.squeezeRaf);
       this.squeezeRaf = 0;
     });
@@ -10680,6 +10872,9 @@ export class StashpadView extends ItemView {
     window.addEventListener("resize", this.scheduleSqueeze);
     const ro = new ResizeObserver(this.scheduleSqueeze);
     ro.observe(this.contentEl);
+    // 0.612.0: the list's own box too — opening, stacking or dragging the side
+    // pane resizes the list without resizing the tab.
+    ro.observe(this.viewRoot);
     // The keyboard animates for ~300ms after focus/blur and visualViewport
     // doesn't always report every step; settle on the final height.
     const settle = (): void => {
@@ -10698,6 +10893,313 @@ export class StashpadView extends ItemView {
       ro.disconnect();
       this.contentEl.removeEventListener("focusin", settle);
       this.contentEl.removeEventListener("focusout", settle);
+    });
+  }
+
+  // ── 0.612.0: split pane ───────────────────────────────────────────────────
+  // A second pane INSIDE this Stashpad tab. Obsidian gives phones no split
+  // screens, but a foldable's inner screen (or any wide tab) has room for two.
+  // For now the pane shows the detail panel (with its own composer, which adds
+  // children of the note it shows) for this view's cursored note. It is laid
+  // out side by side on a wide tab and stacked on a narrow one, the divider
+  // drags, and the whole state rides in the tab's view state (getState), so it
+  // stays across reloads — and per device, since Obsidian keeps a separate
+  // workspace on mobile.
+  private static readonly SPLIT_ROW_MIN_WIDTH = 700;
+  // 0.613.0: content "list" = a second Stashpad list (any folder, any level,
+  // own composer); listFolder "" means "this tab's folder" until one is picked.
+  private splitPane: {
+    open: boolean; content: "details" | "list"; layout: "auto" | "row" | "column"; frac: number; swapped: boolean;
+    listFolder: string; listFocus: StashpadId;
+  } = { open: false, content: "details", layout: "auto", frac: 0.5, swapped: false, listFolder: "", listFocus: ROOT_ID };
+  private splitPaneEl: HTMLElement | null = null;
+  private splitDividerEl: HTMLElement | null = null;
+  private splitPanel: DetailPanel | null = null;
+  private splitList: PaneList | null = null;
+  private splitBodyEl: HTMLElement | null = null;
+  private splitTitleEl: HTMLElement | null = null;
+  /** What the pane body currently holds, so a content switch rebuilds it. */
+  private splitBuilt: "details" | "list" | null = null;
+  private splitRO: ResizeObserver | null = null;
+  private splitPaneScope: Scope | null = null;
+  /** 0.614.0: true while the pane is open only because the "open on wide
+   *  screens" setting opened it. Such a pane closes again when the tab narrows,
+   *  and is saved as closed (so a reload on a narrow screen doesn't keep it). */
+  private splitAutoOpened = false;
+  /** The last width class seen (null = not measured yet), so auto-open acts on
+   *  a narrow → wide change rather than on every resize, which would undo the
+   *  user hiding the pane. */
+  private splitWasWide: boolean | null = null;
+  /** The setting's value this view last acted on, so only a real switch (not
+   *  every settings save) re-applies it. Seeded in installSplitPane. */
+  private splitAutoSetting = false;
+
+  /** 0.614.0: open or close the pane for the "open on wide screens" setting.
+   *  `force` re-applies on a wide tab even without a width change (the setting
+   *  was just turned on). */
+  private syncSplitAutoOpen(force = false): void {
+    const w = this.contentEl.clientWidth;
+    if (w <= 0) {
+      // A hidden tab: decide once it is shown. A setting switch while hidden
+      // forgets the width, so showing the tab counts as a change and applies it.
+      if (force) this.splitWasWide = null;
+      return;
+    }
+    const wide = w >= StashpadView.SPLIT_ROW_MIN_WIDTH;
+    const was = this.splitWasWide;
+    this.splitWasWide = wide;
+    const on = getSettings().splitPaneAutoOpen === true;
+    if (on && wide && (was !== true || force) && !this.splitPane.open) {
+      this.splitAutoOpened = true;
+      this.splitPane.open = true;
+      this.applySplitPane();
+    } else if ((!wide || !on) && this.splitAutoOpened) {
+      this.splitAutoOpened = false;
+      this.splitPane.open = false;
+      this.applySplitPane();
+    }
+  }
+
+  private popSplitPaneScope(): void {
+    if (!this.splitPaneScope) return;
+    this.app.keymap.popScope(this.splitPaneScope);
+    this.splitPaneScope = null;
+  }
+
+  /** Restore from view state; anything malformed falls back to the default. */
+  private readSplitPaneState(raw: unknown): void {
+    if (!raw || typeof raw !== "object") return;
+    const r = raw as Record<string, unknown>;
+    const frac = typeof r.frac === "number" && Number.isFinite(r.frac) ? Math.min(0.8, Math.max(0.2, r.frac)) : 0.5;
+    this.splitPane = {
+      open: r.open === true,
+      content: r.content === "list" ? "list" : "details",
+      layout: r.layout === "row" || r.layout === "column" ? r.layout : "auto",
+      frac,
+      swapped: r.swapped === true,
+      listFolder: typeof r.listFolder === "string" ? r.listFolder : "",
+      listFocus: (typeof r.listFocus === "string" && r.listFocus ? r.listFocus : ROOT_ID) as StashpadId,
+    };
+  }
+
+  /** Swap the pane body to match `splitPane.content` (details panel or list). */
+  private buildSplitBody(): void {
+    const body = this.splitBodyEl;
+    if (!body || this.splitBuilt === this.splitPane.content) return;
+    if (this.splitPanel) { this.removeChild(this.splitPanel); this.splitPanel = null; }
+    if (this.splitList) { this.removeChild(this.splitList); this.splitList = null; }
+    body.empty();
+    body.className = "stashpad-split-pane-body";
+    this.splitBuilt = this.splitPane.content;
+    this.splitTitleEl?.setText(this.splitPane.content === "list" ? "List" : "Details");
+    if (this.splitPane.content === "list") {
+      this.splitList = new PaneList(this.plugin, body, {
+        owner: () => this,
+        state: () => ({ folder: this.splitPane.listFolder || this.noteFolder, focusId: this.splitPane.listFocus }),
+        setState: (st) => {
+          // "" = follow this tab's folder (so it tracks the main list through
+          // folder switches and renames, which the main list already handles).
+          this.splitPane.listFolder = st.folder === this.noteFolder ? "" : st.folder;
+          this.splitPane.listFocus = st.focusId;
+          this.app.workspace.requestSaveLayout();
+        },
+      });
+      this.addChild(this.splitList);
+      this.splitList.load(); // no-op when addChild already loaded it
+      return;
+    }
+    this.splitPanel = new DetailPanel(this.plugin, body, {
+      view: () => this,
+      liveView: () => this,
+      selection: () => this.plugin.selectionOfView(this),
+      embedded: true,
+      ownLeaf: this.leaf,
+    });
+    this.addChild(this.splitPanel);
+    this.splitPanel.load(); // no-op when addChild already loaded it
+  }
+
+  private resolvedSplitLayout(): "row" | "column" {
+    if (this.splitPane.layout !== "auto") return this.splitPane.layout;
+    return this.contentEl.clientWidth >= StashpadView.SPLIT_ROW_MIN_WIDTH ? "row" : "column";
+  }
+
+  /** Build / tear down / re-lay-out the pane to match `splitPane`. */
+  private applySplitPane(): void {
+    const host = this.contentEl;
+    // 0.620.6: never on a secure folder's tab (its list and keys are plain-
+    // note paths; blind review). The setting is kept, so the pane comes back
+    // when the tab moves to a normal folder (render re-applies it).
+    const open = this.splitPane.open && !this.secureHoldHere();
+    if (!open) {
+      this.popSplitPaneScope();
+      if (this.splitPanel) { this.removeChild(this.splitPanel); this.splitPanel = null; }
+      if (this.splitList) { this.removeChild(this.splitList); this.splitList = null; }
+      this.splitBuilt = null;
+      this.splitBodyEl = null;
+      this.splitTitleEl = null;
+      this.splitPaneEl?.remove(); this.splitPaneEl = null;
+      this.splitDividerEl?.remove(); this.splitDividerEl = null;
+      host.removeClass("sp-split", "sp-split-row", "sp-split-col", "sp-split-swapped");
+      host.style.removeProperty("--sp-split-frac");
+      this.scheduleSqueeze();
+      return;
+    }
+    const layout = this.resolvedSplitLayout();
+    host.addClass("sp-split");
+    host.toggleClass("sp-split-row", layout === "row");
+    host.toggleClass("sp-split-col", layout === "column");
+    host.toggleClass("sp-split-swapped", this.splitPane.swapped);
+    host.style.setProperty("--sp-split-frac", String(this.splitPane.frac));
+    if (!this.splitDividerEl) {
+      this.splitDividerEl = host.createDiv({ cls: "stashpad-split-divider", attr: { role: "separator", "aria-label": "Drag to resize the panes" } });
+      this.installSplitDrag(this.splitDividerEl);
+    }
+    if (!this.splitPaneEl) {
+      const pane = host.createDiv({ cls: "stashpad-split-pane" });
+      const bar = pane.createDiv({ cls: "stashpad-split-pane-bar" });
+      const pick = bar.createEl("button", { cls: "stashpad-split-pane-pick clickable-icon", attr: { "aria-label": "Pane options" } });
+      this.splitTitleEl = pick.createSpan({ cls: "stashpad-split-pane-title", text: "Details" });
+      setIcon(pick.createSpan({ cls: "stashpad-split-pane-chevron" }), "chevron-down");
+      pick.addEventListener("click", (e) => this.openSplitPaneMenu(e));
+      const close = bar.createEl("button", { cls: "stashpad-split-pane-close clickable-icon", attr: { "aria-label": "Hide the side pane" } });
+      setIcon(close, "x");
+      close.addEventListener("click", () => this.setSplitPane({ open: false }));
+      const body = pane.createDiv({ cls: "stashpad-split-pane-body" });
+      // The view's key scope is pushed only while focus is in the LIST, and its
+      // Escape acts on the list's selection. The pane gets a scope of its own so
+      // Escape there hands focus back to the list instead of falling through to
+      // Obsidian's "return to the last tab".
+      pane.addEventListener("focusin", () => {
+        if (this.splitPaneScope) return;
+        const scope = new Scope((this.app as unknown as { scope: Scope }).scope);
+        scope.register([], "Escape", () => { this.viewRoot.focus(); return false; });
+        this.splitPaneScope = scope;
+        this.app.keymap.pushScope(scope);
+      });
+      pane.addEventListener("focusout", (e) => {
+        const next = e.relatedTarget as Node | null;
+        if (next && typeof next.nodeType === "number" && pane.contains(next)) return;
+        this.popSplitPaneScope();
+      });
+      this.splitPaneEl = pane;
+      this.splitBodyEl = body;
+    }
+    this.buildSplitBody();
+    this.scheduleSqueeze();
+  }
+
+  /** Change the pane state, re-lay it out and save it with the tab. */
+  private setSplitPane(patch: Partial<StashpadView["splitPane"]>): void {
+    this.splitPane = { ...this.splitPane, ...patch };
+    // Hiding it by hand ends an automatic open (it then stays hidden until the
+    // tab next goes narrow → wide). Other changes keep it automatic.
+    if (patch.open === false) this.splitAutoOpened = false;
+    this.applySplitPane();
+    this.app.workspace.requestSaveLayout();
+  }
+
+  /** Title-bar button + pane chevron: one menu for show/hide, what the pane
+   *  shows, and how it is laid out. */
+  private openSplitPaneMenu(e: MouseEvent): void {
+    const menu = new Menu();
+    const s = this.splitPane;
+    menu.addItem((i) => i.setTitle(s.open ? "Hide side pane" : "Show side pane")
+      .setIcon(s.open ? "panel-right-close" : "panel-right-open")
+      .onClick(() => this.setSplitPane({ open: !s.open })));
+    menu.addSeparator();
+    menu.addItem((i) => i.setTitle("Show: details of the selected note").setIcon("panel-right")
+      .setChecked(s.content === "details")
+      .onClick(() => this.setSplitPane({ open: true, content: "details" })));
+    menu.addItem((i) => i.setTitle("Show: another list (any folder)").setIcon("list")
+      .setChecked(s.content === "list")
+      .onClick(() => this.setSplitPane({ open: true, content: "list" })));
+    menu.addSeparator();
+    const layouts: Array<["auto" | "row" | "column", string, string]> = [
+      ["auto", "Layout: automatic", "layout-dashboard"],
+      ["row", "Layout: side by side", "columns-2"],
+      ["column", "Layout: stacked", "rows-2"],
+    ];
+    for (const [id, title, icon] of layouts) {
+      menu.addItem((i) => i.setTitle(title).setIcon(icon).setChecked(s.layout === id)
+        .onClick(() => this.setSplitPane({ open: true, layout: id })));
+    }
+    menu.addItem((i) => i.setTitle("Swap the panes").setIcon("arrow-left-right")
+      .onClick(() => this.setSplitPane({ open: true, swapped: !s.swapped })));
+    if (s.frac !== 0.5) {
+      menu.addItem((i) => i.setTitle("Reset pane sizes").setIcon("rotate-ccw")
+        .onClick(() => this.setSplitPane({ frac: 0.5 })));
+    }
+    menu.addSeparator();
+    // 0.614.0: the plugin-wide setting, here too so it's easy to find.
+    menu.addItem((i) => i.setTitle("Open on wide screens (all tabs)").setIcon("monitor")
+      .setChecked(getSettings().splitPaneAutoOpen === true)
+      .onClick(async () => {
+        this.plugin.settings.splitPaneAutoOpen = !this.plugin.settings.splitPaneAutoOpen;
+        await this.plugin.saveSettings();
+      }));
+    // A keyboard press (Enter / Space) gives a click at 0,0: open under the
+    // button instead of in the window's corner.
+    const btn = e.currentTarget as HTMLElement | null;
+    if (e.detail === 0 && btn?.getBoundingClientRect) {
+      const r = btn.getBoundingClientRect();
+      menu.showAtPosition({ x: r.left, y: r.bottom });
+    } else {
+      menu.showAtMouseEvent(e);
+    }
+  }
+
+  /** Dragging the divider sets the list's share of the tab (20–80%). */
+  private installSplitDrag(div: HTMLElement): void {
+    div.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      div.setPointerCapture(e.pointerId);
+      div.addClass("is-dragging");
+      const move = (ev: PointerEvent): void => {
+        const r = this.contentEl.getBoundingClientRect();
+        const row = this.contentEl.hasClass("sp-split-row");
+        const size = row ? r.width : r.height;
+        if (size <= 0) return;
+        let f = row ? (ev.clientX - r.left) / size : (ev.clientY - r.top) / size;
+        if (this.splitPane.swapped) f = 1 - f;
+        this.splitPane.frac = Math.min(0.8, Math.max(0.2, f));
+        this.contentEl.style.setProperty("--sp-split-frac", String(this.splitPane.frac));
+      };
+      const up = (): void => {
+        div.removeEventListener("pointermove", move);
+        div.removeEventListener("pointerup", up);
+        div.removeEventListener("pointercancel", up);
+        div.removeClass("is-dragging");
+        this.scheduleSqueeze();
+        this.app.workspace.requestSaveLayout();
+      };
+      div.addEventListener("pointermove", move);
+      div.addEventListener("pointerup", up);
+      div.addEventListener("pointercancel", up);
+    });
+  }
+
+  private installSplitPane(): void {
+    const btn = this.addAction("columns-2", "Side pane", (e) => this.openSplitPaneMenu(e));
+    btn.addClass("stashpad-split-pane-btn");
+    btn.addEventListener("mousedown", (e) => e.preventDefault()); // keep the keyboard up
+    this.splitAutoSetting = getSettings().splitPaneAutoOpen === true;
+    // Automatic layout flips between side by side and stacked as the tab
+    // resizes (a foldable opening, a rotated tablet, a dragged sidebar).
+    this.splitRO = new ResizeObserver(() => {
+      this.syncSplitAutoOpen();
+      if (!this.splitPane.open || this.splitPane.layout !== "auto") return;
+      const row = this.resolvedSplitLayout() === "row";
+      if (row !== this.contentEl.hasClass("sp-split-row")) this.applySplitPane();
+    });
+    this.splitRO.observe(this.contentEl);
+    this.register(() => {
+      this.popSplitPaneScope();
+      this.splitRO?.disconnect();
+      this.splitRO = null;
+      // The panel is a child component, unloaded with the view.
+      this.splitPanel = null;
     });
   }
 
@@ -11540,6 +12042,7 @@ export class StashpadView extends ItemView {
       });
     }
     this.composerInputEl = ta;
+    this.composerFolder = this.noteFolder;   // 0.620.1: see draftsRefusedHere
     // Tear down any previous autocomplete (the textarea was just rebuilt
     // by render) and attach a fresh one to the new node.
     if (this.composerAutocomplete) this.composerAutocomplete.detach();
@@ -11562,7 +12065,9 @@ export class StashpadView extends ItemView {
       // folders only (discoverStashpadFolders never invents one), so `>` cannot
       // create a folder. Picking one mirrors the destination menu exactly: send
       // to the folder's HOME (ROOT_ID), record MRU, refresh the chip.
+      // 0.618.0: never a secure folder (nothing can be sent into one yet).
       list: () => this.plugin.discoverStashpadFolders()
+        .filter((folder) => !this.plugin.secureFolderOf(folder))
         .map((folder) => ({ folder, name: folder.split("/").pop() || folder })),
       set: (folder) => {
         this.nextDestination = ROOT_ID;
@@ -12087,6 +12592,17 @@ export class StashpadView extends ItemView {
         this.debouncedSaveDraft?.cancel();
         const ok = await this.submitComposerEdit(bound, text);
         if (ok && this.refocusComposerAfterSend()) this.composerInputEl?.focus();
+        return;
+      }
+      // 0.618.0: a destination inside a secure folder (a stale pick, or an
+      // append target there) is refused HERE, before the composer is cleared
+      // and before any staged attachment is moved into the destination.
+      // createNoteUnder refuses too, but only after both have happened. (After
+      // the edit-draft branch above, which never uses a destination.)
+      const pendingDest = this.appendTarget?.folder ?? this.nextDestinationFolder;
+      const secureDest = pendingDest ? this.plugin.secureFolderOf(pendingDest) : null;
+      if (secureDest) {
+        notify(`“${secureDest.split("/").pop() || secureDest}” is a secure folder. Notes can't be sent to it until a later version of Stashpad. Pick another destination.`, 6000);
         return;
       }
       ta.value = "";
@@ -13323,7 +13839,7 @@ export class StashpadView extends ItemView {
     this.repaintSelectionClasses();
     this.revealCursorRow();
     this.stampSelectedCursor();
-    this.plugin.notifyStashpadSelectionChanged();
+    this.plugin.notifyStashpadSelectionChanged(this);
   }
 
   /** True when the cursor row sits within ~1.5 list-heights of the visible
@@ -13565,10 +14081,22 @@ export class StashpadView extends ItemView {
     // .modal-container is always present (with .mod-show toggled), other
     // times it's added/removed wholesale. Cover the common shapes.
     if (isAnyModalOpen(e.target)) return;
+    // 0.612.0: keys typed in the side pane (its composer, its buttons) belong
+    // to the pane, never to the list's shortcuts.
+    // (nodeType, not instanceof Node: in a popout window the target belongs to
+    // that window's realm, where the main window's Node never matches.)
+    // 0.620.6: a secure folder's tab (open, locked or on the hold) takes its
+    // keys from ONE allowlist, before any shortcut below: those act on plain
+    // notes and files (search, paste, import, the command palette, encrypt…).
+    // Checked before the side pane's own keys too (the pane is off there).
+    const secureAt = this.secureHoldHere();
+    if (secureAt) { this.onSecureKeyDown(e, secureAt); return; }
+    const keyTarget = e.target as Node | null;
+    if (this.splitPaneEl && keyTarget && typeof keyTarget.nodeType === "number" && this.splitPaneEl.contains(keyTarget)) return;
     // 0.522.0: a refused folder has no list to act on, and shortcuts like paste
     // or import would write notes into it. Leave keys to Obsidian (Tab, Enter on
     // the panel's buttons still work natively).
-    if (this.nestBlockHere()) return;
+    if (this.writesBlockedHere()) return;
     // (Mod+Shift+F is reserved in the keymap SCOPE — see pushViewScope — because a
     // DOM swallow here loses to Obsidian's own keymap dispatch. 0.279.25)
 
@@ -13998,7 +14526,7 @@ export class StashpadView extends ItemView {
     // every row just to flip two classes (the 0.73.4 lesson).
     this.repaintSelectionClasses();
     this.stampSelectedCursor();
-    this.plugin.notifyStashpadSelectionChanged();
+    this.plugin.notifyStashpadSelectionChanged(this);
     // 0.258.2: deliberately does NOT scroll. An earlier version yanked the list
     // to the top so the cursor would be "visible" — pointless, because the
     // heading is sticky and therefore always on screen, and destructive,
@@ -14048,7 +14576,7 @@ export class StashpadView extends ItemView {
     this.stampSelectedCursor();
     // 0.74.1: notify the right-sidebar detail panel so it can refresh
     // to match the new cursor row.
-    this.plugin.notifyStashpadSelectionChanged();
+    this.plugin.notifyStashpadSelectionChanged(this);
   }
 
   /** O(N rows) class toggle — far cheaper than a full render(). Read
@@ -15168,7 +15696,9 @@ export class StashpadView extends ItemView {
    *  destination is set, in place of the composer refocus — it sends the note.
    *  Not called for "Clear destination" or a dismissed menu. */
   private openQuickDestinationMenu(e: MouseEvent, wasFocused: boolean, afterPick?: () => void): void {
-    const folders = this.plugin.quickDestinationFolders(this.noteFolder);
+    // 0.618.0: never a secure folder as a send destination (the folder
+    // switcher, which shares this list, still offers it to switch to).
+    const folders = this.plugin.quickDestinationFolders(this.noteFolder).filter((f) => !this.plugin.secureFolderOf(f));
     if (!folders.length) { this.openDestinationPicker(wasFocused, afterPick); return; }
     const menu = new Menu();
     if (this.nextDestination) {
@@ -16005,6 +16535,13 @@ export class StashpadView extends ItemView {
     if (!sources.length) return;
     const targetDir = (targetFolder || "").replace(/\/+$/, "");
     if (!targetDir) { notify("Target folder is empty"); return; }
+    // 0.618.0: moving plain notes into a secure folder would leave them plain
+    // there (and out of a secure folder is impossible: it has none yet).
+    const secureAt = this.plugin.secureFolderOf(targetDir) ?? this.secureHoldHere();
+    if (secureAt) {
+      notify(`“${secureAt.split("/").pop() || secureAt}” is a secure folder. Notes can't be moved into or out of it yet.`, 6000);
+      return;
+    }
 
     // Gather (rootId, file, oldParent, newPath) for every file we'll move.
     interface Plan { id: StashpadId; file: TFile; oldPath: string; newPath: string; oldParent: StashpadId | null; isRoot: boolean; }
@@ -16908,7 +17445,7 @@ export class StashpadView extends ItemView {
         await this.plugin.openFolderInStashpad(destination);
         const found = preferredStashpadLeafOnFolder(this.app, this.plugin, destination)?.view as StashpadView | undefined;
         // 0.522.0: a tab already open on a refused folder counts as "couldn't open".
-        if (!found || found.nestBlockHere()) {
+        if (!found || found.writesBlockedHere()) {
           notify(`Could not open "${destination}" - nothing was imported.`);
           return;
         }
@@ -18625,7 +19162,7 @@ export class StashpadView extends ItemView {
     // 0.74.6: drilling into a different note is a genuine selection
     // change — the detail panel should follow. (render() above only
     // fires content-changed, which keeps the panel pinned.)
-    this.plugin.notifyStashpadSelectionChanged();
+    this.plugin.notifyStashpadSelectionChanged(this);
   }
 
   /** Browser-style back: pop the back stack, push current onto forward,
@@ -18691,7 +19228,7 @@ export class StashpadView extends ItemView {
     this.focusListUnlessKeyboardLocked();
     // 0.122.7 (F2): back/forward changed the cursor — notify so the detail panel
     // re-resolves to the new selection instead of staying pinned to the old one.
-    this.plugin.notifyStashpadSelectionChanged();
+    this.plugin.notifyStashpadSelectionChanged(this);
   }
 
   private navigateUp(): void {
@@ -18747,7 +19284,7 @@ export class StashpadView extends ItemView {
     // 0.122.7 (F2): navigating OUT moves the cursor to the note we exited;
     // notify so the detail panel (pinned to the child we were on) re-resolves to
     // this new selection (the parent) instead of staying on the stale child.
-    this.plugin.notifyStashpadSelectionChanged();
+    this.plugin.notifyStashpadSelectionChanged(this);
   }
   private openBookmarks(): void {
     const bookmarks = (this.app as any).internalPlugins?.plugins?.bookmarks?.instance?.items ?? [];
@@ -18772,6 +19309,11 @@ export class StashpadView extends ItemView {
    *  are the ways out. Reuses the zero-state styles. */
   private renderNestBlocked(v: NestBlocked): void {
     const root = this.viewRoot;
+    // 0.623.11: a tab that showed an open secure folder lets go of it here
+    // too (its session, tree source, composer box with its text, press
+    // listeners), as the normal path does before drawing a plain folder
+    // (blind review: this return skipped that).
+    this.secureView?.detach();
     this.composerAutocomplete?.detach();
     this.composerAutocomplete = null;
     root.empty();
@@ -18795,6 +19337,200 @@ export class StashpadView extends ItemView {
     const name = v.stashpad.split("/").pop() || v.stashpad;
     const openBtn = actions.createEl("button", { text: `Open "${name}"`, cls: "mod-cta" });
     openBtn.addEventListener("click", () => void this.setFolderOverride(v.stashpad));
+    const closeBtn = actions.createEl("button", { text: "Close tab" });
+    closeBtn.addEventListener("click", () => this.leaf.detach());
+  }
+
+  /** 0.618.0: the secure-folder hold panel (secureHoldHere). Same teardown as
+   *  renderNestBlocked: no list, no composer, nothing that could write. */
+  /** 0.620.4: the secure folder this tab can OPEN: the tab is on the marker
+   *  folder itself (not a subfolder) and this device's own key file there is
+   *  the secure key. Null otherwise (the hold panel stays). */
+  private secureOpenTarget(): string | null {
+    const at = this.secureHoldHere();
+    if (!at) return null;
+    const clean = (p: string): string => (p ?? "").replace(/^\/+|\/+$/g, "").toLowerCase();
+    if (clean(at) !== clean(this.noteFolder)) return null;
+    const enc = this.plugin.encryption;
+    if (!enc?.hasOwnFolderKey?.(at) || !enc?.isSecureFolderKey?.(at)) return null;
+    return at;
+  }
+
+  /** 0.620.6 (step 4b, commit 7): every key on a secure folder's tab. Allowed:
+   *  the folder picker, cloning the tab, Lock, and the open list's own keys
+   *  (SecureListView.handleKey: cursor, zoom, composer). Any other Stashpad
+   *  shortcut is stopped with a notice, because it would act on plain notes or
+   *  files. Plain typing in the composer passes through. */
+  private onSecureKeyDown(e: KeyboardEvent, folder: string): void {
+    const b = getSettings().bindings;
+    const stop = (): void => { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };
+    const open = this.secureOpenTarget() === folder ? this.secureView : null;
+    // 0.620.7: any key on the open folder's tab counts as use (idle lock).
+    // 0.622.1: unless it had been idle past the limit already (the computer
+    // slept): then it locks, and the key does nothing. Checked FIRST, before
+    // Enter on a focused link or button and the clone / folder shortcuts
+    // (blind review: those acted on the open folder after the limit).
+    if (open && this.plugin.secureSessionFor(folder) && !this.plugin.markSecureUsed(folder)) { stop(); return; }
+    // Enter / Space on a focused button or link (Send, Lock, Unlock, Details,
+    // a breadcrumb) is that control's own.
+    const tgt = e.target as HTMLElement | null;
+    if (tgt && (tgt.tagName === "BUTTON" || tgt.tagName === "A" || tgt.tagName === "SELECT")
+        && (e.key === "Enter" || e.key === " ") && !e.metaKey && !e.ctrlKey && !e.altKey) return;
+    if (matchBinding(e, b.pickFolder)) { stop(); this.cmdOpenFolderPicker(); return; }
+    if (matchBinding(e, b.cloneStashpadTab)) { stop(); this.cmdCloneStashpadTab(); return; }
+    if (matchBinding(e, b.lockSecureFolder)) { stop(); void this.cmdLockSecureFolder(); return; }
+    if (open?.handleKey(e, b)) { stop(); return; }
+    const t = e.target as HTMLElement | null;
+    const inText = !!t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" || t.isContentEditable);
+    // In a text field (the composer) the keys are the field's own: copy,
+    // paste, undo, select all, Option-typed characters… (blind review: they
+    // were caught as list shortcuts). Only the shortcuts that the normal view
+    // runs even from its composer, all acting on plain notes or files, are
+    // stopped there.
+    const fromComposer = new Set<string>(VIEW_GLOBAL_COMMANDS);
+    // In the list, Mod+C on highlighted note text is a plain copy.
+    const hasTextSelection = (t?.ownerDocument.getSelection()?.toString() ?? "") !== "";
+    for (const m of COMMAND_META) {
+      if (inText && !fromComposer.has(m.id)) continue;
+      if (!inText && m.id === "copyNotes" && hasTextSelection) continue;
+      if (!matchBinding(e, b[m.id])) continue;
+      stop();
+      notify(`“${folder.split("/").pop() || folder}” is a secure folder. “${m.label}” isn't available in it yet.`);
+      return;
+    }
+  }
+
+  /** 0.620.6: Lock the secure folder this tab shows (command + optional key). */
+  async cmdLockSecureFolder(): Promise<void> {
+    const at = this.secureOpenTarget();
+    if (!at || !this.plugin.secureSessionFor(at)) { notify("This tab isn't showing an open secure folder."); return; }
+    this.plugin.setSecureLockedHere(at, true);
+    await this.plugin.lockSecureFolder(at);
+  }
+
+  /** 0.623.0 (step 4c): the open secure list's own Edit / Delete / Undo /
+   *  Redo, for the palette commands (main.ts SECURE_METHOD_ROUTES). */
+  secureListCommand(which: "edit" | "editZoomed" | "delete" | "undo" | "redo"): void {
+    const at = this.secureOpenTarget();
+    const sv = this.secureView;
+    if (!at || !sv || !this.plugin.secureSessionFor(at)) { notify("This tab isn't showing an open secure folder."); return; }
+    // Idle past the limit already (the computer slept): it locks instead.
+    if (!this.plugin.markSecureUsed(at)) return;
+    if (which === "edit") sv.cmdEdit();
+    else if (which === "editZoomed") sv.cmdEditZoomed();
+    else if (which === "delete") sv.cmdDelete();
+    else void sv.undoRedo(which);
+  }
+
+  private secureView: SecureListView | null = null;
+  /** 0.620.4: draw the open secure folder (src/secure-view.ts). Like the hold
+   *  panel, the normal list, composer and keyboard stay off: nothing here is
+   *  a plain file, and writesBlockedHere() stays true for every other path. */
+  private renderSecure(at: string): void {
+    this.composerAutocomplete?.detach();
+    this.composerAutocomplete = null;
+    this.chromeEl = null;
+    this.composerRootEl = null;
+    this.composerInputEl = null;
+    this.mobileNavEl = null;
+    this.listEl = null;
+    this.currentChildren = [];
+    this.selection.clear();
+    this.cursorIdx = -1;
+    this.debouncedSaveDraft?.cancel();
+    this.activeDraftId = null;
+    this.draftsLoadedFor = null;
+    // Q14-A: this device has the secure key, so it may fill in the Home's mark.
+    void this.plugin.repairSecureHome(at);
+    this.secureView ??= new SecureListView({
+      app: this.app,
+      root: this.viewRoot,
+      tree: this.tree,
+      getFocus: () => this.focusId,
+      setFocus: (id) => { this.focusId = id; this.render(); },
+      requestRender: () => this.render(),
+      sessionFor: (f) => this.plugin.secureSessionFor(f),
+      open: (f, prompt, onProgress) => this.plugin.openSecureSession(f, { prompt, onProgress }),
+      lock: (f) => this.plugin.lockSecureFolder(f),
+      isLockedHere: (f) => this.plugin.secureLockedHere.has(f),
+      setLockedHere: (f, v) => this.plugin.setSecureLockedHere(f, v),
+      // 0.623.17: the tree's Home only while it still reads the secure folder:
+      // after a rebuild for another folder it is THAT folder's Home, and links
+      // in a secure note would resolve against it (review).
+      homePath: (f) => (this.tree.isSecure ? this.tree.getRoot().file?.path : undefined) ?? `${f}/${buildHomeFilename(f)}`,
+      mintId: () => this.plugin.mintNoteId(),
+      focusRoot: () => this.viewRoot.focus({ preventScroll: true }),
+      markUsed: (f) => this.plugin.markSecureUsed(f),
+    });
+    this.secureView.render(at);
+  }
+
+  private renderSecureHold(at: string): void {
+    const root = this.viewRoot;
+    this.composerAutocomplete?.detach();
+    this.composerAutocomplete = null;
+    root.empty();
+    this.chromeEl = null;
+    this.composerRootEl = null;
+    this.composerInputEl = null;
+    this.mobileNavEl = null;
+    this.listEl = null;
+    this.currentChildren = [];
+    this.selection.clear();
+    this.cursorIdx = -1;
+    // 0.620.1: a folder that went on the hold while this tab had a draft bound
+    // keeps nothing bound: no synced draft is written for it from here on.
+    this.debouncedSaveDraft?.cancel();
+    this.activeDraftId = null;
+    this.draftsLoadedFor = null;
+    const name = at.split("/").pop() || at;
+    const box = root.createDiv({ cls: "stashpad-zerostate stashpad-secure-hold" });
+    box.createDiv({ cls: "stashpad-zerostate-title", text: `“${name}” is a secure folder` });
+    box.createDiv({ cls: "stashpad-zerostate-body", text: "Its notes are always encrypted. Editing notes in a secure folder comes in a later version of Stashpad, so nothing can be written here yet." });
+    const enc = this.plugin.encryption;
+    const keyHere = !!enc?.hasOwnFolderKey?.(at);
+    // A REAL secure folder here: its own key file names the marker's key. An
+    // ordinary key under an old marker (a lockable folder renamed onto the
+    // name) is a leftover, and gets the way out below, not the Save button.
+    const secureKeyHere = keyHere && !!enc?.isSecureFolderKey?.(at);
+    // 0.620.0 (Q14-A): this device has the folder's secure key, so it may put
+    // the secure mark (and the explainer line) back into the Home note.
+    if (secureKeyHere) void this.plugin.repairSecureHome(at);
+    // 0.620.1 (Q15-A): encrypted notes in the folder hold it by themselves.
+    // The "move them out" advice only when they are its ONLY mark: a real
+    // secure folder whose key file hasn't synced here mustn't be emptied.
+    const sealed = !secureKeyHere && this.plugin.hasSealedNotes(at);
+    const sealedOnly = sealed && this.plugin.secureMarkerKeyId(at) === null;
+    if (!keyHere) {
+      box.createDiv({ cls: "stashpad-zerostate-body", text: "This device doesn't have the folder's key file yet. If you use Obsidian Sync, turn on “Sync all other types” in its settings on every device." });
+    } else if (!secureKeyHere && !sealed) {
+      box.createDiv({ cls: "stashpad-zerostate-body", text: "This folder has an ordinary password, so the secure-folder mark on it is probably left over from an older folder with the same name." });
+    }
+    if (sealedOnly) {
+      box.createDiv({ cls: "stashpad-zerostate-body", text: "It has encrypted notes in it, so it stays a secure folder. To use it as a normal folder, move those notes out first." });
+    }
+    const actions = box.createDiv({ cls: "stashpad-zerostate-actions" });
+    if (secureKeyHere && keySavePending(this.plugin.settings.folderEncPrefs?.[at]?.secure)) {
+      const save = actions.createEl("button", { text: "Save the recovery key…", cls: "mod-cta" });
+      save.addEventListener("click", () => openSaveRecoveryKey(this.plugin, at, () => this.render()));
+    }
+    const settingsBtn = actions.createEl("button", { text: "Encryption settings" });
+    settingsBtn.addEventListener("click", () => this.plugin.settingTab?.openSettingsPage("🔒 Encryption"));
+    // A marker with no key here may be a leftover (a deleted secure folder's
+    // name reused, a folder made in the file explorer): the way out, asked.
+    // Only on the marker's own folder, not a subfolder of it.
+    if (!secureKeyHere && !sealed && at.toLowerCase() === (this.noteFolder || "").replace(/^\/+|\/+$/g, "").toLowerCase()) {
+      const forget = actions.createEl("button", { text: "Not a secure folder?" });
+      forget.addEventListener("click", () => void this.plugin.forgetSecureMarker(at).then(async (done) => {
+        if (!done) return;
+        // The same as a folder coming back: rebuild the tree, run the bootstrap
+        // the hold skipped (Home, subfolders, stores), then paint.
+        this.tree.rebuild(this.noteFolder);
+        await this.bootstrapFolder();
+        this.tree.rebuild(this.noteFolder);
+        this.render();
+      }));
+    }
     const closeBtn = actions.createEl("button", { text: "Close tab" });
     closeBtn.addEventListener("click", () => this.leaf.detach());
   }
@@ -19109,6 +19845,14 @@ export class StashpadView extends ItemView {
 
   private async bootstrapFolder(): Promise<void> {
     if (this.bootstrappedFolders.has(this.noteFolder)) return;
+    // 0.620.0: a Home note that synced in but isn't parsed yet may carry the
+    // secure mark (Q10-A); read it before anything below treats the folder as
+    // a normal Stashpad. Only unparsed Home files, once per folder per run.
+    await this.plugin.learnHomeMarkFromDisk(this.noteFolder);
+    // 0.618.0: a secure folder (or one inside it) is on the hold until step 4:
+    // no folder, Home, _imports/_exports, migration or sidecar from here, and
+    // nothing memoised, so the next open re-checks (same as a refused nest).
+    if (this.secureHoldHere()) return;
     // 0.488.0 (perf): the folder-INFRASTRUCTURE half of bootstrap is idempotent and
     // scoped to the FOLDER, not to this view — but `bootstrappedFolders` above is a
     // per-view Set, so opening a second Stashpad tab on the same folder re-ran every
@@ -19224,7 +19968,7 @@ export class StashpadView extends ItemView {
   private backfillFrontmatterSync(): void {
     // 0.522.0: a refused folder isn't a Stashpad; its tree can hold another
     // Stashpad's notes, and those must not get this view's recovery fields.
-    if (this.nestBlockHere()) return;
+    if (this.writesBlockedHere()) return;
     // Walk the tree, pre-filter via wouldWrite, schedule only ids that
     // would result in actual writes. Already-synced vaults schedule
     // zero writes here. The visible progress notice (if any) is
@@ -20955,7 +21699,7 @@ export class StashpadView extends ItemView {
 
   /** 0.587.0: the delay setting changed — re-time running countdowns so a
    *  shorter delay applies to notes already revealed. */
-  retimeObscureReblur(): void { this.obscureReblur.retime(); }
+  retimeObscureReblur(): void { this.obscureReblur.retime(); this.splitPanel?.retimeObscureReblur(); }
 
   /** The obscured-note id an event landed on: a list row, or the heading. */
   private obscureIdAt(target: EventTarget | null): StashpadId | null {
@@ -22752,7 +23496,7 @@ export class StashpadView extends ItemView {
 
   // 0.530.0: public so the Showcase view creates feedback notes through this
   // same bottleneck (templates, authorship, synthetic insert, undo).
-  async createNoteUnder(body: string, parentOverride: StashpadId | null, opts: { record?: boolean; createdOverride?: string; targetFolder?: string; deferRender?: boolean; deferUndo?: boolean; replyTo?: { link: string; blurb: string }; collectInto?: Array<{ path: string; content: string }>; extraFm?: Record<string, string | boolean>; skipTemplate?: boolean; keepComposer?: boolean } = { record: true }): Promise<StashpadId | null> {
+  async createNoteUnder(body: string, parentOverride: StashpadId | null, opts: { record?: boolean; createdOverride?: string; targetFolder?: string; deferRender?: boolean; deferUndo?: boolean; replyTo?: { link: string; blurb: string }; collectInto?: Array<{ path: string; content: string }>; extraFm?: Record<string, string | boolean>; skipTemplate?: boolean; keepComposer?: boolean; noSentNotice?: boolean } = { record: true }): Promise<StashpadId | null> {
     // 0.530.2 (Showcase): `extraFm` = extra scalar keys written in the SAME
     // create (one write, so no follow-up processFrontMatter that the modify
     // handler would misread as a coworker's edit). `skipTemplate` = don't fold
@@ -22778,6 +23522,13 @@ export class StashpadView extends ItemView {
     // quick capture, floating capture and the importers in one place.
     const nest = this.nestBlock?.folder === folder ? this.nestBlock.verdict : null;
     if (nest) { this.plugin.explainNestBlock(nest); return null; }
+    // 0.618.0: never a plain note into a secure folder (by the DESTINATION,
+    // so send-to, split panes, Showcase and the importers are covered too).
+    const secureAt = this.plugin.secureFolderOf(folder);
+    if (secureAt) {
+      notify(`“${secureAt.split("/").pop() || secureAt}” is a secure folder. Notes can't be added to it until a later version of Stashpad.`, 6000);
+      return null;
+    }
     // 0.201.2 → 0.201.3: heal ANY run of 3+ consecutive brackets down to a
     // pair (per user: nothing beyond [[ ]] is ever intentional). Creation-time
     // only — never rewrites already-saved notes.
@@ -22990,7 +23741,9 @@ export class StashpadView extends ItemView {
             if (!opts.deferRender) this.render(); else this.noteBulkSuppression();
             const folderName = folder.split("/").pop() || folder;
             const noteTitle = (body.split("\n").find((s) => s.trim()) ?? "note").trim().slice(0, 60);
-            if (!opts.deferUndo) this.plugin.notifications.show({
+            // 0.613.0: noSentNotice — the side pane's list shows the note land
+            // right where you typed it, so the toast would only be noise.
+            if (!opts.deferUndo && !opts.noSentNotice) this.plugin.notifications.show({
               // 0.76.16: persistent so it waits for you to act, and the
               // Jump action targets the NOTE itself (not just its parent).
               message: `"${noteTitle}" landed in \`${folderName}\``,
@@ -23999,7 +24752,7 @@ export class StashpadView extends ItemView {
     // and authorship stamps (which also creates `_authors/`) would all write
     // into it, and an `attachments` key on a foreign id+parent note is exactly
     // what makes a folder a Stashpad. Nothing on screen reads note content.
-    if (this.nestBlockHere()) return;
+    if (this.writesBlockedHere()) return;
     // 0.160.0: our OWN recovery-field write (fmSync parentLink/children) only
     // touches frontmatter — the body is provably unchanged, so the rendered body
     // is still correct. Evicting + re-rendering here would flash the filename
@@ -24413,8 +25166,8 @@ export class StashpadView extends ItemView {
       if (pin) this.scrollListToBottom();
       this.plugin.trace("render:append", { folder: this.noteFolder, added: target.length - old.length, virt: 1 });
       if (moved) this.stampSelectedCursor();
-      this.plugin.notifyStashpadContentChanged();
-      if (moved) this.plugin.notifyStashpadSelectionChanged();
+      this.plugin.notifyStashpadContentChanged(this);
+      if (moved) this.plugin.notifyStashpadSelectionChanged(this);
       return true;
     }
     if (rows.length > target.length) return false;
@@ -24451,8 +25204,8 @@ export class StashpadView extends ItemView {
       this.scrollListToBottom();
     }
     if (selectionMoved) this.stampSelectedCursor();
-    this.plugin.notifyStashpadContentChanged();
-    if (selectionMoved) this.plugin.notifyStashpadSelectionChanged();
+    this.plugin.notifyStashpadContentChanged(this);
+    if (selectionMoved) this.plugin.notifyStashpadSelectionChanged(this);
     return true;
   }
 
@@ -24499,7 +25252,7 @@ export class StashpadView extends ItemView {
     if (this.selfCreatedPaths.delete(file.path)) { this.lastLocalCreateAt = Date.now(); return; }
     if (!file.path.startsWith(this.noteFolder + "/")) return;
     // 0.522.0: a refused folder shows a fixed panel; there's no list to repaint.
-    if (this.nestBlockHere()) return;
+    if (this.writesBlockedHere()) return;
     this.lastLocalCreateAt = Date.now();
     if (this.deferDuringSyncBurst()) return;
     this.debouncedRender();
@@ -24565,6 +25318,11 @@ export class StashpadView extends ItemView {
     if (fmId !== id) return; // must be a genuine Stashpad note
     const raw = await this.app.vault.cachedRead(file);
     const body = this.stripFrontmatter(raw);
+    // 0.624.0: text that arrived from another computer is renamed there, by the
+    // Stashpad that made the edit; renaming it here too would race it. Unless
+    // the text itself was edited HERE (stamped as this user's) and only a
+    // frontmatter change arrived since: then this computer owns the rename.
+    if (arrivedFromElsewhere(file.path, raw) && !bodyStampedHere(file.path, body)) return;
     const newSlug = bodyToSlug(body, this.activeStopwords());
     const created = this.app.metadataCache.getFileCache(file)?.frontmatter?.created;
     const desired = this.slugRenameTarget(file, newSlug, id, created);
@@ -24622,9 +25380,13 @@ export class StashpadView extends ItemView {
   private async syncAttachmentsFrontmatter(file: TFile): Promise<void> {
     // 0.522.0: re-checked at fire time — a sync queued in the moment before
     // bootstrap refused this folder must not add the key that claims it.
-    if (this.nestBlockHere()) return;
+    if (this.writesBlockedHere()) return;
     const raw = await this.app.vault.cachedRead(file);
     const body = this.stripFrontmatter(raw);
+    // 0.624.0: text that arrived from another computer gets its attachment list
+    // from the Stashpad there; writing it here too would race that computer.
+    // (Not when the text was edited and stamped here; see maybeRenameForSlug.)
+    if (arrivedFromElsewhere(file.path, raw) && !bodyStampedHere(file.path, body)) return;
     const found = this.extractAttachments(body); // bare paths from ![[...]]
     const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
     const currentRaw = Array.isArray(fm?.attachments) ? (fm.attachments as unknown[]) : [];
@@ -25111,7 +25873,7 @@ export class StashpadView extends ItemView {
    *  quick-action list (nothing to show). `before`, when given, positions the
    *  star ahead of that element (the focused header creates its ⋮ first). */
   private maybeAddQuickButton(container: HTMLElement, node: TreeNode, before?: HTMLElement): void {
-    if ((getSettings().quickMenuActions ?? []).length === 0) return;
+    if (!this.quickMenuHasItemsHere()) return;
     const btn = container.createEl("button", { cls: "stashpad-pencil stashpad-note-quick" });
     rowIcon(btn, "star");   // 0.296.0 (perf): per-row slot → sprite <use>
     btn.title = "Quick actions";
@@ -25179,12 +25941,14 @@ export class StashpadView extends ItemView {
     if (!ids.length) return null;
     const cmdRegistry: Record<string, { name?: string }> = (this.app as any).commands?.commands ?? {};
     const resolve = (id: string): { icon: string; label: string } | null => {
+      // 0.621.0: an action that can't run on this kind of device has no button here.
+      if (!this.actionRunsOnThisDevice(id)) return null;
       if (id === "react") return { icon: "smile-plus", label: "Add reaction" }; // rendered specially
       // 0.581.2: the row-only buttons (rendered specially below), each skipped
       // where it never applied: Preview without a file, the Star menu while it's
       // empty, Make child in the Nested view (drag/nest is already obvious there).
       if (id === "preview") return node.file ? { icon: "maximize-2", label: "Preview note" } : null;
-      if (id === "quick") return (getSettings().quickMenuActions ?? []).length ? { icon: "star", label: "Quick actions" } : null;
+      if (id === "quick") return this.quickMenuHasItemsHere() ? { icon: "star", label: "Quick actions" } : null;
       if (id === "makeChild") return this.currentViewMode() !== "nested" ? { icon: "corner-down-right", label: "Make this a child of another note…" } : null;
       if (id.startsWith("cmd:")) {
         const cid = id.slice(4);
@@ -25292,6 +26056,19 @@ export class StashpadView extends ItemView {
    *  in that order. Falls back to nothing (button hidden) when the list is
    *  empty — see the star-button render guard. */
   private lastQuickMenuEvt: MouseEvent | null = null;
+  /** 0.621.0: can this action run on this kind of device (or has the user
+   *  forced it on)? See DEVICE_LIMITED_ACTIONS. */
+  private actionRunsOnThisDevice(id: string): boolean {
+    return actionRunsHere(id, Platform.isMobile, getSettings().forceDeviceActions);
+  }
+
+  /** 0.621.0: does the star menu have anything to show on this kind of device?
+   *  The star button hides when it doesn't, as it always has for an empty menu. */
+  private quickMenuHasItemsHere(): boolean {
+    const s = getSettings();
+    return (s.quickMenuActions ?? []).some((id) => menuItemShowsHere(id, Platform.isMobile, s.quickMenuPlatforms, s.forceDeviceActions));
+  }
+
   private openQuickMenu(evt: MouseEvent, node: TreeNode): void {
     if (!node.file) return;
     this.lastQuickMenuEvt = evt;   // fallback position for "More commands…"
@@ -25307,6 +26084,8 @@ export class StashpadView extends ItemView {
     const menu = new Menu();
     let added = 0;
     for (const id of ids) {
+      // 0.621.0: the item's device choice, and actions that can't run here.
+      if (!menuItemShowsHere(id, Platform.isMobile, cfg.quickMenuPlatforms, cfg.forceDeviceActions)) continue;
       if (id.startsWith("cmd:")) {
         const cid = id.slice(4);
         if (!cmdRegistry[cid]) continue;   // uninstalled/disabled
@@ -25378,6 +26157,8 @@ export class StashpadView extends ItemView {
     // 0.529.0: the ⚡ menu reuses this renderer but has its own list, so the ⋮
     // menu's hidden set must not leak into it.
     if (!opts?.ignoreHidden && id !== "sep" && (getSettings().contextMenuHidden ?? []).includes(id)) return;
+    // 0.621.0: an action that can't run on this kind of device isn't offered.
+    if (!this.actionRunsOnThisDevice(id)) return;
     const A = (title: string, icon: string, onClick: (e?: MouseEvent | KeyboardEvent) => void): void =>
       menu.addItem((it: any) => it.setTitle(title).setIcon(icon).onClick(onClick));
     // 0.321.2: an arbitrary Obsidian command leaf (used inside custom submenus).

@@ -10,6 +10,8 @@ import { canRevealInOs, osFileManagerName, revealInOsFileManager } from "./os-re
 import { runFoldFlow } from "./folder-fold";
 import { runUnfoldFlow } from "./folder-split";
 import { openFolderSetup } from "./folder-setup-modal";
+import { keySavePending, secureMoveRefusal, secureTrashNameRefusal } from "./secure-folder-rules";
+import { openSaveRecoveryKey } from "./secure-key-reminder";
 
 /** 0.595.0: the folder management menu, shared by the Folders sidebar (row
  *  right-click / row gear) and the main view's gear button beside the folder
@@ -30,6 +32,14 @@ export function fillFolderMenu(plugin: StashpadPlugin, menu: Menu, folder: strin
       .onClick(() => void encryptPendingFolder(plugin, pendingKey).then(changed)));
     menu.addItem((i) => i.setTitle("Stop reminding me to encrypt it").setIcon("bell-off")
       .onClick(() => void clearEncryptionPending(plugin, pendingKey).then(changed)));
+    menu.addSeparator();
+  }
+  // 0.618.0: a secure folder whose recovery key wasn't saved yet leads with it.
+  const secureAt = plugin.secureFolderOf(pendingKey);
+  const isSecureRoot = !!secureAt && secureAt.replace(/\/+$/, "").toLowerCase() === pendingKey.toLowerCase();
+  if (isSecureRoot && keySavePending(plugin.settings.folderEncPrefs?.[secureAt]?.secure)) {
+    menu.addItem((i) => i.setTitle("🔑 Save the recovery key…").setIcon("key-round")
+      .onClick(() => openSaveRecoveryKey(plugin, secureAt, changed)));
     menu.addSeparator();
   }
   // Order: non-destructive navigation first, then rename, then delete (isolated).
@@ -83,8 +93,11 @@ export function fillFolderMenu(plugin: StashpadPlugin, menu: Menu, folder: strin
   menu.addItem((i) => i.setTitle("Edit folder…").setIcon("settings-2")
     .onClick(() => openFolderSetup(plugin, folder, { mode: "edit", onDone: changed })));
   // 0.558.0: merge this folder into another Stashpad (src/folder-fold.ts).
-  menu.addItem((i) => i.setTitle("Merge into another folder…").setIcon("folder-input")
-    .onClick(() => void runFoldFlow(plugin, folder)));
+  // 0.618.0: not for a secure folder (foldRefusal refuses it too).
+  if (!secureAt) {
+    menu.addItem((i) => i.setTitle("Merge into another folder…").setIcon("folder-input")
+      .onClick(() => void runFoldFlow(plugin, folder)));
+  }
   // 0.560.0: only when something was folded INTO this folder.
   const cleanFolder = folder.replace(/\/+$/, "");
   if (Object.values(plugin.settings.foldedFolders ?? {}).some((f) => f.into === cleanFolder)) {
@@ -93,7 +106,9 @@ export function fillFolderMenu(plugin: StashpadPlugin, menu: Menu, folder: strin
   }
   // Encryption (Phase 3): lock every top-level note in the folder into separate
   // .stashenc bundles, or unlock them all back. Only when encryption is set up.
-  if (plugin.encryption?.isConfigured?.()) {
+  // 0.618.0: not for a secure folder: it is always encrypted, and these lock
+  // and unlock it like a lockable folder (unlock writes plain notes).
+  if (plugin.encryption?.isConfigured?.() && !secureAt) {
     menu.addSeparator();
     // 0.276.5: per-folder encryption ON/OFF. Marks the folder as one whose
     // notes should be encrypted — the Encrypt-all sweep locks any plaintext
@@ -154,6 +169,12 @@ export function renameFolderFlow(plugin: StashpadPlugin, folder: string): void {
     const parent = tf.parent?.path && tf.parent.path !== "/" ? `${tf.parent.path}/` : "";
     const target = `${parent}${safe}`;
     if (app.vault.getAbstractFileByPath(target)) { notify(`"${safe}" already exists.`); return; }
+    // 0.623.7: a secure folder can't take the name its own deleted notes go
+    // under (it would read as its parent folder's trash).
+    if ((plugin.secureFolderOf(cleaned) ?? "").replace(/^\/+|\/+$/g, "").toLowerCase() === cleaned.toLowerCase()) {
+      const why = secureTrashNameRefusal(target);
+      if (why) { notify(why); return; }
+    }
     // 0.140.3 (review): re-validate — the folder could've moved/been deleted
     // by sync while the rename modal sat open.
     if (!(app.vault.getAbstractFileByPath(cleaned) instanceof TFolder)) { notify("That folder no longer exists."); return; }
@@ -253,6 +274,8 @@ export function moveFolderDestinations(plugin: StashpadPlugin, folder: string): 
     .filter((p) => !p.split("/").some((seg) => seg.startsWith(".")))
     .filter((p) => !p || !isInReservedSubfolder(p))
     .filter((p) => withReservedRule(check(p ? `${p}/${name}` : name), p ? `${p}/${name}` : name).ok)
+    // 0.618.0: nothing into a secure folder; a secure folder not under a key.
+    .filter((p) => !secureMoveRefusal(src, p ? `${p}/${name}` : name, plugin.heldMarkerPrefs(), (q) => !!plugin.encryption?.hasOwnFolderKey?.(q)))
     .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }))
     .map((p) => ({ path: p, label: p || "Vault root" }));
 }
@@ -295,7 +318,9 @@ export function relocationRefusal(plugin: StashpadPlugin, from: string, dest: st
   // Re-check at move time: the picker's list can be stale (sync, another tab).
   const verdict = withReservedRule(plugin.nestGuard()(target), target);
   if (!verdict.ok) return nestBlockMessage(verdict);
-  return null;
+  // 0.618.0 (secure folders §10b).
+  // 0.620.0: the hold's markers (synced + Home marks), not only the synced ones.
+  return secureMoveRefusal(src, target, plugin.heldMarkerPrefs(), (q) => !!plugin.encryption?.hasOwnFolderKey?.(q));
 }
 
 export async function relocateFolder(plugin: StashpadPlugin, from: string, dest: string): Promise<string | null> {

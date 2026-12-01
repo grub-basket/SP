@@ -6,6 +6,7 @@ import { getSettings } from "./settings";
 import { deriveCleanTitle } from "./alias-service";
 import { readId } from "./id-service";
 import { quoteNumericIdsInFile } from "./numeric-id-quote";
+import { inSecureFolder } from "./secure-write-guard";
 
 const PARENT_LINK_FIELD = "parentLink";
 const CHILDREN_FIELD = "children";
@@ -356,6 +357,8 @@ export class FrontmatterSyncQueue {
     const tree = this.getTree();
     const node = tree.get(id);
     if (!node || !node.file) return;
+    // 0.620.1: the recovery links are plain wikilinks to note titles.
+    if (inSecureFolder(node.file.path)) return;
     // 0.294.0 (perf): compute the links ONCE and reuse them for both the
     // skip-if-equal check and the write (was: wouldWrite computed them, then
     // syncOne computed them again).
@@ -513,6 +516,9 @@ export async function rebootstrapFolderFrontmatter(
   let quoted = 0;
   let unsafeIds = 0;
   for (const entry of byId.values()) {
+    // 0.620.1: nothing plain is written in a secure folder (its Home note
+    // would get recovery links naming its notes).
+    if (inSecureFolder(entry.file.path)) continue;
     // Targeted mode: the whole folder is still INDEXED (children lists
     // and parent links can only be computed from the complete adjacency
     // map, and that's metadata-cache only — no file IO), but only the

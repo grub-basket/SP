@@ -2,7 +2,7 @@
 import {
   DEFAULT_ROW_BUTTONS, DEFAULT_MOBILE_ROW_BUTTONS, deriveMobileRowButtons, rowButtonsFor, seedRowOnlyButtons,
   reachableMenuIds, insertMissingDefaults, missingContextBuiltins, reconcileZapDefaults, zapDefaultSignatures,
-  ZAP_DEFAULT_ORDER, DEFAULT_ZAP_SUBMENUS,
+  ZAP_DEFAULT_ORDER, DEFAULT_ZAP_SUBMENUS, actionRunsHere, menuItemShowsHere, cleanMenuPlatforms,
 } from "../../src/note-actions";
 
 declare const __assert: (c: boolean, m: string) => void;
@@ -88,4 +88,23 @@ __eq(insertMissingDefaults(["a"], ["a", "sep", "b", "c"], ["b", "c"]), ["a", "b"
   const seenWithoutRedo = all.filter((x) => x !== "redo");
   const r4 = reconcileZapDefaults({ zapMenuOrder: ["undo", "move", "delete"], zapDefaultsSeen: seenWithoutRedo });
   __eq(r4.order, ["undo", "redo", "move", "delete"], "new top-level default inserted after its anchor");
+}
+
+// 0.621.0: device-limited actions and per-item menu platforms.
+{
+  __assert(actionRunsHere("copy", true) && actionRunsHere("copy", false), "an ordinary action runs everywhere");
+  __assert(actionRunsHere("copyOtherVault", false), "desktop-only action runs on desktop");
+  __assert(!actionRunsHere("copyOtherVault", true), "desktop-only action is hidden on mobile");
+  __assert(actionRunsHere("copyOtherVault", true, ["copyOtherVault"]), "…unless forced on");
+  __assert(!actionRunsHere("cutOtherVault", true, ["copyOtherVault"]), "forcing one doesn't force another");
+  __assert(menuItemShowsHere("copy", true, {}), "no platform choice → shows");
+  __assert(!menuItemShowsHere("copy", true, { copy: "desktop" }), "desktop item hidden on mobile");
+  __assert(menuItemShowsHere("copy", false, { copy: "desktop" }), "desktop item shown on desktop");
+  __assert(!menuItemShowsHere("copy", false, { copy: "mobile" }), "mobile item hidden on desktop");
+  __assert(!menuItemShowsHere("copyOtherVault", true, { copyOtherVault: "mobile" }), "a platform choice can't bring back an action that can't run here");
+  __assert(menuItemShowsHere("copyOtherVault", true, { copyOtherVault: "mobile" }, ["copyOtherVault"]), "…but forcing does");
+  __eq(cleanMenuPlatforms({ a: "desktop", b: "mobile", c: "both", d: 3 }), { a: "desktop", b: "mobile" }, "only desktop/mobile values kept");
+  __eq(cleanMenuPlatforms({ a: "desktop", b: "mobile" }, ["b"]), { b: "mobile" }, "entries for items no longer in the menu dropped");
+  __eq(cleanMenuPlatforms(null), {}, "junk → empty");
+  __eq(cleanMenuPlatforms(["desktop"]), {}, "array → empty");
 }

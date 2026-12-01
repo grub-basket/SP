@@ -1,6 +1,7 @@
 import { TFile, TFolder, normalizePath, type App } from "obsidian";
 import { readId } from "./id-service";
 import { ROOT_ID, isReservedSubfolderName, isInReservedSubfolder, type StashpadId, type TreeNode } from "./types";
+import { buildSecureTree, type SecureTreeEntry } from "./secure-tree";
 
 /** Walk a Stashpad folder's TFolder subtree and return every .md file under
  *  it. Iterative DFS rather than recursive to avoid a deep-recursion blow-up
@@ -71,6 +72,54 @@ export class TreeIndex {
     this.orderProvider = fn;
   }
 
+  /** 0.620.3: set while the view shows an open secure folder. The notes then
+   *  come from the session's sealed headers (src/secure-tree.ts), not from
+   *  files: only ROOT (the folder's plain Home note) is a file, nothing is in
+   *  `byPath` but the Home, the order sidecar is never asked, and the
+   *  metadata-cache hook ignores every other file (a plain note dropped into
+   *  the folder never becomes a row). Null switches back; call rebuild()
+   *  after either. */
+  private secureSource: (() => SecureTreeEntry[]) | null = null;
+  /** 0.620.4: the folder the secure source belongs to. A rebuild for any
+   *  other folder drops the source first, so a tab that moves on can never
+   *  show the secure folder's notes under another folder. */
+  private secureFolder: string | null = null;
+  setSecureSource(fn: (() => SecureTreeEntry[]) | null, folder: string | null = null): void {
+    this.secureSource = fn;
+    this.secureFolder = fn ? folder : null;
+  }
+  get isSecure(): boolean { return this.secureSource !== null; }
+
+  private rebuildSecure(folder: string | undefined, source: () => SecureTreeEntry[]): void {
+    this.nodes = new Map();
+    this.byPath = new Map();
+    this.synthetic.clear();
+    const root: TreeNode = { id: ROOT_ID, parent: null, children: [], file: null, created: "" };
+    this.nodes.set(ROOT_ID, root);
+    if (folder) {
+      const tf = this.app.vault.getAbstractFileByPath(folder);
+      if (tf instanceof TFolder) {
+        // One Home: the first `__root__` note by path, so a sync conflict copy
+        // of it can't take over (and the pick is the same on every device).
+        const homes = tf.children
+          .filter((c): c is TFile => c instanceof TFile && c.extension === "md"
+            && readId(this.app.metadataCache.getFileCache(c)?.frontmatter?.id) === ROOT_ID)
+          .sort((a, b) => a.path.localeCompare(b.path));
+        const c = homes[0];
+        if (c) {
+          root.file = c;
+          root.created = (this.app.metadataCache.getFileCache(c)?.frontmatter?.created as string) ?? "";
+          this.byPath.set(c.path, ROOT_ID);
+        }
+      }
+    }
+    for (const n of buildSecureTree(source()).values()) {
+      if (n.id === ROOT_ID) { root.children = [...n.children]; continue; }
+      this.nodes.set(n.id, { id: n.id, parent: n.parent, children: [...n.children], file: null, created: n.created, secure: true });
+    }
+    this.emit();
+  }
+
   constructor(private app: App) {
     this.nodes.set(ROOT_ID, {
       id: ROOT_ID, parent: null, children: [], file: null, created: "",
@@ -89,6 +138,11 @@ export class TreeIndex {
   rebuild(folderPath?: string): void {
     if (folderPath !== undefined) this.currentFolder = folderPath;
     const folder = this.currentFolder;
+    if (this.secureSource && this.secureFolder !== null && folder !== this.secureFolder) {
+      this.secureSource = null;                         // 0.620.4: the tab moved to another folder
+      this.secureFolder = null;
+    }
+    if (this.secureSource) { this.rebuildSecure(folder, this.secureSource); return; }   // 0.620.3
 
     // Snapshot the previous byPath/nodes so we can carry forward nodes whose
     // frontmatter hasn't been parsed yet (synthetic insertions, slow network drives).
@@ -167,12 +221,18 @@ export class TreeIndex {
     // subtree would silently vanish from the UI and any recursive child-walk
     // would loop forever. Walk each node's parent chain; on a revisit, reparent
     // that node to ROOT so the tree stays acyclic + visible.
+    // 0.620.3: only a node whose chain comes back to ITSELF is reparented; a
+    // node that merely leads into a cycle (T → A → B → A) keeps its parent
+    // (the cycle is broken when one of its members is walked). Before, the
+    // walker that first revisited ANY node was moved, so a note under a cycle
+    // lost its real parent depending on file order (blind review, 0.620.3).
     for (const node of this.nodes.values()) {
       if (node.id === ROOT_ID) continue;
       const seen = new Set<string>([node.id]);
       let p = node.parent ?? ROOT_ID;
       while (p !== ROOT_ID && this.nodes.has(p)) {
-        if (seen.has(p)) { node.parent = ROOT_ID; break; }
+        if (p === node.id) { node.parent = ROOT_ID; break; }
+        if (seen.has(p)) break;
         seen.add(p);
         p = this.nodes.get(p)!.parent ?? ROOT_ID;
       }
@@ -231,6 +291,7 @@ export class TreeIndex {
    *  on slow drives where the metadata cache parse is the bottleneck. */
   insertSynthetic(node: TreeNode): void {
     if (!node.file) return;
+    if (this.secureSource) return;   // 0.620.3: no file-backed node in a secure folder's tree
     const path = node.file.path;
     this.synthetic.set(path, node);
     this.nodes.set(node.id, node);
@@ -437,6 +498,15 @@ export class TreeIndex {
     }
     const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
     const id = readId(fm?.id) ?? undefined;   // 0.527.0: text key, see rebuild()
+    // 0.620.3: in a secure folder only the Home note is a file in the index,
+    // and only the one rebuildSecure picked (a second `__root__` file, such
+    // as a sync conflict copy of the Home, never takes over the root).
+    if (this.secureSource) {
+      const home = this.getRoot().file?.path;
+      if (id !== ROOT_ID && !this.byPath.has(file.path)) return false;
+      if (id === ROOT_ID && home && home !== file.path) return false;
+      if (id === ROOT_ID && !home) { this.rebuild(); return true; }   // the Home arrived: pick it the usual way
+    }
     const oldId = this.byPath.get(file.path);
 
     // Metadata cache hasn't parsed this file yet (no id in frontmatter).
@@ -672,6 +742,9 @@ export class TreeIndex {
   }
 
   private resortChildrenOf(parentId: StashpadId): void {
+    // 0.620.3: a secure folder's order comes from rebuildSecure only (sealed
+    // positions), never from created time plus the order sidecar.
+    if (this.secureSource) return;
     const p = this.nodes.get(parentId);
     if (!p) return;
     p.children.sort((a, b) => {

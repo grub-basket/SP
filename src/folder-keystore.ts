@@ -18,6 +18,41 @@ import { newId } from "./id-service";
  *  same constant the writer uses. Hardcoding ".stashkey" in a filter is how
  *  0.209.4's data-loss bug happened. */
 export const KEYFILE_NAME = ".stashkey";
+
+/** 0.615.0: a VISIBLE copy of the key file, written next to `.stashkey` with the
+ *  same contents. Obsidian Sync never syncs a file whose name starts with a dot,
+ *  so `.stashkey` stayed on the device that encrypted the folder; on every other
+ *  device the folder had no key and no password could open it. This copy is an
+ *  ordinary vault file, so Obsidian Sync carries it (with "Sync all other types"
+ *  on, which the `.stashenc` bundles need anyway). The `_` prefix keeps
+ *  Stashpad's importer away from it.
+ *
+ *  Rules: `.stashkey` stays the primary and is never removed or rewritten by the
+ *  copy logic. `read()` uses whichever of the two is newer, so a password changed
+ *  on another device (which only the copy can carry here) takes effect.
+ *  Exported for the same reason as KEYFILE_NAME: every path that bundles, moves
+ *  or purges a folder must name it by this constant. */
+export const KEY_COPY_NAME = "_stashpad-key.stashkey";
+
+/** Hidden staging + rollback names for the copy's atomic write. Dot-prefixed so a
+ *  half-written copy is never indexed or synced. NOT `._…`: on macOS that prefix
+ *  marks AppleDouble metadata files, which some tools delete on sight. */
+export const KEY_COPY_TMP = ".stashpad-key-copy.tmp";
+export const KEY_COPY_BAK = ".stashpad-key-copy.bak";
+
+/** Every file name the keystore may leave in a folder. Paths that bundle, encrypt
+ *  or purge a folder's files must skip all of these. */
+export const KEYSTORE_FILE_NAMES: readonly string[] = [
+  KEYFILE_NAME, `${KEYFILE_NAME}.tmp`, `${KEYFILE_NAME}.bak`,
+  KEY_COPY_NAME, KEY_COPY_TMP, KEY_COPY_BAK,
+];
+
+/** True if `path` (vault-relative) names one of the keystore's own files. */
+export function isKeystoreFile(path: string): boolean {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  return KEYSTORE_FILE_NAMES.includes(name);
+}
+
 const DEK_LEN = 32; // 256-bit folder key (matches EncryptionService.DEK_LEN)
 
 export interface StashKeySlot {
@@ -43,7 +78,48 @@ export interface StashKey {
   /** slots[0] is the primary; an optional `recovery: true` slot may follow. */
   slots: StashKeySlot[];
   createdAt: string;
+  /** 0.615.0: stamped on every write. Tie-breaker only; see `rev`. Absent on files
+   *  written before 0.615.0. */
+  updatedAt?: string;
+  /** 0.615.0: revision, one higher than every key file on disk at write time.
+   *  Decides which of `.stashkey` and its visible copy is newer without trusting
+   *  device clocks: a change made on another device is always built on the file
+   *  it read there, so it carries a higher number. Absent (= 0) before 0.615.0. */
+  rev?: number;
 }
+
+/** A key file's revision (0 before 0.615.0). */
+export function keyRev(sk: StashKey): number {
+  return typeof sk.rev === "number" && Number.isFinite(sk.rev) && sk.rev > 0 ? Math.floor(sk.rev) : 0;
+}
+
+/** When a key file was last written: `updatedAt`, else the newest slot or
+ *  creation time (files from before 0.615.0). ISO strings compare correctly as
+ *  strings. Only breaks ties between equal revisions. */
+export function keyStamp(sk: StashKey): string {
+  if (typeof sk.updatedAt === "string") return sk.updatedAt;
+  let s = typeof sk.createdAt === "string" ? sk.createdAt : "";
+  for (const slot of sk.slots) if (typeof slot.createdAt === "string" && slot.createdAt > s) s = slot.createdAt;
+  return s;
+}
+
+/** Which of the two key files `read()` should use. Pure, for tests.
+ *  - only one readable → that one;
+ *  - different keyIds → the primary (two unrelated keys; never mix them up);
+ *  - otherwise the higher revision, then the later stamp, the primary on a tie. */
+export function pickKeyFile(primary: StashKey | null, copy: StashKey | null): { sk: StashKey; from: "primary" | "copy" } | null {
+  if (primary && !copy) return { sk: primary, from: "primary" };
+  if (copy && !primary) return { sk: copy, from: "copy" };
+  if (!primary || !copy) return null;
+  if (primary.keyId !== copy.keyId) return { sk: primary, from: "primary" };
+  const rp = keyRev(primary), rc = keyRev(copy);
+  if (rc !== rp) return rc > rp ? { sk: copy, from: "copy" } : { sk: primary, from: "primary" };
+  return keyStamp(copy) > keyStamp(primary) ? { sk: copy, from: "copy" } : { sk: primary, from: "primary" };
+}
+
+/** A copy that has been unreadable for this long is not "still arriving by sync";
+ *  ensureCopy() may replace it with this device's key. */
+export const COPY_STALE_MS = 10 * 60 * 1000;
 
 function b64(bytes: Uint8Array): string {
   let s = "";
@@ -62,8 +138,28 @@ export class FolderKeystore {
   constructor(private app: App) {}
   private get a() { return this.app.vault.adapter; }
 
+  /** 0.615.0: one key operation per folder at a time. write() and ensureCopy()
+   *  share the copy's staging files, and the startup backfill can overlap a
+   *  password change; without this, one could stage over the other or put older
+   *  bytes back over a copy that was just written. */
+  private locks = new Map<string, Promise<void>>();
+  private withLock<T>(folder: string, fn: () => Promise<T>): Promise<T> {
+    const k = folder.replace(/\/+$/, "");
+    const prev = this.locks.get(k) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(() => undefined, () => undefined);
+    this.locks.set(k, tail);
+    void tail.then(() => { if (this.locks.get(k) === tail) this.locks.delete(k); });
+    return run;
+  }
+
   keyPath(folder: string): string {
     return `${folder.replace(/\/+$/, "")}/${KEYFILE_NAME}`;
+  }
+
+  /** 0.615.0: the visible copy's path (see KEY_COPY_NAME). */
+  copyPath(folder: string): string {
+    return `${folder.replace(/\/+$/, "")}/${KEY_COPY_NAME}`;
   }
 
   private validate(j: unknown): j is StashKey {
@@ -72,9 +168,8 @@ export class FolderKeystore {
       && Array.isArray(k.slots) && k.slots.every((s) => s && typeof s.wrapped === "string" && typeof s.id === "string");
   }
 
-  /** Read + parse a folder's `.stashkey`. Never throws — null on absent/corrupt. */
-  async read(folder: string): Promise<StashKey | null> {
-    const path = this.keyPath(folder);
+  /** Read + parse one key file. Never throws — null on absent/corrupt. */
+  private async readPath(path: string): Promise<StashKey | null> {
     try {
       if (!(await this.a.exists(path))) return null;
       const j = JSON.parse(await this.a.read(path));
@@ -82,11 +177,28 @@ export class FolderKeystore {
     } catch { return null; }
   }
 
-  /** True if a `.stashkey` FILE is present (even if corrupt) — mirrors
-   *  KeyfileStore.hasAnyFile so callers can distinguish "unreadable" from "absent"
-   *  and refuse to clobber a real-but-unreadable key file. */
+  /** Read a folder's key: `.stashkey` and its visible copy, whichever is newer
+   *  (see pickKeyFile). Never throws — null when neither is present and valid.
+   *  0.615.0: before this, only `.stashkey` was read. */
+  async read(folder: string): Promise<StashKey | null> {
+    return (await this.readWithSource(folder))?.sk ?? null;
+  }
+
+  /** `read()`, plus which file the answer came from. */
+  async readWithSource(folder: string): Promise<{ sk: StashKey; from: "primary" | "copy" } | null> {
+    const primary = await this.readPath(this.keyPath(folder));
+    const copy = await this.readPath(this.copyPath(folder));
+    return pickKeyFile(primary, copy);
+  }
+
+  /** True if a key FILE is present (even if corrupt) — `.stashkey` or its visible
+   *  copy. Mirrors KeyfileStore.hasAnyFile so callers can distinguish
+   *  "unreadable" from "absent" and refuse to clobber a real-but-unreadable key. */
   async hasFile(folder: string): Promise<boolean> {
-    try { return await this.a.exists(this.keyPath(folder)); } catch { return false; }
+    try {
+      if (await this.a.exists(this.keyPath(folder))) return true;
+      return await this.a.exists(this.copyPath(folder));
+    } catch { return false; }
   }
 
   /** Atomic write: temp file, READ-BACK VERIFY, then rename over the target (safe on
@@ -112,11 +224,113 @@ export class FolderKeystore {
    *     final file. A silently truncated write is the failure mode that matters here,
    *     and only a compare catches it. */
   async write(folder: string, sk: StashKey): Promise<void> {
-    const path = this.keyPath(folder);
-    const body = JSON.stringify(sk, null, 2);
-    const tmp = `${path}.tmp`;
-    const bak = `${path}.bak`;
+    return this.withLock(folder, async () => {
+      const path = this.keyPath(folder);
+      // 0.615.0: number this write above every key file on disk for this key, so
+      // read() can tell it from an older file without trusting clocks.
+      const primary = await this.readPath(path);
+      const copy = await this.readPath(this.copyPath(folder));
+      const rev = Math.max(
+        keyRev(sk),
+        primary && primary.keyId === sk.keyId ? keyRev(primary) : 0,
+        copy && copy.keyId === sk.keyId ? keyRev(copy) : 0,
+      ) + 1;
+      const body = JSON.stringify({ ...sk, rev, updatedAt: iso() }, null, 2);
+      await this.writeAtomic(path, `${path}.tmp`, `${path}.bak`, body);
+      // 0.615.0: then the visible copy, with the SAME bytes. Its failure never
+      // fails the write: the primary is on disk and verified, which is everything
+      // this device needs; backfillKeyCopies() retries a missing copy next start.
+      // Never replace a readable copy that holds a DIFFERENT key: on a device that
+      // only has the copy, it may be the only file of that key.
+      if (copy && copy.keyId !== sk.keyId) {
+        console.warn(`[Stashpad] ${this.copyPath(folder)} holds a different key than the one just written; left it alone.`);
+        return;
+      }
+      await this.writeCopy(folder, body);
+    });
+  }
 
+  /** Write the visible copy (KEY_COPY_NAME) atomically, staging through hidden
+   *  files. Returns false (and logs) instead of throwing. */
+  private async writeCopy(folder: string, body: string): Promise<boolean> {
+    const base = folder.replace(/\/+$/, "");
+    try {
+      await this.writeAtomic(this.copyPath(base), `${base}/${KEY_COPY_TMP}`, `${base}/${KEY_COPY_BAK}`, body);
+      return true;
+    } catch (e) {
+      console.warn(`[Stashpad] couldn't write the sync copy of a folder key (${this.copyPath(base)}): ${(e as Error).message}`);
+      return false;
+    }
+  }
+
+  /** 0.615.0: give an existing key its visible copy. `.stashkey` is read, never
+   *  written, moved or removed. The copy gets the primary's exact bytes.
+   *
+   *  It only fills a GAP: it creates a missing copy, and replaces a copy that has
+   *  been unreadable for COPY_STALE_MS. A readable copy is never overwritten, even
+   *  an older-looking one: it may carry a change made on another device, and
+   *  write() keeps both files in step on this one. A copy holding a DIFFERENT key
+   *  is left alone (it could be the only file of that key on some device). */
+  async ensureCopy(folder: string): Promise<"created" | "repaired" | "current" | "skipped"> {
+    return this.withLock(folder, async () => {
+      const primaryPath = this.keyPath(folder);
+      const copyPath = this.copyPath(folder);
+      let raw: string;
+      let primary: StashKey | null = null;
+      try {
+        if (!(await this.a.exists(primaryPath))) return "skipped";
+        raw = await this.a.read(primaryPath);
+        const j = JSON.parse(raw);
+        primary = this.validate(j) ? j : null;
+      } catch { return "skipped"; }
+      if (!primary) return "skipped";          // never spread an unreadable key
+
+      let copyExists = false;
+      try { copyExists = await this.a.exists(copyPath); } catch { return "skipped"; }
+      if (!copyExists) {
+        // A folder holding nothing visible is a leftover, e.g. a folder renamed or
+        // removed on another device: sync moved everything visible and left the
+        // hidden `.stashkey` behind. A copy there would sync the dead folder back
+        // to every device.
+        if (await this.onlyHiddenFiles(folder)) return "skipped";
+        return (await this.writeCopy(folder, raw)) ? "created" : "skipped";
+      }
+
+      let copy: StashKey | null = null;
+      try {
+        const j = JSON.parse(await this.a.read(copyPath));
+        copy = this.validate(j) ? j : null;
+      } catch { copy = null; }
+      if (copy) {
+        if (copy.keyId !== primary.keyId) console.warn(`[Stashpad] ${copyPath} holds a different key than ${primaryPath}; leaving both alone.`);
+        return "current";
+      }
+      // Present but unreadable. Recently changed → probably still arriving by sync.
+      let mtime = 0;
+      try { mtime = (await this.a.stat(copyPath))?.mtime ?? 0; } catch { mtime = 0; }
+      if (!mtime || Date.now() - mtime < COPY_STALE_MS) {
+        console.warn(`[Stashpad] ${copyPath} can't be read (it may still be syncing); will check again next start.`);
+        return "skipped";
+      }
+      console.warn(`[Stashpad] ${copyPath} has been unreadable for a while; replacing it with this device's key.`);
+      return (await this.writeCopy(folder, raw)) ? "repaired" : "skipped";
+    });
+  }
+
+  /** True when `folder` contains no visible file or subfolder (dot-named entries
+   *  don't count). False if it can't be listed, so an error never blocks a copy. */
+  private async onlyHiddenFiles(folder: string): Promise<boolean> {
+    const base = folder.replace(/\/+$/, "");
+    try {
+      const l = await this.a.list(base);
+      const visible = (p: string) => !p.slice(p.lastIndexOf("/") + 1).startsWith(".");
+      return !(l.files ?? []).some(visible) && !(l.folders ?? []).some(visible);
+    } catch { return false; }
+  }
+
+  /** The staged, verified, rollback-protected write behind `write()` — see the
+   *  rules on `write()`. Throws if `path` could not be written intact. */
+  private async writeAtomic(path: string, tmp: string, bak: string, body: string): Promise<void> {
     // Stage into the temp file and prove it landed intact BEFORE touching the target.
     try {
       await this.a.write(tmp, body);
@@ -155,9 +369,13 @@ export class FolderKeystore {
     try { if (await this.a.exists(bak)) await this.a.remove(bak); } catch { /* harmless leftover */ }
   }
 
-  /** Delete a folder's key file (used by remove-encryption). Swallows "not found". */
+  /** Delete a folder's key file (used by remove-encryption). Swallows "not found".
+   *  0.615.0: the visible copy too, or the folder would still look encrypted. */
   async remove(folder: string): Promise<void> {
-    try { await this.a.remove(this.keyPath(folder)); } catch { /* already gone */ }
+    return this.withLock(folder, async () => {
+      try { await this.a.remove(this.keyPath(folder)); } catch { /* already gone */ }
+      try { await this.a.remove(this.copyPath(folder)); } catch { /* already gone */ }
+    });
   }
 
   // ---- crypto (pure; no session state) --------------------------------------

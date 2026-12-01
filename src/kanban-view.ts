@@ -361,6 +361,9 @@ export class StashpadKanbanView extends ItemView {
 export async function openKanbanView(plugin: StashpadPlugin, folder: string | null): Promise<void> {
   const { workspace } = plugin.app;
   const want = folder ? folder.replace(/\/+$/, "") : null;
+  // 0.620.6: not ported to secure folders (it reads and edits plain notes).
+  const secure = want ? plugin.secureFolderOf(want) : null;
+  if (secure) { notify(`“${secure.split("/").pop() || secure}” is a secure folder. The board isn't available in it yet.`); return; }
   const existing = workspace.getLeavesOfType(STASHPAD_KANBAN_VIEW_TYPE)
     .find((l) => ((l.getViewState()?.state as { folder?: string | null } | undefined)?.folder ?? null) === want);
   if (existing) { workspace.revealLeaf(existing); return; }

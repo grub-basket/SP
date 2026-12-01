@@ -1,6 +1,7 @@
 import type { App } from "obsidian";
 import { STASHPAD_SIDECAR_FILES, type StashpadId } from "./types";
 import { readId } from "./id-service";
+import { inSecureFolder } from "./secure-write-guard";
 
 // Canonical name lives in types.ts (STASHPAD_SIDECAR_FILES) so the list a
 // sibling plugin mirrors can never drift from what we actually write.
@@ -67,6 +68,8 @@ export class OrderStore {
    *  teardown so an Obsidian close during the debounce window can't drop
    *  the latest order. */
   async save(folder: string): Promise<void> {
+    // 0.620.1: a secure folder's order lives in its sealed note headers.
+    if (inSecureFolder(folder)) return;
     this.scheduleWrite(folder);
   }
 
@@ -121,6 +124,7 @@ export class OrderStore {
   /** Serialize concurrent writes per folder so a flush() racing with a
    *  scheduled write can't reorder the on-disk content. */
   private async writeNow(folder: string): Promise<void> {
+    if (inSecureFolder(folder)) return;   // 0.620.1 (a flush of a write queued before the hold)
     const prev = this.writeInFlight.get(folder) ?? Promise.resolve();
     const next = prev.then(() => this.doWrite(folder));
     this.writeInFlight.set(folder, next);

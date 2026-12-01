@@ -23,16 +23,36 @@ function isHexColor(s: string): boolean {
   return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(s);
 }
 
-/** 0.74.1: right-sidebar detail panel. Mirrors the cursored note in the
- *  active Stashpad view — title + rendered body + metadata + children
- *  list. Counterpart to the left-side panels view (Pinned/Shared/Tasks):
- *  left = navigation, right = current-row inspection.
+type DetailSelection = { folder: string; id: StashpadId; file: TFile };
+
+/** 0.612.0: where a detail panel gets its note from. The right-sidebar panel
+ *  follows whichever Stashpad tab was used last; the split pane inside a
+ *  Stashpad view follows only that view. */
+export interface DetailSource {
+  /** The Stashpad view whose tree the panel reads and whose actions it calls. */
+  view(): any | null;
+  /** That view, but only while its tab is still open (the focus fallback). */
+  liveView(): any | null;
+  /** The cursored (else first selected) note of the view. */
+  selection(): DetailSelection | null;
+  /** True inside a Stashpad view: the panel ignores other tabs and keeps no
+   *  "last viewed" copy (its own tab closing takes the panel with it). */
+  embedded: boolean;
+  /** The leaf the panel itself lives in, so activating it never re-renders. */
+  ownLeaf: WorkspaceLeaf | null;
+}
+
+/** 0.74.1: detail panel. Mirrors the cursored note in a Stashpad view —
+ *  title + rendered body + metadata + children list + a composer that adds
+ *  children. 0.612.0: a Component rendered into any host, so the same panel is
+ *  the right-sidebar view (StashpadDetailView below) and the split pane inside
+ *  a Stashpad view.
  *
- *  Live updates on (a) selection changes inside the active Stashpad
- *  (via the plugin's selection-listener registry), (b) file modify
- *  events for the currently-displayed note, and (c) workspace
- *  active-leaf-change. */
-export class StashpadDetailView extends ItemView {
+ *  Live updates on (a) selection changes inside a Stashpad view (via the
+ *  plugin's selection-listener registry), (b) file modify events for the
+ *  currently-displayed note, and (c) workspace active-leaf-change (sidebar
+ *  only). */
+export class DetailPanel extends Component {
   /** Path of the note currently displayed. Used to detect whether a
    *  vault.modify event is relevant to this panel. */
   private displayedPath: string | null = null;
@@ -101,13 +121,12 @@ export class StashpadDetailView extends ItemView {
   private displayedId: string | null = null;
   private unsubscribeContent: (() => void) | null = null;
 
-  constructor(leaf: WorkspaceLeaf, private plugin: StashpadPlugin) {
-    super(leaf);
+  constructor(private plugin: StashpadPlugin, private host: HTMLElement, private source: DetailSource) {
+    super();
   }
 
-  getViewType(): string { return STASHPAD_DETAIL_VIEW_TYPE; }
-  getDisplayText(): string { return "Stashpad detail"; }
-  getIcon(): string { return "panel-right"; }
+  private get app(): App { return this.plugin.app; }
+  private get containerEl(): HTMLElement { return this.host; }
 
   /** 0.220.0: the last note the panel actually displayed, kept so closing the
    *  Stashpad tab leaves a readable copy of what you were last looking at
@@ -116,17 +135,26 @@ export class StashpadDetailView extends ItemView {
   private lastShown: { folder: string; id: StashpadId; path: string } | null = null;
   private showingRetained = false;
 
-  async onOpen(): Promise<void> {
-    this.render();
+  onload(): void {
+    void this.render();
     // Genuine selection change → unlock so the panel re-locks to the
     // new live cursor on the next render.
-    this.unsubscribeSelection = this.plugin.onStashpadSelectionChange(() => {
+    // 0.612.0: an embedded panel ignores events another tab sent (it would
+    // otherwise re-render — and rebuild its composer under someone typing —
+    // on every render of every tab). Events with no source still count.
+    const foreign = (source: unknown): boolean =>
+      this.source.embedded && source != null && source !== this.source.view();
+    this.unsubscribeSelection = this.plugin.onStashpadSelectionChange((source) => {
+      if (foreign(source)) return;
       this.displayedId = null;
       this.scheduleRender();
     });
     // Content change (reorder / edit / child added) → re-render but
     // STAY on the locked note.
-    this.unsubscribeContent = this.plugin.onStashpadContentChange(() => this.scheduleRender());
+    this.unsubscribeContent = this.plugin.onStashpadContentChange((source) => {
+      if (foreign(source)) return;
+      this.scheduleRender();
+    });
     // 0.74.8: only re-render on leaf changes that activate a DIFFERENT
     // Stashpad view (to follow its selection). Crucially, do NOT
     // re-render when WE become the active leaf — that fired the moment
@@ -134,17 +162,20 @@ export class StashpadDetailView extends ItemView {
     // the click (the "everything needs two clicks" bug). Activation of
     // a real Stashpad view is also covered by the selection-changed
     // notification, so this is just a belt-and-suspenders follow.
-    this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => {
-      if (!leaf || leaf === this.leaf) return;
-      if (leaf.view?.getViewType?.() !== STASHPAD_VIEW_TYPE) return;
-      this.scheduleRender();
-    }));
-    // 0.220.0: tabs opening/closing/moving. Without this, closing the Stashpad
-    // tab the panel was following left it showing that tab's last selection
-    // forever — the leaf reference outlives the tab, so nothing invalidated it.
-    // Debounced through scheduleRender, and re-rendering is cheap, so reacting
-    // to every layout change is fine.
-    this.registerEvent(this.app.workspace.on("layout-change", () => this.scheduleRender()));
+    // 0.612.0: an embedded panel follows only its own view, so it skips both.
+    if (!this.source.embedded) {
+      this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => {
+        if (!leaf || leaf === this.source.ownLeaf) return;
+        if (leaf.view?.getViewType?.() !== STASHPAD_VIEW_TYPE) return;
+        this.scheduleRender();
+      }));
+      // 0.220.0: tabs opening/closing/moving. Without this, closing the Stashpad
+      // tab the panel was following left it showing that tab's last selection
+      // forever — the leaf reference outlives the tab, so nothing invalidated it.
+      // Debounced through scheduleRender, and re-rendering is cheap, so reacting
+      // to every layout change is fine.
+      this.registerEvent(this.app.workspace.on("layout-change", () => this.scheduleRender()));
+    }
     this.registerEvent(this.app.vault.on("modify", (file) => {
       if (this.displayedPath && file.path === this.displayedPath) this.scheduleRender();
     }));
@@ -162,7 +193,10 @@ export class StashpadDetailView extends ItemView {
     }));
   }
 
-  async onClose(): Promise<void> {
+  onunload(): void {
+    // A render still awaiting a file read sees a stale token and stops, rather
+    // than attaching a markdown component to this unloaded panel.
+    this.renderToken++;
     this.unsubscribeSelection?.();
     this.unsubscribeSelection = null;
     this.unsubscribeContent?.();
@@ -193,7 +227,7 @@ export class StashpadDetailView extends ItemView {
    *  no lock or the locked note has vanished. */
   private resolveDisplayed(): { folder: string; id: StashpadId; file: TFile } | null {
     if (this.displayedId) {
-      const view = this.plugin.lastActiveStashpadLeaf?.view as any;
+      const view = this.source.view();
       if (view?.getViewType?.() === STASHPAD_VIEW_TYPE && view.tree?.get) {
         const node = view.tree.get(this.displayedId);
         if (node?.file) {
@@ -203,7 +237,7 @@ export class StashpadDetailView extends ItemView {
       // Locked note is gone (deleted / folder switched) — unlock.
       this.displayedId = null;
     }
-    const sel = this.plugin.getActiveStashpadSelection();
+    const sel = this.source.selection();
     if (sel) { this.displayedId = sel.id; return sel; }
     // 0.122.5 (#12b): nothing selected — fall back to the focused PARENT note so
     // the panel previews the current level instead of "no note selected". Not
@@ -211,11 +245,13 @@ export class StashpadDetailView extends ItemView {
     // immediately takes over. Home (ROOT, no file) falls through to empty.
     // Only a leaf that is STILL OPEN — a closed tab keeps its view object alive
     // with its last focus intact, which is exactly the stale panel this fixes.
-    const view = this.plugin.activeStashpadLeafIfOpen()?.view as any;
+    const view = this.source.liveView();
     if (view?.getViewType?.() === STASHPAD_VIEW_TYPE && view.tree?.get && view.focusId) {
       const node = view.tree.get(view.focusId);
       if (node?.file) return { folder: view.noteFolder as string, id: view.focusId as StashpadId, file: node.file as TFile };
     }
+    // An embedded panel's tab IS the source, so there is nothing to retain.
+    if (this.source.embedded) return null;
     // 0.220.0: nothing live. Rather than blanking, fall back to a COPY of what
     // was last previewed — provided the file still exists, so a deleted note
     // still clears properly. Flagged as retained so the UI can say so.
@@ -232,7 +268,7 @@ export class StashpadDetailView extends ItemView {
 
   private async render(): Promise<void> {
     const token = ++this.renderToken;
-    const root = this.contentEl;
+    const root = this.host;
     // 0.74.4: preserve composer focus + caret across the rebuild so a
     // re-render mid-typing doesn't drop the user out of the textarea.
     const composerHadFocus = !!this.composerInputEl && document.activeElement === this.composerInputEl;
@@ -253,7 +289,23 @@ export class StashpadDetailView extends ItemView {
       const empty = root.createDiv({ cls: "stashpad-detail-empty" });
       setIcon(empty.createSpan({ cls: "stashpad-detail-empty-icon" }), "panel-right");
       empty.createSpan({ cls: "stashpad-detail-empty-text",
-        text: "No Stashpad note selected. Cursor or click a note in a Stashpad list to inspect it here." });
+        text: this.source.embedded
+          ? "No note selected. Tap or cursor a note in the list to see its details here."
+          : "No Stashpad note selected. Cursor or click a note in a Stashpad list to inspect it here." });
+      return;
+    }
+
+    // 0.618.0: a note in a secure folder (only its plain Home exists before
+    // step 4). The panel's note menu, task tick and composer would write to it,
+    // so show nothing to act on, the same as the list's hold panel.
+    const secureAt = this.plugin.secureFolderOf(sel.folder);
+    if (secureAt) {
+      this.displayedPath = null;
+      this.lastShown = null;
+      const empty = root.createDiv({ cls: "stashpad-detail-empty" });
+      setIcon(empty.createSpan({ cls: "stashpad-detail-empty-icon" }), "shield");
+      empty.createSpan({ cls: "stashpad-detail-empty-text",
+        text: `“${secureAt.split("/").pop() || secureAt}” is a secure folder. Its notes can't be shown or edited here until a later version.` });
       return;
     }
 
@@ -347,6 +399,7 @@ export class StashpadDetailView extends ItemView {
     const bodyWrap = scroll.createDiv({ cls: "stashpad-detail-body" });
     try {
       const raw = await this.app.vault.cachedRead(file);
+      if (token !== this.renderToken) return; // superseded or unloaded while reading
       const stripped = this.stripFrontmatter(raw);
       // Unload the previous render's markdown sub-components before making new
       // ones; passing a fresh child Component (not `this`) means they're tied to
@@ -436,7 +489,7 @@ export class StashpadDetailView extends ItemView {
   private async submitComposer(sel: { folder: string; id: StashpadId; file: TFile }): Promise<void> {
     const text = (this.composerInputEl?.value ?? "").trim();
     if (!text) return;
-    const view = this.plugin.lastActiveStashpadLeaf?.view as any;
+    const view = this.source.view();
     if (!view || view.getViewType?.() !== STASHPAD_VIEW_TYPE || typeof view.createNoteUnder !== "function") {
       notify("Open a Stashpad view to add notes.");
       return;
@@ -465,7 +518,7 @@ export class StashpadDetailView extends ItemView {
    *  renderPinnedSubtree. Click a label to navigate the active
    *  Stashpad view to that child. */
   private renderChildren(parent: HTMLElement, folder: string, noteId: StashpadId): void {
-    const view = this.plugin.lastActiveStashpadLeaf?.view as any;
+    const view = this.source.view();
     if (!view || view.getViewType?.() !== STASHPAD_VIEW_TYPE) return;
     const tree = (view).tree;
     if (!tree?.getChildren) return;
@@ -678,6 +731,43 @@ export class StashpadDetailView extends ItemView {
     } catch (e) {
       notify(`Couldn't open: ${(e as Error).message}`);
     }
+  }
+}
+
+/** 0.74.1: right-sidebar detail view. Counterpart to the left-side panels view
+ *  (Pinned/Shared/Tasks): left = navigation, right = current-row inspection.
+ *  0.612.0: a thin shell around DetailPanel, following whichever Stashpad tab
+ *  was used last. */
+export class StashpadDetailView extends ItemView {
+  private panel: DetailPanel | null = null;
+
+  constructor(leaf: WorkspaceLeaf, private plugin: StashpadPlugin) {
+    super(leaf);
+  }
+
+  getViewType(): string { return STASHPAD_DETAIL_VIEW_TYPE; }
+  getDisplayText(): string { return "Stashpad detail"; }
+  getIcon(): string { return "panel-right"; }
+
+  /** 0.587.0: the delay setting changed — re-time the running countdown. */
+  retimeObscureReblur(): void { this.panel?.retimeObscureReblur(); }
+
+  async onOpen(): Promise<void> {
+    const plugin = this.plugin;
+    this.panel = new DetailPanel(plugin, this.contentEl, {
+      view: () => plugin.lastActiveStashpadLeaf?.view ?? null,
+      liveView: () => plugin.activeStashpadLeafIfOpen()?.view ?? null,
+      selection: () => plugin.getActiveStashpadSelection(),
+      embedded: false,
+      ownLeaf: this.leaf,
+    });
+    this.addChild(this.panel);
+    this.panel.load(); // no-op when addChild already loaded it
+  }
+
+  async onClose(): Promise<void> {
+    if (this.panel) this.removeChild(this.panel);
+    this.panel = null;
   }
 }
 

@@ -8,6 +8,8 @@ import { buildJdIndexPreview, buildJdIndexNotes, scanForJdNotes, JdBuildConfirmM
 import { FolderSuggest } from "./folder-suggest";
 import { nestBlockMessage, rootRedirectName } from "./nest-guard";
 import { clearEncryptionPending, encryptPendingFolder } from "./folder-encryption-move";
+import { keySavePending, pendingKeyFolders, type SecureMarker } from "./secure-folder-rules";
+import { openSaveRecoveryKey, confirmSkipRecoveryKey } from "./secure-key-reminder";
 import { StringSuggest, vaultTagEntries, vaultExtensionEntries, timezoneNames, CALLOUT_TYPES } from "./input-suggest";
 import { siftRank } from "./suggest-match";
 import { isValidConfigFolder } from "./config-layout";
@@ -18,10 +20,10 @@ import type StashpadPlugin from "./main";
 import { type ComposerDraft, RESERVED_FRONTMATTER, type ViewMode } from "./types";
 import { type SplitMode } from "./view-helpers";
 import { QUICK_ACTION_CATALOG } from "./quick-actions";
-import { NOTE_ACTION_CATALOG, BUTTON_ACTION_CATALOG, CONTEXT_EXTRA_ACTIONS, noteAction, defaultActionIcon, defaultContextOrder, CONTEXT_LEAF_IDS, DEFAULT_CONTEXT_SUBMENUS, DEFAULT_ROW_BUTTONS, DEFAULT_MOBILE_ROW_BUTTONS, rowButtonsFor, QUICK_MENU_EXTRA_IDS, reachableMenuIds, ZAP_ACTIONS, ZAP_ADDABLE, ZAP_DEFAULT_ORDER, DEFAULT_ZAP_SUBMENUS, type NoteActionDef } from "./note-actions";
+import { NOTE_ACTION_CATALOG, BUTTON_ACTION_CATALOG, CONTEXT_EXTRA_ACTIONS, noteAction, defaultActionIcon, defaultContextOrder, CONTEXT_LEAF_IDS, DEFAULT_CONTEXT_SUBMENUS, DEFAULT_ROW_BUTTONS, DEFAULT_MOBILE_ROW_BUTTONS, rowButtonsFor, QUICK_MENU_EXTRA_IDS, reachableMenuIds, ZAP_ACTIONS, ZAP_ADDABLE, ZAP_DEFAULT_ORDER, DEFAULT_ZAP_SUBMENUS, DEVICE_LIMITED_ACTIONS, cleanMenuPlatforms, type MenuPlatform, type NoteActionDef } from "./note-actions";
 import { CommandPickModal } from "./command-pick";
 import { guessCommandIcon } from "./icon-guess";
-import { LogModal, ColorPickerModal, NotificationHistoryModal, EncryptionPasswordModal, TypeToConfirmModal, ConfirmModal, SnippetEditModal, SnippetImportModal, parseTimeOfDay, formatTimeChip } from "./modals";
+import { LogModal, ColorPickerModal, NotificationHistoryModal, EncryptionPasswordModal, RecoveryKeyModal, TypeToConfirmModal, ConfirmModal, SnippetEditModal, SnippetImportModal, parseTimeOfDay, formatTimeChip } from "./modals";
 import { makeSnippet } from "./snippets";
 import { TOOLBAR_PLATFORM_LABELS, TOOLBAR_PLATFORM_SHORT, readToolbarPlatform, resolveToolbarButtons, type ToolbarButtonConfig } from "./formatting-toolbar";
 import { CATEGORY_LABELS, type NotificationCategory } from "./notifications";
@@ -33,6 +35,7 @@ import { formatDateTime } from "./format";
 import { type EncryptionConfig, defaultEncryptionConfig } from "./encryption-service";
 import { getActiveView } from "./active-view";
 import { DEFAULT_REBLUR_SECONDS, REBLUR_SECONDS_CHOICES, reblurChoiceLabel, reblurDelayMs } from "./obscure-reblur";
+import { IDLE_LOCK_CHOICES, idleLimitMin } from "./secure-idle";
 
 export interface ShortcutMap {
   move: string;        // M  — move selection via picker
@@ -89,7 +92,8 @@ export type CommandId =
   | "commandPalette"
   | "focusList"
   | "attributeBot"
-  | "toggleObscured";
+  | "toggleObscured"
+  | "lockSecureFolder";
 
 /** Per-command bindings: up to two chord strings ("S" or "Mod+Enter").
  *  When BOTH are set, `preferRight` decides which actually fires. */
@@ -178,6 +182,7 @@ export const COMMAND_META: CommandMeta[] = [
   { id: "commandPalette",  label: "Command palette (Stashpad only)", desc: "Default: Mod+K — open a command palette listing only Stashpad's commands, with Sift search.", defaultPrimary: "Mod+K" },
   { id: "lockSelection",   label: "Encrypt (lock) selection",      desc: "Encrypt the selected note(s) + their children into a locked .stashenc bundle in place (prompts to unlock first if needed). No default chord.", defaultPrimary: "" },
   { id: "unlockAll",       label: "Decrypt (unlock) locked notes in view", desc: "Decrypt every locked stash shown in the current view back into place, skipping any that can't be read. No default chord.", defaultPrimary: "" },
+  { id: "lockSecureFolder", label: "Lock this secure folder",     desc: "Lock the secure folder this tab shows: its notes close and its key is put away until you unlock it again. No default chord.", defaultPrimary: "" },
   { id: "moveToArchive",   label: "Move selection to archive", desc: "Move the selected note(s) into this folder's own archive subfolder (drops out of search; plaintext unless this folder encrypts its archive). Undoable. No default chord.", defaultPrimary: "" },
   { id: "encryptDelete",   label: "Encrypt & delete selection",     desc: "Send the selected note(s) to the encrypted trash (recoverable with your password, Ctrl/Cmd+Z undoable). No default chord.", defaultPrimary: "" },
   { id: "copyNotes",       label: "Copy notes (note clipboard)",    desc: "Copy the selected note(s) as NOTES: paste in the list to duplicate them (new ids), or anywhere else to paste their text. Skipped when text is highlighted (normal copy wins).", defaultPrimary: "Mod+C" },
@@ -266,6 +271,14 @@ export interface FolderEncPrefs {
   /** 0.139.0 (peek): auto-re-encrypt this folder's unlocked notes after N idle
    *  minutes. Overrides the global `reEncryptAfterMin`; 0/undef = use global. */
   reEncryptAfterMin?: number;
+  /** 0.617.0: this folder is a SECURE folder (docs: secure-folders-design.md),
+   *  and `keyId` is the folder key it was created with (`StashKey.keyId`). Synced
+   *  like the rest of these prefs, so another device knows the folder is secure
+   *  before its notes arrive. Holds only the key id, never titles or the key.
+   *  0.618.0: `keySaved` records whether the recovery key for THIS key id was
+   *  saved (pasted back) or skipped on the §5 screen; while it's missing, the
+   *  reminder runs (src/secure-key-reminder.ts). */
+  secure?: SecureMarker;
 }
 
 /** 0.558.0: one folded folder (see src/folder-fold.ts), keyed in
@@ -460,6 +473,15 @@ export interface StashpadSettings {
    *  back to its default, so only EDITED submenus are stored. Separate from the
    *  ⋮ menu's contextSubmenus — the two menus are edited independently. */
   zapSubmenus: Record<string, { name: string; icon: string; items: string[] }>;
+  /** 0.621.0: per-item device choice for the ⚡ menu's top-level entries (an
+   *  action, a command or a whole `zapsub:` submenu). Missing = both kinds of
+   *  device. Kept apart from zapMenuOrder so the order list stays plain ids. */
+  zapMenuPlatforms: Record<string, "desktop" | "mobile">;
+  /** 0.621.0: same, for the ⭐ star menu's items. */
+  quickMenuPlatforms: Record<string, "desktop" | "mobile">;
+  /** 0.621.0: device-limited actions (DEVICE_LIMITED_ACTIONS) the user has
+   *  forced back on for the device they normally can't run on. */
+  forceDeviceActions: string[];
   /** 0.579.2: the ⚡ defaults (zapDefaultSignatures) this install has already
    *  been offered, so a new default reaches a customized ⚡ menu once and a
    *  built-in the user removes stays removed. Absent until the first load. */
@@ -691,6 +713,21 @@ export interface StashpadSettings {
    *  it. `prefs` is the folder's encryption settings from before, restored by
    *  "Encrypt again". */
   encryptionPendingFolders: Record<string, EncryptionPendingFolder>;
+  /** 0.618.0: show "Create “X” as a secure folder" in the folder picker. Off by
+   *  default until secure folders can hold notes (step 4): before that, a
+   *  secure folder only opens on a "nothing can be written here yet" panel.
+   *  Synced, a preference. */
+  securePreview: boolean;
+  /** 0.620.7: lock an open secure folder after this many minutes without use
+   *  of its tab (0 = never). Counts real time, across restarts (each device's
+   *  own record, src/secure-idle.ts). Synced, a preference. */
+  secureIdleLockMin: number;
+  /** 0.620.7: lock every open secure folder when Obsidian goes to the
+   *  background (minimized, hidden, or a phone switching apps). */
+  secureLockOnBackground: boolean;
+  /** 0.618.0: the one-time Obsidian Sync note after creating a secure folder
+   *  ("Sync all other types") was shown. Synced, so it shows once per vault. */
+  secureSyncNoteShown: boolean;
   /** 0.577.0 (Focus view): pomodoro lengths in minutes, and how often a long
    *  break replaces a short one (0 = never). Synced — a preference. */
   focusWorkMin: number;
@@ -768,6 +805,16 @@ export interface StashpadSettings {
    *  folder has a stamp, the stamp says what its icon is. Stamped automatically
    *  on save; see src/folder-icon-merge.ts. Travels with `folderIcons` (same file). */
   folderIconStamps: Record<string, { t: number; icon: string | null }>;
+  /** 0.619.0: folder → its last secure-marker change: { t: ms, marker: the
+   *  `folderEncPrefs[f].secure` it was set to, or null = removed }. Lets two
+   *  synced devices merge the markers folder by folder, so a stale copy of
+   *  `folderEncPrefs` (merged as one value) can't drop a marker; where a folder
+   *  has a stamp, the stamp says what its marker is, and the result is written
+   *  back into `folderEncPrefs`. Stamped automatically on save; see
+   *  src/secure-marker-merge.ts. `was` (removals only): the key id removed; a
+   *  removal never removes a marker with another key id. Folder paths and key
+   *  ids only. */
+  secureMarkerStamps: Record<string, { t: number; marker: SecureMarker | null; was?: string }>;
   /** 0.118.3: when true, the folder switcher / creator modal also lists pinned
    *  notes (jump straight to one). Off by default to keep the picker focused on
    *  folders. */
@@ -874,6 +921,12 @@ export interface StashpadSettings {
    *  This periodically scans watched/Stashpad folders for notes new since the
    *  last scan and notifies for them. 0 = off (rely on file events only). */
   teamNotifyPollSeconds: number;
+  /** 0.624.0: desktop only. Re-read notes other computers added, changed or
+   *  deleted in the Stashpad folders on a network drive, every
+   *  `liveRefreshSeconds`, so they show without restarting (src/live-refresh.ts).
+   *  Off by default; leave off when the Shared Drive Refresh plugin is on. */
+  liveRefresh: boolean;
+  liveRefreshSeconds: number;
   /** Never notify for these author ids / folder names — the mute list. */
   mutedAuthors: string[];
   mutedFolders: string[];
@@ -968,6 +1021,10 @@ export interface StashpadSettings {
    *  hidden on any device; "off" never hides anything. The composer's squeeze
    *  button overrides it for the current height. See StashpadView.applySqueeze. */
   shortScreenLayout: "auto" | "always" | "off";
+  /** 0.614.0: open each tab's side pane by itself while the tab is wide
+   *  enough for side by side (StashpadView.SPLIT_ROW_MIN_WIDTH), and close it
+   *  again when the tab narrows. See StashpadView.syncSplitAutoOpen. */
+  splitPaneAutoOpen: boolean;
   /** 0.245.0: extensions that must NEVER open in the media viewer. Inverted
    *  from 0.244.0's include-list — see the comment on viewerHandles. The old
    *  `mediaViewerExtensions` key is deliberately dropped rather than migrated:
@@ -1489,6 +1546,9 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   contextMenuHidden: [],
   zapMenuOrder: [],
   zapSubmenus: {},
+  zapMenuPlatforms: {},
+  quickMenuPlatforms: {},
+  forceDeviceActions: [],
   draftsSurfacedFolders: [],
   draftsLaunchReminder: true,
   showNotePreviewButton: true,
@@ -1556,6 +1616,10 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   numericIdQuoteSweepDone: false,
   reEncryptWatch: [],
   encryptionPendingFolders: {},
+  securePreview: false,
+  secureIdleLockMin: 15,
+  secureLockOnBackground: false,
+  secureSyncNoteShown: false,
   focusWorkMin: 25,
   focusShortBreakMin: 5,
   focusLongBreakMin: 15,
@@ -1577,6 +1641,7 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   folderEncPrefs: {},
   folderIcons: {},
   folderIconStamps: {},
+  secureMarkerStamps: {},
   folderSwitcherIncludePinned: false,
   foldersAlwaysNewTab: false,
   importExcludePrefixes: "_",
@@ -1611,6 +1676,8 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   teamNotificationsDesktop: true,
   watchedFolders: [],
   teamNotifyPollSeconds: 90,
+  liveRefresh: false,
+  liveRefreshSeconds: 15,
   mutedAuthors: [],
   mutedFolders: [],
   showAuthor: true,
@@ -1637,6 +1704,7 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   mediaViewerOnClick: true,
   attachmentRailMode: "auto",
   shortScreenLayout: "auto",
+  splitPaneAutoOpen: false,
   mediaViewerExcludedExtensions: "",
   mediaViewerAllFileTypes: false,
   obscureReHides: true,
@@ -2377,6 +2445,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         "Optional per-folder encryption for notes you'd rather not leave in plaintext.",
         "Sidebar panels: folders, a detail pane, and aggregate archive/trash views.",
         "On a slow or network drive: a background maintenance window (Maintenance tab) that holds Stashpad's whole-vault sweeps outside your working hours.",
+        "On a shared network drive: Live refresh (Notifications tab, desktop) shows teammates' new, edited and deleted notes without restarting. Command: Check for notes changed on other computers.",
       ]) ul.createEl("li", { text: line });
     }, ["features", "what can it do"]));
 
@@ -2535,6 +2604,32 @@ export class StashpadSettingTab extends PluginSettingTab {
               t.inputEl.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") void commit(); });
             }),
             ["team", "network", "drive", "poll", "interval", "scan", "shared"]),
+          // 0.624.0: live refresh (src/live-refresh.ts).
+          this.renderDef("Live refresh (desktop)",
+            "For a vault on a network drive: every few seconds, re-read notes that other computers added, changed or deleted in your Stashpad folders, so they show without restarting Obsidian. Only reads the drive; never changes it. Leave this off if the Shared Drive Refresh plugin is on: it does the same for the whole vault, and both would read the drive twice. If you share a drop folder or use auto-import, turn those on for one computer only, or every computer imports the same file.",
+            (s) => s.addToggle((t) => t.setValue(s0.liveRefresh).onChange(async (v) => {
+              s0.liveRefresh = v;
+              await this.plugin.saveSettings();
+              this.plugin.restartLiveRefresh();
+            })),
+            ["live", "refresh", "network", "drive", "shared", "coworker", "reload", "restart", "changes"]),
+          this.renderDef("Live refresh: check every (seconds)",
+            "How soon other people's changes show when live refresh is on. 15 is a good default; the lowest is 5.",
+            (s) => s.addText((t) => {
+              t.setValue(String(s0.liveRefreshSeconds ?? 15)).setPlaceholder("15");
+              const commit = async () => {
+                const n = parseInt(t.getValue(), 10);
+                s0.liveRefreshSeconds = Number.isFinite(n) ? Math.max(5, n) : 15;
+                t.setValue(String(s0.liveRefreshSeconds));
+                await this.plugin.saveSettings();
+                this.plugin.restartLiveRefresh();
+              };
+              t.inputEl.type = "number";
+              t.inputEl.min = "5";
+              t.inputEl.addEventListener("blur", () => void commit());
+              t.inputEl.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") void commit(); });
+            }),
+            ["live", "refresh", "interval", "seconds", "network", "drive"]),
           this.renderDef("Mute these folders",
             "Comma-separated folder paths that should never notify, even when watched.",
             (s) => s.addText((t) => {
@@ -2693,6 +2788,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         this.itemButtonsBody(h, rebuild);
         this.contextMenuBody(h, rebuild);
         this.zapMenuBody(h, rebuild);
+        this.deviceLimitedBody(h, rebuild);
         this.iconRegistryBody(h, rebuild);
         this.composerActionButtonBody(h);
         this.reactionsBody(h, rebuild);
@@ -3248,7 +3344,9 @@ export class StashpadSettingTab extends PluginSettingTab {
           (ids) => { this.plugin.settings.quickMenuActions = ids; },
           "No actions yet — the star button is hidden. Add some below.",
           // 0.579.1: the same set the star menu can show (catalog + runnable extras).
-          { defs: [...NOTE_ACTION_CATALOG, ...CONTEXT_EXTRA_ACTIONS.filter((a) => QUICK_MENU_EXTRA_IDS.includes(a.id))] });
+          { defs: [...NOTE_ACTION_CATALOG, ...CONTEXT_EXTRA_ACTIONS.filter((a) => QUICK_MENU_EXTRA_IDS.includes(a.id))],
+            // 0.621.0: per-item Both / Desktop / Mobile.
+            platforms: { get: () => this.plugin.settings.quickMenuPlatforms ?? {}, set: (m) => { this.plugin.settings.quickMenuPlatforms = m; } } });
   }
 
   /** 0.320.0: item-button builder — user command buttons ON each note row. */
@@ -3518,6 +3616,8 @@ export class StashpadSettingTab extends PluginSettingTab {
       {
         defs: [...ZAP_ADDABLE, ...subDefs],
         defaultOrder: ZAP_DEFAULT_ORDER,
+        // 0.621.0: per-item Both / Desktop / Mobile (a whole submenu included).
+        platforms: { get: () => this.plugin.settings.zapMenuPlatforms ?? {}, set: (m) => { this.plugin.settings.zapMenuPlatforms = m; } },
         labelFor: (id) => this.zapLabel(id),
         rowExtra: (row, id) => {
           if (!id.startsWith("zapsub:")) { const note = this.menuItemNote(id, "zap"); if (note) row.setDesc(note); return; } // 0.579.4
@@ -3841,6 +3941,58 @@ export class StashpadSettingTab extends PluginSettingTab {
   /** 0.320.0: a reorderable list of note-action ids (catalog ids or
    *  `cmd:<obsidian id>`), with add / remove / move up / move down. Shared by the
    *  star menu and the item-button builders. Re-renders `host` in place. */
+  /** 0.621.0: the Both / Desktop / Mobile control on a ⚡ / ⭐ menu row. An
+   *  action that can only run on one kind of device shows that instead of a
+   *  choice (force it on under Device-limited actions). */
+  private menuPlatformControl(row: Setting, id: string, p: { get: () => Record<string, MenuPlatform>; set: (m: Record<string, MenuPlatform>) => void }): void {
+    const lim = DEVICE_LIMITED_ACTIONS[id];
+    if (lim) {
+      const forced = (this.plugin.settings.forceDeviceActions ?? []).includes(id);
+      const span = row.controlEl.createSpan({ cls: "setting-item-description stashpad-menu-platform-fixed", text: forced ? "Both" : TOOLBAR_PLATFORM_SHORT[lim.only] });
+      span.title = forced
+        ? "Forced on for every device under Device-limited actions"
+        : `Only works on ${lim.only}. Force it on under Device-limited actions.`;
+      return;
+    }
+    row.addDropdown((d) => {
+      for (const v of ["both", "desktop", "mobile"] as const) d.addOption(v, TOOLBAR_PLATFORM_SHORT[v]);
+      d.selectEl.title = "Show this item on desktop, mobile or both";
+      d.selectEl.addClass("stashpad-menu-platform");
+      d.setValue(p.get()[id] ?? "both").onChange(async (v) => {
+        const m = { ...p.get() };
+        const val = readToolbarPlatform(v);
+        if (val === "both") delete m[id]; else m[id] = val;
+        p.set(m);
+        await this.plugin.saveSettings();
+        this.plugin.refreshAllStashpadViews();   // star buttons are drawn per row
+      });
+    });
+  }
+
+  /** 0.621.0: actions that only work on one kind of device are hidden on the
+   *  other kind everywhere (⋮ menu, ⚡ menu, star menu, item buttons). This is
+   *  where to force one back on, e.g. if it turns out to work for you. */
+  private deviceLimitedBody(host: HTMLElement, rebuild: () => void): void {
+    this.sectionHeader(host, "📵 Device-limited actions", "Some actions only work on desktop or only on a phone or tablet. They're hidden from every menu and row button on the other kind of device. Turn one on here to show it everywhere anyway.");
+    for (const [id, lim] of Object.entries(DEVICE_LIMITED_ACTIONS)) {
+      const other = lim.only === "desktop" ? "phones and tablets" : "desktop";
+      new Setting(host)
+        .setName(`${noteAction(id)?.label ?? id} — ${lim.only} only`)
+        .setDesc(lim.why)
+        .addToggle((t) => t
+          .setTooltip(`Show on ${other} anyway`)
+          .setValue((this.plugin.settings.forceDeviceActions ?? []).includes(id))
+          .onChange(async (on) => {
+            const cur = new Set(this.plugin.settings.forceDeviceActions ?? []);
+            if (on) cur.add(id); else cur.delete(id);
+            this.plugin.settings.forceDeviceActions = [...cur];
+            await this.plugin.saveSettings();
+            this.plugin.refreshAllStashpadViews();   // item buttons are drawn per row
+            rebuild();                               // the ⚡ / ⭐ rows show forced / not
+          }));
+    }
+  }
+
   private actionListBuilder(host: HTMLElement, getIds: () => string[], setIds: (ids: string[]) => void, emptyText: string, opts?: {
     allowCustom?: boolean; catalogIds?: readonly string[]; defaultOrder?: readonly string[]; ctxHide?: boolean; alwaysList?: readonly string[]; resetTo?: readonly string[];
     /** 0.529.0: the "Add action…" list, replacing the catalog (⚡ menu: its own actions + extras). */
@@ -3852,6 +4004,9 @@ export class StashpadSettingTab extends PluginSettingTab {
     /** 0.529.0: extra buttons on the add row (divider, new submenu). `ids` reads the
      *  CURRENT effective list; `commit` saves + re-renders the list. */
     addExtra?: (addRow: Setting, ids: () => string[], commit: (ids: string[]) => Promise<void>) => void;
+    /** 0.621.0: a per-row Both / Desktop / Mobile choice (⚡ and ⭐ menus).
+     *  Stored beside the id list; entries for removed rows are dropped on save. */
+    platforms?: { get: () => Record<string, MenuPlatform>; set: (m: Record<string, MenuPlatform>) => void };
   }): void {
     const wrap = host.createDiv({ cls: "stashpad-action-builder" });
     const registry: Record<string, { name?: string }> = (this.app as any).commands?.commands ?? {};
@@ -3887,6 +4042,9 @@ export class StashpadSettingTab extends PluginSettingTab {
     });
     const rerender = async (persist: boolean, ids: string[]) => {
       setIds(ids);
+      // An empty list means "use the defaults" (⚡ Reset), and those rows are still
+      // in the menu, so prune against the list actually in effect.
+      if (opts?.platforms) opts.platforms.set(cleanMenuPlatforms(opts.platforms.get(), ids.length ? ids : [...(opts.defaultOrder ?? [])]));
       if (persist) await this.plugin.saveSettings();
       wrap.empty();
       build(ids);
@@ -3918,6 +4076,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         const ic = row.nameEl.createSpan({ cls: "stashpad-cmdicon-preview" });
         setIcon(ic, icon); row.nameEl.prepend(ic);
         opts?.rowExtra?.(row, id);
+        if (opts?.platforms && id !== "sep") this.menuPlatformControl(row, id, opts.platforms);
         row.addExtraButton((b) => b.setIcon("arrow-up").setTooltip("Move up").setDisabled(i === 0).onClick(async () => {
           const n = ids.slice(); [n[i - 1], n[i]] = [n[i], n[i - 1]]; await rerender(true, n);
         }));
@@ -4117,7 +4276,10 @@ export class StashpadSettingTab extends PluginSettingTab {
       }).open();
   }
   private promptUnlockFolder(folder: string): void {
-    new EncryptionPasswordModal(this.app, { mode: "unlock", offerKeychain: true, title: `Unlock “${folder.split("/").pop()}”`, intro: "Enter this folder's password.",
+    const secure = this.plugin.encryption.isSecureFolderKey(folder);   // 0.617.0
+    new EncryptionPasswordModal(this.app, { mode: "unlock", offerKeychain: true, title: `Unlock “${folder.split("/").pop()}”`,
+      intro: secure ? "Enter this folder's password or recovery key." : "Enter this folder's password.",
+      currentPlaceholder: secure ? "Password or recovery key" : undefined,
       onSubmit: async ({ current, remember }) => { const ok = await this.plugin.encryption.unlockFolder(folder, current!, remember); if (!ok) return "Wrong password. Try again."; new Notice("Folder unlocked."); this.update?.(); this.pfeRerender?.(); return null; } }).open();
   }
 
@@ -4192,6 +4354,23 @@ export class StashpadSettingTab extends PluginSettingTab {
         ? `Inherits “${(owner!.split("/").pop()) || owner}”'s password · ${unlocked ? "unlocked" : "locked"}`
         : "Uses the vault password";
 
+    // 0.618.0: a secure folder whose key file hasn't reached this device. Never
+    // offer "Set folder password…" here: it would give the folder a second,
+    // ordinary key, and the secure folder would quietly become a lockable one.
+    if (prefs.secure && !hasOwn && !inherited) {
+      new Setting(host).setName("Secure folder")
+        .setDesc("This folder's key file isn't on this device yet. It may still be syncing. If you use Obsidian Sync, turn on syncing of all other file types in its settings, on every device.");
+      // The way out of a LEFTOVER marker (a deleted secure folder whose name
+      // was reused, or a folder made in the file explorer): forget it, on the
+      // person's say-so only, since another device may still be syncing a key.
+      new Setting(host).setName("Not a secure folder?")
+        .setDesc("If this folder was never made secure on another device, or that secure folder was deleted, the old marker can be forgotten and the folder treated as a normal one.")
+        .addButton((b) => b.setButtonText("Forget the marker…").onClick(() => {
+          void this.plugin.forgetSecureMarker(folder).then((done) => { if (done) { this.update?.(); this.pfeRerender?.(); } });
+        }));
+      return;
+    }
+
     const head = new Setting(host).setName("Password").setDesc(status);
     if (inherited) {
       head.addButton((b) => b.setButtonText("Manage on parent folder").onClick(() => { this.pfeSelected = owner; this.update?.(); this.pfeRerender?.(); }));
@@ -4203,14 +4382,18 @@ export class StashpadSettingTab extends PluginSettingTab {
       // (0.135.0: the per-folder "Lock (forget password)" button is gone, same
       // reasoning as the vault-level "Lock now". Encrypting/decrypting the
       // folder's content is the "Encrypt this folder's notes" toggle below.)
-      head.addButton((b) => b.setButtonText("Change password…").onClick(() => this.promptChangeFolderPassword(folder)));
+      // 0.617.0: not for secure folders yet (their recovery key is the password;
+      // changing it needs step 7's "Set your own password").
+      if (!enc.isSecureFolderKey(folder)) head.addButton((b) => b.setButtonText("Change password…").onClick(() => this.promptChangeFolderPassword(folder)));
     }
 
     // 0.142.1: optional recovery password — a SECOND password that unlocks the same
     // folder, in case the primary is lost. Only offered once the folder owns its key
     // AND is unlocked (setting it wraps the live DEK). Managing recovery for an
     // inherited folder happens on its key-owning parent.
-    if (hasOwn && unlocked) {
+    // 0.617.1: not for secure folders: their recovery key is their recovery
+    // mechanism, and the recovery slot is reserved for it (step 7).
+    if (hasOwn && unlocked && !enc.isSecureFolderKey(folder)) {
       const hasRec = this.plugin.encryption.folderHasRecovery(folder);
       const rec = new Setting(host).setName("Recovery password")
         .setDesc(hasRec
@@ -4218,6 +4401,44 @@ export class StashpadSettingTab extends PluginSettingTab {
           : "Optional second password that also unlocks this folder. Only worth it if you store it somewhere SEPARATE from the main password — two entries in the same password manager don't protect you from losing that manager. Recommended for SHARED folders: it survives someone else changing the main password.");
       rec.addButton((b) => b.setButtonText(hasRec ? "Change recovery…" : "Add recovery…").onClick(() => this.promptSetFolderRecovery(folder)));
       if (hasRec) rec.addButton((b) => { b.setButtonText("Remove recovery").onClick(() => this.promptRemoveFolderRecovery(folder)); b.buttonEl.addClass("mod-warning"); });
+    }
+
+    // 0.617.0: secure folders keep their generated recovery key in this device's
+    // keychain; this shows it again (design §4, "Show it again later"). Offered
+    // locked or unlocked: reading it needs no unlock, and it's how a user who
+    // skipped saving it can still save it now.
+    if (hasOwn && enc.isSecureFolderKey(folder)) {
+      new Setting(host).setName("Recovery key")
+        .setDesc("The generated key that opens this secure folder. Shown only on a device that has it saved.")
+        .addButton((b) => b.setButtonText("Show recovery key…").onClick(() => {
+          new RecoveryKeyModal(this.app, folder.split("/").pop() || folder, () => enc.savedRecoveryKey(folder)).open();
+        }));
+    }
+
+    // 0.618.0: an ordinary key under a leftover secure marker (a lockable folder
+    // renamed onto an old secure folder's name). The marker still puts the
+    // folder on the hold, so offer the way out here too.
+    if (prefs.secure && hasOwn && !enc.isSecureFolderKey(folder)) {
+      new Setting(host).setName("Leftover secure-folder mark")
+        .setDesc("This folder has an ordinary password, but it's still marked as a secure folder, probably from an older folder with the same name. While marked, nothing can be written in it.")
+        .addButton((b) => b.setButtonText("Forget the marker…").onClick(() => {
+          void this.plugin.forgetSecureMarker(folder).then((done) => { if (done) { this.update?.(); this.pfeRerender?.(); } });
+        }));
+    }
+
+    // 0.618.0: a secure folder is always encrypted, so none of the lockable
+    // folder's options below (encrypt/unlock toggles, archive, trash, idle
+    // re-encrypt, subfolders) apply. Its notes can't be written until step 4.
+    if (hasOwn && enc.isSecureFolderKey(folder)) {
+      new Setting(host).setName("Secure folder")
+        .setDesc("Always encrypted. Editing notes in a secure folder comes in a later version, so nothing can be written in it yet.");
+      if (keySavePending(prefs.secure)) {
+        new Setting(host).setName("Recovery key not saved yet")
+          .setDesc("Save it in your password manager and paste it back to check it. Until then, you're reminded each time Obsidian starts.")
+          .addButton((b) => b.setButtonText("Save it…").setCta().onClick(() => openSaveRecoveryKey(this.plugin, folder, () => { this.update?.(); this.pfeRerender?.(); })))
+          .addButton((b) => b.setButtonText("Stop reminding…").onClick(() => confirmSkipRecoveryKey(this.plugin, folder, () => { this.update?.(); this.pfeRerender?.(); })));
+      }
+      return;
     }
 
     const setPref = async (patch: Partial<FolderEncPrefs>) => {
@@ -4569,7 +4790,7 @@ export class StashpadSettingTab extends PluginSettingTab {
     }, ["icon", "folder", "tab", "lucide", "emoji", "switcher"]));
 
     // 0.611.0: short-screen layout (see StashpadView.applySqueeze).
-    cats.listDisplay.push(this.renderDef("Short-screen layout", "When the visible part of the view gets short (the keyboard is up, a small phone, a foldable's outer screen), hide the bars in layers so the notes and the composer keep the room: first the breadcrumb, then the bottom toolbar, draft tabs and note timestamps (the jump-to-level button moves to the title bar), then tighter spacing. The formatting toolbar always stays. Everything comes back when there is room again. Auto does this on phones and tablets only; Always keeps everything hidden on every device; Off never hides anything. On phones and tablets, a button in the view's title bar shows or hides the bars until the height changes again.", (row) => {
+    cats.listDisplay.push(this.renderDef("Short-screen layout", "When the visible part of the view gets short (a small phone, a foldable's outer screen), hide the bars in layers so the notes and the composer keep the room: first the breadcrumb, then the bottom toolbar, draft tabs and note timestamps (the jump-to-level button moves to the title bar), then tighter spacing. The formatting toolbar always stays. Everything comes back when there is room again. Auto does this on phones and tablets only; Always keeps everything hidden on every device; Off never hides anything. On phones and tablets, a button in the view's title bar shows or hides the bars until the height changes again.", (row) => {
       row.addDropdown((dd) => {
         dd.addOption("auto", "Auto");
         dd.addOption("always", "Always");
@@ -4581,6 +4802,11 @@ export class StashpadSettingTab extends PluginSettingTab {
         });
       });
     }, ["short", "small", "screen", "height", "keyboard", "phone", "mobile", "foldable", "compact", "hide", "bars", "breadcrumb", "toolbar", "squeeze"]));
+
+    // 0.614.0: open the side pane automatically on wide tabs.
+    cats.listDisplay.push(toggle("Open the side pane on wide screens", "Open each tab's side pane by itself when the tab is wide enough to show it side by side (at least 700 pixels: a desktop window, a tablet, a foldable opened sideways), and close it again when the tab gets narrow. The pane shows whatever you last picked for that tab. If you hide it yourself, it stays hidden until the tab next goes from narrow to wide. A pane you open yourself stays open at any width.",
+      () => this.plugin.settings.splitPaneAutoOpen, (v) => { this.plugin.settings.splitPaneAutoOpen = v; },
+      ["side", "pane", "split", "details", "wide", "tablet", "foldable", "duo", "automatic", "open", "panel", "two"]));
 
     // 0.374.0: the note-preview button + the expand/collapse toggle — two
     // independent per-row affordances for reading a long note.
@@ -5456,6 +5682,58 @@ export class StashpadSettingTab extends PluginSettingTab {
     const enc = this.plugin.encryption;
     const items: SettingDefinitionItem[] = [];
 
+    // 0.618.0: secure folders whose recovery key wasn't saved yet ("Remind me
+    // later" on the §5 screen). First, like the 0.600.2 list below, and only
+    // while there are any. "Stop reminding…" is the same typed-phrase Skip.
+    const keysPending = pendingKeyFolders(this.plugin.settings.folderEncPrefs).filter((f) => !!this.app.vault.getAbstractFileByPath(f));
+    if (keysPending.length) {
+      items.push(this.sectionDef("Recovery keys not saved yet", "These secure folders' recovery keys haven't been saved and checked. A recovery key is the only way to open a secure folder on another device or after a reset.", (host) => {
+        for (const folder of keysPending) {
+          const here = enc.hasSavedRecoveryKey(folder);
+          new Setting(host)
+            .setName(`🔑 ${folder}`)
+            .setDesc(here ? "The key is in this device's keychain." : "The key isn't in this device's keychain. Save it from the device that created this folder.")
+            .addButton((b) => b.setButtonText("Save it…").setCta().setDisabled(!here)
+              .onClick(() => openSaveRecoveryKey(this.plugin, folder, () => this.update())))
+            .addButton((b) => b.setButtonText("Open")
+              .onClick(() => void this.plugin.openFolderInStashpad(folder)))
+            .addButton((b) => b.setButtonText("Stop reminding…")
+              .onClick(() => confirmSkipRecoveryKey(this.plugin, folder, () => this.update())));
+        }
+      }));
+    }
+
+    // 0.618.0: the folder picker's "Create “X” as a secure folder" row. Off by
+    // default until secure folders can hold notes (step-3 Q1-A).
+    items.push(this.sectionDef("Secure folders (preview)", "A secure folder is always encrypted: Stashpad makes its password for you, saves it in this device's keychain and shows it once as a recovery key. You can read and add notes in one; editing, moving and deleting them come in a later version.", (host) => {
+      new Setting(host).setName("Offer secure folders when creating a folder")
+        .setDesc("Adds a secure folder choice next to the folder picker's create option.")
+        .addToggle((t) => t.setValue(this.plugin.settings.securePreview === true).onChange(async (v) => {
+          this.plugin.settings.securePreview = v;
+          await this.plugin.saveSettings();
+        }));
+      // 0.620.7: the idle and background locks (src/secure-idle.ts).
+      const label = (m: number): string => m === 0 ? "Never" : m < 60 ? `After ${m} minute${m === 1 ? "" : "s"}` : `After ${m / 60} hour${m === 60 ? "" : "s"}`;
+      new Setting(host).setName("Lock when not used")
+        .setDesc("Locks an open secure folder when its tab hasn't been used for this long, clearing any unsent text in its box. The time keeps counting while Obsidian is closed or the computer sleeps.")
+        .addDropdown((d) => {
+          const cur = idleLimitMin(this.plugin.settings.secureIdleLockMin);
+          const opts: number[] = [...IDLE_LOCK_CHOICES];
+          if (!opts.includes(cur)) opts.push(cur);
+          for (const m of opts.sort((a, b) => a - b)) d.addOption(String(m), label(m));
+          d.setValue(String(cur)).onChange(async (v) => {
+            this.plugin.settings.secureIdleLockMin = idleLimitMin(Number(v));
+            await this.plugin.saveSettings();
+          });
+        });
+      new Setting(host).setName("Lock when Obsidian goes to the background")
+        .setDesc("Locks every open secure folder when every Obsidian window is minimized or hidden, or when a phone switches to another app. Unsent text in its box is cleared.")
+        .addToggle((t) => t.setValue(this.plugin.settings.secureLockOnBackground === true).onChange(async (v) => {
+          this.plugin.settings.secureLockOnBackground = v;
+          await this.plugin.saveSettings();
+        }));
+    }));
+
     // 0.600.2: folders that were unlocked so they could be moved or renamed. Shown
     // first, and only while there are any, so it can't be scrolled past.
     const pending = Object.entries(this.plugin.settings.encryptionPendingFolders ?? {});
@@ -5511,6 +5789,13 @@ export class StashpadSettingTab extends PluginSettingTab {
       );
       warn.createEl("p").setText(
         "Store the password in a password manager (1Password, Bitwarden, KeePass…) — that alone is what saves you, and it lives outside the keychain so it survives the events above. A Recovery password is a SECOND way in, but only helps if you keep it somewhere separate from the main one (a different manager, printed, or with someone you trust); two entries in the same manager add little. Do set one for SHARED folders — it survives a collaborator changing the main password.",
+      );
+      // 0.615.0: Obsidian Sync never syncs dot files and, by default, only syncs
+      // Markdown, images, audio, video and PDFs. Locked notes (.stashenc + their
+      // .stashmeta) and the key copy (_stashpad-key.stashkey) need "Sync all other
+      // types"; .stashkey itself never syncs there, which is why the copy exists.
+      warn.createEl("p").setText(
+        "Using Obsidian Sync? On every device, open its sync settings and turn on the option to sync all other types. Without it, Obsidian Sync leaves out your locked notes and the folder's key file, so other devices can't open your encrypted folders, and if this device is lost, so is your encrypted content. Each encrypted folder keeps its key in two files: a hidden .stashkey, which Obsidian Sync never copies, and a visible _stashpad-key.stashkey copy, which it does copy once that option is on. Don't delete either one.",
       );
       warn.createEl("p").setText(
         "⚠️ AI-built, NOT human-audited. This encryption was written by an AI assistant — not reviewed or security-audited by a human. Treat it as best-effort protection against a casual snoop, not a guarantee — and always keep your own unencrypted backups of anything important.",
@@ -5596,9 +5881,21 @@ export class StashpadSettingTab extends PluginSettingTab {
       // top-level section only carries the vault-wide "remove all encryption"
       // safety valve (bulk-decrypt + delete every folder key). It's shown ONLY when
       // something is actually encrypted — nothing to remove otherwise.
+      // 0.618.0: refused while a secure folder exists. Removing deletes every
+      // folder's key file, and a secure folder's notes would then be unreadable
+      // for good (there is no plain copy to decrypt back to). Its markers are
+      // deliberately left alone either way (0.617.1).
+      // Real secure folders only: a marker whose key file is here and names it
+      // (a leftover marker has no key to lose, so it mustn't block this).
+      const secureHere = Object.entries(this.plugin.settings.folderEncPrefs ?? {})
+        .filter(([f, v]) => !!v?.secure && !!f && enc.hasOwnFolderKey(f) && enc.isSecureFolderKey(f))
+        .map(([f]) => f);
       if (!enc.hasAnyFolderKey()) {
         new Setting(host).setName("Remove all encryption")
           .setDesc("Nothing is encrypted in this vault yet. Give a folder a password under “Per-Folder Passwords” below to start.");
+      } else if (secureHere.length) {
+        new Setting(host).setName("Remove all encryption")
+          .setDesc(`Not available while this vault has a secure folder (${secureHere.map((f) => `“${f.split("/").pop() || f}”`).join(", ")}). Removing every key would make its notes impossible to open.`);
       } else
       new Setting(host).setName("Remove all encryption").setDesc("Decrypts everything back to plaintext and deletes every folder's password/key. If anything is still locked, you'll be offered to decrypt it (needs each folder's password) or — if a password is lost — permanently delete it. Then type the confirmation phrase.").addButton((b) => {
         const runRemoval = async (): Promise<void> => {
@@ -5672,6 +5969,12 @@ export class StashpadSettingTab extends PluginSettingTab {
                 // (Decrypt path already emptied `_deleted/`, so this is a no-op there.)
                 const leftover = await this.plugin.listDeletedTrash();
                 for (const it of leftover) await this.plugin.purgeDeletedAt(it.blob);
+                // (0.617.1: secure-folder markers are deliberately NOT cleared
+                // here. They are inert without their key, and clearing them is
+                // unsafe: Obsidian Sync never copies the hidden `.stashkey`, so
+                // another device can keep the key while the cleared marker syncs
+                // to it, turning that folder into an unmarked key (fifth blind
+                // review). createSecureFolder asks before replacing a leftover.)
                 await enc.clear(); new Notice("Encryption removed."); this.update?.();
               },
             }).open();

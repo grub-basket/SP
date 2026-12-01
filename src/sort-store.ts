@@ -1,5 +1,6 @@
 import type { App } from "obsidian";
 import { STASHPAD_SIDECAR_FILES, type StashpadId } from "./types";
+import { inSecureFolder } from "./secure-write-guard";
 
 /** Per-folder sort-mode store. Mirrors the OrderStore pattern: maintains a
  *  `{ parentId: SortMode }` map in `<folder>/.stashpad-sort.json`, loaded
@@ -76,6 +77,7 @@ export class SortStore {
   /** Schedule a debounced write of the sort-mode map. See OrderStore.save for
    *  the rationale — same pattern, same window. */
   async save(folder: string): Promise<void> {
+    if (inSecureFolder(folder)) return;   // 0.620.1: nothing plain in a secure folder
     this.scheduleWrite(folder);
   }
 
@@ -128,6 +130,7 @@ export class SortStore {
   }
 
   private async writeNow(folder: string): Promise<void> {
+    if (inSecureFolder(folder)) return;   // 0.620.1
     const prev = this.writeInFlight.get(folder) ?? Promise.resolve();
     const next = prev.then(() => this.doWrite(folder));
     this.writeInFlight.set(folder, next);

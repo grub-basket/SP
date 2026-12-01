@@ -1,10 +1,20 @@
 import type { App } from "obsidian";
 import type { LogEvent } from "./types";
+import { inSecureFolder } from "./secure-write-guard";
 
 /** StashpadLog persists action history + integrity state in a private
  *  directory. The directory path is supplied by the caller — historically
  *  it was `.stashpad/` at the vault root; it now defaults to the plugin's
  *  own private folder (set via the plugin's pluginPrivatePath helper). */
+/** 0.620.1: any string in `v` (objects and arrays searched three levels deep)
+ *  that names a path in a secure folder. */
+function namesSecurePath(v: unknown, depth: number): boolean {
+  if (typeof v === "string") return inSecureFolder(v);
+  if (depth >= 3 || !v || typeof v !== "object") return false;
+  const vals = Array.isArray(v) ? v : Object.values(v as Record<string, unknown>);
+  return vals.some((x) => namesSecurePath(x, depth + 1));
+}
+
 export class StashpadLog {
   /** Cached so we only check/create the directory once per session. */
   private dirOk = false;
@@ -51,7 +61,16 @@ export class StashpadLog {
    *  and persisted in the background. The log is write-only (nothing in the
    *  plugin reads it back), so there's no need for callers to await this.
    *  Errors are logged to the browser console instead of bubbling up. */
+  /** 0.620.1: set by the view that owns this log: true while that tab is on a
+   *  secure folder, so id-only entries (reorder, parent changes, ticks) about
+   *  its notes are dropped too. */
+  refuseWhen: (() => boolean) | null = null;
+
   append(ev: Omit<LogEvent, "ts"> & { ts?: string }): Promise<void> {
+    // 0.620.1: the log is plain JSON. Nothing about a secure folder's notes
+    // goes in it: an entry from a tab on a secure folder, or whose payload
+    // names a path in one (nested values too), is dropped.
+    if (this.refuseWhen?.() || (ev.payload && namesSecurePath(ev.payload, 0))) return Promise.resolve();
     // Auto-stamp author from the plugin's authorName setting if the
     // caller didn't already supply one. Most call sites don't think
     // about authorship; centralising it here means every log entry

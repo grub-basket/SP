@@ -2,7 +2,9 @@ import type { App } from "obsidian";
 import { encryptStash, decryptStash, argon2Available } from "./stash-crypto";
 import { newId } from "./id-service";
 import { KeyfileStore, type VaultKeyfile, type FolderKeyEntry, type KeyfilePasswordSlot } from "./vault-keyfile";
-import { FolderKeystore, type StashKey } from "./folder-keystore";
+import { FolderKeystore, KEYFILE_NAME, KEY_COPY_NAME, keyRev, type StashKey } from "./folder-keystore";
+import { folderKeychainId, vaultTag, generateRecoveryKey, normalizeRecoveryKey, recoveryKeychainId } from "./recovery-key";
+import type { SecureKey } from "./secure-note-format";
 
 /** Legacy base for a folder key's fallback keychain id (`<base>-f-<keyId>`) — used
  *  for folder entries created before per-key `kcId`s existed. */
@@ -75,10 +77,33 @@ function fromB64(b64: string): Uint8Array {
 
 const DEK_LEN = 32; // 256-bit per-folder key
 
+/** 0.617.1: thrown by plugin.createSecureFolder when the folder already has a
+ *  secure marker but no key file. Two cases look identical from here, and only
+ *  the person can tell them apart:
+ *  - another device made it secure and its key file hasn't synced yet: making
+ *    a new key here would give the folder two keys;
+ *  - the marker is a leftover (an interrupted attempt, or a deleted secure
+ *    folder whose name was reused): starting over is right.
+ *  The caller asks, then retries with `{ replaceStaleMarker: true }` if the
+ *  person chooses to start over here. */
+export class StaleSecureMarkerError extends Error {
+  readonly code = "stale-secure-marker";
+  constructor() {
+    super("This folder was made secure before, but its key isn't on this device. If you made it secure on another device, wait for sync to finish. If not, you can start over here.");
+    this.name = "StaleSecureMarkerError";
+  }
+}
+
 export class EncryptionService {
   /** Unlocked per-folder DEKs, keyed by cleaned OWNING folder path. Zeroed on
    *  lock()/lockFolder(). A folder with no entry here is locked (or unencrypted). */
   private folderSessionKeys = new Map<string, Uint8Array>();
+  /** 0.615.0: which key (keyId) each unlocked session above came from. Keys now
+   *  travel between devices, so a folder's key file can be replaced while a
+   *  session is open; sessionKey() drops a session whose key is no longer the
+   *  folder's key, rather than encrypting new content or re-wrapping a key file
+   *  with the wrong DEK. */
+  private folderSessionKeyIds = new Map<string, string>();
   private keyfiles: KeyfileStore;
   /** In-memory cache of the synced keyfile (refreshed via init()/refresh()). */
   private kf: VaultKeyfile | null = null;
@@ -105,6 +130,10 @@ export class EncryptionService {
     private app: App,
     private load: () => EncryptionConfig,
     private save: (cfg: EncryptionConfig) => Promise<void>,
+    /** 0.617.0: true when `folder` is a SECURE folder whose marker names this
+     *  key (`folderEncPrefs[folder].secure.keyId`, synced settings). Secure
+     *  folders get vault-scoped keychain names and the recovery key. */
+    private isSecureFolder: (folder: string, keyId: string) => boolean = () => false,
   ) { this.keyfiles = new KeyfileStore(app); this.folderKeystore = new FolderKeystore(app); }
 
   argonProbe(): Promise<boolean> { return argon2Available(); }
@@ -282,7 +311,7 @@ export class EncryptionService {
     const from = this.cleanFolder(oldPath), to = this.cleanFolder(newPath);
     if (!from || !to || from === to) return;
     const re = (p: string): string | null => (p === from ? to : p.startsWith(`${from}/`) ? to + p.slice(from.length) : null);
-    for (const m of [this.folderSessionKeys, this.folderKeyFiles, this.negativeProbes] as Map<string, unknown>[]) {
+    for (const m of [this.folderSessionKeys, this.folderSessionKeyIds, this.folderKeyFiles, this.negativeProbes] as Map<string, unknown>[]) {
       for (const k of [...m.keys()]) {
         const n = re(k);
         if (n === null || m.has(n)) continue;
@@ -368,6 +397,65 @@ export class EncryptionService {
     return out;
   }
 
+  /** 0.615.0: folders holding a visible key copy (KEY_COPY_NAME), from Obsidian's
+   *  in-memory file list. FREE, like encryptedContentFolders(). */
+  private keyCopyFolders(): Set<string> {
+    const out = new Set<string>();
+    try {
+      for (const f of this.app.vault.getFiles()) {
+        if (f.name !== KEY_COPY_NAME) continue;
+        const i = f.path.lastIndexOf("/");
+        out.add(this.cleanFolder(i < 0 ? "" : f.path.slice(0, i)));
+      }
+    } catch { /* vault not ready — the walk still finds them */ }
+    return out;
+  }
+
+  /** 0.615.0: give every known folder key its visible copy, so Obsidian Sync can
+   *  carry it to other devices. ADDITIVE: `.stashkey` is only read, never
+   *  written, moved or removed (FolderKeystore.ensureCopy). Waits for the complete
+   *  key index. Safe to run every start: a folder whose copy is current is
+   *  skipped after two reads. */
+  async backfillKeyCopies(): Promise<{ created: number; repaired: number }> {
+    await this.whenKeysReady();
+    let created = 0;
+    let repaired = 0;
+    for (const folder of [...this.folderKeyFiles.keys()]) {
+      if (this.unloaded) break;
+      const r = await this.folderKeystore.ensureCopy(folder);
+      if (r === "created") created++;
+      else if (r === "repaired") repaired++;
+    }
+    return { created, repaired };
+  }
+
+  /** 0.615.0: the key file a change should be built on, read fresh from disk. The
+   *  in-memory copy can be stale once a newer visible copy has arrived by sync,
+   *  and building on it would quietly undo the other device's change. Refuses if
+   *  the disk now holds a DIFFERENT key than the one unlocked in this session:
+   *  re-wrapping this session's DEK into that file would corrupt it. */
+  private async freshKeyFor(owner: string): Promise<StashKey | null> {
+    const cached = this.folderKeyFiles.get(owner) ?? null;
+    // No indexed key file (e.g. a key still served by the legacy keyfile): keep the
+    // old behaviour. A disk file we haven't matched to this session's DEK is not
+    // safe to build on.
+    if (!cached) return null;
+    const disk = await this.folderKeystore.read(owner);
+    const base = disk ?? cached;
+    // The key file we'd build on must be the key this session's DEK came from (not
+    // just the one the index last loaded: the index can move on while a session
+    // stays open).
+    const opened = this.folderSessionKeyIds.get(owner);
+    if (opened && base.keyId !== opened) {
+      throw new Error("This folder's key was replaced on another device. Restart Obsidian, unlock the folder again, then try again.");
+    }
+    if (!disk) return cached;
+    if (disk.keyId !== cached.keyId) {
+      throw new Error("This folder's key was replaced on another device. Restart Obsidian, unlock the folder again, then try again.");
+    }
+    return disk;
+  }
+
   /** Is `folder` (or one of its ancestors) a known key folder? Mirrors
    *  `owningFolder()`'s inheritance rule: a subfolder uses its nearest keyed
    *  ancestor's key. */
@@ -436,6 +524,16 @@ export class EncryptionService {
       }
       found.set(hit.folder, hit.sk);
       covered.add(hit.folder);
+    }
+
+    // 0.615.0: visible key copies ARE in Obsidian's file index, so a key that
+    // arrived by sync (Obsidian Sync never carries `.stashkey`) is found here for
+    // free, even for a folder the registry has never seen.
+    for (const folder of this.keyCopyFolders()) {
+      if (found.has(folder)) continue;
+      if (this.unloaded) return false;
+      const sk = await this.folderKeystore.read(folder);
+      if (sk) { found.set(folder, sk); covered.add(folder); }
     }
 
     if (this.unloaded) return false;
@@ -539,6 +637,44 @@ export class EncryptionService {
       this.probeInFlight.set(f, p);
     }
     return p;
+  }
+
+  /** 0.615.1: re-read one folder's key files and load what's on disk now.
+   *
+   *  A password changed on another device arrives as a newer visible key copy,
+   *  but the index only re-walks a minute after sync goes quiet, or every 10
+   *  minutes. Until then it held the OLD key, whose slot still opened with the
+   *  OLD password, so the old password kept working here after the change had
+   *  synced. Called before every unlock and as soon as the visible copy changes.
+   *
+   *  Only for a folder the index already knows: its entry is replaced by
+   *  `folderKeystore.read()`'s answer (the newer of `.stashkey` and its copy), the
+   *  same thing the next walk would load. Never moves an entry BACK to an older
+   *  revision of the same key: while the copy is half-synced and unreadable,
+   *  read() returns the older `.stashkey`, which still has the old password. Files
+   *  that can't be read change nothing (the walk decides absence), and a key the
+   *  index doesn't know yet is left to the walk and recheckFolderKeyOnDisk, as
+   *  before. Never throws. */
+  async reloadFolderKey(folder: string): Promise<void> {
+    if (this.unloaded) return;
+    const f = this.cleanFolder(folder);
+    const before = this.folderKeyFiles.get(f);
+    if (!before) return;
+    let disk: StashKey | null = null;
+    try { disk = await this.folderKeystore.read(f); } catch { return; }
+    if (!disk || this.unloaded) return;
+    // Re-check after the read: the walk may have dropped the key, a rename may
+    // have moved it, or another reload may have loaded a newer one meanwhile.
+    const now = this.folderKeyFiles.get(f);
+    if (!now) return;
+    if (JSON.stringify(disk) === JSON.stringify(now)) return;
+    const sameKey = disk.keyId === now.keyId;
+    if (sameKey && keyRev(disk) < keyRev(now)) return;  // an older revision: never go back
+    if (now !== before && !(sameKey && keyRev(disk) > keyRev(now))) return; // changed meanwhile: only a strictly newer revision wins
+    // Same publish discipline as setupFolderKey: an in-flight walk may have read
+    // the older file, and must not publish it over this one.
+    this.indexEpoch++;
+    this.rememberKeyFolder(f, disk);
   }
 
   private async probeFolderChain(f: string): Promise<boolean> {
@@ -659,8 +795,13 @@ export class EncryptionService {
           let listing: { files: string[]; folders: string[] };
           try { listing = await this.app.vault.adapter.list(dir); } catch { continue; }
           for (const f of listing.files ?? []) {
-            if (f === ".stashkey" || f.endsWith("/.stashkey")) {
+            // 0.615.0: the visible copy counts too. On an Obsidian Sync device it
+            // is the ONLY key file (Sync never carries `.stashkey`). read() takes
+            // the newer of the two, so a folder holding both resolves once.
+            const name = f.slice(f.lastIndexOf("/") + 1);
+            if (name === KEYFILE_NAME || name === KEY_COPY_NAME) {
               const folder = f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "";
+              if (found.has(this.cleanFolder(folder))) continue;
               const sk = await this.folderKeystore.read(folder);
               if (sk) found.set(this.cleanFolder(folder), sk);
             }
@@ -700,7 +841,7 @@ export class EncryptionService {
       keyId: sk.keyId,
       folderPath: this.cleanFolder(folderPath),
       label: sk.slots[0]?.label ?? "Folder password",
-      kcId: this.folderKcId(folderPath, sk.keyId),
+      kcId: this.keychainIdForKey(folderPath, sk.keyId),
       passwordSlots: sk.slots.map((s) => ({ id: s.id, label: s.label, wrapped: s.wrapped, kdf: s.kdf, createdAt: s.createdAt })),
       createdAt: sk.createdAt,
     };
@@ -825,7 +966,7 @@ export class EncryptionService {
    *  folder with no key is not encrypted → false (nothing to unlock). */
   isFolderUnlocked(folder: string): boolean {
     const owner = this.owningFolder(folder);
-    return owner ? this.folderSessionKeys.has(owner) : false;
+    return owner ? this.sessionKey(owner) !== null : false;
   }
   /** The DEK to use for `folder`: the unlocked owning-folder key. Returns a COPY
    *  (caller may zero), or null if the folder has no key or it isn't unlocked.
@@ -833,16 +974,69 @@ export class EncryptionService {
   getFolderKey(folder: string): Uint8Array | null {
     const owner = this.owningFolder(folder);
     if (!owner) return null;
-    const k = this.folderSessionKeys.get(owner);
+    const k = this.sessionKey(owner);
     if (!k) return null;
     return k.slice();
+  }
+
+  /** 0.615.0: the unlocked DEK for `owner`, or null. A session opened under a key
+   *  that is no longer the folder's key (its key file was replaced on another
+   *  device and the index has since loaded the new one) is zeroed and dropped,
+   *  so the next use asks for the password and unlocks the CURRENT key. Using it
+   *  would encrypt new content, or re-wrap the new key file, with the wrong DEK. */
+  private sessionKey(owner: string): Uint8Array | null {
+    const k = this.folderSessionKeys.get(owner);
+    if (!k) return null;
+    const opened = this.folderSessionKeyIds.get(owner);
+    const current = this.folderKeyFiles.get(owner)?.keyId;
+    if (opened && current && opened !== current) {
+      k.fill(0);
+      this.folderSessionKeys.delete(owner);
+      this.folderSessionKeyIds.delete(owner);
+      return null;
+    }
+    return k;
   }
 
   /** Give `folder` its OWN key for the first time: mint a DEK, wrap under
    *  `password`, write a FolderKeyEntry, unlock it in memory. `label` is built by
    *  the caller (it owns author info): "YYYY-MM-DD HH:mm – folder – author|id". */
   async setupFolderKey(folder: string, password: string, label: string, remember = false): Promise<void> {
+    // keyfile-removal: `label` is retained for the caller's contract but the
+    // on-disk key file is minimal.
+    void label;
+    const { f, keyId } = await this.mintFolderKey(folder, password);
+    if (remember) await this.rememberFolder(this.folderKcId(f, keyId), password);
+  }
+
+  /** 0.617.0: the shared half of setupFolderKey and createSecureFolderKey: every
+   *  refusal (own key, inherited key, a key file on disk that the index hasn't
+   *  seen, an ancestor's key file), then mint + write the `.stashkey`, index it
+   *  and open the session. Keychain saving is the caller's. */
+  private async mintFolderKey(folder: string, password: string, keyId?: string): Promise<{ f: string; keyId: string }> {
     if (!password) throw new Error("Password required.");
+    const f = await this.assertFolderCanGetKey(folder);
+    // keyfile-removal: new folder keys are written as a per-folder `.stashkey`,
+    // NOT into the central keyfile. (dek is cached; the copy here is owned by the
+    // session map.)
+    const { sk, dek } = await this.folderKeystore.create(f, password, keyId);
+    await this.folderKeystore.write(f, sk);
+    // 0.294.0 (perf): membership change — invalidate any walk in flight so its
+    // (older) result set can't overwrite this brand-new key. See indexEpoch.
+    this.indexEpoch++;
+    this.rememberKeyFolder(f, sk);
+    this.folderSessionKeys.set(f, dek);
+    this.folderSessionKeyIds.set(f, sk.keyId);          // 0.615.0
+    return { f, keyId: sk.keyId };
+  }
+
+  /** 0.617.1: every reason `folder` can't get a key of its own (own key, inherited
+   *  key, a key file on disk the index hasn't seen, an ancestor's key file),
+   *  checked without changing anything but the index. Throws the user-facing
+   *  reason; returns the cleaned folder path. mintFolderKey runs it; callers that
+   *  must do something BEFORE minting (createSecureFolder saves its marker) run
+   *  it first too, so a refusal happens before they change anything. */
+  async assertFolderCanGetKey(folder: string): Promise<string> {
     await this.refresh();
     // 0.142.3: a folder key stands alone — no vault-wide encryption required. The
     // `.stashkey` is self-contained (mint DEK → wrap under the folder password →
@@ -853,25 +1047,185 @@ export class EncryptionService {
     // don't let it mint a separate (nested) key.
     const ancestor = this.owningFolder(f);
     if (ancestor && ancestor !== f) throw new Error(`A parent folder (“${ancestor.split("/").pop()}”) already has its own password; this folder inherits it.`);
-    // keyfile-removal: new folder keys are written as a per-folder `.stashkey`,
-    // NOT into the central keyfile. `label` is retained for the caller's contract
-    // but the on-disk key file is minimal. (dek is cached; the copy here is owned
-    // by the session map.)
-    void label;
-    const { sk, dek } = await this.folderKeystore.create(f, password);
-    await this.folderKeystore.write(f, sk);
-    // 0.294.0 (perf): membership change — invalidate any walk in flight so its
-    // (older) result set can't overwrite this brand-new key. See indexEpoch.
-    this.indexEpoch++;
-    this.rememberKeyFolder(f, sk);
-    this.folderSessionKeys.set(f, dek);
-    if (remember) await this.rememberFolder(this.folderKcId(f, sk.keyId), password);
+    // 0.615.0: the index can lag a key that has just arrived by sync (Obsidian
+    // Sync now carries the visible copy). Ask the disk too, folder then ancestors,
+    // or a second key would be minted and written over the one that arrived.
+    if (await this.folderKeystore.hasFile(f)) {
+      const there = await this.folderKeystore.read(f);
+      if (there) { this.indexEpoch++; this.rememberKeyFolder(f, there); }
+      throw new Error("This folder already has its own password (its key file may have just arrived by sync). Unlock it instead.");
+    }
+    // Ancestors by PRESENCE, like the folder itself: an unreadable (mid-sync or
+    // damaged) parent key file must stop a nested second key too.
+    for (let p = f; p !== "";) {
+      const i = p.lastIndexOf("/");
+      p = i < 0 ? "" : p.slice(0, i);
+      if (!(await this.folderKeystore.hasFile(p))) continue;
+      const there = await this.folderKeystore.read(p);
+      if (there) { this.indexEpoch++; this.rememberKeyFolder(p, there); }
+      throw new Error(`A parent folder (“${p.split("/").pop() || "vault root"}”) already has its own password${there ? "" : " (its key file can't be read right now)"}; this folder inherits it.`);
+    }
+    return f;
   }
+
+  // ---- secure folders (0.617.0, step 2: keys) --------------------------------
+  // A secure folder's password starts as a GENERATED recovery key (design §4).
+  // It uses the 0.615.0 keystore unchanged (§6); what's new is the keychain:
+  // vault-scoped names, and a second entry `<id>-rk` that always holds the
+  // recovery key so "Show recovery key" can find it after step 7 lets the user
+  // set their own password.
+
+  /** Make `folder` a secure folder's key: generate a recovery key, lock a new
+   *  folder key with it, unlock it here and save it in this device's keychain.
+   *  Throws like setupFolderKey (then no key was made).
+   *
+   *  0.617.1: `keyId` is chosen by the caller (plugin.createSecureFolder), which
+   *  saves the secure marker naming it BEFORE calling this; see there. The
+   *  keychain id is still built as a secure one directly, so it doesn't depend
+   *  on the caller having done that. */
+  async createSecureFolderKey(folder: string, keyId: string): Promise<{ recoveryKey: string; keyId: string; savedToKeychain: boolean }> {
+    const recoveryKey = generateRecoveryKey();
+    const { f } = await this.mintFolderKey(folder, recoveryKey, keyId);
+    const kcId = folderKeychainId(f, keyId, this.vaultTagValue());
+    await this.rememberFolder(kcId, recoveryKey);
+    await this.rememberFolder(recoveryKeychainId(kcId), recoveryKey);
+    const savedToKeychain = this.rememberedFolderPassword(recoveryKeychainId(kcId)) === recoveryKey;
+    return { recoveryKey, keyId, savedToKeychain };
+  }
+
+  /** 0.620.0: the key id of the key file `folder` itself has on this device
+   *  (not inherited), or null. Lets the secure hold keep a folder whose own
+   *  key this device holds, whatever another device removed. */
+  ownKeyFileId(folder: string): string | null {
+    return this.folderKeyFiles.get(this.cleanFolder(folder))?.keyId ?? null;
+  }
+
+  /** True if `folder` is (or is inside) a secure folder: its key-owning folder
+   *  carries the secure marker for the key it has now. */
+  isSecureFolderKey(folder: string): boolean {
+    const owner = this.owningFolder(folder);
+    const sk = owner ? this.folderKeyFiles.get(owner) : null;
+    return !!owner && !!sk && this.isSecureFolder(owner, sk.keyId);
+  }
+
+  /** The unlocked key for a secure folder's notes (step 1's SecureKey), or null
+   *  when it's locked or not a secure folder. The keyId is the one the session
+   *  was opened under (not the index's), so a note is never sealed under a key
+   *  id that doesn't match the DEK. The dek is a COPY: the caller may zero it. */
+  getSecureKey(folder: string): SecureKey | null {
+    if (!this.isSecureFolderKey(folder)) return null;
+    const owner = this.owningFolder(folder)!;
+    const dek = this.sessionKey(owner);                 // drops a session from a replaced key
+    const keyId = this.folderSessionKeyIds.get(owner);
+    if (!dek || !keyId) return null;
+    return { keyId, dek: dek.slice() };
+  }
+
+  /** The recovery key saved in THIS device's keychain for a secure folder, or
+   *  null (not a secure folder, nothing saved here, or the saved key no longer
+   *  opens the folder's key on disk). Re-reads the key file first (0.615.1):
+   *  a key replaced on another device must not show an old recovery key as if
+   *  it still worked. Slow on purpose: one Argon2id check. */
+  async savedRecoveryKey(folder: string): Promise<string | null> {
+    const f = this.cleanFolder(folder);
+    await this.loadCurrentKeyFor(f);
+    const found = this.recoveryKeyCandidates(f);
+    if (!found) return null;
+    for (const cand of found.candidates) {
+      const dek = await this.folderKeystore.unlock(found.sk, cand);
+      if (dek) { dek.fill(0); return cand; }
+    }
+    return null;
+  }
+
+  /** 0.618.0: whether this device's keychain holds SOMETHING that looks like a
+   *  secure folder's recovery key, without the Argon2id check or a re-read of
+   *  the key file (savedRecoveryKey does both). For deciding where the "save
+   *  your recovery key" reminder shows: only on a device that can show the key.
+   *  A false "yes" (a stale entry) only costs a reminder whose Save button then
+   *  says the key isn't here. */
+  hasSavedRecoveryKey(folder: string): boolean {
+    const found = this.recoveryKeyCandidates(this.cleanFolder(folder));
+    return !!found && found.candidates.length > 0;
+  }
+
+  /** 0.618.0 (split out of savedRecoveryKey): the folder's current key file and
+   *  every keychain value that could be its recovery key, unchecked. Null when
+   *  `f` isn't a secure folder with a key file here. */
+  private recoveryKeyCandidates(f: string): { sk: StashKey; candidates: string[] } | null {
+    if (!this.isSecureFolderKey(f)) return null;
+    const entry = this.folderKeyEntry(f);
+    const owner = entry?.folderPath;
+    const sk = owner ? this.folderKeyFiles.get(owner) : null;
+    if (!entry || !sk) return null;
+    const kcId = this.folderKcIdFor(entry);
+    // The `-rk` entry first; then the unlock entry, if what it holds is a
+    // recovery key (it is until the user sets their own password in step 7).
+    const candidates: string[] = [];
+    const rk = this.rememberedFolderPassword(recoveryKeychainId(kcId));
+    if (rk) candidates.push(rk);
+    const pw = this.rememberedFolderPassword(kcId);
+    if (pw && normalizeRecoveryKey(pw) === pw) candidates.push(pw);
+    // The keychain name includes the folder's path, so after a rename the key
+    // sits under the old name. Every `-rk` id this device wrote for THIS key
+    // (same key-id suffix) is a candidate too; each is checked below.
+    const ss = this.secretStore();
+    const suffix = `-${sk.keyId.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 6)}-rk`;
+    if (ss) {
+      for (const id of this.keychainCandidateIds()) {
+        if (!id.endsWith(suffix)) continue;
+        let v: string | null = null;
+        try { v = ss.getSecret(id) ?? null; } catch { v = null; }
+        if (v && normalizeRecoveryKey(v) === v) candidates.push(v);
+      }
+    }
+    return { sk, candidates: [...new Set(candidates)] };
+  }
+
+  /** 0.618.0: called after a secure folder is unlocked with a TYPED recovery
+   *  key (unlockFolder's callers are the password prompts; the keychain path
+   *  is tryAutoUnlockFolder, which never calls this). Typing the key proves it
+   *  was saved somewhere, so the plugin stops the "save your recovery key"
+   *  reminder (step-3 Q4-A). Gets the key-owning folder. */
+  onRecoveryKeyTyped: ((folder: string) => void) | null = null;
 
   /** Unlock a folder's own key with `password`. False on wrong password / no entry. */
   async unlockFolder(folder: string, password: string, remember = false): Promise<boolean> {
-    await this.refresh();
     const f = this.cleanFolder(folder);
+    await this.loadCurrentKeyFor(f);
+    const ok = await this.unlockWithLoadedKey(f, password, remember);
+    if (ok && normalizeRecoveryKey(password) !== null && this.isSecureFolderKey(f)) {
+      const owner = this.owningFolder(f);
+      if (owner) { try { this.onRecoveryKeyTyped?.(owner); } catch { /* a reminder, never fail the unlock */ } }
+    }
+    return ok;
+  }
+
+  /** 0.615.1: refresh, then re-read the key file of the folder that owns `f`'s
+   *  key, so a password check runs against the key on disk now rather than the
+   *  copy the index loaded earlier (see reloadFolderKey). */
+  private async loadCurrentKeyFor(f: string): Promise<void> {
+    await this.refresh();
+    const owner = this.owningFolder(f);
+    if (owner) await this.reloadFolderKey(owner);
+  }
+
+  /** unlockFolder's password check, against whatever key the index holds now.
+   *  Callers re-read the key first (loadCurrentKeyFor), once per attempt series. */
+  private async unlockWithLoadedKey(f: string, password: string, remember: boolean): Promise<boolean> {
+    // 0.617.0: a recovery key may be typed lowercase, with spaces or without
+    // dashes; its canonical form is what locked the key. Only an input that
+    // normalizes to a VALID recovery key (length + check characters) gets the
+    // canonical try, so a password the user chose is never altered: the input
+    // as typed is always tried too. Canonical first: a key-shaped input is
+    // almost certainly a recovery key, and each try costs an Argon2id run.
+    const canonical = normalizeRecoveryKey(password);
+    const tries = canonical && canonical !== password ? [canonical, password] : [password];
+    for (const pw of tries) if (await this.unlockWithLoadedKeyOnce(f, pw, remember)) return true;
+    return false;
+  }
+
+  private async unlockWithLoadedKeyOnce(f: string, password: string, remember: boolean): Promise<boolean> {
     const entry = this.folderKeyEntry(f);
     if (!entry) return false;
     for (const slot of this.folderActiveSlots(entry)) {
@@ -884,9 +1238,20 @@ export class EncryptionService {
         // of bytes would otherwise be installed as the session key, and every
         // subsequent encrypt in that folder would use it.
         if (dek.length !== DEK_LEN) { dek.fill(0); continue; }
+        this.folderSessionKeys.get(entry.folderPath)?.fill(0); // 0.615.0: don't leak a replaced session key
         this.folderSessionKeys.set(entry.folderPath, dek); // key the session by the OWNING folder
+        this.folderSessionKeyIds.set(entry.folderPath, entry.keyId); // 0.615.0
         const kcId = this.folderKcIdFor(entry);
-        if (remember || this.isFolderRemembered(kcId)) await this.rememberFolder(kcId, password);
+        if (remember || this.isFolderRemembered(kcId)) {
+          await this.rememberFolder(kcId, password);
+          // 0.617.0: a secure folder opened with its recovery key (second device,
+          // reinstall) keeps it for "Show recovery key" too.
+          const rkId = recoveryKeychainId(kcId);
+          if (normalizeRecoveryKey(password) === password && this.isSecureFolder(entry.folderPath, entry.keyId)
+            && this.rememberedFolderPassword(rkId) !== password) {
+            await this.rememberFolder(rkId, password);
+          }
+        }
         return true;
       } catch { /* try next slot */ }
     }
@@ -897,11 +1262,19 @@ export class EncryptionService {
   async tryAutoUnlockFolder(folder: string): Promise<boolean> {
     const entry = this.folderKeyEntry(folder);
     if (!entry || this.isFolderUnlocked(folder)) return this.isFolderUnlocked(folder);
+    const f = this.cleanFolder(folder);
     const kcId = this.folderKcIdFor(entry);
+    // 0.615.1: re-read the key from disk before the FIRST password tried, once,
+    // not before each keychain candidate (and not at all when there's none).
+    let loaded = false;
+    const attempt = async (password: string): Promise<boolean> => {
+      if (!loaded) { await this.loadCurrentKeyFor(f); loaded = true; }
+      return this.unlockWithLoadedKey(f, password, false);
+    };
     // Primary id first, then (0.136.0) cycle every other known candidate —
     // parked copies included. A hit from a non-primary id is promoted.
     const pw = this.rememberedFolderPassword(kcId);
-    if (pw && await this.unlockFolder(folder, pw)) return true;
+    if (pw && await attempt(pw)) return true;
     const ss = this.secretStore();
     if (!ss) return false;
     const tried = new Set<string>(pw ? [pw] : []);
@@ -911,7 +1284,7 @@ export class EncryptionService {
       try { cand = ss.getSecret(id) ?? null; } catch { cand = null; }
       if (!cand || tried.has(cand)) continue;
       tried.add(cand);
-      if (await this.unlockFolder(folder, cand)) {
+      if (await attempt(cand)) {
         await this.rememberFolder(kcId, cand); // promote (parks any stale value)
         return true;
       }
@@ -935,17 +1308,22 @@ export class EncryptionService {
     // 0.142.3: a `.stashkey` folder re-wraps standalone (no vault kf needed). The
     // legacy-keyfile branch below still guards on `this.kf`.
     if (!entry) throw new Error("This folder has no key.");
+    // 0.617.0: a secure folder's primary slot IS its recovery key, and
+    // changePassword replaces the primary slot, so this would silently make the
+    // saved recovery key useless. "Set your own password" (design step 7) moves
+    // the key into the recovery slot first; until it exists, refuse.
+    if (this.isSecureFolderKey(f)) throw new Error("Secure folders can't change their password yet. Their recovery key would stop working.");
     const owner = entry.folderPath; // inheritance: operate on the key-owning folder
-    const dek = this.folderSessionKeys.get(owner);
+    const dek = this.sessionKey(owner);                // 0.615.0: never a session from a replaced key
     if (!dek) throw new Error("Unlock this folder first.");
     // keyfile-removal: a `.stashkey`-backed folder re-wraps the primary slot in
     // place (recovery slot preserved) — no deprecated-slot retention, no keyfile.
-    const skNow = this.folderKeyFiles.get(owner);
+    const skNow = await this.freshKeyFor(owner);       // 0.615.0: fresh from disk
     if (skNow) {
       const next = await this.folderKeystore.changePassword(skNow, dek, newPassword);
       await this.folderKeystore.write(owner, next);
       this.rememberKeyFolder(owner, next);
-      const kcId2 = this.folderKcId(owner, next.keyId);
+      const kcId2 = this.keychainIdForKey(owner, next.keyId);   // 0.617.0: secure-aware
       if (remember || this.isFolderRemembered(kcId2)) await this.rememberFolder(kcId2, newPassword);
       return;
     }
@@ -1000,12 +1378,18 @@ export class EncryptionService {
     if (!recoveryPassword) throw new Error("Recovery password required.");
     await this.refresh();
     const f = this.cleanFolder(folder);
+    // 0.617.1: a secure folder's recovery slot is reserved for its generated
+    // recovery key (design §6: "Set your own password" moves the key there in
+    // step 7). setRecovery REPLACES the recovery slot, so once step 7 exists
+    // this would destroy the recovery key, and before then it adds a second
+    // recovery mechanism the design doesn't have.
+    if (this.isSecureFolderKey(f)) throw new Error("Secure folders use their recovery key instead of a recovery password.");
     const entry = this.folderKeyEntry(f);
     if (!entry) throw new Error("This folder has no key.");
     const owner = entry.folderPath;
-    const sk = this.folderKeyFiles.get(owner);
+    const sk = await this.freshKeyFor(owner);           // 0.615.0: fresh from disk
     if (!sk) throw new Error("This folder's key predates recovery passwords — change its folder password once to upgrade it, then try again.");
-    const dek = this.folderSessionKeys.get(owner);
+    const dek = this.sessionKey(owner);                // 0.615.0: never a session from a replaced key
     if (!dek) throw new Error("Unlock this folder first.");
     const next = await this.folderKeystore.setRecovery(sk, dek, recoveryPassword);
     await this.folderKeystore.write(owner, next);
@@ -1017,10 +1401,13 @@ export class EncryptionService {
   async removeFolderRecoveryPassword(folder: string): Promise<void> {
     await this.refresh();
     const f = this.cleanFolder(folder);
+    // 0.617.1: same reason as setFolderRecoveryPassword. After step 7 the
+    // recovery slot of a secure folder holds its recovery key.
+    if (this.isSecureFolderKey(f)) throw new Error("Secure folders use their recovery key instead of a recovery password.");
     const entry = this.folderKeyEntry(f);
     if (!entry) return;
     const owner = entry.folderPath;
-    const sk = this.folderKeyFiles.get(owner);
+    const sk = await this.freshKeyFor(owner);           // 0.615.0: fresh from disk
     if (!sk || !this.folderKeystore.hasRecovery(sk)) return;
     const next = this.folderKeystore.removeRecovery(sk);
     await this.folderKeystore.write(owner, next);
@@ -1033,8 +1420,19 @@ export class EncryptionService {
    *  Lowercased, dashes only, bounded so the `-d-<slotId>` deprecated variant stays
    *  ≤64. A short keyId suffix keeps it unique + stable for lookup. */
   private folderKcId(label: string, keyId: string): string {
-    const base = (label || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-    return (`sp-${base}`.slice(0, 44) + `-${keyId.slice(0, 6)}`).replace(/-+/g, "-");
+    return folderKeychainId(label, keyId);   // 0.617.0: moved to recovery-key.ts (byte-identical)
+  }
+  /** 0.617.0: the keychain id for a `.stashkey` folder key: vault-scoped for a
+   *  secure folder (see folderKeychainId), today's name for everything else. */
+  private keychainIdForKey(folderPath: string, keyId: string): string {
+    const f = this.cleanFolder(folderPath);
+    return this.isSecureFolder(f, keyId)
+      ? folderKeychainId(f, keyId, this.vaultTagValue())
+      : this.folderKcId(f, keyId);
+  }
+  private vaultTagValue(): string {
+    const appId = (this.app as unknown as { appId?: string }).appId;
+    return vaultTag(appId || this.app.vault.getName());
   }
   /** The keychain id for an entry: its stored kcId, or a legacy keyId-based id for
    *  entries created before kcId existed (so existing remembered passwords resolve). */
@@ -1073,6 +1471,7 @@ export class EncryptionService {
   lock(): void {
     for (const k of this.folderSessionKeys.values()) k.fill(0);
     this.folderSessionKeys.clear();
+    this.folderSessionKeyIds.clear();                  // 0.615.0
   }
 
   /** Lock a SINGLE folder's key (leave the vault key + other folders unlocked).
@@ -1082,6 +1481,7 @@ export class EncryptionService {
     const owner = this.owningFolder(folder) ?? this.cleanFolder(folder);
     const k = this.folderSessionKeys.get(owner);
     if (k) { k.fill(0); this.folderSessionKeys.delete(owner); }
+    this.folderSessionKeyIds.delete(owner);            // 0.615.0
   }
 
   private cleanFolder(p: string): string { return (p || "").replace(/\/+$/, ""); }
@@ -1132,6 +1532,7 @@ export class EncryptionService {
     this.forgetKeyFolder(f);
     this.folderSessionKeys.get(f)?.fill(0);
     this.folderSessionKeys.delete(f);
+    this.folderSessionKeyIds.delete(f);                // 0.615.0
   }
 
   // ---- Phase 5: retire the legacy central keyfile (manual, reversible) --------

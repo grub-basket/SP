@@ -1,4 +1,4 @@
-import { App } from "obsidian";
+import type { App } from "obsidian";
 import { argon2id } from "hash-wasm";
 import { StashPasswordModal, type StashPasswordResult } from "./modals";
 
@@ -232,15 +232,23 @@ async function decryptV1(envelope: Uint8Array, password: string): Promise<Uint8A
 /** 0.98.0: encrypt with a RAW 32-byte key (the session DEK), no password/KDF.
  *  Same `STASHENC` envelope (so isEncryptedStash + the double-encryption guard
  *  still recognize it), with kdfId=RAW and a 0-length salt. Used for in-vault
- *  `.stashenc` locked bundles. */
-export async function encryptWithKey(plaintext: Uint8Array, keyBytes: Uint8Array): Promise<Uint8Array> {
+ *  `.stashenc` locked bundles.
+ *
+ *  0.616.0: optional `extraAad`. When given, the GCM additional data is the
+ *  envelope header FOLLOWED BY these bytes, so the ciphertext only opens when the
+ *  reader supplies the same bytes (secure notes bind each sealed part to the
+ *  note's plain prefix this way; see secure-note-format.ts). The extra bytes are
+ *  NOT stored in the envelope. Without it the output is byte-for-byte what 0.615.0
+ *  wrote, so every existing `.stashenc` bundle is unaffected (golden test in
+ *  scripts/tests/secure-note.test.ts). */
+export async function encryptWithKey(plaintext: Uint8Array, keyBytes: Uint8Array, extraAad?: Uint8Array): Promise<Uint8Array> {
   if (keyBytes.length !== KEY_LEN) throw new Error("Encryption key must be 32 bytes.");
   const iv = crypto.getRandomValues(new Uint8Array(IV_LEN));
   const kdf: KdfSpec = { id: KDF_RAW, a: 0, b: 0, c: 0 };
   const header = buildHeaderV2(kdf, new Uint8Array(0), iv);
   const key = await importAesKey(keyBytes);
   const ct = new Uint8Array(await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: bs(iv), additionalData: bs(header) }, key, bs(plaintext),
+    { name: "AES-GCM", iv: bs(iv), additionalData: bs(withExtraAad(header, extraAad)) }, key, bs(plaintext),
   ));
   const out = new Uint8Array(header.length + ct.length);
   out.set(header, 0);
@@ -248,9 +256,22 @@ export async function encryptWithKey(plaintext: Uint8Array, keyBytes: Uint8Array
   return out;
 }
 
+/** 0.616.0: the GCM additional data for a raw-key envelope: its header, then the
+ *  caller's extra bytes when there are any. No extra bytes → the header itself
+ *  (the 0.615.0 behaviour, unchanged). */
+function withExtraAad(header: Uint8Array, extraAad?: Uint8Array): Uint8Array {
+  if (!extraAad || extraAad.length === 0) return header;
+  const aad = new Uint8Array(header.length + extraAad.length);
+  aad.set(header, 0);
+  aad.set(extraAad, header.length);
+  return aad;
+}
+
 /** 0.98.0: decrypt a raw-key (`KDF_RAW`) envelope with the 32-byte key. Throws on
- *  wrong key / tampering (GCM auth) or if the envelope isn't a raw-key one. */
-export async function decryptWithKey(envelope: Uint8Array, keyBytes: Uint8Array): Promise<Uint8Array> {
+ *  wrong key / tampering (GCM auth) or if the envelope isn't a raw-key one.
+ *  0.616.0: `extraAad` must be the same bytes the envelope was sealed with (see
+ *  encryptWithKey); a mismatch fails exactly like a wrong key. */
+export async function decryptWithKey(envelope: Uint8Array, keyBytes: Uint8Array, extraAad?: Uint8Array): Promise<Uint8Array> {
   if (!isEncryptedStash(envelope)) throw new Error("Not an encrypted Stashpad file.");
   const version = envelope[MAGIC.length];
   if (version !== VERSION) throw new Error(`Unsupported encrypted version (${version}).`);
@@ -265,7 +286,7 @@ export async function decryptWithKey(envelope: Uint8Array, keyBytes: Uint8Array)
   const ct = envelope.slice(o);
   const key = await importAesKey(keyBytes);
   const pt = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: bs(iv), additionalData: bs(header) }, key, bs(ct),
+    { name: "AES-GCM", iv: bs(iv), additionalData: bs(withExtraAad(header, extraAad)) }, key, bs(ct),
   );
   return new Uint8Array(pt);
 }

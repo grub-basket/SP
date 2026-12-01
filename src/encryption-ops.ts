@@ -1,5 +1,5 @@
 import { App, TFile } from "obsidian";
-import { FolderKeystore, KEYFILE_NAME } from "./folder-keystore";
+import { FolderKeystore, isKeystoreFile } from "./folder-keystore";
 import { buildStashZip, importStashZip, splitFrontmatter, resolveNoteAttachmentFiles } from "./stash-package";
 import { encryptWithKey, decryptWithKey, isEncryptedStash } from "./stash-crypto";
 import { type StashpadId } from "./types";
@@ -1025,15 +1025,14 @@ export async function lockRawFolder(app: App, folder: string, dek: Uint8Array, k
   // cached in `folderSessionKeys`, so the failure only appeared after a restart —
   // at which point the content was permanently undecryptable. Any new sidecar that
   // holds key material must be added here too.
+  // 0.615.0: `isKeystoreFile` names every file the keystore writes: `.stashkey`,
+  // its visible copy `_stashpad-key.stashkey`, and the `.tmp`/`.bak` staging and
+  // rollback files of both. Encrypting any of them would wrap the key under itself
+  // and make the folder unrecoverable, exactly as encrypting `.stashkey` would.
   const files = (await listFilesRecursive(app, cleaned)).filter((f) =>
     !f.endsWith(`.${STASHENC_EXT}`)
     && !f.endsWith(`.${STASHMETA_EXT}`)
-    && !f.endsWith(`/${KEYFILE_NAME}`)
-    // .tmp/.bak are FolderKeystore.write's staging + rollback copies of the key file.
-    // Encrypting either would wrap the key under itself and make the folder
-    // unrecoverable, exactly as encrypting `.stashkey` would.
-    && !f.endsWith(`/${KEYFILE_NAME}.tmp`)
-    && !f.endsWith(`/${KEYFILE_NAME}.bak`));
+    && !isKeystoreFile(f));
   if (files.length === 0) throw new Error("This folder has no files to encrypt.");
   const entries: { name: string; data: ArrayBuffer }[] = [];
   const mtimes = new Map<string, number>();

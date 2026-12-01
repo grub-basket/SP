@@ -422,3 +422,47 @@ export function reconcileZapDefaults(s: {
   const seenChanged = !Array.isArray(s.zapDefaultsSeen) || fresh.length > 0;
   return { order, submenus, seen: all, changed: changed || seenChanged };
 }
+
+/** 0.621.0: where a menu item shows — set per item in the ⚡ and ⭐ menu
+ *  editors. Missing = both kinds of device. */
+export type MenuPlatform = "desktop" | "mobile";
+
+/** 0.621.0: actions that can only work on one kind of device. Every menu and
+ *  the item buttons hide them on the other kind, unless the user forces them
+ *  back on (`forceDeviceActions`, Settings → Note actions & menus → Device-
+ *  limited actions). `why` is shown in that settings section. */
+export const DEVICE_LIMITED_ACTIONS: Readonly<Record<string, { only: MenuPlatform; why: string }>> = {
+  copyOtherVault: { only: "desktop", why: "It carries the notes on the desktop app's clipboard. On a phone or tablet only the plain text gets copied." },
+  cutOtherVault: { only: "desktop", why: "It carries the notes on the desktop app's clipboard. On a phone or tablet the notes are only cut for pasting in this vault." },
+};
+
+/** 0.621.0: can this action run on this kind of device (or has the user forced
+ *  it on)? Anything not in DEVICE_LIMITED_ACTIONS runs everywhere. */
+export function actionRunsHere(id: string, mobile: boolean, forced: readonly string[] = []): boolean {
+  const lim = DEVICE_LIMITED_ACTIONS[id];
+  if (!lim || forced.includes(id)) return true;
+  return lim.only === (mobile ? "mobile" : "desktop");
+}
+
+/** 0.621.0: does a ⚡ / ⭐ menu item show on this kind of device? It must be able
+ *  to run here, and the user's per-item choice (`platforms[id]`) must allow it. */
+export function menuItemShowsHere(id: string, mobile: boolean, platforms?: Readonly<Record<string, string>>, forced?: readonly string[]): boolean {
+  if (!actionRunsHere(id, mobile, forced)) return false;
+  const p = platforms?.[id];
+  if (p === "desktop") return !mobile;
+  if (p === "mobile") return mobile;
+  return true;
+}
+
+/** 0.621.0: a stored per-item platform map, cleaned: only "desktop" / "mobile"
+ *  values, and (when `ids` is given) only items still in the menu. */
+export function cleanMenuPlatforms(raw: unknown, ids?: readonly string[]): Record<string, MenuPlatform> {
+  const out: Record<string, MenuPlatform> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (v !== "desktop" && v !== "mobile") continue;
+    if (ids && !ids.includes(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}

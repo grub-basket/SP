@@ -179,6 +179,13 @@ An AI assistant also wrote the encryption, and nobody has audited or security-te
 Treat it as a way to keep casual snoops out, **not** as a guarantee. Don't rely on it for
 anything sensitive, and keep unencrypted backups. It's optional and off by default.
 
+**Using Obsidian Sync? Turn on "Sync all other types" on every device.** Obsidian Sync
+only copies notes, images, audio, video and PDFs unless that option is on, so without it
+your locked notes (`.stashenc` and `.stashmeta` files) and the folder's key file never
+reach your other devices, or Obsidian's servers. If the device that encrypted them is
+lost, so are they. Other sync tools, such as iCloud or Syncthing, copy these files
+already.
+
 Because it's beta, **you can lose data even when your key is safe.** A bug, an
 interrupted lock or unlock, or a sync that writes to the vault partway through can damage
 encrypted files even when your password is fine. Keep unencrypted backups.
@@ -194,6 +201,27 @@ software may keep plaintext copies that Stashpad can't reach:
 
 Encrypting a note doesn't remove those copies after the fact. Think of encryption as
 protecting a locked note from then on, not as proof that no plaintext copy ever existed.
+
+### How folder passwords work
+
+Each encrypted folder has its own random key, and that key is what encrypts your notes.
+Your password doesn't encrypt the notes itself. It locks the folder's key. That's why
+changing a password is instant: Stashpad unlocks the key with your old password and locks
+it again with the new one, and the notes never change. A recovery password is a second
+lock on the same key, so either password opens the folder. "Remember on this device"
+saves the password in this device's keychain so you don't have to type it each time.
+
+Stashpad saves the locked key inside the folder in two identical files: a hidden
+`.stashkey`, and a visible `_stashpad-key.stashkey`. The visible one exists because
+Obsidian Sync never copies files whose names start with a dot. Keep both, and don't edit
+them. If you change the password on another device, Stashpad uses whichever of the two is
+newer.
+
+There's one catch. Because the key stays the same, someone who has your old password and
+an old copy of either key file, for example from sync history or a backup, can still
+open the folder. If you think someone learned your password, changing it isn't enough.
+Decrypt the folder, remove its encryption, then encrypt it again: that gives the folder a
+brand-new key. Until you encrypt it again, its notes are normal, unencrypted notes.
 
 *No warranty of any kind. This encryption has never been audited, so nothing shows that
 it protects anything. Stashpad can't recover keys or passwords, and isn't liable for lost

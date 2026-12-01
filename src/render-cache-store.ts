@@ -1,5 +1,6 @@
 import type { App } from "obsidian";
 import type { RenderEntry } from "./note-body-renderer";
+import { inSecureFolder } from "./secure-write-guard";
 
 /** Bump when the shape of a cached render changes in a way that makes old
  *  entries wrong (e.g. MarkdownRenderer output format, or RenderEntry
@@ -324,6 +325,9 @@ export class RenderCacheStore implements RenderCacheLike {
     // actually stops the plaintext coming back — a render started before the lock
     // resolves afterwards and lands here with the full body.
     if (this.tombstoned(path)) return;
+    // 0.620.1: this cache is persisted in plain text (body + HTML). A secure
+    // folder's notes never go in it.
+    if (inSecureFolder(path)) return;
     this.map.set(path, entry);
     this.used.set(path, Date.now());
     this.dirty = true;

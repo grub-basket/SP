@@ -7,6 +7,7 @@ import { readId } from "./id-service";
 import { formatDateOnly } from "./format";
 import { bodyToSlug, buildFilename, datePrefixFor, createdMsOf } from "./slug-service";
 import { splitFrontmatter, serializeNote, importStashZip, STASH_EXT } from "./stash-package";
+import { SECURE_NOTE_EXT } from "./secure-note-format";
 import { resolveStashBytes, isEncryptedStash } from "./stash-crypto";
 import { secretIdForStashName } from "./passphrase";
 import { ConfirmModal, ImportDupChoiceModal } from "./modals";
@@ -35,7 +36,12 @@ export function exportSubfolderName(exportFolder: string | undefined): string {
 // 0.98.0: `.stashenc` = an in-vault LOCKED bundle — must NEVER be adopted as a
 // note or auto-imported (unlike `.stash`, which is an export to import). It just
 // sits locked until the user explicitly unlocks it.
-const NON_NOTE_EXTENSIONS = new Set([STASH_EXT, "edtz", "stashenc", "stashmeta"]);
+// 0.615.0: `stashkey` = the folder key's VISIBLE copy (`_stashpad-key.stashkey`,
+// see folder-keystore.ts KEY_COPY_NAME). Without this, auto-import would move a
+// folder's key into `_attachments/` and wrap it in a note.
+// 0.616.0: `stashsec` = one sealed note of a secure folder (secure-note-format.ts).
+// Auto-import would otherwise treat it as a dropped file and wrap it in a note.
+const NON_NOTE_EXTENSIONS = new Set([STASH_EXT, "edtz", "stashenc", "stashmeta", "stashkey", SECURE_NOTE_EXT]);
 
 /** 0.604.1: how a sweep cooperates with Rebootstrap. `skip` names what it must
  *  leave alone; `made` collects the note paths it really created. */
@@ -153,6 +159,7 @@ export class ImportService {
     if (this.suppressed.has(folder.path)) return;
     const parent = folder.parent?.path?.replace(/\/+$/, "") ?? "";
     if (!this.plugin.discoverStashpadFolders().includes(parent)) return;
+    if (this.plugin.secureFolderOf(parent)) return;   // 0.618.0: the secure hold
     if (this.isReservedSubfolder(folder.name)) return;
     this.pendingFolders.set(folder.path, Date.now());
     this.arm();
@@ -182,6 +189,7 @@ export class ImportService {
     const parent = file.parent;
     if (!parent || parent.name !== dropSub) return false;
     const grand = parent.parent?.path?.replace(/\/+$/, "") ?? "";
+    if (this.plugin.secureFolderOf(grand)) return false;   // 0.618.0: the secure hold
     return this.plugin.discoverStashpadFolders().includes(grand);
   }
 
@@ -251,6 +259,7 @@ export class ImportService {
     const dir = file.parent?.path?.replace(/\/+$/, "") ?? "";
     const base = dir.split("/").pop() ?? "";
     if (RESERVED_SUBFOLDERS.has(base)) return false;
+    if (this.plugin.secureFolderOf(dir)) return false;   // 0.618.0: the secure hold
     return this.plugin.discoverStashpadFolders().includes(dir);
   }
 
@@ -1201,6 +1210,9 @@ export class ImportService {
    *  call this, so the import behavior (and any fix to it) stays in ONE place
    *  for both. Returns per-kind counts. */
   async importLooseInto(folder: string, opts: { auto?: boolean } & SweepGuard = {}): Promise<{ files: number; folders: number; stashes: number }> {
+    // 0.618.0: nothing is imported into a secure folder before step 4 (rebootstrap,
+    // the manual import and the periodic sweep all come through here).
+    if (this.plugin.secureFolderOf(folder)) return { files: 0, folders: 0, stashes: 0 };
     const files = await this.importLooseFilesIn(folder, opts);
     const folders = await this.importLooseFoldersIn(folder, opts);
     const stashes = await this.importLooseStashesIn(folder, opts);

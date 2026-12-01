@@ -1,5 +1,6 @@
 import type { App } from "obsidian";
 import { ROOT_ID, STASHPAD_SIDECAR_FILES } from "./types";
+import { inSecureFolder } from "./secure-write-guard";
 
 /** 0.206.0: per-folder structure snapshot — a recovery sidecar.
  *
@@ -183,6 +184,7 @@ export class StructureSnapshotStore {
   schedule(folder: string, build: () => Record<string, StructureEntry>): void {
     const cleaned = folder.replace(/\/+$/, "");
     if (!cleaned) return;
+    if (inSecureFolder(cleaned)) return;   // 0.620.1: it lists titles in plain JSON
     this.pending.set(cleaned, build);
     if (this.timers.has(cleaned)) return;
     const t = window.setTimeout(() => {
@@ -201,6 +203,7 @@ export class StructureSnapshotStore {
       if (timer != null) { window.clearTimeout(timer); this.timers.delete(key); }
       const build = this.pending.get(key);
       if (!build) continue;
+      if (inSecureFolder(key)) { this.pending.delete(key); continue; }   // 0.620.1
       this.pending.delete(key);
       // 0.294.0 (perf): build here, once per debounce window. `updated` is
       // stamped at build time too, so it describes the shape being written.

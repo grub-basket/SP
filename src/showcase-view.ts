@@ -13,6 +13,7 @@ import { notify } from "./notify";
 import { safeFileName } from "./safe-filename";
 import { ShowcaseExportModal, buildShowcaseHtml, type ExportComment, type ExportSection } from "./showcase-export";
 import { appendShapeEl, formatFeedbackShape, paintShapeThumb, parseFeedbackShape, shapeAnchor, shapeFromDrag, type FeedbackShape, type ShapeKind } from "./showcase-shapes";
+import { inSecureFolder } from "./secure-write-guard";
 
 /** 0.530.0: SHOWCASE — one Stashpad level laid out as a single flat page for
  *  reviewing visual work (built for a brochure review between coworkers).
@@ -480,6 +481,7 @@ export class StashpadShowcaseView extends ItemView {
 
   getViewType(): string { return STASHPAD_SHOWCASE_VIEW_TYPE; }
   getDisplayText(): string {
+    if (inSecureFolder(this.folder)) return "Showcase";   // 0.620.1
     const t = this.levelTitle();
     return t ? `Showcase — ${t}` : "Showcase";
   }
@@ -625,6 +627,10 @@ export class StashpadShowcaseView extends ItemView {
   /** The live Stashpad view on this folder, loading a deferred leaf if needed. */
   private async resolveHost(): Promise<StashpadView | null> {
     if (!this.folder) return null;
+    // 0.620.1: Showcase isn't ported to secure folders; it would show note
+    // titles in its tab title (saved in plain workspace.json) and write plain
+    // notes. Without a host it shows nothing.
+    if (inSecureFolder(this.folder)) return null;
     const leaf = stashpadLeafOnFolderIncludingDeferred(this.app, this.folder, this.plugin.settings.folder || "Stashpad");
     if (!leaf) return null;
     const lazy = leaf as unknown as { isDeferred?: boolean; loadIfDeferred?: () => Promise<void> };
