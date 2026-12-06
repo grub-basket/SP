@@ -1,6 +1,6 @@
 /* Pure tests for src/secure-tree.ts (0.620.3: a secure folder's tree from its
  * sealed headers). */
-import { SECURE_POSITION_STEP, buildSecureTree, compareSecureSiblings, nextSecurePosition, secureSubtreeIds, secureTitleFromBody } from "../../src/secure-tree";
+import { SECURE_POSITION_STEP, buildSecureTree, compareSecureSiblings, nextSecurePosition, secureSubtreeIds, secureTitleFromBody, secureTrashRestorePlan } from "../../src/secure-tree";
 
 declare const __assert: (c: boolean, m: string) => void;
 declare const __eq: (a: unknown, b: unknown, m: string) => void;
@@ -82,3 +82,21 @@ const e = (id: string, parent = R, position?: number, created = "2026-11-28T10:0
   const cyc = buildSecureTree([e("x", "y"), e("y", "x")]);
   __eq(secureSubtreeIds(cyc, ["x", "y"]).sort(), ["x", "y"], "a broken cycle: terminates, each once");
 }
+
+// ---- 0.625.0: what a restore from a secure folder's trash brings back ----
+{
+  // The trash's own tree: a1 ── b2 ── d4, a1 ── e5, and c3 alone; f6's parent
+  // isn't in the trash (a live note, or gone), so it is a top-level group.
+  const t = buildSecureTree([e("a1"), e("b2", "a1"), e("d4", "b2"), e("e5", "a1"), e("c3"), e("f6", "zz")]);
+  __eq(secureTrashRestorePlan(t, ["a1"]), { ids: ["d4", "b2", "e5", "a1"], ancestors: 0 }, "a top note: with everything inside it, deepest first");
+  __eq(secureTrashRestorePlan(t, ["b2"]), { ids: ["d4", "b2", "a1"], ancestors: 1 }, "a nested note: with what's inside it and the note it was in, not that note's other notes");
+  __eq(secureTrashRestorePlan(t, ["d4"]), { ids: ["d4", "b2", "a1"], ancestors: 2 }, "two levels down: both notes above it");
+  __eq(secureTrashRestorePlan(t, ["c3", "f6"]), { ids: ["c3", "f6"], ancestors: 0 }, "groups on their own");
+  __eq(secureTrashRestorePlan(t, ["d4", "a1"]), { ids: ["d4", "b2", "e5", "a1"], ancestors: 0 }, "a chain already inside a picked note isn't counted as ancestors");
+  __eq(secureTrashRestorePlan(t, ["nope", R]), { ids: [], ancestors: 0 }, "unknown ids and ROOT skipped");
+  const cyc = buildSecureTree([e("x", "y"), e("y", "x"), e("z", "y")]);
+  const pc = secureTrashRestorePlan(cyc, ["z"]);
+  __eq([...pc.ids].sort(), ["x", "y", "z"], "a broken cycle: terminates, each once");
+  __eq(pc.ids[0], "z", "deepest first even under a broken cycle");
+}
+

@@ -106,6 +106,44 @@ export function secureSubtreeIds(nodes: ReadonlyMap<string, SecureTreeNode>, roo
   return out;
 }
 
+/** 0.625.0: what restoring `picked` from a secure folder's trash brings back.
+ *  `nodes` is the trash's own tree (buildSecureTree over the deleted notes'
+ *  headers, so a deleted note whose parent isn't in the trash is a top-level
+ *  group there). Each picked note comes back with every deleted note under it
+ *  and, when it was inside deleted notes, those notes too, up to the first one
+ *  whose parent isn't in the trash: a note can't come back without the note it
+ *  was in, and putting it somewhere else would mean re-sealing it (a restore
+ *  is a byte-for-byte move, like the delete). The ancestors come back without
+ *  their other deleted notes.
+ *  `ids` is deepest first (the order trashNotes records; restoreNotes reverses
+ *  it, so parents land before their children), each once. `ancestors` counts
+ *  the notes that come back only as the chain above a picked note. Ids not in
+ *  the trash tree are skipped. */
+export function secureTrashRestorePlan(nodes: ReadonlyMap<string, SecureTreeNode>, picked: readonly string[]): { ids: string[]; ancestors: number } {
+  const inside = new Set(secureSubtreeIds(nodes, picked));
+  const anc = new Set<string>();
+  for (const id of picked) {
+    if (id === ROOT_ID || !nodes.has(id)) continue;
+    // The tree has no cycles left (buildSecureTree broke them), and a chain
+    // can't be longer than the tree; bounded anyway.
+    let p = nodes.get(id)!.parent;
+    for (let i = 0; p && p !== ROOT_ID && nodes.has(p) && i < nodes.size; i++) {
+      if (!inside.has(p)) anc.add(p);
+      p = nodes.get(p)!.parent;
+    }
+  }
+  const depth = (id: string): number => {
+    let d = 0;
+    let p = nodes.get(id)?.parent;
+    for (; p && p !== ROOT_ID && nodes.has(p) && d < nodes.size; d++) p = nodes.get(p)!.parent;
+    return d;
+  };
+  const ids = [...inside, ...anc];
+  const depths = new Map(ids.map((id) => [id, depth(id)]));
+  ids.sort((a, b) => (depths.get(b)! - depths.get(a)!) || a.localeCompare(b));
+  return { ids, ancestors: anc.size };
+}
+
 /** Gap between consecutive positions, so a note can later be put between two
  *  others without renumbering its siblings. */
 export const SECURE_POSITION_STEP = 1024;

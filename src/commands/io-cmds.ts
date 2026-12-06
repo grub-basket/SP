@@ -2,7 +2,8 @@ import { trashVaultFile } from "../trash";
 import { FuzzySuggestModal, Notice, TFile, moment } from "obsidian";
 import { ROOT_ID, type StashpadId, type TreeNode } from "../types";
 import { buildStashZip, buildFilteredZip, importStashZip, STASH_EXT, type ExportContent } from "../stash-package";
-import { argon2Available, encryptStash, decryptWithKey, resolveStashBytes, STASH_KDF_INFO } from "../stash-crypto";
+import { argon2Available, encryptStash, resolveStashBytes, STASH_KDF_INFO } from "../stash-crypto";
+import { readLockedZip } from "../locked-group";
 import { secretIdForStashName } from "../passphrase";
 import { ExportStashModal } from "../modals";
 import { readLockedMeta } from "../encryption-ops";
@@ -51,8 +52,9 @@ export async function cmdExportLockedBlob(plugin: StashpadPlugin, blobPath: stri
   if (!dek) return; // not configured / cancelled / wrong password
   let zip: Uint8Array;
   try {
-    const bytes = new Uint8Array(await plugin.app.vault.adapter.readBinary(blobPath));
-    zip = await decryptWithKey(bytes, dek); // the stash zip inside the .stashenc
+    // 0.636.0: a one-file bundle or a split subtree; a split one with a part
+    // that won't open is refused rather than exported short.
+    zip = await readLockedZip(plugin.app.vault.adapter, blobPath, dek);
   } catch (e) { new Notice(`Couldn't decrypt this note to export it: ${(e as Error).message}`); return; }
   finally { dek.fill(0); }
   const meta = await readLockedMeta(plugin.app, blobPath);

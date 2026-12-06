@@ -4673,6 +4673,26 @@ body.is-mobile .stashpad-jd-actions .setting-item-control {
 .stashpad-encryption-row .stashpad-encryption-field { margin-bottom: 0; }
 .stashpad-encryption-counter { font-size: var(--font-ui-smaller); color: var(--text-muted); margin: -4px 0 10px; }
 .stashpad-encryption-counter.is-weak { color: var(--text-warning); }
+/* 0.634.0: "Forgot your password? Use the recovery key" — a button that reads
+   as a link (it switches the window, it doesn't go anywhere). Plain text
+   colour on the normal surface: readable in both themes, no fill. */
+.stashpad-encryption-modal button.stashpad-encryption-altlink {
+  display: inline-block; height: auto; min-height: 0; margin: -4px 0 12px; padding: 2px 0;
+  background: none; border: none; box-shadow: none;
+  color: var(--text-accent); font-size: var(--font-ui-small);
+  text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+}
+.stashpad-encryption-modal button.stashpad-encryption-altlink:hover { color: var(--text-accent-hover); background: none; }
+.stashpad-encryption-modal button.stashpad-encryption-altlink:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 2px; border-radius: var(--radius-s); }
+/* 0.634.1: "this device already has it saved" — Replace / Keep / Forget. */
+.stashpad-encryption-modal fieldset.stashpad-enc-saved { border: none; margin: 4px 0 8px; padding: 0; min-width: 0; }
+.stashpad-encryption-modal fieldset.stashpad-enc-saved legend { padding: 0; margin-bottom: 6px; font-size: var(--font-ui-small); color: var(--text-normal); font-weight: var(--font-semibold); }
+.stashpad-encryption-modal .stashpad-enc-saved-row { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.stashpad-encryption-modal .stashpad-enc-saved-row input[type="radio"] { flex: 0 0 auto; margin: 0; }
+.stashpad-encryption-modal .stashpad-enc-saved-row input[type="radio"]:disabled + label { color: var(--text-faint); }
+.is-mobile .stashpad-encryption-modal .stashpad-enc-saved-row { min-height: 36px; }
+/* A finger needs a bigger target than a pointer (32px, the layout rule). */
+.is-mobile .stashpad-encryption-modal button.stashpad-encryption-altlink { min-height: 32px; padding: 6px 0; margin-top: -8px; }
 .stashpad-strength-seg.is-on { background: var(--interactive-accent); }
 /* 0.98.1/0.98.4: locked-subtree placeholder row in the list. Self-contained
    (NOT a .stashpad-note — that class's layout fought this one). svgs get
@@ -13444,6 +13464,93 @@ body.is-mobile .stashpad-secure-history-btn {
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
 }
+/* 0.627.0: a secure row's parts side by side: [tick box] text [N notes
+   inside] [pin]. Flex, not the plain row's grid: with no tick box the text
+   would otherwise fall into the grid's first (content-sized) column. */
+.stashpad-secure-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.stashpad-secure-row > .stashpad-note-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.stashpad-secure-row > .stashpad-secure-children,
+.stashpad-secure-row > .stashpad-note-listpin,
+.stashpad-secure-row > .stashpad-note-task-checkbox {
+  flex: 0 0 auto;
+}
+.stashpad-secure-row > .stashpad-note-listpin {
+  padding-top: 3px;
+}
+/* (blind review) On a phone the view root keeps `is-mobile`, and the plain
+   mobile row rule (.stashpad-view.is-mobile:not(.is-compact) .stashpad-note)
+   centred these parts on a many-line row: the tick box, count and pin stay at
+   the first line. Scoped to exactly that case, and never the Deleted notes
+   rows (they centre their buttons on purpose; review round 2). */
+.stashpad-view.is-mobile:not(.is-compact) .stashpad-note.stashpad-secure-row:not(.stashpad-secure-trash-row) {
+  align-items: flex-start;
+  column-gap: 10px;
+}
+/* (blind review) The keyboard cursor ring is the only sign of which note the
+   keys act on (no selection here), but a pinned row's accent bar (and an
+   edited row's) is a box-shadow of the same weight, later in the sheet, so it
+   replaced the ring. Both together. A coloured row's thick border is its
+   cursor sign (.has-color.is-cursor), so it keeps only the bar. */
+.stashpad-secure-row.is-list-pinned.is-cursor {
+  box-shadow: 0 0 0 2px var(--interactive-accent) inset, inset 5px 0 0 var(--text-accent);
+}
+.stashpad-secure-row.is-editing.is-cursor {
+  box-shadow: 0 0 0 2px var(--interactive-accent) inset, inset 5px 0 0 var(--interactive-accent);
+}
+.stashpad-secure-row.has-color.is-list-pinned.is-cursor {
+  box-shadow: inset 3px 0 0 var(--text-accent);
+}
+.stashpad-secure-row.has-color.is-editing.is-cursor {
+  box-shadow: inset 3px 0 0 var(--interactive-accent);
+}
+/* Done: struck through, as a plain row's body is. */
+.stashpad-secure-row.is-completed > .stashpad-note-text,
+.stashpad-secure-heading.is-completed .stashpad-secure-heading-body {
+  text-decoration: line-through;
+  opacity: 0.55;
+}
+/* The zoomed note's colour: a stripe (an edit's accent stripe wins). */
+.stashpad-secure-heading.has-color:not(.is-editing) {
+  box-shadow: inset 3px 0 0 var(--stashpad-note-color);
+}
+/* Its tick box sits left of Edit / Delete / More. */
+.stashpad-secure-heading-actions > .stashpad-secure-tick {
+  margin-right: auto;
+}
+.stashpad-secure-heading-more .svg-icon {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  flex: 0 0 auto;
+}
+/* On a phone the tick box and More are tapped: full-size targets (the
+   negative margin keeps the row's own spacing). */
+body.is-mobile .stashpad-secure-tick {
+  min-width: 36px;
+  min-height: 36px;
+  margin: -8px -4px -8px -8px;
+}
+body.is-mobile .stashpad-secure-tick svg {
+  width: 20px;
+  height: 20px;
+}
+body.is-mobile .stashpad-secure-heading-actions > .stashpad-secure-tick {
+  margin: 0 auto 0 0;
+}
+body.is-mobile .stashpad-secure-heading-more {
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 .stashpad-secure-empty {
   padding: 24px 12px;
   text-align: center;
@@ -13451,4 +13558,348 @@ body.is-mobile .stashpad-secure-history-btn {
 }
 .stashpad-secure-unreadable {
   color: var(--text-error);
+}
+/* 0.628.0: Find in a secure list: a bar over the list it narrows. */
+.stashpad-secure-find {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  padding-left: calc(12px + var(--sp-safe-left, 0px));
+  padding-right: calc(12px + var(--sp-safe-right, 0px));
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.stashpad-secure-find-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+.stashpad-secure-find-icon .svg-icon,
+.stashpad-secure-find-clear .svg-icon {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  flex: 0 0 auto;
+}
+.stashpad-secure-find-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.stashpad-secure-find-count {
+  flex: 0 0 auto;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.stashpad-secure-find-clear {
+  flex: 0 0 auto;
+}
+body.is-mobile .stashpad-secure-find-clear {
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+/* 0.626.0: "Move under…" picker, the note's place under its title. */
+.stashpad-secure-move-where {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+/* 0.625.0: a secure folder's Deleted notes screen (its `_trash`). */
+.stashpad-secure-trash-help {
+  padding: 6px 12px;
+  padding-left: calc(12px + var(--sp-safe-left, 0px));
+  padding-right: calc(12px + var(--sp-safe-right, 0px));
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--background-modifier-border);
+  flex: 0 0 auto;
+}
+.stashpad-secure-trash-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  padding-left: calc(12px + var(--sp-safe-left, 0px));
+  padding-right: calc(12px + var(--sp-safe-right, 0px));
+  cursor: default;
+}
+.stashpad-secure-trash-row.has-inside {
+  cursor: pointer;
+}
+.stashpad-secure-trash-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.stashpad-secure-trash-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stashpad-secure-trash-meta {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.stashpad-secure-trash-row > .stashpad-secure-heading-actions {
+  flex: 0 0 auto;
+  padding-top: 0;
+  flex-wrap: nowrap;
+}
+.stashpad-secure-trash-row.is-cursor {
+  background: var(--background-modifier-hover);
+}
+/* Delete forever / Empty: plain surface, error-coloured label, neutral hover
+   (the same rule as the list's Delete). */
+.stashpad-secure-heading-actions button.stashpad-secure-trash-purge,
+.stashpad-secure-trash-foot button.stashpad-secure-trash-empty {
+  color: var(--text-error);
+}
+.stashpad-secure-heading-actions button.stashpad-secure-trash-purge:hover,
+.stashpad-secure-trash-foot button.stashpad-secure-trash-empty:hover {
+  background: var(--background-modifier-hover);
+}
+.stashpad-secure-trash-foot {
+  display: flex;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  border-top: 1px solid var(--background-modifier-border);
+  padding-top: 8px;
+  padding-left: calc(12px + var(--sp-safe-left, 0px));
+  padding-right: calc(12px + var(--sp-safe-right, 0px));
+  padding-bottom: calc(8px + var(--sp-safe-bottom, 0px));
+}
+.stashpad-secure-trash-heading .stashpad-secure-trash-title {
+  font-weight: var(--font-semibold);
+}
+/* A phone: the buttons go under the title, and get a full touch target. */
+body.is-mobile .stashpad-secure-trash-row {
+  flex-wrap: wrap;
+}
+body.is-mobile .stashpad-secure-trash-row > .stashpad-secure-heading-actions {
+  flex: 1 0 100%;
+  justify-content: flex-end;
+}
+body.is-mobile .stashpad-secure-trash-row button,
+body.is-mobile .stashpad-secure-trash-heading button,
+body.is-mobile .stashpad-secure-trash-foot button,
+body.is-mobile .stashpad-secure-trash-back {
+  min-height: 44px;
+}
+/* The screen's bottom (the Empty row, or the list when looking inside a
+   deleted note) clears Obsidian's phone bottom bar and the home indicator,
+   like the composer does on the list (0.623.12). Longhands only. */
+.stashpad-secure-trash .stashpad-secure-list:last-child {
+  padding-bottom: calc(8px + var(--sp-safe-bottom, 0px));
+}
+body.is-mobile .stashpad-secure-view.stashpad-secure-trash {
+  padding-bottom: max(0px, calc(var(--view-bottom-spacing, 0px) - var(--sp-safe-bottom, 0px)));
+}
+body.is-mobile.stashpad-has-navbar .stashpad-secure-view.stashpad-secure-trash {
+  padding-bottom: var(--stashpad-navbar-overlap, 0px);
+}
+body.is-mobile.stashpad-has-navbar .stashpad-secure-trash-foot,
+body.is-mobile.stashpad-has-navbar .stashpad-secure-trash .stashpad-secure-list:last-child {
+  padding-bottom: 8px;
+}
+
+/* 0.631.0: secure folders step 6, attached files. Chips under a note's text
+   (rows, the note zoomed into, the composer boxes), picture previews, the
+   in-memory viewer. Theme variables only. */
+.stashpad-secure-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+/* A row with files: its chips take a line of their own, last. The text's
+   basis drops to 0 so the "N notes inside" and the pin stay beside it. */
+.stashpad-secure-row.has-files {
+  flex-wrap: wrap;
+}
+.stashpad-secure-row.has-files > .stashpad-note-text {
+  flex: 1 1 0;
+}
+.stashpad-secure-row > .stashpad-secure-files {
+  order: 10;
+  flex: 1 0 100%;
+}
+.stashpad-secure-heading > .stashpad-secure-files {
+  flex: 0 0 auto;
+  margin: 6px 0;
+}
+.stashpad-secure-file {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+}
+.stashpad-secure-file-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  padding: 2px 8px 2px 4px;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  cursor: pointer;
+}
+.stashpad-secure-file-open:hover {
+  background: var(--background-modifier-hover);
+}
+.stashpad-secure-file-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  color: var(--text-muted);
+}
+.stashpad-secure-file-icon .svg-icon {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  flex: 0 0 auto;
+}
+.stashpad-secure-file-icon.has-preview {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+}
+.stashpad-secure-file-preview {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  flex: 0 0 auto;
+  object-fit: cover;
+  border-radius: var(--radius-s);
+}
+.stashpad-secure-file-name {
+  min-width: 0;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stashpad-secure-file-size {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+}
+.stashpad-secure-file-remove {
+  flex: 0 0 auto;
+  padding: 2px 4px;
+}
+.stashpad-secure-file-remove .svg-icon {
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+  flex: 0 0 auto;
+}
+/* The boxes: the new-note box is a row (text box, paperclip, Send), so its
+   files take a full line of their own above; the edit box is a column. */
+.stashpad-secure-composer:not(.is-editing) {
+  flex-wrap: wrap;
+}
+.stashpad-secure-box-files {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 0 100%;
+  min-width: 0;
+}
+.stashpad-secure-box-files.is-empty {
+  display: none;
+}
+.stashpad-secure-files-busy {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+.stashpad-secure-attach {
+  flex: 0 0 auto;
+}
+.stashpad-secure-attach .svg-icon {
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  flex: 0 0 auto;
+}
+.stashpad-secure-send.is-waiting {
+  opacity: 0.6;
+}
+.stashpad-secure-file-input {
+  display: none;
+}
+/* Phone: full touch targets. */
+body.is-mobile .stashpad-secure-file-open {
+  min-height: 44px;
+}
+body.is-mobile .stashpad-secure-attach,
+body.is-mobile .stashpad-secure-file-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+}
+/* The viewer. */
+.modal.stashpad-secure-viewer-modal {
+  width: min(900px, 92vw);
+}
+.stashpad-secure-viewer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stashpad-secure-viewer-meta {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.stashpad-secure-viewer-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+}
+.stashpad-secure-viewer-image {
+  max-width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
+}
+.stashpad-secure-viewer-pdf {
+  width: 100%;
+  height: 70vh;
+  border: none;
+}
+.stashpad-secure-viewer-video {
+  max-width: 100%;
+  max-height: 70vh;
+}
+.stashpad-secure-viewer-audio {
+  width: 100%;
+}
+.stashpad-secure-viewer-text {
+  width: 100%;
+  max-height: 70vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+  font-size: var(--font-ui-small);
+}
+.stashpad-secure-viewer-wait,
+.stashpad-secure-viewer-note {
+  color: var(--text-muted);
 }

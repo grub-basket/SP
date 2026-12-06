@@ -1,4 +1,5 @@
 import { TFile, type App } from "obsidian";
+import { frontmatterParts } from "../frontmatter-patch";
 import { fetchLinkMeta } from "./fetch";
 import {
   PreviewCache, PREVIEW_SCHEMA_VERSION, appendPreviews, extractUrls,
@@ -30,8 +31,11 @@ export interface EnrichOptions {
  *  frontmatter (an `attachments` path, a source field) isn't previewed —
  *  frontmatter is Stashpad's bookkeeping, not the user's prose. */
 function bodyOf(raw: string): { body: string; head: string } {
-  const m = /^---\n[\s\S]*?\n---\n?/.exec(raw);
-  return m ? { head: m[0], body: raw.slice(m[0].length) } : { head: "", body: raw };
+  // 0.640.0: the shared split, so a CRLF note's frontmatter is kept out of
+  // the scan too (the old pattern matched LF fences only, and the whole file,
+  // frontmatter URLs included, was enriched and written back as "body").
+  const p = frontmatterParts(raw);
+  return p ? { head: raw.slice(0, raw.length - p.body.length), body: p.body } : { head: "", body: raw };
 }
 
 /** Add previews for every un-previewed link in one note. */

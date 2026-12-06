@@ -89,7 +89,8 @@ export async function planDatePrefixRenames(plugin: StashpadPlugin, mode: DatePr
   // The sweep always writes the CURRENT format, even when new-file prefixes are
   // turned off: running "Add dates" is itself the request.
   const fmt = { fileDatePrefix: true, fileDatePrefixSep: s.fileDatePrefixSep ?? "-" };
-  const folders = plugin.discoverStashpadFolders().map((f) => f.replace(/\/+$/, ""));
+  // 0.629.0: never a secure folder (its plain Home, or a plain note dropped in).
+  const folders = plugin.plainStashpadFolders().map((f) => f.replace(/\/+$/, ""));
   const folderSet = new Set(folders);
   const plan: DatePrefixPlan = {
     mode, items: [], skipped: [], alreadyDone: 0, folders: folders.length, folderList: folders,

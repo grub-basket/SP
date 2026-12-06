@@ -31,6 +31,7 @@ import { readClipboardText } from "./cross-vault-clipboard";
 import { getSettings } from "./settings";
 import type { ExportContent } from "./stash-package";
 import { splitFrontmatter } from "./stash-package";
+import { frontmatterParts } from "./frontmatter-patch";
 import type { ImportLogEntry } from "./import-log";
 import { LINK_KIND_LABELS, LINK_OUTCOME_LABELS, type LinkLog, type LinkLogEntry } from "./link-log";
 
@@ -2613,7 +2614,7 @@ export interface EncryptionPromptOpts {
   kdfProbe?: () => Promise<boolean>;
   /** Do the crypto. Return an error string → show in modal + keep open for retry;
    *  return null → success, close the modal. */
-  onSubmit: (vals: { current?: string; next?: string; remember: boolean }) => Promise<string | null>;
+  onSubmit: (vals: { current?: string; next?: string; remember: boolean; alt?: boolean; saved?: "replace" | "keep" | "forget" }) => Promise<string | null>;
   /** Called if the modal closes without a successful submit (Cancel/Esc). */
   onCancel?: () => void;
   /** Override the modal title (e.g. "Set shared password"). */
@@ -2623,7 +2624,47 @@ export interface EncryptionPromptOpts {
   /** 0.617.0: placeholder for the unlock/change "current password" field
    *  (secure folders: "Password or recovery key"). */
   currentPlaceholder?: string;
+  /** 0.634.0: the main button's text (default "Set up" / "Change" / "Unlock"). */
+  submitText?: string;
+  /** 0.634.0: the shortest new password accepted (default 6). The counter
+   *  under the field says the same number. */
+  minLength?: number;
+  /** 0.634.0: the notice after "Generate strong passphrase" (default: there's
+   *  no recovery, which isn't true for a secure folder). */
+  generatedNotice?: string;
+  /** 0.634.0: replaces the encryption-suite line (and its probe) under the
+   *  new password (secure folders never fall back to PBKDF2). */
+  suiteText?: string;
+  /** 0.634.0: copy a generated passphrase to the clipboard by itself
+   *  (default true). Secure folders: false, the Copy button does it. */
+  copyGenerated?: boolean;
+  /** 0.634.0: unlock mode only. A link under the field that switches the
+   *  window to another way in (secure folders: "Forgot your password? Use the
+   *  recovery key"): the intro and placeholder change, the field empties, and
+   *  onSubmit gets `alt: true`. A second link switches back. */
+  altLink?: { text: string; intro: string; placeholder: string; backText: string };
+  /** 0.634.1: unlock mode, with the keychain on offer. This device already
+   *  has something saved for the folder, so instead of the Remember box the
+   *  window asks what to do with it: "replace" (default: save what's typed,
+   *  as before), "keep" or "forget". onSubmit gets `saved`, and `remember`
+   *  is true only for "replace". `forgetNote` is shown while Forget is
+   *  picked; `forgetBlocked` (a reason) disables Forget and is shown instead. */
+  savedChoice?: { heading: string; forgetNote: string; forgetBlocked?: string | null };
+  /** 0.639.0 (review round 33): set/change modes. A generated passphrase
+   *  that was neither shown (Show) nor copied (a field's Copy button) isn't
+   *  submitted; this message is shown instead. For a folder whose new
+   *  password will be the only way in (no recovery key): with nothing copied
+   *  by itself (copyGenerated false) and a device that may not keep it, the
+   *  password would otherwise exist nowhere once the folder locks. */
+  requireGeneratedSeen?: string;
 }
+
+/** 0.194.0 / 0.634.1: the warning shown wherever a password is about to be
+ *  kept in this device's keychain (the Remember box, or "Replace it"). */
+/** 0.634.1: numbers each window's saved-password radio group. */
+let savedChoiceSeq = 0;
+
+const KEYCHAIN_NOTE = "Stored only in this device's keychain — it doesn't sync, and anyone with access to this unlocked device could decrypt. This is a convenience, NOT a backup: an OS/keychain reset, a restored profile, a reinstall or a new machine can erase it without warning. Keep the password in a password manager too, or you will lose access to everything encrypted under it.";
 
 export class EncryptionPasswordModal extends Modal {
   private succeeded = false;
@@ -2644,8 +2685,9 @@ export class EncryptionPasswordModal extends Modal {
     betaRow.createEl("span", { cls: "stashpad-beta-badge", text: "BETA" });
     betaRow.createEl("span", { cls: "stashpad-beta-note", text: "Beta, unaudited encryption — not proven to protect anything, and data can be lost with or without your key. Keep unencrypted backups. Stashpad isn't liable for data loss or for a failure to keep your data private." });
 
+    let introEl: HTMLElement | null = null;
     if (this.opts.intro) {
-      this.contentEl.createEl("p", { cls: "stashpad-export-desc", text: this.opts.intro });
+      introEl = this.contentEl.createEl("p", { cls: "stashpad-export-desc", text: this.opts.intro });
     } else if (mode === "setup") {
       this.contentEl.createEl("p", {
         cls: "stashpad-export-desc",
@@ -2656,6 +2698,31 @@ export class EncryptionPasswordModal extends Modal {
     // Each field gets an inline Copy/Paste button (Paste while empty, Copy once
     // it has a value), matching the .stash export modal.
     const pwSyncers: Array<() => void> = [];
+    // 0.639.0 (review round 33): the last generated passphrase and whether it
+    // has been shown (Show, or generated while the field was showing).
+    // Round 35: an edit doesn't clear it: typing a character and deleting it
+    // would bring the unseen value back with the rule off.
+    // Round 37: nor does an edit that keeps any of its words (a "!" added to
+    // both fields left a password whose words nobody saw); `lastCopied` is
+    // the exact value a field's Copy put on the clipboard (captured at the
+    // click, so a Generate before the copy lands can't count as copied).
+    let lastGenerated: string | null = null, generatedSeen = false, lastCopied: string | null = null;
+    // Round 51 (replacing round 50's "started again" reset, which undo
+    // (Cmd+Z) got round: it brought the passphrase back with the rule off):
+    // judged on the value submitted alone, with nothing an edit can switch
+    // off. Refused while the passphrase wasn't shown or copied when the value
+    // IS the passphrase, or carries two or more of its words as whole words
+    // (split on anything but letters), e.g. it with a "!" added. A password
+    // the person typed that shares one word with it ("blue") goes through;
+    // one generated word inside a longer word doesn't count as that word.
+    const usesUnseenGenerated = (v: string): boolean => {
+      if (lastGenerated === null || generatedSeen || v === lastCopied) return false;
+      if (v === lastGenerated) return true;
+      // Round 55: each word once (a passphrase can repeat one).
+      const words = [...new Set(lastGenerated.toLowerCase().split("-").filter((w) => /^[a-z]{3,}$/.test(w)))];
+      const tokens = new Set(v.toLowerCase().split(/[^a-z]+/).filter(Boolean));
+      return words.filter((w) => tokens.has(w)).length >= 2;
+    };
     const field = (placeholder: string): HTMLInputElement => {
       const row = this.contentEl.createDiv({ cls: "stashpad-export-pw-row stashpad-encryption-row" });
       const i = row.createEl("input", { type: "password" });
@@ -2666,7 +2733,8 @@ export class EncryptionPasswordModal extends Modal {
         const empty = i.value.length === 0;
         btn.setText(empty ? "Paste" : "Copy");
         btn.toggleClass("is-paste", empty);
-        btn.setAttr("aria-label", `${empty ? "Paste into" : "Copy"} ${placeholder.toLowerCase()}`);
+        // 0.634.0: from the field's placeholder NOW (the alt link changes it).
+        btn.setAttr("aria-label", `${empty ? "Paste into" : "Copy"} ${(i.placeholder || placeholder).toLowerCase()}`);
       };
       btn.onclick = async (e) => {
         e.preventDefault();
@@ -2677,8 +2745,9 @@ export class EncryptionPasswordModal extends Modal {
             i.value = txt; i.dispatchEvent(new Event("input")); notify("Pasted from clipboard.");
           } catch { notify("Couldn't read the clipboard."); }
         } else {
-          void navigator.clipboard?.writeText(i.value).then(
-            () => notify("Copied to clipboard."),
+          const v = i.value;
+          void navigator.clipboard?.writeText(v).then(
+            () => { lastCopied = v; notify("Copied to clipboard."); },
             () => notify("Couldn't access the clipboard."),
           );
         }
@@ -2692,12 +2761,46 @@ export class EncryptionPasswordModal extends Modal {
     let nextEl: HTMLInputElement | null = null;
     let confirmEl: HTMLInputElement | null = null;
     if (mode === "unlock" || mode === "change") currentEl = field(this.opts.currentPlaceholder ?? "Current password");
+
+    // 0.634.0: the "other way in" link (secure folders: use the recovery key).
+    // A button styled as a link: it's an action, not a page. Switching empties
+    // the field so a half-typed password never goes in as a recovery key (or
+    // the other way round).
+    let alt = false;
+    const errRef: { el: HTMLElement | null } = { el: null };   // set below, once the error line exists
+    let isBusy = (): boolean => false;             // set below: no switching mid-unlock
+    const altSpec = mode === "unlock" ? this.opts.altLink : undefined;
+    if (altSpec && currentEl) {
+      const input = currentEl;
+      const mainIntro = this.opts.intro ?? "";
+      const mainPlaceholder = input.placeholder;
+      if (!introEl) {
+        introEl = this.contentEl.createEl("p", { cls: "stashpad-export-desc" });
+        input.parentElement?.before(introEl);
+      }
+      const intro = introEl;
+      const altBtn = this.contentEl.createEl("button", { cls: "stashpad-encryption-altlink", text: altSpec.text });
+      altBtn.type = "button";
+      altBtn.onclick = (e) => {
+        e.preventDefault();
+        if (isBusy()) return;
+        alt = !alt;
+        intro.setText(alt ? altSpec.intro : mainIntro);
+        input.placeholder = alt ? altSpec.placeholder : mainPlaceholder;
+        input.value = "";
+        input.dispatchEvent(new Event("input"));
+        altBtn.setText(alt ? altSpec.backText : altSpec.text);
+        errRef.el?.setCssStyles({ display: "none" });
+        input.focus();
+      };
+    }
     if (mode === "setup" || mode === "change") {
       nextEl = field(mode === "change" ? "New password" : "Password");
       confirmEl = field("Confirm password");
     }
 
     // setup/change extras: strength meter + length counter, generate + show, suite.
+    const minLen = Math.max(1, Math.floor(this.opts.minLength ?? 6));   // 0.634.0: secure folders ask for 20
     if (nextEl) {
       const meter = this.contentEl.createDiv({ cls: "stashpad-export-strength" });
       const bar = meter.createDiv({ cls: "stashpad-strength-bar" });
@@ -2710,8 +2813,8 @@ export class EncryptionPasswordModal extends Modal {
         const s = estimatePasswordStrength(v);
         segs.forEach((seg, i) => seg.toggleClass("is-on", i < s.level));
         label.setText(v ? s.label : "");
-        counter.setText(`${v.length} character${v.length === 1 ? "" : "s"}${v.length > 0 && v.length < 6 ? " — use at least 6" : ""}`);
-        counter.toggleClass("is-weak", v.length > 0 && v.length < 6);
+        counter.setText(`${v.length} character${v.length === 1 ? "" : "s"}${v.length > 0 && v.length < minLen ? ` — use at least ${minLen}` : ""}`);
+        counter.toggleClass("is-weak", v.length > 0 && v.length < minLen);
       };
       nextEl.addEventListener("input", refresh);
       refresh();
@@ -2720,19 +2823,23 @@ export class EncryptionPasswordModal extends Modal {
       genRow.createEl("button", { cls: "stashpad-export-gen", text: "Generate strong passphrase" }).onclick = (e) => {
         e.preventDefault();
         const pw = generatePassphrase(5);
+        // Round 34: already on screen when the field is showing its text.
+        lastGenerated = pw;
+        generatedSeen = nextEl.type !== "password";
         nextEl.value = pw;
         if (confirmEl) confirmEl.value = pw;
         // Keep it masked — the user reveals with Show if they want; it's already
         // copied to the clipboard below, and Copy works while masked.
         refresh();
         pwSyncers.forEach((s) => s()); // flip Copy/Paste buttons
-        notify("Generated — copy it somewhere safe; there's no recovery.");
-        void navigator.clipboard?.writeText(pw).catch(() => {});
+        notify(this.opts.generatedNotice ?? "Generated — copy it somewhere safe; there's no recovery.");
+        if (this.opts.copyGenerated !== false) void navigator.clipboard?.writeText(pw).catch(() => {});
       };
       const showBtn = genRow.createEl("button", { cls: "stashpad-export-show", text: "Show" });
       showBtn.onclick = (e) => {
         e.preventDefault();
         const show = nextEl.type === "password";
+        if (show) generatedSeen = true;
         nextEl.type = show ? "text" : "password";
         if (confirmEl) confirmEl.type = show ? "text" : "password";
         showBtn.setText(show ? "Hide" : "Show");
@@ -2740,7 +2847,9 @@ export class EncryptionPasswordModal extends Modal {
 
       const suite = this.contentEl.createEl("div", { cls: "stashpad-export-pw-suite" });
       suite.setText("Encryption: AES-256-GCM. Checking key-derivation suite…");
-      if (this.opts.kdfProbe) {
+      if (this.opts.suiteText) {
+        suite.setText(this.opts.suiteText);
+      } else if (this.opts.kdfProbe) {
         void this.opts.kdfProbe().then((ok) => {
           suite.toggleClass("is-weak", !ok);
           suite.setText(ok
@@ -2754,8 +2863,50 @@ export class EncryptionPasswordModal extends Modal {
 
     // Optional: remember in this device's keychain.
     let rememberCb: HTMLInputElement | null = null;
+    let savedPick: (() => "replace" | "keep" | "forget") | null = null;
     const secretStorage = (this.app as App & { secretStorage?: SecretStorage }).secretStorage;
-    if (this.opts.offerKeychain && secretStorage) {
+    const choice = mode === "unlock" ? this.opts.savedChoice : undefined;
+    if (this.opts.offerKeychain && secretStorage && choice) {
+      // 0.634.1: something is already saved here for this folder. Before, an
+      // unticked Remember box was overruled by it (the typed password replaced
+      // it anyway); now the person says what happens to it.
+      const set = this.contentEl.createEl("fieldset", { cls: "stashpad-enc-saved" });
+      set.createEl("legend", { text: choice.heading });
+      const radios: HTMLInputElement[] = [];
+      const options: Array<["replace" | "keep" | "forget", string]> = [
+        ["replace", "Replace it with this one"],
+        ["keep", "Keep the saved one as it is"],
+        ["forget", "Forget it on this device"],
+      ];
+      // Blind review: a group name and ids of this window's own. Two unlock
+      // windows open at once share a document; one shared name made their
+      // radios one group (opening the second unticked the first's choice).
+      const group = `stashpad-enc-saved-${++savedChoiceSeq}`;
+      for (const [value, label] of options) {
+        const row = set.createDiv({ cls: "stashpad-enc-saved-row" });
+        const r = row.createEl("input", { type: "radio" });
+        r.name = group;
+        r.value = value;
+        r.dataset.choice = value;
+        r.id = `${group}-${value}`;
+        r.checked = value === "replace";
+        if (value === "forget" && choice.forgetBlocked) r.disabled = true;
+        const l = row.createEl("label", { text: label });
+        l.htmlFor = r.id;
+        radios.push(r);
+      }
+      const keychainNote = this.contentEl.createDiv({ cls: "stashpad-export-remember-note stashpad-keychain-note", text: KEYCHAIN_NOTE });
+      const forgetNote = this.contentEl.createDiv({ cls: "stashpad-export-remember-note stashpad-keychain-note stashpad-enc-forget-note", text: choice.forgetBlocked ?? choice.forgetNote });
+      const pick = (): "replace" | "keep" | "forget" => (radios.find((r) => r.checked)?.value ?? "replace") as "replace" | "keep" | "forget";
+      const sync = (): void => {
+        const p = pick();
+        keychainNote.setCssStyles({ display: p === "replace" ? "" : "none" });
+        forgetNote.setCssStyles({ display: p === "forget" || choice.forgetBlocked ? "" : "none" });
+      };
+      for (const r of radios) r.onchange = sync;
+      sync();
+      savedPick = pick;
+    } else if (this.opts.offerKeychain && secretStorage) {
       const row = this.contentEl.createDiv({ cls: "stashpad-export-remember" });
       rememberCb = row.createEl("input", { type: "checkbox" });
       rememberCb.id = "stashpad-enc-remember";
@@ -2765,7 +2916,7 @@ export class EncryptionPasswordModal extends Modal {
       const note = this.contentEl.createDiv({ cls: "stashpad-export-remember-note" });
       // 0.194.0: this checkbox is where people accidentally make the keychain the
       // ONLY copy of their password. Say so here, at the moment of the decision.
-      note.setText("Stored only in this device's keychain — it doesn't sync, and anyone with access to this unlocked device could decrypt. This is a convenience, NOT a backup: an OS/keychain reset, a restored profile, a reinstall or a new machine can erase it without warning. Keep the password in a password manager too, or you will lose access to everything encrypted under it.");
+      note.setText(KEYCHAIN_NOTE);
       note.addClass("stashpad-keychain-note");
       note.setCssStyles({ display: rememberCb.checked ? "" : "none" });
       rememberCb.onchange = () => { note.setCssStyles({ display: rememberCb!.checked ? "" : "none" }); };
@@ -2773,31 +2924,35 @@ export class EncryptionPasswordModal extends Modal {
 
     const errEl = this.contentEl.createEl("div", { cls: "stashpad-export-error" });
     errEl.setCssStyles({ display: "none" });
+    errRef.el = errEl;
     const showErr = (m: string) => { errEl.setText(m); errEl.setCssStyles({ display: "" }); };
 
     const footer = this.contentEl.createDiv({ cls: "stashpad-export-footer" });
     footer.createEl("button", { text: "Cancel" }).onclick = () => this.close();
     const go = footer.createEl("button", {
       cls: "mod-cta",
-      text: mode === "setup" ? "Set up" : mode === "change" ? "Change" : "Unlock",
+      text: this.opts.submitText ?? (mode === "setup" ? "Set up" : mode === "change" ? "Change" : "Unlock"),
     });
 
     let busy = false;
+    isBusy = () => busy;
     const submit = async () => {
       if (busy) return;
       const current = currentEl?.value ?? undefined;
       const next = nextEl?.value ?? undefined;
-      if ((mode === "unlock" || mode === "change") && !current) { showErr("Enter your current password."); return; }
+      if ((mode === "unlock" || mode === "change") && !current) { showErr(alt ? "Enter the recovery key." : "Enter your current password."); return; }
       if (mode === "setup" || mode === "change") {
         if (!next) { showErr("Enter a password."); return; }
-        if (next.length < 6) { showErr("Use at least 6 characters."); return; }
+        if (next.length < minLen) { showErr(`Use at least ${minLen} characters.`); return; }
         if (next !== confirmEl?.value) { showErr("Passwords don't match."); return; }
+        if (this.opts.requireGeneratedSeen && usesUnseenGenerated(next)) { showErr(this.opts.requireGeneratedSeen); return; }
       }
       busy = true; go.disabled = true; errEl.setCssStyles({ display: "none" });
       const prevLabel = go.textContent;
       go.setText("Working…");
       try {
-        const err = await this.opts.onSubmit({ current, next, remember: !!rememberCb?.checked });
+        const saved = savedPick?.();
+        const err = await this.opts.onSubmit({ current, next, remember: saved ? saved === "replace" : !!rememberCb?.checked, alt, saved });
         if (err) { showErr(err); busy = false; go.disabled = false; go.setText(prevLabel ?? "OK"); return; }
         this.succeeded = true;
         this.close(); // success
@@ -2807,7 +2962,14 @@ export class EncryptionPasswordModal extends Modal {
       }
     };
     go.onclick = () => void submit();
-    this.scope.register([], "Enter", (e) => { e.preventDefault(); void submit(); });
+    this.scope.register([], "Enter", (e) => {
+      e.preventDefault();
+      // 0.634.0: Enter on the focused "use the recovery key" link follows the
+      // link (as it would anywhere else) instead of submitting the window.
+      const link = (e.target as HTMLElement | null)?.closest?.(".stashpad-encryption-altlink");
+      if (link) { (link as HTMLElement).click(); return; }
+      void submit();
+    });
     window.requestAnimationFrame(() => (currentEl ?? nextEl)?.focus());
   }
   onClose(): void {
@@ -6557,7 +6719,9 @@ export class DuplicateIdsModal extends Modal {
     const fa = fileOf(shownPath), fb = fileOf(hiddenPath);
     if (!fa || !fb) return null;
     try {
-      const strip = (raw: string): string => raw.replace(/^---\n[\s\S]*?\n---\n?/, "").trim();
+      // 0.640.0: the shared split (CRLF too), as mergeDuplicateCopy reads bodies.
+      // Round 3: line endings normalised, as mergeDuplicateCopy compares.
+      const strip = (raw: string): string => (frontmatterParts(raw)?.body ?? raw).replace(/\r\n/g, "\n").trim();
       const [a, b] = [strip(await this.app.vault.cachedRead(fa)), strip(await this.app.vault.cachedRead(fb))];
       const A = (this.app.metadataCache.getFileCache(fa)?.frontmatter ?? {}) as Record<string, unknown>;
       const B = (this.app.metadataCache.getFileCache(fb)?.frontmatter ?? {}) as Record<string, unknown>;
@@ -6770,7 +6934,7 @@ export class DuplicateIdsModal extends Modal {
       const f = this.app.vault.getAbstractFileByPath(p);
       if (!(f instanceof TFile)) return "";
       const raw = await this.app.vault.cachedRead(f);
-      return raw.replace(/^---\n[\s\S]*?\n---\n?/, "").trim();   // body only; frontmatter differs by design
+      return (frontmatterParts(raw)?.body ?? raw).replace(/\r\n/g, "\n").trim();   // body only; frontmatter differs by design (0.640.0: CRLF too)
     };
     const [a, b] = [await read(shownPath), await read(hiddenPath)];
     const c = this.contentEl;
@@ -7021,18 +7185,28 @@ export interface RecoveryKeyAsk {
   canSkip: boolean;
   /** Called once, after the window has closed. */
   onChoice: (choice: RecoveryKeyChoice) => void;
+  /** 0.635.0: the key was just made by Replace key: the window says it's the
+   *  folder's NEW recovery key and that the old one doesn't open it. */
+  newKey?: boolean;
+  /** 0.639.0: the folder had no recovery key before this one (a converted
+   *  folder: "Make a recovery key…", or Replace key on one): no "old one" to
+   *  replace, and its password opens it too. */
+  firstKey?: boolean;
 }
 
 /** The type-to-confirm window behind Skip (design §5). Shared by the §5 screen
  *  and Encryption settings' "Stop reminding…", so neither can skip the warnings.
  *  The phrase was decided with the user (step-3 Q2-A). */
-export function openSkipRecoveryKeyConfirm(app: App, folderName: string, onConfirm: () => void | Promise<void>): void {
+export function openSkipRecoveryKeyConfirm(app: App, folderName: string, onConfirm: () => void | Promise<void>, opts: { withPassword?: boolean } = {}): void {
   new TypeToConfirmModal(app, {
     title: `Skip saving the recovery key for “${folderName}”?`,
     body: "Only skip if you accept that this folder could become impossible to open:",
     bullets: [
       "This device's keychain can be erased without warning: an operating system reset, a reinstall, a new device, an IT change, or a bug in an update (Stashpad's or Obsidian's).",
-      "Without the recovery key, nobody can open this folder, not even Stashpad's developer.",
+      // 0.639.0 (blind review round 3): a folder that also has a password.
+      opts.withPassword
+        ? "Without the recovery key, only your password opens this folder: if you forget it, nobody can open the folder, not even Stashpad's developer."
+        : "Without the recovery key, nobody can open this folder, not even Stashpad's developer.",
       "A saved key doesn't protect against damaged files. Encrypted files are less forgiving than plain text: one damaged byte makes that whole note unreadable. Only backups protect against that.",
       "After you skip, Stashpad stops reminding you. On a device that still has the key, the folder's encryption settings can show it again.",
     ],
@@ -7045,24 +7219,51 @@ export function openSkipRecoveryKeyConfirm(app: App, folderName: string, onConfi
 export class RecoveryKeyModal extends Modal {
   /** 0.618.0: set once the §5 screen has an answer, so onClose reports it once. */
   private choice: RecoveryKeyChoice | null = null;
-  constructor(app: App, private folderName: string, private load: () => Promise<string | null>, private ask?: RecoveryKeyAsk) { super(app); }
+  /** `show.withPassword` (0.639.0): the folder also opens with a password of
+   *  the person's own, so the key isn't "the only way" in (the generic text
+   *  below said so for every folder). */
+  constructor(app: App, private folderName: string, private load: () => Promise<string | null>, private ask?: RecoveryKeyAsk, private show: { withPassword?: boolean } = {}) { super(app); }
 
   onOpen(): void {
     this.modalEl.addClass("stashpad-recovery-key-modal");
-    this.titleEl.setText(this.ask ? `Save the recovery key for “${this.folderName}”` : `Recovery key for “${this.folderName}”`);
+    this.titleEl.setText(this.ask?.newKey ? `Save the new recovery key for “${this.folderName}”`
+      : this.ask ? `Save the recovery key for “${this.folderName}”` : `Recovery key for “${this.folderName}”`);
     const status = this.contentEl.createEl("p", { cls: "stashpad-export-desc", text: "Looking for the recovery key on this device…" });
     void this.load().then(
       (key) => { if (this.contentEl.isConnected) this.render(status, key); },
-      () => { status.setText("Couldn't read this device's keychain."); },
+      () => { status.setText("Couldn't read this device's keychain."); this.closeRow(); },
     );
+  }
+
+  /** 0.639.0: "Show recovery key" (no §5 choices) gets a Close button: in
+   *  the separate settings window only Escape or a click outside closed it.
+   *  `row`: the footer to add it to (else a new one). */
+  private closeRow(row?: HTMLElement): void {
+    if (this.ask) return;
+    const r = row ?? this.contentEl.createDiv({ cls: "stashpad-export-footer" });
+    r.createEl("button", { text: "Close" }).onclick = () => this.close();
   }
 
   private render(status: HTMLElement, key: string | null): void {
     if (!key) {
-      status.setText("This device doesn't have the recovery key saved. It's on the device that created this folder, or in your password manager.");
+      // 0.639.0 (review round 14): "where it was made": a converted folder's
+      // key comes from "Make a recovery key…", a replaced one from Replace key.
+      status.setText("This device doesn't have the recovery key saved. It's on the device where it was made, or in your password manager.");
+      this.closeRow();
       return;
     }
-    status.setText("Save this in your password manager. It's the only way to open this folder on another device or after a reset.");
+    const first = !!this.ask?.firstKey;
+    status.setText(first && this.ask?.newKey
+      ? "This is the folder's first recovery key: it opens the folder's new key if you forget your new password. Save it in your password manager, apart from your password."
+      : first
+      ? "This is the folder's recovery key: it opens the folder if you forget your password, which keeps working too. Save it in your password manager, apart from your password."
+      : this.ask?.newKey && this.show.withPassword
+      ? "This is the folder's new recovery key: the old one doesn't open its new key. Save it in your password manager in place of the old one, apart from your password. It opens the folder if you forget your password."
+      : this.ask?.newKey
+      ? "This is the folder's new recovery key: the old one doesn't open its new key. Save it in your password manager in place of the old one. It's the only way to open this folder on another device or after a reset."
+      : this.show.withPassword
+      ? "Save this in your password manager, apart from your password. It opens this folder if you forget your password, on any device."
+      : "Save this in your password manager. It's the only way to open this folder on another device or after a reset.");
     const masked = key.replace(/[^-]/g, "•");
     // 0.617.1: no aria-label on the key. On a plain div it's either ignored or,
     // where honoured, read INSTEAD of the text, so a screen reader would say
@@ -7089,6 +7290,7 @@ export class RecoveryKeyModal extends Modal {
         () => notify("Couldn't access the clipboard."),
       );
     };
+    this.closeRow(row);
     if (this.ask) this.renderAsk(key);
   }
 
@@ -7110,7 +7312,7 @@ export class RecoveryKeyModal extends Modal {
     if (ask.canSkip) {
       choices.createEl("button", { text: "Remind me later" }).onclick = () => { this.choice = "later"; this.close(); };
       const skip = choices.createEl("button", { cls: "mod-warning", text: "Skip" });
-      skip.onclick = () => openSkipRecoveryKeyConfirm(this.app, this.folderName, () => { this.choice = "skipped"; this.close(); });
+      skip.onclick = () => openSkipRecoveryKeyConfirm(this.app, this.folderName, () => { this.choice = "skipped"; this.close(); }, { withPassword: !!ask.firstKey || !!this.show.withPassword });
     }
 
     check.createEl("label", { cls: "stashpad-export-desc", text: "Paste the key from where you saved it:", attr: { for: "stashpad-recovery-paste" } });

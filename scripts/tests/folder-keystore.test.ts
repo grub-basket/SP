@@ -3,7 +3,7 @@
 // The headline guarantee under test: making copies never deletes, moves or
 // rewrites the original `.stashkey`.
 import {
-  FolderKeystore, KEYFILE_NAME, KEY_COPY_NAME, KEY_COPY_TMP, KEY_COPY_BAK, COPY_STALE_MS,
+  FolderKeystore, KEYFILE_NAME, KEY_COPY_NAME, KEY_COPY_TMP, KEY_COPY_BAK, COPY_STALE_MS, KEY_CHECK_FAILED, wroteNothing,
   isKeystoreFile, keyRev, keyStamp, pickKeyFile, type StashKey,
 } from "../../src/folder-keystore";
 
@@ -152,12 +152,71 @@ eq(keyRev(old), 0, "pre-0.615 file = rev 0");
   assert(!fs.has(C), "no half copy");
 }
 
+// ---- write: the error says "restored" only when it was (0.639.0 review round 29) ----
+// The new file is renamed into place, its read-back fails; putting the old one
+// back then fails too (first case) or works (second case).
+for (const restoreFails of [true, false]) {
+  const { app, fs } = fakeApp({ [P]: json(old) }, restoreFails ? [P] : []);
+  const a = app.vault.adapter;
+  const read0 = a.read.bind(a), ren0 = a.rename.bind(a);
+  let placed = false, failedOnce = false;
+  a.rename = async (x: string, y: string) => { await ren0(x, y); if (y === P) placed = true; };
+  a.read = async (p: string) => {
+    if (p === P && placed && !failedOnce) { failedOnce = true; throw new Error("EIO"); }
+    return read0(p);
+  };
+  const next = key("K", "2026-02-01T00:00:00.000Z", { slots: [slot("s2", "2026-02-01T00:00:00.000Z")] });
+  let msg = "", nothing = false;
+  try { await new FolderKeystore(app).write("F", next); } catch (e) { msg = (e as Error).message; nothing = wroteNothing(e); }
+  eq(nothing, !restoreFails, `round 49: wroteNothing is ${!restoreFails} when the restore ${restoreFails ? "failed" : "worked"}`);
+  if (restoreFails) {
+    assert(/failed too/.test(msg) && !/was restored/.test(msg), `restore failed → the error doesn't say restored (${msg})`);
+    assert(fs.get(P)!.includes('"s2"'), "…and the new key is what's on disk");
+  } else {
+    assert(/was restored/.test(msg), `restore worked → the error says restored (${msg})`);
+    assert(fs.get(P)!.includes('"s1"') && !fs.get(P)!.includes('"s2"'), "…and the old key is back on disk");
+  }
+}
+
+// Round 30: no previous hidden file (a copy-only device), the new one placed,
+// its read-back failing: the error doesn't say none was created.
+{
+  const { app, fs } = fakeApp({ [C]: json(old) });
+  const a = app.vault.adapter;
+  const read0 = a.read.bind(a), ren0 = a.rename.bind(a);
+  let placed = false, failedOnce = false;
+  a.rename = async (x: string, y: string) => { await ren0(x, y); if (y === P) placed = true; };
+  a.read = async (p: string) => {
+    if (p === P && placed && !failedOnce) { failedOnce = true; throw new Error("EIO"); }
+    return read0(p);
+  };
+  let msg = "";
+  try { await new FolderKeystore(app).write("F", old); } catch (e) { msg = (e as Error).message; }
+  assert(/may have been left in place/.test(msg) && !/No key file was created/.test(msg), `placed, no previous file → not "none created" (${msg})`);
+  assert(fs.has(P), "…and the file is there");
+}
+
+// ---- unlockStrict (0.639.0 review round 34) ----
+// The unit-test crypto stub's decryptStash throws a plain Error: a check that
+// couldn't run (as Argon2id short of memory), not a wrong password
+// (OperationError). unlock() reads it as "no match"; unlockStrict() must not.
+{
+  const { app } = fakeApp();
+  const ks = new FolderKeystore(app);
+  eq(await ks.unlock(old, "pw"), null, "unlock: a check that couldn't run reads as no match");
+  let msg = "";
+  try { await ks.unlockStrict(old, "pw"); } catch (e) { msg = (e as Error).message; }
+  eq(msg, KEY_CHECK_FAILED, "unlockStrict: a check that couldn't run throws KEY_CHECK_FAILED");
+  eq(await ks.unlockStrict({ ...old, slots: [] }, "pw"), null, "unlockStrict: no slots → no match, no throw");
+}
+
 // ---- write: a failing PRIMARY still throws (unchanged behaviour) ----
 {
   const { app } = fakeApp({}, [`${P}.tmp`]);
-  let threw = false;
-  try { await new FolderKeystore(app).write("F", old); } catch { threw = true; }
+  let threw = false, nothing = false;
+  try { await new FolderKeystore(app).write("F", old); } catch (e) { threw = true; nothing = wroteNothing(e); }
   assert(threw, "a primary failure still throws");
+  assert(nothing, "round 49: a failed staging step is marked as having written nothing");
 }
 
 // ---- read / hasFile ----
@@ -267,4 +326,297 @@ eq(keyRev(old), 0, "pre-0.615 file = rev 0");
   const { app, fs } = fakeApp({ [P]: json(old), [C]: json(old) });
   await new FolderKeystore(app).remove("F");
   assert(!fs.has(P) && !fs.has(C), "remove deletes .stashkey and the copy");
+}
+
+// ======================================================================
+// 0.633.0: `replaces` — a key that replaced another (secure folders' Replace
+// key). A device whose hidden `.stashkey` holds the old key must adopt the new
+// key when it arrives as the visible copy; the device that replaced the key must
+// be able to move its own visible copy on.
+// ======================================================================
+{
+  const { replacedIds, supersedes, replacesLineFor, keyLineage, shouldReloadKey, MAX_REPLACED_KEYS } = await import("../../src/folder-keystore");
+  const T = "2026-12-01T00:00:00.000Z";
+  const K1 = key("K1", T);
+  const K2 = key("K2", T, { replaces: ["K1"] });
+  const K3 = key("K3", T, { replaces: ["K1", "K2"] });
+
+  // ---- replacedIds: cleaning, never trusts the field's shape ----
+  eq(replacedIds(K1), [], "no field → replaces nothing");
+  eq(replacedIds({ keyId: "A", replaces: "K1" } as any), [], "a string, not an array → nothing");
+  eq(replacedIds({ keyId: "A", replaces: { 0: "K1" } } as any), [], "an object → nothing");
+  eq(replacedIds({ keyId: "A", replaces: ["K1", 7, null, "", "K1", "A", "x".repeat(65), "K2"] } as any), ["K1", "K2"],
+    "non-strings, empties, repeats, its own id and over-long ids are dropped");
+  const many = Array.from({ length: MAX_REPLACED_KEYS + 5 }, (_, i) => `id${i}`);
+  const capped = replacedIds({ keyId: "A", replaces: many } as any);
+  eq(capped.length, MAX_REPLACED_KEYS, "capped");
+  eq(capped[capped.length - 1], `id${MAX_REPLACED_KEYS + 4}`, "the cap keeps the NEWEST ids");
+
+  // ---- supersedes ----
+  assert(supersedes(K2, K1) && supersedes(K2, "K1"), "K2 replaces K1 (file or id)");
+  assert(!supersedes(K1, K2), "K1 doesn't replace K2");
+  assert(!supersedes(K2, K2) && !supersedes(K2, "K2"), "a key never replaces itself");
+  assert(supersedes(K3, K1) && supersedes(K3, K2), "K3 replaces every key on its line");
+  const loopA = key("A", T, { replaces: ["B"] }), loopB = key("B", T, { replaces: ["A"] });
+  assert(!supersedes(loopA, loopB) && !supersedes(loopB, loopA), "two files naming each other: neither wins");
+  assert(!supersedes(key("X", T), "K1"), "an unrelated key replaces nothing");
+
+  // ---- replacesLineFor / keyLineage ----
+  eq(replacesLineFor(K1), ["K1"], "first replacement: the old key");
+  eq(replacesLineFor(K2), ["K1", "K2"], "second: the whole line, newest last");
+  eq(replacesLineFor(key("K", T, { replaces: many })).length, MAX_REPLACED_KEYS, "the line stays capped");
+  eq(replacesLineFor(key("K", T, { replaces: many })).slice(-1), ["K"], "and keeps the old key itself last");
+  eq(keyLineage(K3), ["K3", "K1", "K2"], "lineage: own id first, then the replaced ones");
+  eq(keyLineage({ keyId: "K9" }), ["K9"], "no line: just its own id");
+
+  // ---- pickKeyFile: the replacing key wins on either side ----
+  eq(pickKeyFile(K1, K2)?.from, "copy", "old hidden key + new copy → the new copy (the fix)");
+  eq(pickKeyFile(K2, K1)?.from, "primary", "new hidden key + old copy → the new primary");
+  eq(pickKeyFile(K1, K3)?.from, "copy", "a device that missed K2 still adopts K3");
+  eq(pickKeyFile(K2, K3)?.from, "copy", "K3 over K2");
+  eq(pickKeyFile(loopA, loopB)?.from, "primary", "files naming each other → primary, as for unrelated keys");
+  eq(pickKeyFile(K1, key("X", T))?.from, "primary", "unrelated keys → primary (unchanged)");
+  // Negative control: the copy must actually NAME the old key.
+  eq(pickKeyFile(K1, key("K2", T, { replaces: "K1" as any }))?.from, "primary", "a malformed line doesn't count");
+  eq(pickKeyFile(K1, key("K2", T, { replaces: ["K0"] }))?.from, "primary", "a line naming another key doesn't count");
+  // Higher rev on the old key doesn't win back: lineage first.
+  eq(pickKeyFile(key("K1", T, { rev: 99 }), K2)?.from, "copy", "lineage beats a higher rev on the replaced key");
+
+  // ---- read(): a device with only the old hidden key adopts the new copy ----
+  {
+    const { app } = fakeApp({ [P]: json(K1), [C]: json(K2) });
+    const r = await new FolderKeystore(app).readWithSource("F");
+    eq(r?.sk.keyId, "K2", "read() returns the replacing key");
+    eq(r?.from, "copy", "…from the visible copy");
+  }
+  {
+    // The copy is mid-sync (unreadable): read() returns the old key. That's why
+    // reloadFolderKey must refuse to go back (shouldReloadKey below).
+    const { app } = fakeApp({ [P]: json(K1), [C]: "{ half" });
+    eq((await new FolderKeystore(app).read("F"))?.keyId, "K1", "half-synced copy → the old primary (documented)");
+  }
+
+  // ---- write(): the replacing key moves the copy on ----
+  {
+    const { app, fs } = fakeApp({ [P]: json(K1), [C]: json(K1), [N]: "note" });
+    await new FolderKeystore(app).write("F", K2);
+    eq(JSON.parse(fs.get(P)!).keyId, "K2", "primary now holds the new key");
+    eq(fs.get(C), fs.get(P), "the copy holding the REPLACED key is overwritten with the new key's bytes");
+    eq(JSON.parse(fs.get(C)!).replaces, ["K1"], "the line travels with the copy");
+  }
+  {
+    // Copy-only device (no .stashkey): the replacing key lands in both files.
+    const { app, fs } = fakeApp({ [C]: json(K1) });
+    await new FolderKeystore(app).write("F", K2);
+    eq(JSON.parse(fs.get(C)!).keyId, "K2", "copy-only device: copy moves on to the new key");
+  }
+  {
+    // Unrelated key in the copy: still left alone (0.615.0 invariant).
+    const other = json(key("X", T));
+    const warn = console.warn; console.warn = () => {};
+    const { app, fs } = fakeApp({ [C]: other });
+    try { await new FolderKeystore(app).write("F", K2); } finally { console.warn = warn; }
+    eq(fs.get(C), other, "a copy holding an UNRELATED key still survives a write");
+  }
+  // ---- write(): never puts back a key that a file on disk replaced ----
+  for (const [label, files, stale] of [
+    ["the copy", { [P]: json(K1), [C]: json(K2) }, K1],
+    ["the primary", { [P]: json(K2), [C]: json(K1) }, K1],
+    ["a later key on the line", { [P]: json(K3) }, K2],
+  ] as const) {
+    const before = new Map(Object.entries(files));
+    const { app, fs, log } = fakeApp({ ...files });
+    let threw = false;
+    try { await new FolderKeystore(app).write("F", stale); } catch { threw = true; }
+    assert(threw, `writing a replaced key refuses when ${label} holds the key that replaced it`);
+    eq(writesOnly(log), [], `…and nothing is written (${label})`);
+    for (const [p, v] of before) eq(fs.get(p), v, `…${p} unchanged (${label})`);
+  }
+  {
+    // Negative control for the refusal: the same key (a password change on K2)
+    // is not refused.
+    const { app, fs } = fakeApp({ [P]: json(K2), [C]: json(K2) });
+    await new FolderKeystore(app).write("F", { ...K2, slots: [slot("s2", T)] });
+    eq(JSON.parse(fs.get(P)!).slots[0].id, "s2", "a change to the current key still writes");
+    eq(fs.get(C), fs.get(P), "…to both files");
+  }
+
+  // ---- ensureCopy(): brings a replaced copy forward, never back ----
+  {
+    const raw = json(K2);
+    const { app, fs, log } = fakeApp({ [P]: raw, [C]: json(K1), [N]: "note" });
+    eq(await new FolderKeystore(app).ensureCopy("F"), "upgraded", "primary replaced the copy's key → upgraded");
+    eq(fs.get(C), raw, "the copy now has the primary's exact bytes");
+    eq(mutations(log, P), [], "primary never written, renamed or removed");
+  }
+  {
+    const { app, fs, log } = fakeApp({ [P]: json(K1), [C]: json(K2), [N]: "note" });
+    eq(await new FolderKeystore(app).ensureCopy("F"), "current", "copy replaced the primary's key → left alone");
+    eq(fs.get(C), json(K2), "the newer copy is never put back to the old key");
+    eq(writesOnly(log), [], "no writes at all");
+  }
+  {
+    const warn = console.warn; console.warn = () => {};
+    const { app, fs, log } = fakeApp({ [P]: json(loopA), [C]: json(loopB), [N]: "note" });
+    try { eq(await new FolderKeystore(app).ensureCopy("F"), "current", "files naming each other → left alone"); } finally { console.warn = warn; }
+    eq(fs.get(C), json(loopB), "copy unchanged");
+    eq(writesOnly(log), [], "no writes at all");
+  }
+
+  // ---- shouldReloadKey (EncryptionService.reloadFolderKey's rules) ----
+  // 4th argument: the visible copy looks mid-sync (present, unreadable, first
+  // seen that way less than COPY_STALE_MS ago by this device).
+  const K1r2 = key("K1", T, { rev: 2 });
+  for (const mid of [false, true]) {
+    assert(!shouldReloadKey(K1, K1, false, mid), `identical → no (mid-sync ${mid})`);
+    assert(shouldReloadKey(K1, K1r2, false, mid), `newer revision → yes (mid-sync ${mid})`);
+    assert(shouldReloadKey(K1, K2, false, mid), `a key that replaced the loaded one → yes (mid-sync ${mid})`);
+    assert(shouldReloadKey(K1, K2, true, mid), `…even if the entry changed meanwhile (mid-sync ${mid})`);
+    assert(shouldReloadKey(K1, K1r2, true, mid), `a newer revision, entry changed meanwhile → yes (mid-sync ${mid})`);
+    assert(shouldReloadKey(K1, key("X", T), false, mid), `an unrelated key, entry unchanged → yes (unchanged from 0.615.1; mid-sync ${mid})`);
+    assert(!shouldReloadKey(K1, key("X", T), true, mid), `an unrelated key, entry changed meanwhile → no (unchanged from 0.615.1; mid-sync ${mid})`);
+  }
+  // Steps back: refused only while the copy looks mid-sync (half-synced copy →
+  // read() fell back to the old hidden file). With the copy gone or readable,
+  // the disk is the truth (review round 2: otherwise a key no file holds stayed).
+  assert(!shouldReloadKey(K1r2, K1, false, true), "older revision while the copy is mid-sync → no");
+  assert(!shouldReloadKey(K2, K1, false, true), "back to a replaced key while the copy is mid-sync → no");
+  assert(!shouldReloadKey(K3, K1, false, true) && !shouldReloadKey(K3, K2, false, true), "nowhere back on the line while mid-sync");
+  assert(shouldReloadKey(K1r2, K1, false, false), "older revision, copy not mid-sync → the disk wins");
+  assert(shouldReloadKey(K2, K1, false, false), "replaced key, copy gone → the disk wins (K2 is in no file any more)");
+  assert(!shouldReloadKey(K2, K1, true, false), "…but not if the entry changed meanwhile (only forward wins then)");
+}
+
+// ---- 0.633.0 blind review round 1 ----
+{
+  const { isStepBack, replacedIds, MAX_REPLACED_KEYS } = await import("../../src/folder-keystore");
+  const T = "2026-12-01T00:00:00.000Z";
+  const K1 = key("K1", T), K2 = key("K2", T, { replaces: ["K1"] });
+
+  // isStepBack: what the whole-index publish (walk, registry fast path) keeps
+  // while the copy looks mid-sync.
+  assert(isStepBack(K2, K1), "walk read K1 while K2 is loaded → a step back");
+  assert(isStepBack(key("K1", T, { rev: 5 }), key("K1", T, { rev: 3 })), "older revision of the same key → a step back");
+  assert(!isStepBack(K1, K2), "walk found the replacing key → forward");
+  assert(!isStepBack(key("K1", T, { rev: 3 }), key("K1", T, { rev: 5 })), "newer revision → forward");
+  assert(!isStepBack(K1, key("X", T)), "an unrelated key → not a step back (take the walk's, unchanged)");
+  assert(!isStepBack(K1, K1), "same file → not a step back");
+
+  // write(): a copy that's present, unreadable and recent may be a replacing key
+  // still arriving by sync. Refuse, write nothing.
+  {
+    const files = { [P]: json(K1), [C]: "{ half-synced K2" };
+    const { app, fs, log } = fakeApp({ ...files }, [], { [C]: Date.now() - 2000 });
+    let threw = false;
+    try { await new FolderKeystore(app).write("F", { ...K1, slots: [slot("s9", T)] }); } catch { threw = true; }
+    assert(threw, "write refuses while an unreadable copy may still be syncing");
+    eq(writesOnly(log), [], "…and writes nothing");
+    eq(fs.get(C), files[C], "…copy untouched");
+    eq(fs.get(P), files[P], "…primary untouched");
+  }
+  {
+    // Review round 2: timed by THIS device's clock from when it first saw the
+    // copy unreadable, never the file's mtime (Obsidian Sync keeps the sender's
+    // mtime). A copy that stays unreadable for COPY_STALE_MS is damage, and the
+    // next write repairs it. A far-future mtime (sender's clock ahead) and an old
+    // mtime both behave the same.
+    for (const [label, mtime] of [["an old mtime", Date.now() - COPY_STALE_MS - 60_000], ["a far-future mtime", Date.now() + 365 * 86_400_000]] as const) {
+      let now = 1_000;
+      const { app, fs } = fakeApp({ [P]: json(K1), [C]: "{ damaged" }, [], { [C]: mtime });
+      const ks = new FolderKeystore(app, () => now);
+      let first = false;
+      try { await ks.write("F", K1); } catch { first = true; }
+      assert(first, `first write over an unreadable copy is refused (${label})`);
+      now += COPY_STALE_MS - 1_000;
+      let second = false;
+      try { await ks.write("F", K1); } catch { second = true; }
+      assert(second, `…still refused just under COPY_STALE_MS later (${label})`);
+      now += 2_000;
+      await ks.write("F", K1);
+      eq(fs.get(C), fs.get(P), `…then the write repairs it (${label}): never blocked for good`);
+    }
+  }
+  {
+    // copyLooksMidSync: absent and readable copies clear the record; a copy that
+    // becomes readable and then unreadable again starts a new 10 minutes.
+    let now = 0;
+    const { app, fs } = fakeApp({ [P]: json(K1) });
+    const ks = new FolderKeystore(app, () => now);
+    assert(!(await ks.copyLooksMidSync("F")), "no copy → not mid-sync");
+    fs.set(C, "{ half");
+    assert(await ks.copyLooksMidSync("F"), "unreadable copy, first seen now → mid-sync");
+    now += COPY_STALE_MS + 1;
+    assert(!(await ks.copyLooksMidSync("F")), "…unreadable for COPY_STALE_MS → damaged, not mid-sync");
+    fs.set(C, json(K1));
+    assert(!(await ks.copyLooksMidSync("F")), "readable → not mid-sync (record cleared)");
+    fs.set(C, "{ half again");
+    assert(await ks.copyLooksMidSync("F"), "unreadable again → a new arrival, mid-sync");
+  }
+  {
+    // Review round 3 (the reviewer's repro): a half-synced copy is recorded,
+    // then the sync SETTLES and is read the normal way (read(), never
+    // copyLooksMidSync). 30 minutes later another key arrives half-synced. It
+    // must count as a new arrival, whether its partial bytes match the first
+    // one's (tests the clearing in readPath) or not (tests the fingerprint).
+    for (const second of ["{ half", "{ half, another key arriving"]) {
+      let now = 0;
+      const { app, fs, log } = fakeApp({ [P]: json(K1), [C]: "{ half" });
+      const ks = new FolderKeystore(app, () => now);
+      let r1 = false;
+      try { await ks.write("F", K1); } catch { r1 = true; }
+      assert(r1, "episode 1: write refused while the copy is half-synced");
+      fs.set(C, json(K1));
+      await ks.read("F");                      // settled, read normally
+      now += 30 * 60_000;
+      fs.set(C, second);
+      const before = log.length;
+      let r2 = false;
+      try { await ks.write("F", K1); } catch { r2 = true; }
+      assert(r2, `episode 2 (${second === "{ half" ? "same" : "different"} partial bytes): refused again, not taken for a long-damaged copy`);
+      eq(fs.get(C), second, "…the arriving copy is untouched");
+      eq(writesOnly(log.slice(before)), [], "…nothing written");
+    }
+  }
+  {
+    // The same unreadable bytes for COPY_STALE_MS = damaged; different bytes
+    // (still growing, or a new file) start the clock again.
+    let now = 0;
+    const { app, fs } = fakeApp({ [P]: json(K1), [C]: "{ x" });
+    const ks = new FolderKeystore(app, () => now);
+    assert(await ks.copyLooksMidSync("F"), "unreadable, first seen → mid-sync");
+    now += COPY_STALE_MS + 1;
+    assert(!(await ks.copyLooksMidSync("F")), "same bytes for COPY_STALE_MS → damaged");
+    fs.set(C, "{ xy");
+    assert(await ks.copyLooksMidSync("F"), "different bytes → arriving again");
+  }
+  {
+    // Review round 2: ensureCopy must never write back a copy that vanished
+    // between its checks (sync deleted it): a removed key would be restored on
+    // every device. The copy exists, then disappears as it's read.
+    const { app, fs, log } = fakeApp({ [P]: json(K1), [C]: "{ half", [N]: "note" });
+    const adapter = app.vault.adapter;
+    const read0 = adapter.read.bind(adapter);
+    adapter.read = async (p: string) => { if (p === C) { fs.delete(C); throw new Error("ENOENT"); } return read0(p); };
+    const warn = console.warn; console.warn = () => {};
+    try { eq(await new FolderKeystore(app).ensureCopy("F"), "skipped", "copy vanished mid-check → skipped"); } finally { console.warn = warn; }
+    assert(!fs.has(C), "…and not written back");
+    eq(writesOnly(log), [], "…no writes at all");
+  }
+  {
+    // No copy at all: written as before.
+    const { app, fs } = fakeApp({ [P]: json(K1) });
+    await new FolderKeystore(app).write("F", K1);
+    assert(fs.has(C), "missing copy → created by the write");
+  }
+
+  // replacedIds stays fast on a huge malformed list (was quadratic).
+  const huge = { keyId: "A", replaces: Array.from({ length: 40_000 }, (_, i) => `id${i}`) } as any;
+  const t0 = Date.now();
+  for (let i = 0; i < 20; i++) replacedIds(huge);
+  const ms = (Date.now() - t0) / 20;
+  assert(ms < 20, `replacedIds on 40,000 ids takes ${ms.toFixed(1)} ms per call (want < 20)`);
+  eq(replacedIds(huge).length, MAX_REPLACED_KEYS, "…and still keeps the newest 32");
+  eq(replacedIds(huge)[0], `id${40_000 - MAX_REPLACED_KEYS}`, "…oldest kept first");
+  const junk = { keyId: "A", replaces: Array.from({ length: 40_000 }, () => 7) } as any;
+  eq(replacedIds(junk), [], "all junk → nothing (one pass)");
 }

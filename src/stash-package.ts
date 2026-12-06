@@ -1,7 +1,12 @@
 import { App, TFile, parseYaml, stringifyYaml } from "obsidian";
 import { bytesToStr, unzipFiles, zipFiles, type ZipEntry } from "./zip";
-import { newId } from "./id-service";
+import { newId, readId } from "./id-service";
+import { inSecureFolder } from "./secure-write-guard";
 import { ROOT_ID, RESERVED_FRONTMATTER, attachmentLinkPath, toAttachmentLink, type StashpadId } from "./types";
+import { frontmatterParts, importedNoteText, lockedNoteText } from "./frontmatter-patch";
+
+/** 0.637.3: Obsidian's YAML functions, for patchFrontmatter. */
+const YAML = { parse: parseYaml, stringify: stringifyYaml };
 
 export const STASH_EXT = "stash";
 export const SCHEMA_VERSION = 1;
@@ -79,6 +84,19 @@ export interface StashImportOptions {
    *  be named `_attachments` (e.g. a universal attachment folder) stays reusable.
    *  Omitted → no skip (the pre-0.523.8 vault-wide lookup). */
   isStashpadFolder?: (folder: string) => boolean;
+  /** 0.637.1 (Convert to secure folder, blind review round 58): a file on
+   *  disk this says true for is never reused (a copy is written instead): a
+   *  plain file still inside a secure folder, which the person is told to
+   *  remove, must not become what an unlocked note elsewhere links to. */
+  noReuse?: (path: string) => boolean;
+  /** 0.642.0 (D, group 2a): the `import_date` to stamp (ISO). A partial unlock
+   *  records it in its sealed remainder BEFORE importing, so the notes it
+   *  restores without their parent can be found again later. Default: now. */
+  importDate?: string;
+  /** 0.642.0: parent ids a partial unlock held back. A note whose parent is
+   *  one of these lands at the top (it rejoins that parent when it comes
+   *  back), never under a note already in the folder that shares the id. */
+  heldBackParents?: ReadonlySet<string>;
 }
 
 export interface ExportInput {
@@ -95,6 +113,12 @@ export interface ExportInput {
    *  Bundled next to the attachment binary and restored beside it on unlock so an
    *  attachment's edit history isn't left readable on disk. */
   attachmentCompanionsByPath?: Map<string, TFile[]>;
+  /** 0.637.0 (Convert to secure folder, blind review round 31): told each
+   *  note's text as read, before the bundle rewrites its frontmatter (that
+   *  rewrite drops YAML comments). Round 55: with the note's bundle entry
+   *  (`notes/<name>`, unique in the bundle), so the caller can match the text
+   *  to exactly that entry (two notes can share an id). */
+  onNoteText?: (file: TFile, md: string, entry: string) => void;
   /** 0.516.0: OUT-param (encryption/trash paths only). When given, the builder
    *  adds the vault PATH of every attachment whose bytes it actually wrote into
    *  the bundle. The plaintext purge uses it as its membership test: it may only
@@ -124,6 +148,9 @@ interface ParsedNote {
   originalName: string;
   fm: Record<string, any>;
   body: string;
+  /** 0.637.3: the entry's text as stored, so a trusted import can keep the
+   *  frontmatter as written (patchFrontmatter) instead of re-serializing it. */
+  raw: string;
 }
 
 // ---------------- Export ----------------
@@ -233,6 +260,8 @@ export async function buildStashEntries(app: App, input: ExportInput): Promise<Z
     while (usedNoteNames.has(entryName)) entryName = `${n.file.basename}-${newId(4)}.md`;
     usedNoteNames.add(entryName);
     entries.push({ name: `notes/${entryName}`, data: rewritten });
+    // `md` is still the text as read (the rewrites went to `rewritten`).
+    try { input.onNoteText?.(n.file, md, `notes/${entryName}`); } catch { /* the caller's own business */ }
 
     // 0.277.0: bundle this note's plaintext companions (resolved by the caller —
     // encryption paths only). Each rides as an opaque `companions/<i>` binary; the
@@ -381,7 +410,7 @@ export async function importFromFileMap(
     const safeName = safeZipEntryName(name.slice("notes/".length))
       || safeZipEntryName(`${(fm.id as string) || "imported-" + newId(4)}.md`)
       || `imported-${newId(4)}.md`;
-    parsed.push({ originalName: safeName, fm, body });
+    parsed.push({ originalName: safeName, fm, body, raw: content });
   }
 
   // Build id remap (collision-aware).
@@ -423,7 +452,7 @@ export async function importFromFileMap(
     if (!idRemap.has(oldId)) idRemap.set(oldId, newIdVal);
   }
 
-  const importDate = new Date().toISOString();
+  const importDate = opts.importDate ?? new Date().toISOString();
   const warnings: string[] = [];
   const attachmentsFolder = `${destFolder}/_attachments`;
 
@@ -506,6 +535,9 @@ export async function importFromFileMap(
     if (await app.vault.adapter.exists(defaultPath)) candidates.push(defaultPath);
     let reused: string | null = null;
     for (const cand of candidates) {
+      // Round 58: write a copy instead. Round 62: for every import (a
+      // cross-vault paste too), never a file inside a secure folder.
+      if (opts.noReuse?.(cand) || inSecureFolder(cand)) continue;
       try {
         if (sameBytes(new Uint8Array(await app.vault.adapter.readBinary(cand)), zipBytes)) { reused = cand; break; }
       } catch { /* unreadable candidate — fall through to writing a copy */ }
@@ -587,7 +619,10 @@ export async function importFromFileMap(
       // Parent isn't in this bundle. If it already EXISTS in the destination
       // (e.g. UNLOCK: the locked subtree's parent stayed in the vault), keep the
       // link so nesting is restored; otherwise it's a bundle root → reparent/ROOT.
-      newParent = existingIds.has(oldParent) ? oldParent : (opts.reparentRootsTo ?? ROOT_ID);
+      // 0.642.0: unless a partial unlock held that parent back: then a note
+      // here with the same id is a different note.
+      const held = opts.heldBackParents?.has(readId(oldParent) ?? "") ?? false;
+      newParent = existingIds.has(oldParent) && !held ? oldParent : (opts.reparentRootsTo ?? ROOT_ID);
     }
 
     // Rewrite body: ![[basename]] -> ![[<routed path>]] (the _attachments copy,
@@ -629,7 +664,17 @@ export async function importFromFileMap(
       });
     }
 
-    const finalContent = serializeNote(newFm, rewrittenBody);
+    // 0.637.3: a trusted import (unlock, restore, internal paste) changes only
+    // the keys it has to and keeps the rest of the frontmatter as written, so
+    // comment lines survive a lock → unlock trip. An untrusted import keeps the
+    // full rewrite: it drops reserved keys, and nothing about an outside
+    // bundle's text needs keeping. patchFrontmatter returns null when it can't
+    // be sure of the result; then the full rewrite runs as before. The rule
+    // lives in importedNoteText (src/frontmatter-patch.ts, unit-tested).
+    const set: Record<string, unknown> = { id: newIdVal, parent: newParent, import_date: importDate };
+    if (Array.isArray(newFm.attachments)) set.attachments = newFm.attachments;
+    const finalContent = importedNoteText(p.raw, set, rewrittenBody, !!opts.stripReserved, YAML,
+      () => serializeNote(newFm, rewrittenBody));
 
     // Filename: prefer original; if id changed, replace short id suffix; if collision on disk, suffix.
     let outName = newIdVal === oldId ? p.originalName : remixFilename(p.originalName, oldId, newIdVal);
@@ -773,6 +818,12 @@ function rewriteFrontmatterAttachmentList(
   md: string, app: App, notePath: string, nameFor?: (af: TFile) => string, bodyPaths?: ReadonlySet<string>,
 ): string {
   const split = splitFrontmatter(md);
+  // A note with no `attachments` list goes in exactly as written, as it always
+  // has (no rewrite at all). 0.637.3 kept it that way on purpose: making it run
+  // the full rewrite too (blind review round 2) made a note stringifyYaml can't
+  // write stop a secure-folder conversion, a `.stash` export or a plain export
+  // that used to work (round 4), for a gap that's older and that Obsidian 1.15.1
+  // doesn't even index its way into (it doesn't read such a note's id).
   if (!split.fm.attachments || !Array.isArray(split.fm.attachments)) return md;
   // "" means "the source note itself" to getFirstLinkpathDest; never let a
   // stripped `[[]]` / `[[#h]]` entry claim the note as its own attachment.
@@ -799,8 +850,17 @@ function rewriteFrontmatterAttachmentList(
     }
     return af ? (nameFor ? nameFor(af) : af.name) : baseFileName(link);
   });
-  const newFm = { ...split.fm, attachments: remapped };
-  return serializeNote(newFm, split.body);
+  // 0.637.3: keep the note's frontmatter as written (comments included). Most
+  // notes carry `attachments: []`, which this used to rewrite every time,
+  // re-serializing the whole block and dropping every `# …` line. An unchanged
+  // list now leaves the text alone; a changed one has only its own key spliced
+  // in. patchFrontmatter returns null when it can't be sure of the result, and
+  // then the full rewrite runs as before. The full rewrite is still BUILT
+  // first, every time: it throws exactly where Lock used to throw, so Lock never
+  // makes a bundle unlock can't write back (rule and tests: lockedNoteText in
+  // src/frontmatter-patch.ts).
+  return lockedNoteText(md, split.fm.attachments as unknown[], remapped, YAML,
+    () => serializeNote({ ...split.fm, attachments: remapped }, split.body));
 }
 
 function escapeRegex(s: string): string {
@@ -818,17 +878,19 @@ function remixFilename(originalName: string, oldId: string, newId: string): stri
   return originalName.replace(/\.md$/, `-${newId}.md`);
 }
 
+/** A note split into its parsed frontmatter and its body. Where the block and
+ *  body are is `frontmatterParts` (frontmatter-patch.ts), shared with the
+ *  patch's own reader. 0.640.0: that split now handles Windows line endings
+ *  (CRLF): the stray `\r` it left on the block's last line was kept in that
+ *  value (a last key `parent` detached the note from its parent after a lock
+ *  and unlock, or a delete and restore; `id` orphaned its children), and the
+ *  body started with a blank line. */
 export function splitFrontmatter(content: string): { fm: Record<string, any>; body: string } {
-  if (!content.startsWith("---")) return { fm: {}, body: content };
-  const end = content.indexOf("\n---", 3);
-  if (end < 0) return { fm: {}, body: content };
-  const yamlText = content.slice(3, end).replace(/^\n/, "");
-  const after = content.slice(end + 4);
+  const parts = frontmatterParts(content);
+  if (!parts) return { fm: {}, body: content };
   let fm: Record<string, any> = {};
-  try { fm = (parseYaml(yamlText) as Record<string, any>) ?? {}; } catch { fm = {}; }
-  // Strip a leading newline from body if present.
-  const body = after.startsWith("\n") ? after.slice(1) : after;
-  return { fm, body };
+  try { fm = (parseYaml(parts.yamlText) as Record<string, any>) ?? {}; } catch { fm = {}; }
+  return { fm, body: parts.body };
 }
 
 export function serializeNote(fm: Record<string, any>, body: string): string {

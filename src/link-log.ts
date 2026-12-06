@@ -196,6 +196,22 @@ export class LinkLog {
     return this.path.replace(/\.jsonl$/, "-cleared-<timestamp>.jsonl");
   }
 
+  /** 0.637.0 (Convert to secure folder, blind review round 10): drop every
+   *  entry about `folder` (a note's title rides along with each), on disk too.
+   *  Loads first, so a rewrite never drops entries it hadn't read. Resolves
+   *  once the rewrite has landed. Returns how many went. */
+  async forgetFolder(folder: string): Promise<number> {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    if (!f) return 0;
+    await this.load();
+    const inside = (p: string | null | undefined): boolean => typeof p === "string" && (p === f || p.startsWith(`${f}/`));
+    const keep = this.entries.filter((e) => !inside(e.folder));
+    const gone = this.entries.length - keep.length;
+    if (gone) { this.entries = keep; this.queueWrite("rewrite"); }
+    await this.writeChain;
+    return gone;
+  }
+
   private queueWrite(what: LinkLogEntry | "rewrite"): void {
     this.writeChain = this.writeChain.then(async () => {
       try {

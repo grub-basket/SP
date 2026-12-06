@@ -12,10 +12,12 @@
 // it's read from the keychain only when the §5 screen opens.
 import type StashpadPlugin from "./main";
 import { RecoveryKeyModal, openSkipRecoveryKeyConfirm } from "./modals";
-import { keySavePending, pendingKeyFolders, type SecureKeySaved } from "./secure-folder-rules";
+import { keySavePending, keySavedIdFor, pendingKeyFolders, type SecureKeySaved, type SecureMarker } from "./secure-folder-rules";
 import { notify } from "./notify";
 
-const clean = (p: string): string => (p ?? "").trim().replace(/^\/+|\/+$/g, "");
+// 0.639.0 (blind review): slashes only, as the create and convert flows store
+// the folder (a name may start or end with a space); trimming missed its marker.
+const clean = (p: string): string => (p ?? "").replace(/^\/+|\/+$/g, "");
 const baseName = (p: string): string => clean(p).split("/").pop() || clean(p);
 
 /** The visible reminder notice per marker, keyed by its key id (which follows
@@ -30,16 +32,45 @@ function hideNoticeFor(keyId: string | undefined): void {
 
 /** Record that the recovery key for `folder`'s CURRENT key was saved
  *  ("checked") or skipped. Ends every reminder for it. No-op without a marker. */
-export async function markRecoveryKeySaved(plugin: StashpadPlugin, folder: string, how: SecureKeySaved["how"]): Promise<void> {
+export async function markRecoveryKeySaved(plugin: StashpadPlugin, folder: string, how: SecureKeySaved["how"], opts: { typedToUnlock?: boolean } = {}): Promise<void> {
   const f = clean(folder);
   const prefs = plugin.settings.folderEncPrefs ?? {};
   const cur = prefs[f];
   const m = cur?.secure;
   if (!m) return;
+  // 0.635.0 (review round 2): a device waiting to forget the folder's
+  // secrets until the new recovery key is saved elsewhere does it now.
+  // Typed into an unlock window: that window's own Replace / Keep / Forget
+  // answer (0.634.1) is the person's latest word on this device, so the
+  // earlier "forget" waiting here is dropped, not acted on.
+  if (how === "checked") void plugin.secureRecoveryKeyChecked?.(f, { drop: !!opts.typedToUnlock });
+  else plugin.secureRecoveryKeySkipped?.(f);           // review round 6: a skip drops it
   hideNoticeFor(m.keyId);
-  if (!keySavePending(m) && m.keySaved?.how === how) return;
-  const keySaved: SecureKeySaved = { keyId: m.keyId, how, at: new Date().toISOString() };
+  // 0.635.0: the CURRENT key's id (a replaced key's line), not the marker's.
+  const line = plugin.encryption?.secureKeyLine?.(f) ?? null;
+  if (!keySavePending(m, line) && m.keySaved?.how === how) return;
+  const keySaved: SecureKeySaved = { keyId: keySavedIdFor(m, line), how, at: new Date().toISOString() };
   plugin.settings.folderEncPrefs = { ...prefs, [f]: { ...cur, secure: { ...m, keySaved } } };
+  await plugin.saveSettings();
+}
+
+/** 0.639.0: the folder's recovery key counts as "not saved yet" again (its
+ *  marker loses `keySaved`), so every reminder applies. For "Make a recovery
+ *  key…": the key id doesn't change, and a converted folder's marker records
+ *  "skipped" for it (there was no recovery key to save). The marker merge
+ *  stamps the change on save. No-op without a marker or a record. */
+export async function clearRecoveryKeySaved(plugin: StashpadPlugin, folder: string, keyId?: string): Promise<void> {
+  const f = clean(folder);
+  const prefs = plugin.settings.folderEncPrefs ?? {};
+  const cur = prefs[f];
+  const m = cur?.secure;
+  if (!m || !m.keySaved) return;
+  // 0.639.0 (review round 21): only a record about `keyId` (the key a
+  // recovery key is being added to): one about another key (a Replace key's,
+  // synced in before its key file) is that key's, and stays.
+  if (keyId !== undefined && m.keySaved.keyId !== keyId) return;
+  const secure: SecureMarker = { keyId: m.keyId };
+  plugin.settings.folderEncPrefs = { ...prefs, [f]: { ...cur, secure } };
   await plugin.saveSettings();
 }
 
@@ -56,7 +87,7 @@ export function openSaveRecoveryKey(plugin: StashpadPlugin, folder: string, onDo
         void markRecoveryKeySaved(plugin, f, "skipped").then(() => onDone?.());
       }
     },
-  }).open();
+  }, { withPassword: plugin.encryption.secureHasOwnPassword(f) }).open();
 }
 
 /** Encryption settings' "Stop reminding…": the same typed-phrase confirm as the
@@ -66,17 +97,21 @@ export function confirmSkipRecoveryKey(plugin: StashpadPlugin, folder: string, o
   openSkipRecoveryKeyConfirm(plugin.app, baseName(f), async () => {
     await markRecoveryKeySaved(plugin, f, "skipped");
     onDone?.();
-  });
+  }, { withPassword: !!plugin.encryption?.secureHasOwnPassword?.(f) });
 }
 
 /** One reminder notice for `folder` (replaces an old one for the same key). */
 export function showRecoveryKeyReminder(plugin: StashpadPlugin, folder: string): void {
   const f = clean(folder);
   const m = plugin.settings.folderEncPrefs?.[f]?.secure;
-  if (!keySavePending(m)) return;
+  if (!keySavePending(m, plugin.encryption?.secureKeyLine?.(f))) return;
   hideNoticeFor(m!.keyId);
   const n = plugin.notifications.show({
-    message: `🔑 The recovery key for **${baseName(f)}** isn't saved yet. Save it in your password manager: it's the only way to open this secure folder on another device or after a reset.`,
+    // 0.639.0 (blind review round 2): a folder with a password of its own
+    // opens with that too, so the key isn't "the only way" in there.
+    message: plugin.encryption?.secureHasOwnPassword?.(f)
+      ? `🔑 The recovery key for **${baseName(f)}** isn't saved yet. Save it in your password manager, apart from your password: it opens this secure folder if you forget the password.`
+      : `🔑 The recovery key for **${baseName(f)}** isn't saved yet. Save it in your password manager: it's the only way to open this secure folder on another device or after a reset.`,
     kind: "warning", category: "system", folder: f, duration: 0,
     actions: [
       { label: "Save it now", onClick: () => openSaveRecoveryKey(plugin, f) },
@@ -89,12 +124,19 @@ export function showRecoveryKeyReminder(plugin: StashpadPlugin, folder: string):
 /** At start-up (called from onload, after the key index): one notice per
  *  secure folder still waiting, on devices whose keychain has its key. */
 export async function remindUnsavedRecoveryKeys(plugin: StashpadPlugin): Promise<void> {
-  const folders = pendingKeyFolders(plugin.settings.folderEncPrefs);
-  if (!folders.length) return;
+  if (!pendingKeyFolders(plugin.settings.folderEncPrefs).length && !hasSecureMarkers(plugin)) return;
   try { await plugin.encryption?.whenKeysReady?.(); } catch { /* fall through: the check below then says no */ }
+  // 0.635.0: decided once the key files are known (a replaced key's line).
+  const folders = pendingKeyFolders(plugin.settings.folderEncPrefs, (x) => plugin.encryption?.secureKeyLine?.(x) ?? null);
   for (const f of folders) {
     if (!plugin.app.vault.getAbstractFileByPath(f)) continue;
     if (!plugin.encryption?.hasSavedRecoveryKey?.(f)) continue;
     showRecoveryKeyReminder(plugin, f);
   }
+}
+
+/** 0.635.0: any secure marker in settings at all (the keys aren't known
+ *  before whenKeysReady, so a replaced key can't be checked yet). */
+function hasSecureMarkers(plugin: StashpadPlugin): boolean {
+  return Object.values(plugin.settings.folderEncPrefs ?? {}).some((v) => !!v?.secure);
 }

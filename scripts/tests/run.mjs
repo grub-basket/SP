@@ -57,6 +57,23 @@ const ENTRIES = [
   "scripts/tests/secure-tree.test.ts",
   "scripts/tests/secure-idle.test.ts",
   "scripts/tests/secure-history.test.ts",
+  "scripts/tests/secure-header-patch.test.ts",
+  "scripts/tests/secure-note-state.test.ts",
+  "scripts/tests/secure-help.test.ts",
+  "scripts/tests/secure-file.test.ts",
+  "scripts/tests/secure-snapshot-scrub.test.ts",
+  "scripts/tests/secure-tags.test.ts",
+  "scripts/tests/secure-leftovers.test.ts",
+  "scripts/tests/secure-own-password.test.ts",
+  "scripts/tests/secure-key-replace.test.ts",
+  "scripts/tests/secure-rekey.test.ts",
+  "scripts/tests/unlock-saved-choice.test.ts",
+  "scripts/tests/locked-group.test.ts",
+  "scripts/tests/locked-rejoin.test.ts",
+  "scripts/tests/split-two-devices.test.ts",
+  "scripts/tests/locked-leftovers.test.ts",
+  "scripts/tests/secure-convert.test.ts",
+  "scripts/tests/frontmatter-patch.test.ts",
 ];
 
 let passed = 0;

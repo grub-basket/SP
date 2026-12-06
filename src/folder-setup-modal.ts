@@ -80,8 +80,10 @@ export class FolderSetupModal extends Modal {
 
     if (this.encrypt !== null) {
       new Setting(c)
-        .setName("Encrypt notes in this folder")
-        .setDesc("Marks the folder so its notes get encrypted with its key. Doesn't encrypt anything by itself.")
+        // 0.638.0 (step 10): lockable-folder wording; same flag as the folder
+        // menu's "Lock when you encrypt everything" (encryptContent).
+        .setName("Lock when you encrypt everything")
+        .setDesc("Marks the folder so encrypting everything at once also locks its plain notes with its key. Doesn't lock anything by itself.")
         .addToggle((t) => t.setValue(this.encrypt === true).onChange((v) => { this.encrypt = v; }));
     }
 

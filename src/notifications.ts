@@ -433,6 +433,55 @@ export class NotificationService {
     this.emit();
   }
 
+  /** 0.637.0 (Convert to secure folder): drop every record about `folder`
+   *  (its own, or naming a path in it): a lockable folder's notices name
+   *  notes by title ("Locked “…”"), and the history is persisted. */
+  forgetFolder(folder: string, titles: readonly string[] = [], before?: number): number {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    if (!f) return 0;
+    // Blind review round 28: "Finish converting" days later drops only what
+    // was recorded before the folder became secure (later notices are the
+    // secure folder's own).
+    const old = (r: NotificationRecord): boolean => before === undefined || !(r.ts >= before);
+    const inside = (p: string | undefined): boolean => {
+      const c = (p ?? "").replace(/^\/+|\/+$/g, "");
+      return c === f || c.startsWith(`${f}/`);
+    };
+    // Round 8: some notices name a note but carry no folder ("Can't insert
+    // “…”"): those naming one of the folder's note titles go too. Round 9:
+    // only records that carry no folder at all (one about another folder is
+    // about that folder), and only a title in quotes (4 characters or more;
+    // its first 24, as a notice may shorten it), so a common word like
+    // "Notes" doesn't sweep unrelated history.
+    // Round 15: looked up, not scanned: each quote in a message is followed by
+    // at most 24 characters to try against the set (a scan of every title
+    // per record was the history's size times the folder's).
+    const named = new Set(titles.map((t) => (t ?? "").trim()).filter((t) => t.length >= 4).map((t) => t.slice(0, 24)));
+    const lengths = [...new Set([...named].map((t) => t.length))];
+    const QUOTES = new Set(["“", "\"", "‘", "'", "«"]);
+    const folderless = (r: NotificationRecord): boolean => !r.folder && !r.affectedPaths.length
+      && !(r.open && (r.open as { folder?: string }).folder);
+    const namesOne = (m: string): boolean => {
+      if (!named.size) return false;
+      for (let i = 0; i < m.length; i++) {
+        if (!QUOTES.has(m[i])) continue;
+        for (const L of lengths) if (named.has(m.slice(i + 1, i + 1 + L))) return true;
+      }
+      return false;
+    };
+    // Round 11: a path in the folder written in the message counts only where
+    // the path starts (the message's start, a quote or a bracket), so
+    // "Notes/…" doesn't match "Project Notes/…" or "Work/Notes/…".
+    const esc = f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pathIn = new RegExp(`(?:^|[“"‘'«(\\[<])${esc}/`);
+    const keep = this.history.filter((r) => !old(r) || (!inside(r.folder) && !r.affectedPaths.some(inside)
+      && !(r.open && inside((r.open as { folder?: string }).folder)) && !pathIn.test(r.message)
+      && !(folderless(r) && namesOne(r.message))));
+    const gone = this.history.length - keep.length;
+    if (gone) { this.history = keep; this.emit(); }
+    return gone;
+  }
+
   setMuted(category: NotificationCategory, muted: boolean): void {
     if (muted) this.muted.add(category);
     else this.muted.delete(category);

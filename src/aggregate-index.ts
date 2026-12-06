@@ -1,4 +1,5 @@
 import { trashVaultFile } from "./trash";
+import { frontmatterParts } from "./frontmatter-patch";
 import { App, TFile, moment, setIcon } from "obsidian";
 import { notify } from "./notify";
 import type StashpadPlugin from "./main";
@@ -132,7 +133,7 @@ export interface IndexOpts {
 const EXTERNAL_URL_RE = /https?:\/\/[^\s)\]>"']+/;
 /** Strip a leading YAML frontmatter block — the body is what both the first-line
  *  title and the external-link test care about. */
-const FRONTMATTER_RE = /^---\n[\s\S]*?\n---\n?/;
+const stripFrontmatter = (raw: string): string => frontmatterParts(raw)?.body ?? raw;   // 0.640.0: CRLF too
 /** 0.275.2: "stale" = last modified more than ~6 months ago. */
 const STALE_MS = 183 * 86400000;
 
@@ -182,7 +183,7 @@ export async function collectIndexRows(
     const heading = cache?.headings?.[0]?.heading;
     let body = "";
     if (needExternal || !heading) {
-      try { body = (await app.vault.cachedRead(f)).replace(FRONTMATTER_RE, ""); } catch { /* unreadable → sparse row */ }
+      try { body = stripFrontmatter(await app.vault.cachedRead(f)); } catch { /* unreadable → sparse row */ }
     }
 
     const firstLine = body.slice(0, 400).split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? "";
@@ -449,7 +450,7 @@ export async function renderMasterIndex(
     if (!missing.length) return;
     for (const r of missing) {
       try {
-        const body = (await app.vault.cachedRead(r.file)).replace(FRONTMATTER_RE, "");
+        const body = stripFrontmatter(await app.vault.cachedRead(r.file));
         r.hasExternalLinks = EXTERNAL_URL_RE.test(body);
       } catch { r.hasExternalLinks = false; /* unreadable → treated as "no link" */ }
     }

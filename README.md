@@ -147,9 +147,12 @@ of the way when you don't.
 
 - **Import and export.** `.stash` bundles, optionally encrypted, carry notes and their
   attachments between vaults.
-- **Encryption (beta).** Lock notes or folders into encrypted `.stashenc` files, with
-  archive folders, encrypted trash and shared-key collaboration. Because it's beta, you
-  can lose data whether or not you have your key. Read the
+- **Encryption (beta).** Two kinds of folder keep notes encrypted. A **lockable folder**
+  has a password you choose: lock its notes into encrypted `.stashenc` files and unlock
+  them back into normal notes, with archive folders, encrypted trash and shared-key
+  collaboration. A **secure folder** (opt-in) keeps every note encrypted on disk all the
+  time and opens it in memory; see [Secure folders](#secure-folders). Because it's
+  beta, you can lose data whether or not you have your key. Read the
   [notes on encryption](#before-you-encrypt-anything) first.
 - **Authors and shared vaults.** Stamp notes with your name. In a shared vault, a
   vault-wide author registry tracks who contributed. AI assistants such as Claude or
@@ -168,7 +171,8 @@ of the way when you don't.
 (keychain)" is a convenience, **not a backup**. An operating system or keychain reset, a
 wiped or restored profile, a reinstall, a new machine or an IT change can erase it at any
 time without warning. If the keychain held the only copy of your password, everything
-encrypted with it is permanently unreadable, by you, by us or by anyone.
+encrypted with it is permanently unreadable, by you, by us or by anyone. For a folder
+created secure, the same goes for its recovery key.
 
 A **recovery password** adds a second way in, but it only helps if you keep it somewhere
 separate from the main one. Two entries in the same password manager disappear together
@@ -181,8 +185,9 @@ anything sensitive, and keep unencrypted backups. It's optional and off by defau
 
 **Using Obsidian Sync? Turn on "Sync all other types" on every device.** Obsidian Sync
 only copies notes, images, audio, video and PDFs unless that option is on, so without it
-your locked notes (`.stashenc` and `.stashmeta` files) and the folder's key file never
-reach your other devices, or Obsidian's servers. If the device that encrypted them is
+your locked notes (`.stashenc`, `.stashpart` and `.stashmeta` files), your secure notes
+(`.stashsec` and `.stashatt` files) and the folder's key file never reach your other
+devices, or Obsidian's servers. If the device that encrypted them is
 lost, so are they. Other sync tools, such as iCloud or Syncthing, copy these files
 already.
 
@@ -190,9 +195,10 @@ Because it's beta, **you can lose data even when your key is safe.** A bug, an
 interrupted lock or unlock, or a sync that writes to the vault partway through can damage
 encrypted files even when your password is fine. Keep unencrypted backups.
 
-**Plaintext copies can stay behind elsewhere.** Encryption locks a note's file on disk.
-It does **not** keep the note decrypted only in memory, the way apps such as Standard
-Notes do. While a note is plaintext, before you lock it or after you unlock it, other
+**Plaintext copies can stay behind elsewhere.** A lockable folder locks a note's file on
+disk. It does **not** keep the note decrypted only in memory, the way apps such as
+Standard Notes do (secure folders are built to; see [Secure folders](#secure-folders)). While a
+note is plaintext, before you lock it or after you unlock it, other
 software may keep plaintext copies that Stashpad can't reach:
 
 - Obsidian's File Recovery snapshots and Sync version history
@@ -204,11 +210,14 @@ protecting a locked note from then on, not as proof that no plaintext copy ever 
 
 ### How folder passwords work
 
-Each encrypted folder has its own random key, and that key is what encrypts your notes.
+Each lockable or secure folder has its own random key, and that key is what encrypts your
+notes.
 Your password doesn't encrypt the notes itself. It locks the folder's key. That's why
 changing a password is instant: Stashpad unlocks the key with your old password and locks
-it again with the new one, and the notes never change. A recovery password is a second
-lock on the same key, so either password opens the folder. "Remember on this device"
+it again with the new one, and the notes never change. In a lockable folder, a recovery
+password is a second lock on the same key, so either password opens the folder (a folder
+created secure has its recovery key instead; a converted one has neither until you use
+Replace key, see below). "Remember on this device"
 saves the password in this device's keychain so you don't have to type it each time.
 
 Stashpad saves the locked key inside the folder in two identical files: a hidden
@@ -221,7 +230,78 @@ There's one catch. Because the key stays the same, someone who has your old pass
 an old copy of either key file, for example from sync history or a backup, can still
 open the folder. If you think someone learned your password, changing it isn't enough.
 Decrypt the folder, remove its encryption, then encrypt it again: that gives the folder a
-brand-new key. Until you encrypt it again, its notes are normal, unencrypted notes.
+brand-new key. Until you encrypt it again, its notes are normal, unencrypted notes. A
+secure folder has **Replace key** for this instead: a new key and a new recovery key, and
+every note and attached file encrypted again with them. It keeps the old copy in the
+folder's `_old-key` folder, which the old password or recovery key still opens until you
+remove it (Settings shows a button for that), and copies already in backups or sync
+history keep opening with the old one.
+
+### Secure folders
+
+A lockable folder is encrypted only while it's locked: unlocking writes normal notes back
+to disk. A **secure folder** keeps every note encrypted on disk all the time, one
+encrypted file per note (`.stashsec`), with attached files encrypted too (`.stashatt`).
+While the folder is open, Stashpad decrypts its notes in memory and saves only the
+encrypted version.
+
+Secure folders are a **preview**, and so are the tools for storing a lockable folder's
+locked notes one file per note (**Split into separate files**, **Clean up leftovers**) and
+**Convert to secure folder**: they're marked "(preview)" in settings. Keep a backup of any
+folder you try them on.
+
+Secure folders are opt-in. To make one, turn on **Offer secure folders when creating a
+folder** in Settings → Stashpad → Encryption, then use the folder picker's **Create … as a
+secure folder** choice. Stashpad makes the folder's password for you, saves it in this
+device's keychain and shows it once as a **recovery key**. Save the recovery key in your
+password manager: it's the only way to open the folder on another device, or on this one
+if its keychain is lost. You can set a password of your own later, and the recovery key
+keeps working.
+
+**What secure notes give up.** They aren't Markdown files, so Obsidian's own editor,
+search, backlinks, graph and embeds can't see them, other plugins can't either, and they
+can't be exported. Inside Stashpad you can read, add, edit, move, find and delete them,
+give them colours, make them tasks and pin them while the folder is open. The full list,
+and what doesn't work yet, is in Stashpad's settings under Help.
+
+**What it protects, honestly.** Stashpad is designed to keep a secure note's text out of
+files on disk. That's a design goal, not a guarantee:
+
+- A bug, or a Stashpad feature that was missed, could still write some of the text to
+  disk, for example into a cache or a log.
+- Your operating system can move memory to disk (swap or sleep images), and your
+  keyboard's suggestions can learn words you type.
+- While a note is shown, other plugins that change how notes look can see its text on
+  screen, and pictures it links from the web are downloaded and may stay in your
+  system's web cache.
+- Adding a file encrypts a copy of it. The original stays where it was (your Downloads
+  folder, the clipboard, another app): delete it there if it shouldn't stay readable.
+- PDFs open in your system's own PDF viewer, whose shortcuts can still print or save a
+  copy.
+- Anything you copy, export, screenshot or paste elsewhere leaves Stashpad's protection.
+- Some things can be seen on disk: the folder's name, how many notes it has (and how many
+  are in its Deleted notes), roughly how long each one is, when each was last changed,
+  each note's id (its file name), and how many attached files there are and roughly how
+  big each is. Note titles, text, tags, attached files' names and types, which note a
+  file belongs to, and how notes sit inside each other can't.
+
+The same list, kept up to date, is in Stashpad's settings under Help → Secure folders.
+
+**Converting a folder.** A lockable folder with a password of its own, or a normal folder
+once you give it one, can become a secure folder: Settings → Stashpad → Encryption → Per-Folder
+Passwords, pick the folder, then **Convert to secure folder…**. It shows what it will do
+and what has to happen first, keeps the folder's key and password, and encrypts every
+note again as a secure note. It can't be turned back into a lockable folder from there.
+A converted folder opens with its password and has no recovery key (a recovery password
+has to be removed before converting), so until you make one its password is the only way
+in: keep it in your password manager. To make one, pick the folder and use **Make a recovery
+key…** (it asks for the password first if the folder is locked). Nothing is encrypted again and
+the password keeps working.
+Converting doesn't reach copies made before it: a converted folder may already have plain
+copies of its notes in Obsidian's File Recovery, your sync service's history, the Obsidian
+trash and your backups, and Stashpad can't reach them. Only a folder created secure never
+had them. Update Stashpad on every device first: older versions can't open a secure
+folder.
 
 *No warranty of any kind. This encryption has never been audited, so nothing shows that
 it protects anything. Stashpad can't recover keys or passwords, and isn't liable for lost

@@ -1,5 +1,6 @@
 import type { App, TFile } from "obsidian";
 import { stripInlineMarkdown, titleFromBasename } from "./slug-service";
+import { frontmatterParts } from "./frontmatter-patch";
 
 /** 0.271.7: aliases for Stashpad notes.
  *
@@ -33,7 +34,7 @@ export async function deriveCleanTitle(app: App, file: TFile): Promise<string | 
   }
   let body = "";
   try { body = await app.vault.cachedRead(file); } catch { return null; }
-  body = body.replace(/^---\n[\s\S]*?\n---\n?/, "");   // drop frontmatter
+  body = frontmatterParts(body)?.body ?? body;   // drop frontmatter (0.640.0: CRLF too)
   const firstLine = body.slice(0, 400).split(/\r?\n/).map((s) => s.trim()).find(Boolean);
   if (firstLine) {
     const t = stripInlineMarkdown(firstLine).trim();

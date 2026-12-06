@@ -2,9 +2,10 @@ import type { App } from "obsidian";
 import { encryptStash, decryptStash, argon2Available } from "./stash-crypto";
 import { newId } from "./id-service";
 import { KeyfileStore, type VaultKeyfile, type FolderKeyEntry, type KeyfilePasswordSlot } from "./vault-keyfile";
-import { FolderKeystore, KEYFILE_NAME, KEY_COPY_NAME, keyRev, type StashKey } from "./folder-keystore";
-import { folderKeychainId, vaultTag, generateRecoveryKey, normalizeRecoveryKey, recoveryKeychainId } from "./recovery-key";
-import type { SecureKey } from "./secure-note-format";
+import { FolderKeystore, KEYFILE_NAME, KEY_CHECK_FAILED, KEY_COPY_NAME, MAKE_RK_UNKNOWN, REWRITE_STALE, wroteNothing, NOT_PASSWORD_ONLY, hasOwnPassword, isStepBack, keyLineage, ownPasswordOnly, replacedIds, shouldReloadKey, supersedes, type StashKey } from "./folder-keystore";
+import { folderKeychainId, folderSecretIdBelongs, isLockableIdOrBackup, vaultTag, generateRecoveryKey, normalizeRecoveryKey, recoveryKeychainId, securePasswordProblem } from "./recovery-key";
+import { buildReplacementKey, checkReplaceProof, directlyReplaced, keychainKey6, previousKeysOf, unwrapPreviousKeys, type RingKey } from "./secure-key-replace";
+import { isSecureKeyId, type SecureKey } from "./secure-note-format";
 
 /** Legacy base for a folder key's fallback keychain id (`<base>-f-<keyId>`) — used
  *  for folder entries created before per-key `kcId`s existed. */
@@ -94,6 +95,19 @@ export class StaleSecureMarkerError extends Error {
   }
 }
 
+/** 0.639.0 (review round 44): the message for a key-file write that the
+ *  caller has confirmed changed nothing. FolderKeystore.writeAtomic's own
+ *  words don't fit there ("Don't encrypt this folder…" for a secure folder,
+ *  or "the file may hold the new key" after a read-back said it doesn't);
+ *  write()'s other refusals already say what happened and are kept. */
+function nothingWrittenMessage(e: unknown): string {
+  const msg = (e as Error)?.message ?? "error";
+  if (/^Couldn't (write|stage) the folder key file/.test(msg)) {
+    return "Stashpad couldn't save this folder's key file just now. Nothing was changed; try again.";
+  }
+  return msg;
+}
+
 export class EncryptionService {
   /** Unlocked per-folder DEKs, keyed by cleaned OWNING folder path. Zeroed on
    *  lock()/lockFolder(). A folder with no entry here is locked (or unencrypted). */
@@ -104,6 +118,22 @@ export class EncryptionService {
    *  folder's key, rather than encrypting new content or re-wrapping a key file
    *  with the wrong DEK. */
   private folderSessionKeyIds = new Map<string, string>();
+  /** 0.635.0 (Replace key): for each unlocked session above whose key replaced
+   *  older keys, those older keys (opened from its `previousKeys` at unlock),
+   *  for READING notes and files still sealed with one. Zeroed and dropped
+   *  with the session (dropRing). */
+  private folderSessionRings = new Map<string, RingKey[]>();
+  /** 0.635.0: key files refused on this device in this run: each said it
+   *  replaced a key this device had unlocked, and its proof didn't check with
+   *  that key (refuseReplacement). Such a key is never adopted over the
+   *  loaded one and never unlocked here. Memory only. */
+  private rejectedKeys = new Set<string>();
+  /** 0.635.0: told when a key file is refused (above), with its folder. */
+  onKeyRejected: ((folder: string) => void) | null = null;
+  /** 0.635.0: told when the index moves a folder to a DIFFERENT key (a
+   *  Replace key here or from another device): the plugin locks an open
+   *  secure session still holding the old key. */
+  onFolderKeyChanged: ((folder: string, fromKeyId: string, toKeyId: string) => void) | null = null;
   private keyfiles: KeyfileStore;
   /** In-memory cache of the synced keyfile (refreshed via init()/refresh()). */
   private kf: VaultKeyfile | null = null;
@@ -296,8 +326,106 @@ export class EncryptionService {
    *  walk's atomic publish. */
   private rememberKeyFolder(folder: string, sk: StashKey): void {
     const f = this.cleanFolder(folder);
+    // 0.633.0 (blind review round 3): every single-folder update invalidates a
+    // walk in flight, as setupFolderKey and reloadFolderKey already did by hand.
+    // A password or recovery change didn't: a walk that had read the older file
+    // still published it (its copy readable, so not a "step back" to keep), and
+    // the index went back to the old slots until the next reload. The walk now
+    // publishes nothing and the next caller walks again (a cost, not a risk).
+    this.indexEpoch++;
+    const prev = this.folderKeyFiles.get(f);
     this.folderKeyFiles.set(f, sk);
     if (!this.registry().has(f)) { this.registry().add(f); this.schedulePersist(); }
+    if (prev && prev.keyId !== sk.keyId) this.tellKeyChanged(f, prev.keyId, sk.keyId);
+  }
+
+  /** 0.635.0: the whole-index publish (the walk, the registry fast path):
+   *  replace the index and tell onFolderKeyChanged about each folder whose
+   *  key id changed. */
+  private publishIndex(next: Map<string, StashKey>): void {
+    const before = this.folderKeyFiles;
+    this.folderKeyFiles = next;
+    for (const [f, sk] of next) {
+      const prev = before.get(f);
+      if (prev && prev.keyId !== sk.keyId) this.tellKeyChanged(f, prev.keyId, sk.keyId);
+    }
+  }
+  private tellKeyChanged(f: string, from: string, to: string): void {
+    try { this.onFolderKeyChanged?.(f, from, to); } catch { /* the listener's own problem */ }
+  }
+
+  /** 0.635.0: zero and drop `owner`'s ring of older keys. */
+  private dropRing(owner: string): void {
+    for (const k of this.folderSessionRings.get(owner) ?? []) k.dek.fill(0);
+    this.folderSessionRings.delete(owner);
+  }
+
+  /** 0.635.0: may the index move `f` from the loaded key to `disk`, a
+   *  different key file? Refused (true) when `disk` was refused here before,
+   *  or when this device has the loaded key unlocked and can't confirm `disk`
+   *  was made with it (secure-key-replace.ts checkReplaceProof): then it may
+   *  be planted (write access to the synced files is enough to put one
+   *  there), and adopting it would lock the folder and ask for a password its
+   *  maker chose. For a secure folder's key (review round 1) "confirm" means
+   *  `disk` replaces the loaded key DIRECTLY with a proof that checks; any
+   *  other different key is refused while the loaded key is held here. For
+   *  an ordinary folder only a file naming the loaded key last is checked.
+   *  Allowed (false): a step back (0.633.0's rules decide), or the loaded key
+   *  isn't unlocked here (nothing to check with; tryAutoUnlockFolder's
+   *  keychain rules cover that case). */
+  private async refuseReplacement(f: string, loaded: StashKey, disk: StashKey): Promise<boolean> {
+    if (disk.keyId === loaded.keyId) return false;
+    if (this.rejectedKeys.has(disk.keyId)) return true;
+    // A step back (an older revision, or a key the loaded one replaced) is the
+    // 0.633.0 rules' business, not this check's.
+    if (isStepBack(loaded, disk)) return false;
+    const dek = this.folderSessionKeys.get(f);
+    if (!dek || this.folderSessionKeyIds.get(f) !== loaded.keyId) return false;   // not unlocked here: can't check
+    // Blind review round 1: checking only a file that names the loaded key
+    // LAST let a planted file skip the check by adding any id after it
+    // (`replaces: [loaded, "zz"]`), and an unrelated file (one that doesn't
+    // name the loaded key at all) was adopted on a device holding only the
+    // visible copy. For a SECURE folder's key held open here, any other key
+    // file must replace the loaded key directly and prove it. The cost: a
+    // device that stayed open through two real replacements elsewhere can't
+    // follow them until it restarts (the warning says so).
+    const strict = this.secureMarkNames(f, loaded);
+    if (!strict && (!supersedes(disk, loaded) || directlyReplaced(disk) !== loaded.keyId)) return false;
+    let verdict: "ok" | "bad" | "none" = "bad";
+    if (supersedes(disk, loaded) && directlyReplaced(disk) === loaded.keyId) {
+      const copy = dek.slice();
+      try { verdict = await checkReplaceProof(disk, copy); } finally { copy.fill(0); }
+    }
+    if (verdict === "ok") return false;
+    this.rejectedKeys.add(disk.keyId);
+    console.warn(`[Stashpad] a key file in ${f} couldn't be confirmed as made with the folder's key; kept the current key.`);
+    try { this.onKeyRejected?.(f); } catch { /* the listener's own problem */ }
+    return true;
+  }
+
+  /** 0.633.0: a whole-index result (the walk, the registry fast path) replaces
+   *  the index, except where it read a step BACK from the key already loaded for
+   *  a folder (isStepBack: a key the loaded one replaced, or an older revision
+   *  of it) while that folder's visible copy looks mid-sync
+   *  (FolderKeystore.copyLooksMidSync): read() fell back to the older hidden
+   *  `.stashkey` and the newer file is still arriving. Those folders keep their
+   *  loaded key. A step back with the copy gone, readable or damaged for a while
+   *  is the disk's truth and is taken (review round 2: keeping the loaded key
+   *  there kept a key no file holds). Folders the result doesn't have are still
+   *  dropped: absence is the walk's call. Async (reads the copy), so callers
+   *  re-check their epoch after it. */
+  private async withoutStepsBack(found: Map<string, StashKey>): Promise<Map<string, StashKey>> {
+    for (const [f, sk] of found) {
+      const loaded = this.folderKeyFiles.get(f);
+      if (!loaded) continue;
+      // 0.635.0: nor to a replacing key this device refuses (refuseReplacement).
+      if (await this.refuseReplacement(f, loaded, sk)) { found.set(f, loaded); continue; }
+      if (!isStepBack(loaded, sk)) continue;
+      let midSync = false;
+      try { midSync = await this.folderKeystore.copyLooksMidSync(f); } catch { midSync = false; }
+      if (midSync) found.set(f, loaded);
+    }
+    return found;
   }
 
   /** 0.600.2: a folder was renamed or moved (by Stashpad, Obsidian's file
@@ -310,8 +438,13 @@ export class EncryptionService {
   renameFolderPath(oldPath: string, newPath: string): void {
     const from = this.cleanFolder(oldPath), to = this.cleanFolder(newPath);
     if (!from || !to || from === to) return;
+    // 0.633.0 (blind review round 4): a walk in flight read the key under the
+    // OLD path; publishing it would put the key back under a name that no
+    // longer exists and drop it from the new one. Invalidate it, like every
+    // single-folder index update (rememberKeyFolder).
+    this.indexEpoch++;
     const re = (p: string): string | null => (p === from ? to : p.startsWith(`${from}/`) ? to + p.slice(from.length) : null);
-    for (const m of [this.folderSessionKeys, this.folderSessionKeyIds, this.folderKeyFiles, this.negativeProbes] as Map<string, unknown>[]) {
+    for (const m of [this.folderSessionKeys, this.folderSessionKeyIds, this.folderSessionRings, this.folderKeyFiles, this.negativeProbes] as Map<string, unknown>[]) {
       for (const k of [...m.keys()]) {
         const n = re(k);
         if (n === null || m.has(n)) continue;
@@ -424,7 +557,7 @@ export class EncryptionService {
       if (this.unloaded) break;
       const r = await this.folderKeystore.ensureCopy(folder);
       if (r === "created") created++;
-      else if (r === "repaired") repaired++;
+      else if (r === "repaired" || r === "upgraded") repaired++;   // 0.633.0: upgraded = a replaced key's copy brought forward
     }
     return { created, repaired };
   }
@@ -540,7 +673,11 @@ export class EncryptionService {
     // Invalidated while we read — returning false sends the caller to the full walk,
     // which is the correct response to "something changed under us".
     if (epoch !== this.indexEpoch) return false;
-    this.folderKeyFiles = found;
+    // 0.633.0: keep a loaded key the result steps back from while its copy is
+    // mid-sync. That reads the disk, so check the epoch (and unload) again after.
+    const publish = await this.withoutStepsBack(found);
+    if (this.unloaded || epoch !== this.indexEpoch) return false;
+    this.publishIndex(publish);                        // 0.635.0: tells onFolderKeyChanged
     this.stashKeysIndexed = true;
     // Converge the persisted list on what we actually found: adds from the
     // reconciliation, and prunes only folders proven ABSENT (never merely
@@ -663,14 +800,27 @@ export class EncryptionService {
     let disk: StashKey | null = null;
     try { disk = await this.folderKeystore.read(f); } catch { return; }
     if (!disk || this.unloaded) return;
-    // Re-check after the read: the walk may have dropped the key, a rename may
+    // 0.633.0: a step back (an older revision, or a key the loaded one replaced)
+    // is ignored only while the visible copy looks mid-sync; ask the disk now.
+    const loadedThen = this.folderKeyFiles.get(f);
+    let midSync = false;
+    if (loadedThen && isStepBack(loadedThen, disk)) {
+      try { midSync = await this.folderKeystore.copyLooksMidSync(f); } catch { midSync = false; }
+      if (this.unloaded) return;
+    }
+    // Re-check after the reads: the walk may have dropped the key, a rename may
     // have moved it, or another reload may have loaded a newer one meanwhile.
     const now = this.folderKeyFiles.get(f);
     if (!now) return;
-    if (JSON.stringify(disk) === JSON.stringify(now)) return;
-    const sameKey = disk.keyId === now.keyId;
-    if (sameKey && keyRev(disk) < keyRev(now)) return;  // an older revision: never go back
-    if (now !== before && !(sameKey && keyRev(disk) > keyRev(now))) return; // changed meanwhile: only a strictly newer revision wins
+    if (now !== loadedThen && isStepBack(now, disk)) return;   // changed under the copy check: leave it to the next reload
+    // 0.635.0: never to a replacing key this device refuses (refuseReplacement;
+    // async, so the entry is checked again after).
+    if (await this.refuseReplacement(f, now, disk)) return;
+    if (this.unloaded || this.folderKeyFiles.get(f) !== now) return;
+    // Not back while the copy is mid-sync; changed meanwhile → only a strictly
+    // newer revision or a key that replaced it wins. The rules, tested:
+    // shouldReloadKey (folder-keystore.ts).
+    if (!shouldReloadKey(now, disk, now !== before, midSync)) return;
     // Same publish discipline as setupFolderKey: an in-flight walk may have read
     // the older file, and must not publish it over this one.
     this.indexEpoch++;
@@ -823,7 +973,11 @@ export class EncryptionService {
     // 0.295.2: a re-walk can now be in flight when the plugin unloads. Publishing
     // into a disposed service would resurrect key material after dispose() wiped it.
     if (this.unloaded) return;
-    this.folderKeyFiles = found;
+    // 0.633.0: keep a loaded key the walk steps back from while its copy is
+    // mid-sync. That reads the disk, so check the epoch (and unload) again after.
+    const publish = await this.withoutStepsBack(found);
+    if (this.unloaded || epoch !== this.indexEpoch) return;
+    this.publishIndex(publish);                        // 0.635.0: tells onFolderKeyChanged
     this.stashKeysIndexed = true;
     // 0.487.0: a COMPLETE walk is the authoritative answer, so it replaces the
     // registry outright (not a merge — a merge would resurrect folders whose key
@@ -841,7 +995,7 @@ export class EncryptionService {
       keyId: sk.keyId,
       folderPath: this.cleanFolder(folderPath),
       label: sk.slots[0]?.label ?? "Folder password",
-      kcId: this.keychainIdForKey(folderPath, sk.keyId),
+      kcId: this.keychainIdForKey(folderPath, sk),
       passwordSlots: sk.slots.map((s) => ({ id: s.id, label: s.label, wrapped: s.wrapped, kdf: s.kdf, createdAt: s.createdAt })),
       createdAt: sk.createdAt,
     };
@@ -929,6 +1083,8 @@ export class EncryptionService {
   }
   /** True only if THIS exact folder has its own key (not inherited) — for settings
    *  UI decisions ("Set folder password" vs "Unlock/Change"). */
+  /** 0.637.0 (blind review round 28): every folder with its own key file. */
+  ownKeyFolders(): string[] { return [...this.folderKeyFiles.keys()]; }
   hasOwnFolderKey(folder: string): boolean {
     const f = this.cleanFolder(folder);
     if (this.folderKeyFiles.has(f)) return true;
@@ -993,6 +1149,7 @@ export class EncryptionService {
       k.fill(0);
       this.folderSessionKeys.delete(owner);
       this.folderSessionKeyIds.delete(owner);
+      this.dropRing(owner);                            // 0.635.0
       return null;
     }
     return k;
@@ -1006,6 +1163,10 @@ export class EncryptionService {
     // on-disk key file is minimal.
     void label;
     const { f, keyId } = await this.mintFolderKey(folder, password);
+    // 0.639.0 (review round 6): this device made the key with this password
+    // (a lockable folder's one slot), so it knows the slot is a password if
+    // the folder is converted on another device while this session is open.
+    if (normalizeRecoveryKey(password) === null) this.notePasswordSeen(keyId);
     if (remember) await this.rememberFolder(this.folderKcId(f, keyId), password);
   }
 
@@ -1027,6 +1188,7 @@ export class EncryptionService {
     this.rememberKeyFolder(f, sk);
     this.folderSessionKeys.set(f, dek);
     this.folderSessionKeyIds.set(f, sk.keyId);          // 0.615.0
+    this.dropRing(f);                                   // 0.635.0: a new key has no older keys
     return { f, keyId: sk.keyId };
   }
 
@@ -1086,6 +1248,10 @@ export class EncryptionService {
   async createSecureFolderKey(folder: string, keyId: string): Promise<{ recoveryKey: string; keyId: string; savedToKeychain: boolean }> {
     const recoveryKey = generateRecoveryKey();
     const { f } = await this.mintFolderKey(folder, recoveryKey, keyId);
+    // 0.639.0 (review round 8): this device made the one slot with a
+    // generated key, so a planted converted entry can't make it read as "a
+    // password alone" here (generatedSeenKeyIds).
+    this.noteGeneratedSeen(keyId);
     const kcId = folderKeychainId(f, keyId, this.vaultTagValue());
     await this.rememberFolder(kcId, recoveryKey);
     await this.rememberFolder(recoveryKeychainId(kcId), recoveryKey);
@@ -1093,11 +1259,14 @@ export class EncryptionService {
     return { recoveryKey, keyId, savedToKeychain };
   }
 
-  /** 0.620.0: the key id of the key file `folder` itself has on this device
-   *  (not inherited), or null. Lets the secure hold keep a folder whose own
-   *  key this device holds, whatever another device removed. */
-  ownKeyFileId(folder: string): string | null {
-    return this.folderKeyFiles.get(this.cleanFolder(folder))?.keyId ?? null;
+  /** 0.620.0: the key file `folder` itself has on this device (not inherited)
+   *  is the key a secure mark names (`keyId`). Lets the secure hold keep a
+   *  folder whose own key this device holds, whatever another device removed.
+   *  0.633.0: or a key that replaced it (Replace key leaves the marks naming
+   *  the folder's first key; see secureMarkNames). Was `ownKeyFileId(f) === k`. */
+  ownKeyFileMatchesMark(folder: string, keyId: string): boolean {
+    const sk = this.folderKeyFiles.get(this.cleanFolder(folder));
+    return !!sk && !!keyId && (sk.keyId === keyId || supersedes(sk, keyId));
   }
 
   /** True if `folder` is (or is inside) a secure folder: its key-owning folder
@@ -1105,7 +1274,24 @@ export class EncryptionService {
   isSecureFolderKey(folder: string): boolean {
     const owner = this.owningFolder(folder);
     const sk = owner ? this.folderKeyFiles.get(owner) : null;
-    return !!owner && !!sk && this.isSecureFolder(owner, sk.keyId);
+    return !!owner && !!sk && this.secureMarkNames(owner, sk);
+  }
+
+  /** 0.633.0: the folder's secure mark names this key, or a key this key
+   *  replaced. Replace key (step 7) makes a new key id but leaves the marks (the
+   *  synced marker, the Home mark) naming the folder's first key: changing them
+   *  would let a device whose settings arrived before the new key file see a mark
+   *  naming a key it doesn't have, and treat the folder as an ordinary lockable
+   *  one. A key that says it replaced the marked key is that folder's key. */
+  private secureMarkNames(folder: string, sk: Pick<StashKey, "keyId"> & { replaces?: unknown }): boolean {
+    return keyLineage(sk).some((id) => this.isSecureFolder(folder, id));
+  }
+
+  /** The loaded key file for `folder` if it is the key `keyId`, else just the id
+   *  (no `replaces` line to go on). For callers that hold an entry, not a file. */
+  private loadedKeyFile(folder: string, keyId: string): Pick<StashKey, "keyId"> & { replaces?: unknown } {
+    const sk = this.folderKeyFiles.get(this.cleanFolder(folder));
+    return sk && sk.keyId === keyId ? sk : { keyId };
   }
 
   /** The unlocked key for a secure folder's notes (step 1's SecureKey), or null
@@ -1118,7 +1304,10 @@ export class EncryptionService {
     const dek = this.sessionKey(owner);                 // drops a session from a replaced key
     const keyId = this.folderSessionKeyIds.get(owner);
     if (!dek || !keyId) return null;
-    return { keyId, dek: dek.slice() };
+    // 0.635.0: with copies of the older keys (Replace key's ring), for reading
+    // notes and files still sealed with one. The caller zeroes all of them.
+    const previous = (this.folderSessionRings.get(owner) ?? []).map((k) => ({ keyId: k.keyId, dek: k.dek.slice() }));
+    return { keyId, dek: dek.slice(), previous };
   }
 
   /** The recovery key saved in THIS device's keychain for a secure folder, or
@@ -1149,6 +1338,968 @@ export class EncryptionService {
     return !!found && found.candidates.length > 0;
   }
 
+  /** 0.639.0 (review round 65): for blocking the unlock window's Forget: a
+   *  recovery key may be saved on this device. Keychain reads are tried
+   *  twice (strict); one that still fails counts as "may" (the safe side
+   *  here: Forget would remove what could be its only copy). */
+  mayHoldRecoveryKey(folder: string): boolean {
+    const f = this.cleanFolder(folder);
+    const entry = this.folderKeyEntry(f);
+    if (!entry) return false;
+    const loaded = this.folderKeyFiles.get(entry.folderPath);
+    try { return this.savedRecoveryKeyStrings(entry, loaded?.keyId ?? entry.keyId, true).length > 0; }
+    catch { return true; }
+  }
+
+  /** 0.634.0: the secure folder `folder` belongs to has a password of the
+   *  person's own next to its recovery key (from the key file loaded here; no
+   *  disk read). False for anything that isn't a secure folder's key. */
+  secureHasOwnPassword(folder: string): boolean {
+    if (!this.isSecureFolderKey(folder)) return false;
+    const owner = this.owningFolder(folder);
+    const sk = owner ? this.folderKeyFiles.get(owner) : null;
+    return !!sk && hasOwnPassword(sk);
+  }
+
+  /** 0.639.0: the key ids of folders made secure by converting them
+   *  (settings.convertedSecureFolders, read through convertedKeyIdsOf). Set
+   *  by the plugin at load; empty until then. */
+  convertedKeyIds: () => ReadonlySet<string> = () => new Set<string>();
+
+  /** 0.639.0 (blind review round 1): key ids whose ONE slot this device has
+   *  seen opened by a secret that isn't a recovery key. A generated recovery
+   *  key always has the recovery-key form (normalizeRecoveryKey), so such a
+   *  slot is a password: a converted folder's, known here even where the
+   *  converted list hasn't synced (plugin settings not synced, while the
+   *  vault's files are). In this vault's local storage on this device (never
+   *  synced; key ids aren't secret). A key id never goes from "a password
+   *  alone" to "a generated key alone": only Replace key makes a generated key
+   *  alone, under a new id. */
+  private static readonly PASSWORD_ONLY_KEYS = "stashpad-password-only-keys";
+  /** Review round 29: this run's latest observation per key id, kept in
+   *  memory too (as retiredThisRun), so a local-storage write that fails
+   *  (quota: it's shared with every plugin) can't make this run forget it and
+   *  offer "Set your own password…" on a converted folder. */
+  private seenThisRun = new Map<string, "password" | "generated">();
+  private readSeen(storeKey: string): Set<string> {
+    try {
+      const v = this.app.loadLocalStorage(storeKey) as unknown;
+      return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+    } catch { return new Set(); }
+  }
+  private storeSeen(storeKey: string, keyId: string, on: boolean): void {
+    const s = this.readSeen(storeKey);
+    if (s.has(keyId) === on) return;
+    if (on) s.add(keyId); else s.delete(keyId);
+    try { this.app.saveLocalStorage(storeKey, [...s]); } catch { /* seenThisRun still has it */ }
+  }
+  private passwordSeenKeyIds(): Set<string> {
+    const s = this.readSeen(EncryptionService.PASSWORD_ONLY_KEYS);
+    for (const [id, k] of this.seenThisRun) { if (k === "password") s.add(id); else s.delete(id); }
+    return s;
+  }
+  private notePasswordSeen(keyId: string): void {
+    // Round 25: the latest observation wins (a lockable folder's password can
+    // change form under the same key id): drop any "generated" note first.
+    this.seenThisRun.set(keyId, "password");
+    this.storeSeen(EncryptionService.GENERATED_ONLY_KEYS, keyId, false);
+    this.storeSeen(EncryptionService.PASSWORD_ONLY_KEYS, keyId, true);
+  }
+  /** 0.639.0 (review round 26): after a key's one slot was locked with
+   *  `secret` here (a password change), note what that slot now is. Keys with
+   *  more than one slot aren't noted (as at unlock). */
+  private noteSlotSecret(sk: StashKey, secret: string): void {
+    if (!Array.isArray(sk.slots) || sk.slots.length !== 1) return;
+    if (normalizeRecoveryKey(secret) === null) this.notePasswordSeen(sk.keyId);
+    else this.noteGeneratedSeen(sk.keyId);
+  }
+  /** 0.639.0 (review round 6): the opposite evidence: key ids whose ONE slot
+   *  this device has seen opened by a secret in recovery-key form, i.e. a
+   *  generated recovery key. It overrides the synced converted list (which
+   *  could be planted): such a key is never read as "a password alone".
+   *  Device-local, like passwordSeenKeyIds. */
+  private static readonly GENERATED_ONLY_KEYS = "stashpad-generated-only-keys";
+  private generatedSeenKeyIds(): Set<string> {
+    const s = this.readSeen(EncryptionService.GENERATED_ONLY_KEYS);
+    for (const [id, k] of this.seenThisRun) { if (k === "generated") s.add(id); else s.delete(id); }
+    return s;
+  }
+  private noteGeneratedSeen(keyId: string): void {
+    // Round 25: the latest observation wins (see notePasswordSeen).
+    this.seenThisRun.set(keyId, "generated");
+    this.storeSeen(EncryptionService.PASSWORD_ONLY_KEYS, keyId, false);
+    this.storeSeen(EncryptionService.GENERATED_ONLY_KEYS, keyId, true);
+  }
+  /** The key ids ownPasswordOnly may read as "the one slot is a password":
+   *  the converted list, plus what this device has seen a password open,
+   *  minus what it has seen a recovery key open (round 6). */
+  private ownPasswordKeyIds(): ReadonlySet<string> {
+    const out = new Set(this.convertedKeyIds());
+    for (const id of this.passwordSeenKeyIds()) out.add(id);
+    for (const id of this.generatedSeenKeyIds()) out.delete(id);
+    return out;
+  }
+
+  /** 0.639.0: the secure folder `folder` belongs to opens with the person's
+   *  own password and has no recovery key: a converted folder nobody has made
+   *  a recovery key for yet (ownPasswordOnly; from the key file loaded here,
+   *  no disk read). False for anything that isn't a secure folder's key. */
+  secureNoRecoveryKey(folder: string): boolean {
+    if (!this.isSecureFolderKey(folder)) return false;
+    const owner = this.owningFolder(folder);
+    const sk = owner ? this.folderKeyFiles.get(owner) : null;
+    return !!sk && ownPasswordOnly(sk, this.ownPasswordKeyIds());
+  }
+
+  // ---- 0.637.0: Convert to secure folder (src/secure-convert-run.ts) ------
+  // The folder keeps its key file exactly as it is: the conversion only adds
+  // the secure marker naming this key id, so these read, never write, the key.
+
+  /** The folder's OWN key file (not inherited) as the conversion needs it:
+   *  its key id, and whether it carries a recovery password (a second lock,
+   *  which secure folders don't use). Null when the folder has no key file of
+   *  its own loaded here, or one whose id a secure note couldn't name. */
+  convertKeyInfo(folder: string): { keyId: string; recoveryPassword: boolean } | null {
+    const sk = this.folderKeyFiles.get(this.cleanFolder(folder));
+    if (!sk || !isSecureKeyId(sk.keyId)) return null;
+    const slots = Array.isArray(sk.slots) ? sk.slots : [];
+    return { keyId: sk.keyId, recoveryPassword: slots.length !== 1 || slots.some((s) => !s || s.recovery === true || s.recoveryKey === true) };
+  }
+
+  /** The keychain id this device saves the folder's password under, as the
+   *  folder is marked right now (the lockable name before the switch, the
+   *  secure name after). Null without an own key file. */
+  keychainIdNow(folder: string): string | null {
+    const f = this.cleanFolder(folder);
+    const sk = this.folderKeyFiles.get(f);
+    return sk ? this.keychainIdForKey(f, sk) : null;
+  }
+
+  /** After the switch: the folder's key is named the secure way in the
+   *  keychain now, so this device's saved password (saved under `before`,
+   *  the name keychainIdNow gave before the switch) is copied to the secure
+   *  name, read back, and only then is the old entry parked (the no-delete
+   *  policy). Nothing saved here: nothing to do.
+   *  0.639.0: no longer also copied to the recovery entry (`-rk`). A
+   *  converted folder has no recovery key (ownPasswordOnly), and the copy
+   *  made "Show recovery key" show the password as if it were one. Copies
+   *  0.637/0.638 left there are ignored (recoveryKeyCandidates). */
+  async carrySavedPasswordToSecure(folder: string, before: string | null): Promise<void> {
+    const f = this.cleanFolder(folder);
+    if (!before) return;
+    const pw = this.rememberedFolderPassword(before);
+    if (!pw) return;
+    const now = this.keychainIdNow(f);
+    if (!now || now === before) return;
+    if (!this.rememberedFolderPassword(now)) await this.rememberFolder(now, pw);
+    if (this.rememberedFolderPassword(now) !== pw) return;    // kept the old one: it still works for nothing, but costs nothing
+    try { await this.parkThenSet(before, ""); } catch { /* best effort */ }
+  }
+
+  /** 0.634.0 (secure folders step 7, design §4 "Changing the password", Q2-A):
+   *  "Set your own password". Locks the folder's key with `password` as well
+   *  as its recovery key, then saves the password in this device's keychain.
+   *  Instant: no note is rewritten, the key itself doesn't change. Doing it
+   *  again changes the password; the recovery key's lock is always kept
+   *  (FolderKeystore.setOwnPassword). Throws (nothing changed) when it isn't a
+   *  secure folder, the folder isn't open, the password breaks the rules
+   *  (securePasswordProblem) or the key file has a shape it can't read safely.
+   *
+   *  Keychain order matters. While the generated key is the only password, the
+   *  unlock entry holds it and "Show recovery key" may be finding it THERE
+   *  (or under the folder's old name after a rename). So before the unlock
+   *  entry gets the new password, the recovery key is found (checked against
+   *  the key file) and saved in the `-rk` entry if that doesn't hold it yet.
+   *  The unlock entry gets the password only if this device already keeps the
+   *  folder's password there. Returns whether the recovery key was found on
+   *  this device, and what happened in the keychain.
+   *
+   *  0.639.0: a converted folder with no recovery key (ownPasswordOnly, read
+   *  from the key file on disk now) gets its one slot REPLACED instead
+   *  (FolderKeystore.replaceOwnPasswordOnly): there's no recovery key to keep,
+   *  and setOwnPassword would take the old password for one. `noRecoveryKey`
+   *  in the result says which way it went, for the notice. */
+  async setSecureFolderPassword(folder: string, password: string, opts: { remember?: boolean; keepSaved?: boolean } = {}): Promise<{ changed: boolean; recoveryKeyHere: boolean; noRecoveryKey: boolean; keychain: "saved" | "not-kept" | "failed" | "kept" }> {
+    const problem = securePasswordProblem(password);
+    if (problem) throw new Error(problem);
+    const f = this.cleanFolder(folder);
+    // Re-read the key file first (savedRecoveryKey refreshes and reloads it),
+    // so the checks below run against the key on disk now.
+    const recoveryKey = await this.savedRecoveryKey(f);
+    const entry = this.folderKeyEntry(f);
+    if (!entry) throw new Error("This folder has no key.");
+    if (!this.isSecureFolderKey(f)) throw new Error("This isn't a secure folder.");
+    const owner = entry.folderPath;
+    // A COPY, taken now: the session's own array is zeroed if the folder locks
+    // (idle, background, Lock) during the awaits below, and wrapping that
+    // would lock an all-zero key under the new password.
+    const dek = this.sessionKey(owner)?.slice() ?? null;   // never a session from a replaced key
+    if (!dek) throw new Error("Open this folder first, then set its password.");
+    let next: StashKey, changed: boolean, kcId: string, base: string, sk: StashKey | null, noRk: boolean;
+    try {
+      sk = await this.freshKeyFor(owner);               // fresh from disk; refuses a key replaced elsewhere
+      if (!sk) throw new Error("This folder's key file isn't on this device.");
+      base = JSON.stringify(sk);
+      noRk = ownPasswordOnly(sk, this.ownPasswordKeyIds());
+      if (noRk) await this.refuseIfGeneratedKey(entry, sk);   // blind review round 2
+      changed = hasOwnPassword(sk) || noRk;
+      next = noRk
+        ? await this.folderKeystore.replaceOwnPasswordOnly(sk, dek, password)   // 0.639.0: weak lock → throws
+        : await this.folderKeystore.setOwnPassword(sk, dek, password);   // throws on an unknown slot shape or a weak lock
+      kcId = this.keychainIdForKey(owner, sk);
+    } finally { dek.fill(0); }
+    // Review round 2: what the unlock entry holds now, read so that a failed
+    // read can't look like "empty". A key-shaped value that savedRecoveryKey
+    // didn't confirm (its Argon2id check failed for a moment, or a read
+    // failed) may be the only copy "Show recovery key" can find here:
+    // overwriting it would park it under an id it never reads. Refuse.
+    const ss = this.secretStore();
+    let cur: string | null = null;
+    // Round 46: a second try; an entry that fails both times can never be
+    // read (by "Show recovery key" or auto-unlock either), so it's empty here.
+    if (ss) {
+      try { cur = ss.getSecret(kcId) || null; }
+      catch { try { cur = ss.getSecret(kcId) || null; } catch { cur = null; } }
+    }
+    // 0.634.1: `opts.keepSaved` = the person chose "Keep the saved one" in the
+    // unlock window of this same flow (the Forgot link): the keychain isn't
+    // touched at all, so none of the keychain checks apply.
+    const writeKeychain = !opts.keepSaved;
+    // 0.639.0: with no recovery key there's none to protect: the unlock entry
+    // holds the person's password, whatever it looks like.
+    // (Rounds 8 and 2's "couldn't read" refusals went in round 46: a read is
+    // tried twice, and one that fails both times can't be read by anything.)
+    if (writeKeychain && !noRk && cur !== null && normalizeRecoveryKey(cur) !== null && cur !== recoveryKey) {
+      throw new Error("Stashpad couldn't confirm the recovery key saved on this device just now, so your password wasn't set (“Show recovery key” could stop working here). Nothing was changed; try again.");
+    }
+    // Does this device keep the folder's password (decides the unlock-entry
+    // write below; secureKeychainKeeps tells the window the same)?
+    // - Review round 2: only a device that already keeps it gets the new
+    //   password; one where the person chose not to (unticked "Remember on
+    //   this device" and typed it each time) stays that way.
+    // - Round 3: the recovery key saved here counts (auto-unlock's sweep
+    //   finds it under `-rk` or an old name, so the device opens by itself).
+    // - Round 4: so does this key's unlock entry under an OLD folder name.
+    // - Round 5: `opts.remember === false` (the box unticked in this same
+    //   Forgot flow): only the current entry or a saved recovery key counts.
+    // - Round 6: an old-name entry counts only if it still opens the key (a
+    //   stale one, which auto-unlock tried and failed with, mustn't overrule
+    //   the person's choice later). Checked against the key BEFORE the change,
+    //   and before the checks below, so its Argon2id runs don't widen the gap
+    //   between "the key file is unchanged" and the write.
+    // - Round 42: a recovery key saved here counts only while auto-unlock's
+    //   sweep may use it (the key isn't marked forgotten here): after Make
+    //   on a device that doesn't keep the password, then Skip, the key stays
+    //   in `-rk` with the sweep off, and counting it saved the new password
+    //   and turned the sweep back on (the folder started opening by itself).
+    const rkCounts = this.savedRecoveryKeyUsedHere(f, entry.keyId);   // round 58
+    const keeps = !!cur || (!!recoveryKey && rkCounts) || (opts.remember === false
+      ? this.recoveryKeyCountsHere(f)
+      : await this.keychainKeepsFolder(f, kcId, sk, { strict: true }));   // round 44
+    // The folder moved (renamed, here or by sync) during the awaits above:
+    // writing to `owner` would leave a key file at the old path. Changing
+    // nothing is the safe answer; the person can simply try again.
+    if (this.folderKeyEntry(f)?.folderPath !== owner || !(await this.app.vault.adapter.exists(owner))) {
+      throw new Error("The folder moved while its password was being set. Nothing was changed; try again.");
+    }
+    // Blind review: the key file changed during the slow lock step (another
+    // device's password change arriving by sync). write() would put this one
+    // over it without a word, and that device's saved password would quietly
+    // stop working. Refuse; trying again builds on the new file.
+    const now = await this.folderKeystore.read(owner);
+    if (!now || JSON.stringify(now) !== base) {
+      throw new Error("This folder's key file changed while the password was being set (probably from another device). Nothing was changed; try again.");
+    }
+    if (recoveryKey && writeKeychain && keeps) {
+      const rkId = recoveryKeychainId(kcId);
+      if (this.rememberedFolderPassword(rkId) !== recoveryKey) await this.rememberFolder(rkId, recoveryKey);
+      // Blind review: rememberFolder swallows keychain errors. Without the key
+      // in `-rk`, overwriting the unlock entry would leave it only under a
+      // parked id, which "Show recovery key" doesn't look at.
+      if (this.rememberedFolderPassword(rkId) !== recoveryKey) {
+        throw new Error("The recovery key couldn't be saved in this device's keychain, so your password wasn't set (“Show recovery key” would stop working here). Nothing was changed.");
+      }
+    }
+    // Review round 29: write() can throw with the new file in place (placed,
+    // the read-back failed, and putting the old one back failed too), and
+    // with no recovery key (noRk) the new password is then the ONLY way in.
+    // So, as Make does (rounds 3/18/20), read the hidden file (or, on a device
+    // that has none, the visible copy) before saying nothing changed. Landed:
+    // finish here (index, keychain) and say so; not readable: say it's unknown.
+    let partial: Error | null = null;
+    const textBefore = await this.folderKeystore.readPrimaryText(owner);   // round 39
+    try { await this.folderKeystore.write(owner, next); }
+    catch (e) {
+      const newIds = next.slots.map((s) => s?.id).filter((id) => !!id && !(sk?.slots ?? []).some((o) => o?.id === id));
+      // Round 36: no hidden file after the write means nothing was written
+      // (write() places it before anything else), even when the visible copy
+      // can't be read (write() refuses over a copy that may be mid-sync).
+      let disk: StashKey | null = null, noneWritten = false;
+      try {
+        if (await this.folderKeystore.hasPrimary(owner)) disk = await this.folderKeystore.readPrimary(owner);
+        else { noneWritten = true; disk = await this.folderKeystore.readCopy(owner); }
+      } catch { disk = null; }
+      // Round 39: the hidden file's text unchanged = nothing was written,
+      // even when it doesn't parse (damaged before; the copy in use).
+      if (textBefore !== null && (await this.folderKeystore.readPrimaryText(owner)) === textBefore) noneWritten = true;
+      if (wroteNothing(e)) noneWritten = true;             // round 49: write() says it changed nothing
+      const onDisk = (id: string | undefined): boolean => !!disk && disk.slots.some((s) => !!s && s.id === id);
+      if (noneWritten) {
+        throw new Error(nothingWrittenMessage(e));        // nothing was written (round 44: its own words)
+      } else if (disk && disk.keyId === next.keyId && newIds.length && newIds.every(onDisk)) {
+        partial = new Error(`Your new password is now in effect for this folder, but its key file couldn't be fully saved (${(e as Error)?.message ?? "error"}). Set the same new password again to finish.`);
+      } else if (disk && !newIds.some(onDisk)) {
+        throw new Error(nothingWrittenMessage(e));        // didn't land: nothing changed
+      } else {
+        throw new Error(`Stashpad couldn't tell whether your new password was saved (${(e as Error)?.message ?? "error"}). The folder may now open with the new password rather than the old one; set the same new password again to finish.`);
+      }
+    }
+    this.rememberKeyFolder(owner, next);
+    this.noteSlotSecret(next, password);                 // round 26 (a one-slot key only)
+    let keychain: "saved" | "not-kept" | "failed" | "kept";
+    if (!writeKeychain) keychain = "kept";
+    else if (!ss) keychain = "failed";
+    else if (!keeps) keychain = "not-kept";
+    else {
+      await this.rememberFolder(kcId, password);
+      keychain = this.rememberedFolderPassword(kcId) === password ? "saved" : "failed";
+      if (keychain === "saved") this.setKeyForgotten(entry.keyId, false);   // 0.634.1: saved again here
+    }
+    if (partial) throw partial;                          // round 29: after the local steps
+    // "Show recovery key" finds unchecked candidates too (under the folder's
+    // old name); the notice mustn't say it won't work when one is there.
+    return { changed, recoveryKeyHere: !noRk && (!!recoveryKey || this.hasSavedRecoveryKey(f)), noRecoveryKey: noRk, keychain };
+  }
+
+  /** 0.639.0: "Make a recovery key…" for an OPEN secure folder that opens
+   *  with the person's own password and has no recovery key (a converted
+   *  folder: ownPasswordOnly). Locks the folder's key with a new generated
+   *  recovery key as well (FolderKeystore.addRecoveryKey): nothing is
+   *  re-encrypted and the password keeps working. From then on the folder has
+   *  0.634.0's "own password + recovery key" shape.
+   *
+   *  Order, each step refusing (nothing changed) on failure:
+   *  1. a secure folder with its own key here, unlocked, keychain available;
+   *  2. the key file on disk is the session's key (freshKeyFor) and is the
+   *     password alone (re-checked on that fresh copy);
+   *  3. the new slot is built;
+   *  4. the folder hasn't moved and the key file hasn't changed meanwhile;
+   *  5. this device's keychain gets the recovery key (`-rk`), read back: it
+   *     must never exist only on the screen that shows it next;
+   *  6. the key file is written (both copies) and indexed. If that fails the
+   *     `-rk` entry is put back as it was, or emptied (round 42: without
+   *     parking the unused new key, which opens nothing; parked only if
+   *     that plain write fails).
+   *  Returns the recovery key (the caller shows the §5 screen with it, never
+   *  stores it) and whether this device had been told to forget the folder's
+   *  secrets (0.634.1), so the caller can forget them again once it's saved. */
+  async addSecureRecoveryKey(folder: string, opts: { beforeWrite?: (info: { keepsHere: boolean; keyId: string }) => Promise<void>; afterRollback?: (keyId: string) => Promise<void> } = {}): Promise<{ recoveryKey: string; wasForgotten: boolean; keyId: string; copyPending: boolean; copyStale: boolean; copyUnknown: boolean; slotId: string; copyText: string | null }> {
+    const f = this.cleanFolder(folder);
+    await this.loadCurrentKeyFor(f);
+    const entry = this.folderKeyEntry(f);
+    if (!entry) throw new Error("This folder has no key.");
+    if (!this.isSecureFolderKey(f)) throw new Error("This isn't a secure folder.");
+    const owner = entry.folderPath;
+    if (owner !== f) throw new Error("Make the recovery key from the secure folder itself.");
+    if (this.rejectedKeys.has(entry.keyId)) throw new Error("This folder's key file was refused on this device. Nothing was changed.");
+    const ss = this.secretStore();
+    if (!ss) throw new Error("This device's keychain isn't available, so the recovery key couldn't be kept safe here. Nothing was changed.");
+    // A COPY (as setSecureFolderPassword): a lock during the awaits zeroes
+    // the session's own array.
+    const dek = this.sessionKey(owner)?.slice() ?? null;
+    if (!dek) throw new Error("Open this folder first, then make its recovery key.");
+    const recoveryKey = generateRecoveryKey();
+    let next: StashKey, kcId: string, base: string, keyId: string, fresh: StashKey;
+    try {
+      const sk = await this.freshKeyFor(owner);         // fresh from disk; refuses a key replaced elsewhere
+      if (!sk) throw new Error("This folder's key file isn't on this device.");
+      if (!ownPasswordOnly(sk, this.ownPasswordKeyIds())) throw new Error(NOT_PASSWORD_ONLY);
+      await this.refuseIfGeneratedKey(entry, sk);         // blind review round 3
+      base = JSON.stringify(sk);
+      keyId = sk.keyId;
+      fresh = sk;
+      next = await this.folderKeystore.addRecoveryKey(sk, dek, recoveryKey);
+      kcId = this.keychainIdForKey(owner, sk);
+    } finally { dek.fill(0); }
+    // Blind review round 4: does this device keep the folder's password?
+    // Checked BEFORE the `-rk` entry exists (it would count itself). On one
+    // that doesn't (the person types it each time), the recovery key saved
+    // below would be found by auto-unlock's sweep and the folder would start
+    // opening by itself. So such a device is handled like one told to forget
+    // the folder's secrets (0.634.1): no sweep, and the key is kept only
+    // until it's checked as saved elsewhere (the caller's
+    // forgetSecureKeyWhenSaved), as Replace key does.
+    // Round 13: the keychain must answer first. Its readers return "nothing
+    // saved" on an error, which would read a device that keeps the password
+    // as one that doesn't (then a forget after saving would remove it), as
+    // setSecureFolderPassword guards too.
+    // Round 46: read twice; an entry that fails both times can never be
+    // read, so it's empty to auto-unlock too (rememberedFolderPassword), and
+    // refusing would block Make for good with advice that can't help.
+    try { ss.getSecret(kcId); }
+    catch {
+      try { ss.getSecret(kcId); }
+      catch { /* unreadable for good: read as empty below, as auto-unlock does */ }
+    }
+    const keepsHere = await this.keychainKeepsFolder(f, kcId, fresh, { likeAutoUnlock: true });   // rounds 27, 28, 30
+    // Round 10: marked before the `-rk` write below, not after the key file:
+    // a quit in between mustn't leave a key auto-unlock's sweep would use on a
+    // device that doesn't keep the password. Harmless if this then fails (the
+    // mark only stops that sweep, which such a device has no use for).
+    // Round 11: taken back if this call then changes nothing (a refusal
+    // below, or a write that's rolled back), unless the device was already
+    // marked: a stray mark would later read as "you chose to forget it here".
+    const markedBefore = this.forgottenKeyIds().has(keyId);
+    const unmark = (): void => { if (!keepsHere && !markedBefore) this.setKeyForgotten(keyId, false); };
+    // Round 30: the mark must last past a restart (the `-rk` entry does), so
+    // a local storage that won't take it (full) refuses Make.
+    if (!keepsHere && !this.setKeyForgotten(keyId, true)) {
+      unmark();
+      throw new Error("This device couldn't save one of its settings just now (its storage may be full), so no recovery key was made. Nothing was changed; try again.");
+    }
+    // 4. Moved, or changed (another device) during the slow step: refuse.
+    // Round 21: an error from the check itself takes the mark back too.
+    let moved = true;
+    try { moved = this.folderKeyEntry(f)?.folderPath !== owner || !(await this.app.vault.adapter.exists(owner)); }
+    catch (e) { unmark(); throw new Error(`The folder couldn't be checked just now (${(e as Error)?.message ?? "error"}). Nothing was changed; try again.`); }
+    if (moved) {
+      unmark();
+      throw new Error("The folder moved while its recovery key was being made. Nothing was changed; try again.");
+    }
+    // Round 52: the visible copy as it was BEFORE Make. Make's second write
+    // and "Write it again" go ahead only while the copy is still exactly
+    // this: anything else must not be written over. Round 55: read BEFORE
+    // the "key file unchanged" check just below, so a change that landed in
+    // the copy before this read makes that check refuse rather than becoming
+    // the baseline (one landing after it is the Known same-moment race,
+    // which write() itself would also write over).
+    const copyBefore = await this.folderKeystore.readCopyText(owner);
+    const now = await this.folderKeystore.read(owner);
+    if (!now || JSON.stringify(now) !== base) {
+      unmark();
+      throw new Error("This folder's key file changed while its recovery key was being made (probably from another device). Nothing was changed; try again.");
+    }
+    // 5. The keychain, before the key file holds the new lock.
+    const rkId = recoveryKeychainId(kcId);
+    let before: string | null = null;
+    try { before = ss.getSecret(rkId) || null; } catch { before = null; }
+    await this.rememberFolder(rkId, recoveryKey);
+    if (this.rememberedFolderPassword(rkId) !== recoveryKey) {
+      unmark();
+      throw new Error("The recovery key couldn't be saved in this device's keychain. Nothing was changed.");
+    }
+    // Round 7: the caller's last step before the key file (it marks the
+    // reminder pending), so a quit or a failure from here on can't leave a
+    // live recovery key nobody is reminded about. Its failure doesn't stop
+    // the write (the screen that follows records the answer anyway).
+    // Round 8: it also learns whether this device keeps the password, so the
+    // caller can arrange the forget-after-saving now: a double failure below
+    // (write and read-back) rethrows, and the screen that would set it never
+    // shows.
+    if (opts.beforeWrite) { try { await opts.beforeWrite({ keepsHere, keyId }); } catch { /* see above */ } }
+    // 6. The key file and the index.
+    let written: StashKey = next;
+    let copyPending = false;
+    const textBefore = await this.folderKeystore.readPrimaryText(owner);   // round 39
+    let copyStale = false;
+    try { await this.folderKeystore.write(owner, next); }
+    catch (e) {
+      // Blind review round 3: write() can throw with the new file on disk
+      // (placed, the read-back failed, and putting the old one back failed
+      // too). Look before rolling back: if the new lock is there, the key is
+      // live and its keychain copy must stay.
+      const newSlotId = next.slots[next.slots.length - 1]?.id;
+      // Round 18: the hidden primary alone (write() puts it first; read()
+      // could return the older visible copy and wrongly say it didn't land).
+      // Round 20: on a device that has no primary at all (it only ever had
+      // the visible copy, as Obsidian Sync carries), write() never placed
+      // one, so the copy is the file that says nothing changed.
+      // Round 36: and with no hidden file after the write, nothing was
+      // written at all (write() places it first), even when the copy can't
+      // be read (write() refuses over a copy that may be mid-sync): roll back.
+      let disk: StashKey | null = null, noneWritten = false;
+      try {
+        if (await this.folderKeystore.hasPrimary(owner)) disk = await this.folderKeystore.readPrimary(owner);
+        else { noneWritten = true; disk = await this.folderKeystore.readCopy(owner); }
+      } catch { disk = null; }
+      // Round 39: the hidden file's text unchanged = nothing was written,
+      // even when it doesn't parse (damaged before; the copy in use).
+      if (textBefore !== null && (await this.folderKeystore.readPrimaryText(owner)) === textBefore) noneWritten = true;
+      if (wroteNothing(e)) noneWritten = true;             // round 49: write() says it changed nothing
+      // Round 4: a file that can't be read now may still hold the new lock;
+      // only a readable file without it proves the write didn't land, so
+      // only then is the entry put back (a spare key in the keychain costs
+      // nothing; a live lock whose key is gone can't be shown again).
+      if (noneWritten || (disk && !(disk.keyId === next.keyId && disk.slots.some((s) => !!s && s.id === newSlotId)))) {
+        // The new key opens nothing. Round 9: the caller undoes what
+        // beforeWrite did (the reminder record, a forget it arranged).
+        // Round 42: the entry goes back to what it held, or to empty, WITHOUT
+        // parking the unused key: it opens nothing (the readable file has no
+        // such lock, or nothing was written), and a parked copy read as "a
+        // password saved here" in the unlock window and cost the sweep an
+        // Argon2id run each time. Parked as before only if the plain write fails.
+        try { const store = this.secretStore(); if (!store) throw new Error("no keychain"); await store.setSecret(rkId, before ?? ""); }
+        catch { await this.rememberFolder(rkId, before ?? ""); }
+        unmark();
+        // Rounds 16/22 limited this to "both files still name this key", to
+        // protect the synced record it used to write. Round 60: since round
+        // 57 afterRollback only drops this device's own forget-after-saving
+        // (for the key its own key-line check names), and that guard only
+        // skipped the clean-up when a file couldn't be read.
+        if (opts.afterRollback) { try { await opts.afterRollback(keyId); } catch { /* best effort */ } }
+        throw new Error(nothingWrittenMessage(e));   // round 44
+      }
+      // Round 6: unknown whether the lock landed; the key stays in `-rk`, so
+      // a device that doesn't keep the password still mustn't sweep it.
+      // Round 10: already marked above. Round 14: say the outcome is unknown,
+      // not that it failed (the lock may be on disk).
+      if (!disk) throw new Error(MAKE_RK_UNKNOWN);
+      written = disk;
+      // Round 38: write() threw before the visible copy (the file that syncs)
+      // was written, so other devices would never get the new lock. Write
+      // it all once more; if that fails too, the caller says how to finish.
+      // Round 52: only while the copy is still the pre-Make file.
+      // Round 54: a copy that can't be read now or before isn't "the same".
+      const copyNow = await this.folderKeystore.readCopyText(owner);
+      if (copyBefore === undefined || copyNow === undefined) copyPending = true;
+      else if (copyNow !== copyBefore) { copyPending = true; copyStale = true; }
+      else {
+        try { await this.folderKeystore.write(owner, disk); }
+        catch (e2) {
+          copyPending = true;
+          // Round 56: a failed second write is read back too: if it left the
+          // hidden file without the new lock (or unreadable), the outcome is
+          // unknown, not "made" (the key stays in `-rk`, as round 6).
+          if (!wroteNothing(e2)) {
+            let again: StashKey | null = null;
+            try { again = await this.folderKeystore.readPrimary(owner); } catch { again = null; }
+            if (!(again && again.keyId === next.keyId && again.slots.some((s) => !!s && s.id === newSlotId))) throw new Error(MAKE_RK_UNKNOWN);
+          }
+        }
+      }
+    }
+    // Round 40: write() never fails for the visible copy (it logs and goes
+    // on), so check that copy has the new lock, whichever way it got here.
+    // Round 51: ONE read of the copy decides both whether it lacks the new
+    // lock and the baseline "Write it again" compares against; with two, a
+    // change from another device landing in between became the baseline.
+    const copyRaw = await this.folderKeystore.readCopyText(owner);
+    if (!copyPending) {
+      const lastId = next.slots[next.slots.length - 1]?.id;
+      const copy = this.folderKeystore.parseKeyText(copyRaw);
+      if (!copy || copy.keyId !== keyId || !copy.slots.some((s) => !!s && s.id === lastId)) copyPending = true;
+    }
+    this.rememberKeyFolder(owner, written);
+    // Round 44: by what this device does, not the mark alone: a mark left by
+    // a Forget whose keychain removal failed sits next to an entry that still
+    // opens the folder (keepsHere), and arranging the forget-after-saving
+    // again would remove that working password on "I saved it".
+    const wasForgotten = !keepsHere;
+    // Round 41: the copy as Make leaves it ("Write it again" goes ahead only
+    // while it's still exactly this: anything else changed it since).
+    // Round 52: and the baseline is the PRE-Make copy: a copy that lacks the
+    // new lock and isn't that file any more was changed elsewhere (copyStale:
+    // no button, the caller says so).
+    // Round 53: only a VALID key file counts as "changed elsewhere"; a copy
+    // that doesn't parse is this write's own damage (a half-written copy),
+    // which the button may write over while it's still exactly that text.
+    // Round 54: a copy that couldn't be read (now, or before Make) leaves no
+    // baseline to go by: no button (it could write over a change it can't
+    // see); the caller says it couldn't be checked (copyUnknown).
+    const copyUnknown = copyPending && !copyStale && (copyBefore === undefined || copyRaw === undefined);
+    // Round 63: a copy that was there before Make and is gone now was removed
+    // elsewhere (Make's own write never deletes it): changed elsewhere too.
+    if (copyPending && !copyUnknown && copyRaw !== copyBefore && (this.folderKeystore.parseKeyText(copyRaw) !== null || (copyBefore !== null && copyRaw === null))) copyStale = true;
+    const copyText = copyPending && !copyStale && !copyUnknown ? (copyRaw ?? null) : null;
+    return { recoveryKey, wasForgotten, keyId, copyPending, copyStale, copyUnknown, slotId: next.slots[next.slots.length - 1]?.id ?? "", copyText };   // round 32: keyId = the key the answer is about
+  }
+
+  /** 0.635.0 (secure folders step 7, design §4 "Replace key", Q1-A, Q2-A):
+   *  give an OPEN secure folder a new folder key. The new key is locked with a
+   *  NEW recovery key (always) and with `password` when one is given (the
+   *  person's new own password; the caller requires one when the folder has
+   *  one now), carries every older key locked under it (so notes still sealed
+   *  with an old key keep opening), names the key it replaces, and proves it
+   *  was made with it. Nothing is re-encrypted here: that's the caller's next
+   *  step (secure-rekey.ts), one file at a time.
+   *
+   *  Order, each step refusing (nothing changed) on failure:
+   *  1. the folder is a secure folder with its own key here, unlocked;
+   *  2. the key file on disk is the session's key (freshKeyFor);
+   *  3. every older key it carries opens (else the replacement would drop one);
+   *  4. `password` breaks no rule and doesn't open the CURRENT key (a leaked
+   *     password must not carry over);
+   *  5. the new key is built (Argon2id for the password);
+   *  6. the folder hasn't moved and the key file hasn't changed meanwhile;
+   *  7. `parkOldKey` keeps a copy of the old key file (the caller writes it
+   *     into `_old-key/`, next to the old copies of the files);
+   *  8. this device's keychain gets the new recovery key (`-rk`) and the
+   *     unlock entry (the password, or the recovery key), both read back: the
+   *     new key must never exist only on the screen that shows it next;
+   *  9. the key file is written (the copy too: it replaces the old key, so
+   *     write() moves the visible copy on) and indexed; the session switches
+   *     to the new key with the whole ring;
+   *  10. the old key's entries here are parked (never deleted).
+   *  Returns the new recovery key (the caller shows the §5 screen with it,
+   *  never stores it) and both key ids. */
+  async replaceSecureFolderKey(folder: string, password: string | null, opts: { parkOldKey: (owner: string, old: StashKey) => Promise<void> }): Promise<{ recoveryKey: string; oldKeyId: string; newKeyId: string; copyCurrent: boolean; wasForgotten: boolean }> {
+    if (password) { const problem = securePasswordProblem(password); if (problem) throw new Error(problem); }
+    const f = this.cleanFolder(folder);
+    await this.loadCurrentKeyFor(f);
+    const entry = this.folderKeyEntry(f);
+    if (!entry) throw new Error("This folder has no key.");
+    if (!this.isSecureFolderKey(f)) throw new Error("This isn't a secure folder.");
+    const owner = entry.folderPath;
+    if (owner !== f) throw new Error("Replace the key from the secure folder itself.");
+    if (this.rejectedKeys.has(entry.keyId)) throw new Error("This folder's key file was refused on this device. Nothing was changed.");
+    const ss = this.secretStore();
+    if (!ss) throw new Error("This device's keychain isn't available, so the new key couldn't be kept safe here. Nothing was changed.");
+    // A COPY (as setSecureFolderPassword): a lock during the awaits zeroes the
+    // session's own array. `live` is that array: if it's gone by the end (the
+    // folder was locked meanwhile), the new key isn't left unlocked either.
+    const live = this.sessionKey(owner);
+    const dek = live?.slice() ?? null;
+    if (!dek) throw new Error("Open this folder first, then replace its key.");
+    let ring: RingKey[] = [];
+    let built: { sk: StashKey; dek: Uint8Array } | null = null;
+    let old: StashKey | null = null;
+    let base = "";
+    const recoveryKey = generateRecoveryKey();
+    try {
+      old = await this.freshKeyFor(owner);              // refuses a key replaced elsewhere
+      if (!old) throw new Error("This folder's key file isn't on this device.");
+      base = JSON.stringify(old);
+      const prev = await unwrapPreviousKeys(old, dek);
+      ring = [{ keyId: old.keyId, dek: dek.slice() }, ...prev.keys];
+      if (prev.failed.length) throw new Error("One of this folder's older keys couldn't be opened, so its key can't be replaced safely. Nothing was changed.");
+      if (password) {
+        const opensOld = await this.folderKeystore.unlock(old, password);
+        if (opensOld) { opensOld.fill(0); throw new Error("That password opens this folder's key now. Choose one you've never used for it: the point of a new key is that an old password stops working."); }
+      }
+      built = await buildReplacementKey(old, ring, { recoveryKey, password, folderPath: owner });
+    } catch (e) {
+      for (const k of ring) k.dek.fill(0);
+      built?.dek.fill(0);
+      throw e;
+    } finally { dek.fill(0); }
+    const next = built.sk;
+    const fail = (msg: string): never => {
+      for (const k of ring) k.dek.fill(0);
+      built!.dek.fill(0);
+      throw new Error(msg);
+    };
+    // 6. Moved, or changed (another device) during the slow steps: refuse.
+    // (Review round 1: inside a try, so a read that throws still zeroes the
+    // keys through fail().)
+    let moved = false, changed = false;
+    try {
+      moved = this.folderKeyEntry(f)?.folderPath !== owner || !(await this.app.vault.adapter.exists(owner));
+      if (!moved) {
+        const now = await this.folderKeystore.read(owner);
+        changed = !now || JSON.stringify(now) !== base;
+      }
+    } catch (e) { fail(`The folder couldn't be checked just now (${(e as Error)?.message ?? "error"}). Nothing was changed; try again.`); }
+    if (moved) fail("The folder moved while its key was being replaced. Nothing was changed; try again.");
+    if (changed) fail("This folder's key file changed while its key was being replaced (probably from another device). Nothing was changed; try again.");
+    // 7. The old key file, kept with the old copies.
+    try { await opts.parkOldKey(owner, old); }
+    catch (e) { fail(`A copy of the old key file couldn't be kept (${(e as Error).message}). Nothing was changed.`); }
+    // 8. The keychain, before the key file exists.
+    const kcNew = this.keychainIdForKey(owner, next);
+    const rkNew = recoveryKeychainId(kcNew);
+    const kcOld = this.keychainIdForKey(owner, old);
+    if (kcNew === kcOld || rkNew === recoveryKeychainId(kcOld)) fail("The new key's keychain name matched the old one's. Nothing was changed; try again.");
+    await this.rememberFolder(rkNew, recoveryKey);
+    await this.rememberFolder(kcNew, password ?? recoveryKey);
+    if (this.rememberedFolderPassword(rkNew) !== recoveryKey || this.rememberedFolderPassword(kcNew) !== (password ?? recoveryKey)) {
+      fail("The new key couldn't be saved in this device's keychain. Nothing was changed.");
+    }
+    // 9. The key file, the index, the session.
+    try { await this.folderKeystore.write(owner, next); }
+    catch (e) { fail((e as Error).message); }
+    this.rememberKeyFolder(owner, next);
+    if (this.folderSessionKeys.get(owner) === live) {
+      this.folderSessionKeys.get(owner)?.fill(0);
+      this.folderSessionKeys.set(owner, built.dek);
+      this.folderSessionKeyIds.set(owner, next.keyId);
+      this.dropRing(owner);
+      this.folderSessionRings.set(owner, ring);
+    } else {
+      // Locked during the steps above (the Lock command): stays locked. The
+      // new key is in place; it opens with the new password or recovery key.
+      built.dek.fill(0);
+      for (const k of ring) k.dek.fill(0);
+    }
+    // 10. The old keys are retired on this device and their saved values
+    // removed (review round 2: parked copies were still swept).
+    await this.retireReplacedKeys(owner, next.keyId, ring.map((k) => k.keyId));
+    // Review round 1: write() never fails because of the visible copy (the
+    // hidden `.stashkey` is what this device needs), but the copy is the only
+    // file Obsidian Sync carries. Without it, files encrypted again with the
+    // new key would reach devices that can't get the key. The caller re-encrypts
+    // only when the copy holds the new key.
+    const copyCurrent = await this.keyCopyHolds(owner, next.keyId);
+    // 0.634.1 interplay: "Forget it on this device" is kept per key id, so the
+    // new key doesn't carry it. The new secrets were saved above all the same
+    // (the new key must never exist only on screen); the caller forgets them
+    // again once the person has checked the new recovery key is saved.
+    const wasForgotten = this.forgottenKeyIds().has(old.keyId);
+    // 0.639.0 (review round 9): a new key with one slot is a generated key,
+    // and this device just made it: noted, so a planted converted entry can't
+    // make it read as "a password alone" here before it's next unlocked.
+    if (next.slots.length === 1) this.noteGeneratedSeen(next.keyId);
+    return { recoveryKey, oldKeyId: old.keyId, newKeyId: next.keyId, copyCurrent, wasForgotten };
+  }
+
+  /** 0.635.0 (review round 1): the folder's visible key copy (the file sync
+   *  carries) holds key `keyId`; when it doesn't, one repair is tried
+   *  (FolderKeystore.ensureCopy creates a missing copy or brings forward one
+   *  holding a key this one replaced). */
+  private async keyCopyHolds(owner: string, keyId: string): Promise<boolean> {
+    const holds = async (): Promise<boolean> => {
+      try { return (await this.folderKeystore.readCopy(owner))?.keyId === keyId; } catch { return false; }
+    };
+    if (await holds()) return true;
+    try { await this.folderKeystore.ensureCopy(owner); } catch { /* checked below */ }
+    return holds();
+  }
+
+  /** 0.635.0 (review round 1): before re-encrypting `folder`'s files with its
+   *  current key: the visible key copy holds that key, so other devices can
+   *  get it (see keyCopyHolds). */
+  async secureKeyCopyCurrent(folder: string): Promise<boolean> {
+    const f = this.cleanFolder(folder);
+    const sk = this.folderKeyFiles.get(f);
+    return !!sk && this.keyCopyHolds(f, sk.keyId);
+  }
+
+  /** 0.635.0: the key ids that seal what's in `folder`'s secure folder now:
+   *  its current key first, then every key it replaced (newest first). Null
+   *  when it isn't a secure folder's own key here. For the recovery-key
+   *  reminder (keySavePending) and the Replace key UI. */
+  secureKeyLine(folder: string): string[] | null {
+    const f = this.cleanFolder(folder);
+    if (!this.hasOwnFolderKey(f) || !this.isSecureFolderKey(f)) return null;
+    const sk = this.folderKeyFiles.get(f);
+    return sk ? [sk.keyId, ...replacedIds(sk).reverse()] : null;
+  }
+
+  /** 0.639.0 (review round 39): write the folder's key file again (both
+   *  copies) from the hidden one, which this device uses, so the synced copy
+   *  catches up after Make's write landed only in the hidden file.
+   *  Round 40: only the key file Make wrote (`keyId` with the slot `slotId`),
+   *  and only while it's the newest of the two files: a newer copy is a
+   *  later change from another device (a password change there), which
+   *  writing this over would undo (REWRITE_STALE). Then the copy is read back:
+   *  write() doesn't fail for it. "current": the copy had caught up already.
+   *  Round 41: "newest" by revision can't be trusted (every failed write here
+   *  raises the hidden file's revision), so the copy must be EXACTLY what it
+   *  was when Make finished (`made.copyText`): any change to it since came
+   *  from somewhere else. And the folder is found by its key, not its path
+   *  (a rename since would leave a button that never works). */
+  /** 0.639.0 (review round 66): the folder whose key file (loaded on this
+   *  device) is the key `keyId`, at its path NOW, or null. */
+  folderOfKeyFile(keyId: string): string | null {
+    for (const [p, sk] of this.folderKeyFiles) if (sk.keyId === keyId) return p;
+    return null;
+  }
+
+  async rewriteKeyFile(made: { keyId: string; slotId: string; copyText: string | null }): Promise<"written" | "current"> {
+    const owner = this.folderOfKeyFile(made.keyId);
+    if (!owner) throw new Error(REWRITE_STALE);
+    const hasMade = (k: StashKey | null): boolean => !!k && k.keyId === made.keyId && k.slots.some((s) => !!s && s.id === made.slotId);
+    const primary = await this.folderKeystore.readPrimary(owner);
+    if (!primary) throw new Error("This folder's key file couldn't be read just now. Nothing was changed; try again later.");
+    if (!hasMade(primary)) throw new Error(REWRITE_STALE);
+    const copy = await this.folderKeystore.readCopy(owner);
+    if (copy && hasMade(copy) && JSON.stringify(copy.slots) === JSON.stringify(primary.slots)) return "current";
+    // Round 48: a copy holding another key that this one doesn't replace is
+    // left alone by write() on purpose, so writing could never fix it (the
+    // button would come back forever).
+    if (copy && copy.keyId !== made.keyId) throw new Error(REWRITE_STALE);
+    // Round 54: a copy that can't be read just now is "try again", not "changed".
+    const copyNowText = await this.folderKeystore.readCopyText(owner);
+    if (copyNowText === undefined) throw new Error("The copy that syncs to your other devices couldn't be read just now. Try again in a moment.");
+    if (copyNowText !== made.copyText) throw new Error(REWRITE_STALE);
+    // Round 63: the folder must still be there (a write would recreate it).
+    if (!(await this.app.vault.adapter.exists(owner))) throw new Error(REWRITE_STALE);
+    // Round 63: writeAtomic's own words don't fit here ("Don't encrypt this
+    // folder…"); its other refusals say what happened and are kept.
+    try { await this.folderKeystore.write(owner, primary); }
+    catch (e) {
+      const msg = (e as Error)?.message ?? "error";
+      throw new Error(/^Couldn't (write|stage) the folder key file/.test(msg) ? "Stashpad couldn't save this folder's key file just now. Try again." : msg);
+    }
+    const after = await this.folderKeystore.readCopy(owner);
+    if (!hasMade(after) || JSON.stringify(after?.slots) !== JSON.stringify(primary.slots)) {
+      throw new Error("The copy that syncs to your other devices still couldn't be written.");
+    }
+    return "written";
+  }
+
+  /** 0.639.0 (review round 42): a recovery key saved on this device makes the
+   *  folder open by itself only through auto-unlock's sweep, which doesn't run
+   *  for a key marked forgotten here (Make on a device that doesn't keep the
+   *  password, a forget); so it counts as "this device keeps it" only then. */
+  private recoveryKeyCountsHere(f: string): boolean {
+    const keyId = this.folderKeyEntry(f)?.keyId;
+    return !!keyId && this.savedRecoveryKeyUsedHere(f, keyId) && this.hasSavedRecoveryKey(f);
+  }
+  /** 0.639.0 (review round 58): auto-unlock uses this key's saved recovery
+   *  key: through the sweep, which a forgotten mark stops; but a key that
+   *  replaced another gets its own `-rk` tried first, mark or not
+   *  (tryAutoUnlockFolder), unless this device refused that key file. */
+  private savedRecoveryKeyUsedHere(f: string, keyId: string): boolean {
+    const entry = this.folderKeyEntry(f);
+    const sk = entry ? this.folderKeyFiles.get(entry.folderPath) : undefined;
+    if (sk && sk.keyId === keyId && replacedIds(sk).length) return !this.rejectedKeys.has(keyId);
+    return !this.forgottenKeyIds().has(keyId);
+  }
+
+  /** 0.639.0 (review round 33): the id of the key unlocked on this device for
+   *  the folder with its own key at `folder`, or null. */
+  unlockedKeyIdOf(folder: string): string | null {
+    return this.folderSessionKeyIds.get(this.cleanFolder(folder)) ?? null;
+  }
+  /** 0.639.0 (review round 33): where the key `keyId` is unlocked on this
+   *  device NOW (renameFolderPath moves it with its folder), or null. */
+  unlockedPathOfKey(keyId: string): string | null {
+    for (const [p, id] of this.folderSessionKeyIds) if (id === keyId) return p;
+    return null;
+  }
+
+  /** 0.634.0: this device keeps `folder`'s password in its keychain (for the
+   *  set-password window's wording; setSecureFolderPassword uses the same
+   *  rule). True when any of these holds something:
+   *  - the unlock entry under the folder's current name;
+   *  - its unlock entry under an OLD name (review round 4: keychain ids carry
+   *    the folder's path and don't move on a rename; a secure folder's id
+   *    ends `-<vault tag>-<key id 6>`, so any known id with that ending is
+   *    this key's unlock entry; `-rk` and parked `-r<stamp>` ids end
+   *    differently), when it still opens the key (round 6);
+   *  - the recovery key saved here (review round 3: auto-unlock's sweep finds
+   *    it under `-rk` or an old name, so the device opens by itself anyway).
+   *  Async: the old-name check runs Argon2id (only when such an entry exists). */
+  async secureKeychainKeeps(folder: string, opts: { remember?: boolean } = {}): Promise<boolean> {
+    const f = this.cleanFolder(folder);
+    // Review round 7: the key file as it is on disk now, as the save sees it
+    // (a change from another device may not have reached the index yet).
+    await this.loadCurrentKeyFor(f);
+    const entry = this.folderKeyEntry(f);
+    if (!entry) return false;
+    const kcId = this.folderKcIdFor(entry);
+    // Same as setSecureFolderPassword: a box unticked in this flow leaves only
+    // the current entry (or a recovery key saved here) counting.
+    if (opts.remember === false) return this.isFolderRemembered(kcId) || this.recoveryKeyCountsHere(f);
+    return this.keychainKeepsFolder(f, kcId, this.folderKeyFiles.get(entry.folderPath) ?? null);
+  }
+  private async keychainKeepsFolder(f: string, kcId: string, sk: StashKey | null, opts: { likeAutoUnlock?: boolean; strict?: boolean } = {}): Promise<boolean> {
+    const tried = new Set<string>();                    // review round 7: one Argon2id run per value
+    // Round 34: for Make, a check that couldn't run (Argon2id short of memory)
+    // throws (KEY_CHECK_FAILED) rather than reading as "doesn't open", which
+    // would arrange a forget of a password this device does keep. Round 44:
+    // `strict` does the same for Change password's own check (without Make's
+    // extra rules): read as "not kept", the new password went unsaved.
+    const opens = (key: StashKey, v: string): Promise<Uint8Array | null> =>
+      opts.likeAutoUnlock || opts.strict ? this.folderKeystore.unlockStrict(key, v) : this.folderKeystore.unlock(key, v);
+    // Round 35: likewise a keychain read that throws: for Make it's "couldn't
+    // check", not "nothing saved" (the other callers keep reading it as empty).
+    // Round 45: read twice before giving up. A one-off failure is retried;
+    // an entry that fails both times is read as empty, as auto-unlock's sweep
+    // reads it (so it can't be what opens the folder by itself), instead of
+    // refusing for good over, say, another folder's damaged entry.
+    const read = (id: string): string | null => {
+      const store = this.secretStore();
+      if (!store) return null;
+      try { return store.getSecret(id) || null; }
+      catch {
+        if (!(opts.likeAutoUnlock || opts.strict)) return null;
+        try { return store.getSecret(id) || null; } catch { return null; }
+      }
+    };
+    if (this.recoveryKeyCountsHere(f)) return true;      // round 42: not while the sweep is off
+    // `likeAutoUnlock` (Make a recovery key only, round 30): answer exactly as
+    // auto-unlock would, at its cost (rounds 27 and 28 below).
+    // Round 28: the current entry counts only while it still opens the key. A
+    // stale one (the password changed elsewhere and the person chose "Keep the
+    // saved one", or a failed keychain write) means the person types the
+    // password here; counting it would leave auto-unlock's sweep free to find
+    // the new recovery key and open the folder with it.
+    // The other callers keep the plain check, so the password window's words
+    // and setSecureFolderPassword's own `!!cur` still agree.
+    if (opts.likeAutoUnlock && sk) {
+      const cur = read(kcId);
+      if (cur) {
+        tried.add(cur);
+        const d = await opens(sk, cur);
+        if (d) { d.fill(0); return true; }
+      }
+    } else if (this.isFolderRemembered(kcId)) return true;
+    // 0.639.0 (review round 11): a converted folder whose password this
+    // device saved while it was a lockable folder, under the lockable-style
+    // name (no vault tag). Opening the folder here copies it to the secure
+    // name but leaves the old entry, and "Forget it on this device" doesn't
+    // reach it, so (round 12) it counts only while it still opens this key
+    // and the key isn't marked forgotten here. Only a converted folder can
+    // have one: a folder created secure was never lockable. One Argon2id run.
+    // Round 20: only a name THIS vault wrote (its known ids, which auto-unlock
+    // sweeps): on a phone the keychain is shared by every vault, and a copied
+    // vault where the folder is still lockable has the very same name.
+    const lockId = sk ? this.folderKcId(this.cleanFolder(f), sk.keyId) : "";
+    if (sk && !this.forgottenKeyIds().has(sk.keyId) && this.keychainCandidateIds().includes(lockId)) {
+      const old = read(lockId);
+      if (old) {
+        const d = await opens(sk, old);
+        if (d) { d.fill(0); return true; }
+      }
+    }
+    // `sp-<path>-<vault tag>-<key6>`: the path part can be empty after
+    // cleaning (a name with no a–z / 0–9, e.g. "日記"), leaving 3 parts
+    // (review round 5: this was `< 4`).
+    const parts = kcId.split("-");
+    const ss = this.secretStore();
+    if (parts.length < 3 || !sk || !ss) return false;
+    const tail = `-${parts.slice(-2).join("-")}`;
+    // Round 46: like auto-unlock's sweep (which is what uses these entries),
+    // not for a key marked forgotten here.
+    const forgottenHere = this.forgottenKeyIds().has(sk.keyId);
+    for (const id of forgottenHere ? [] : this.keychainCandidateIds()) {
+      if (id === kcId || !id.endsWith(tail)) continue;
+      let v: string | null = null;
+      v = read(id);
+      if (!v || tried.has(v)) continue;
+      tried.add(v);
+      // Review round 6: only an entry that still opens the key. A stale one
+      // (the password was changed elsewhere since) is what auto-unlock tried
+      // and failed with; counting it would overrule the person's choice.
+      const dek = await opens(sk, v);
+      if (dek) { dek.fill(0); return true; }
+    }
+    // Round 27: auto-unlock's sweep (tryAutoUnlockFolder) opens a folder with
+    // ANY value saved here, e.g. another folder's entry holding the same
+    // password, or a parked copy. A device where that works opens the folder
+    // by itself, so it keeps it too (answering no would make "Make a recovery
+    // key…" stop that sweep). Same limits as the sweep: none for a key marked
+    // forgotten here, none for a key that says it replaced another (that one
+    // gets only its own entries). One Argon2id run per value not tried above.
+    // Round 30: Make only. The password windows ask before they open and again
+    // on submit, where many saved values would mean seconds with nothing on
+    // screen; there a device that opened the folder only through another
+    // folder's copy of the same password doesn't get the new one saved (as
+    // before 0.639.0: that copy stops opening it once the password changes).
+    if (!opts.likeAutoUnlock || this.forgottenKeyIds().has(sk.keyId) || replacedIds(sk).length) return false;
+    for (const id of this.keychainCandidateIds()) {
+      if (id === kcId) continue;
+      let v: string | null = null;
+      v = read(id);
+      if (!v || tried.has(v)) continue;
+      tried.add(v);
+      const dek = await opens(sk, v);
+      if (dek) { dek.fill(0); return true; }
+    }
+    return false;
+  }
+
   /** 0.618.0 (split out of savedRecoveryKey): the folder's current key file and
    *  every keychain value that could be its recovery key, unchecked. Null when
    *  `f` isn't a secure folder with a key file here. */
@@ -1156,30 +2307,81 @@ export class EncryptionService {
     if (!this.isSecureFolderKey(f)) return null;
     const entry = this.folderKeyEntry(f);
     const owner = entry?.folderPath;
-    const sk = owner ? this.folderKeyFiles.get(owner) : null;
-    if (!entry || !sk) return null;
+    const loaded = owner ? this.folderKeyFiles.get(owner) : null;
+    if (!entry || !loaded) return null;
+    // 0.639.0: a key locked with the person's own password alone has no
+    // recovery key to find (a 0.637/0.638 conversion put the password in the
+    // `-rk` entry, where it would be "found" as one).
+    if (ownPasswordOnly(loaded, this.ownPasswordKeyIds())) return null;
+    // 0.639.0: with a password of the person's own next to the recovery key,
+    // a candidate counts only if it opens the RECOVERY KEY's slot: the `-rk`
+    // entry can still hold a converted folder's password (above), which
+    // opens the password's slot.
+    const sk: StashKey = hasOwnPassword(loaded) ? { ...loaded, slots: loaded.slots.filter((s) => !!s && s.recoveryKey === true) } : loaded;
+    return { sk, candidates: this.savedRecoveryKeyStrings(entry, sk.keyId) };
+  }
+
+  /** 0.639.0 (blind review rounds 2-3): before replacing a "password alone"
+   *  key's one slot (Change password) or reading it as a password (Make a
+   *  recovery key): the converted list syncs and could be planted on a folder
+   *  created secure. Unless this device has itself seen a password open this
+   *  key (passwordSeenKeyIds), a recovery key saved here that opens it proves
+   *  the slot is a GENERATED key; throws then (nothing changed). */
+  private async refuseIfGeneratedKey(entry: FolderKeyEntry, sk: StashKey): Promise<void> {
+    if (this.passwordSeenKeyIds().has(sk.keyId)) return;
+    // Round 36: strict, as Make's own checks (rounds 34-35): a keychain read
+    // or an Argon2id run that couldn't happen is "couldn't check" (refused,
+    // nothing changed), not "no saved recovery key opens it".
+    for (const cand of this.savedRecoveryKeyStrings(entry, sk.keyId, true)) {
+      const opened = await this.folderKeystore.unlockStrict(sk, cand);
+      if (opened) {
+        opened.fill(0);
+        throw new Error("This folder's key opens with a recovery key saved on this device, so it isn't locked with a password alone. Nothing was changed.");
+      }
+    }
+  }
+
+  /** 0.639.0 (split out of recoveryKeyCandidates): every value saved on this
+   *  device that could be the recovery key of the key `keyId` (whose index
+   *  entry is `entry`), in canonical recovery-key form only, unchecked. */
+  private savedRecoveryKeyStrings(entry: FolderKeyEntry, keyId: string, strict = false): string[] {
     const kcId = this.folderKcIdFor(entry);
+    // Round 36: `strict` = a read that throws is KEY_CHECK_FAILED, not "nothing".
+    // Round 45: a one-off failure is retried; strict still refuses when it
+    // fails twice (the planted-entry check must not miss a saved recovery key).
+    const read = (id: string): string | null => {
+      const store = this.secretStore();
+      if (!store) return null;
+      try { return store.getSecret(id) || null; }
+      catch {
+        if (!strict) return null;
+        try { return store.getSecret(id) || null; } catch { throw new Error(KEY_CHECK_FAILED); }
+      }
+    };
     // The `-rk` entry first; then the unlock entry, if what it holds is a
     // recovery key (it is until the user sets their own password in step 7).
     const candidates: string[] = [];
-    const rk = this.rememberedFolderPassword(recoveryKeychainId(kcId));
-    if (rk) candidates.push(rk);
-    const pw = this.rememberedFolderPassword(kcId);
+    const rk = read(recoveryKeychainId(kcId));
+    // 0.639.0 (blind review): only a recovery key in its canonical form, as
+    // for the other entries: the `-rk` entry can hold a converted folder's
+    // password (0.637/0.638), which hasSavedRecoveryKey (no Argon2id check)
+    // would otherwise count as a saved recovery key.
+    if (rk && normalizeRecoveryKey(rk) === rk) candidates.push(rk);
+    const pw = read(kcId);
     if (pw && normalizeRecoveryKey(pw) === pw) candidates.push(pw);
     // The keychain name includes the folder's path, so after a rename the key
     // sits under the old name. Every `-rk` id this device wrote for THIS key
     // (same key-id suffix) is a candidate too; each is checked below.
     const ss = this.secretStore();
-    const suffix = `-${sk.keyId.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 6)}-rk`;
+    const suffix = `-${keyId.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 6)}-rk`;
     if (ss) {
       for (const id of this.keychainCandidateIds()) {
         if (!id.endsWith(suffix)) continue;
-        let v: string | null = null;
-        try { v = ss.getSecret(id) ?? null; } catch { v = null; }
+        const v = read(id);
         if (v && normalizeRecoveryKey(v) === v) candidates.push(v);
       }
     }
-    return { sk, candidates: [...new Set(candidates)] };
+    return [...new Set(candidates)];
   }
 
   /** 0.618.0: called after a secure folder is unlocked with a TYPED recovery
@@ -1190,10 +2392,17 @@ export class EncryptionService {
   onRecoveryKeyTyped: ((folder: string) => void) | null = null;
 
   /** Unlock a folder's own key with `password`. False on wrong password / no entry. */
-  async unlockFolder(folder: string, password: string, remember = false): Promise<boolean> {
+  /** `saved` (0.634.1): the person's answer in the unlock window when this
+   *  device already had something saved for the folder: "replace" saves what
+   *  was typed (as before), "keep" and "forget" leave the keychain alone here
+   *  (forgetting is the caller's next step, forgetFolderSecrets, so it runs
+   *  only after a successful unlock). Absent: the old rule, save when
+   *  `remember` or when something is already saved under the unlock id. */
+  async unlockFolder(folder: string, password: string, remember = false, saved?: "replace" | "keep" | "forget"): Promise<boolean> {
+    this.unlockRefusals.delete(this.owningFolder(folder) ?? this.cleanFolder(folder));
     const f = this.cleanFolder(folder);
     await this.loadCurrentKeyFor(f);
-    const ok = await this.unlockWithLoadedKey(f, password, remember);
+    const ok = await this.unlockWithLoadedKey(f, password, remember, saved);
     if (ok && normalizeRecoveryKey(password) !== null && this.isSecureFolderKey(f)) {
       const owner = this.owningFolder(f);
       if (owner) { try { this.onRecoveryKeyTyped?.(owner); } catch { /* a reminder, never fail the unlock */ } }
@@ -1212,7 +2421,7 @@ export class EncryptionService {
 
   /** unlockFolder's password check, against whatever key the index holds now.
    *  Callers re-read the key first (loadCurrentKeyFor), once per attempt series. */
-  private async unlockWithLoadedKey(f: string, password: string, remember: boolean): Promise<boolean> {
+  private async unlockWithLoadedKey(f: string, password: string, remember: boolean, saved?: "replace" | "keep" | "forget"): Promise<boolean> {
     // 0.617.0: a recovery key may be typed lowercase, with spaces or without
     // dashes; its canonical form is what locked the key. Only an input that
     // normalizes to a VALID recovery key (length + check characters) gets the
@@ -1221,13 +2430,17 @@ export class EncryptionService {
     // almost certainly a recovery key, and each try costs an Argon2id run.
     const canonical = normalizeRecoveryKey(password);
     const tries = canonical && canonical !== password ? [canonical, password] : [password];
-    for (const pw of tries) if (await this.unlockWithLoadedKeyOnce(f, pw, remember)) return true;
+    for (const pw of tries) if (await this.unlockWithLoadedKeyOnce(f, pw, remember, saved)) return true;
     return false;
   }
 
-  private async unlockWithLoadedKeyOnce(f: string, password: string, remember: boolean): Promise<boolean> {
+  private async unlockWithLoadedKeyOnce(f: string, password: string, remember: boolean, saved?: "replace" | "keep" | "forget"): Promise<boolean> {
     const entry = this.folderKeyEntry(f);
     if (!entry) return false;
+    if (this.rejectedKeys.has(entry.keyId)) return false;   // 0.635.0: a refused key file is never opened here
+    // 0.635.0 (review round 2): nor a key this device has seen replaced (a
+    // deleted or planted visible copy can send the index back to it).
+    if (this.retiredKeyIds().has(entry.keyId)) return false;
     for (const slot of this.folderActiveSlots(entry)) {
       try {
         const dek = await decryptStash(fromB64(slot.wrapped), password);
@@ -1238,44 +2451,235 @@ export class EncryptionService {
         // of bytes would otherwise be installed as the session key, and every
         // subsequent encrypt in that folder would use it.
         if (dek.length !== DEK_LEN) { dek.fill(0); continue; }
+        // 0.635.0: the older keys this key carries (Replace key), opened
+        // before anyone can ask for the session's key (getSecureKey hands
+        // them out with it). Review round 3: a key that says it replaced
+        // another must carry that key and prove it was made with it, or it
+        // isn't opened at all: a key file's locks aren't tied to its id, so a
+        // planted file can carry the real key's locks under a fake id and
+        // open with the person's real password.
+        const opened = await this.openRing(entry.folderPath, entry.keyId, dek);
+        if (!opened.valid) {
+          dek.fill(0);
+          this.unlockRefusals.set(entry.folderPath, "invalid-replacement");
+          return false;
+        }
         this.folderSessionKeys.get(entry.folderPath)?.fill(0); // 0.615.0: don't leak a replaced session key
         this.folderSessionKeys.set(entry.folderPath, dek); // key the session by the OWNING folder
         this.folderSessionKeyIds.set(entry.folderPath, entry.keyId); // 0.615.0
+        this.dropRing(entry.folderPath);
+        if (opened.ring.length) this.folderSessionRings.set(entry.folderPath, opened.ring);
+        // 0.639.0: a secret that isn't a recovery key opened a key with one
+        // slot, so that slot is a password (see passwordSeenKeyIds); one in
+        // recovery-key form, a generated key (round 6: generatedSeenKeyIds).
+        {
+          const lk = this.folderKeyFiles.get(entry.folderPath);
+          if (lk && lk.keyId === entry.keyId && Array.isArray(lk.slots) && lk.slots.length === 1) {
+            if (normalizeRecoveryKey(password) === null) this.notePasswordSeen(entry.keyId);
+            else this.noteGeneratedSeen(entry.keyId);
+          }
+        }
         const kcId = this.folderKcIdFor(entry);
-        if (remember || this.isFolderRemembered(kcId)) {
+        // 0.634.1: the person's answer wins when the window asked; before, an
+        // unticked box was overruled by anything already saved here.
+        if (saved ? saved === "replace" : (remember || this.isFolderRemembered(kcId))) {
           await this.rememberFolder(kcId, password);
+          // 0.634.1: saved again here → lift "forgotten" (only if it landed:
+          // rememberFolder swallows keychain errors; review round 2).
+          if (this.rememberedFolderPassword(kcId) === password) this.setKeyForgotten(entry.keyId, false);
           // 0.617.0: a secure folder opened with its recovery key (second device,
           // reinstall) keeps it for "Show recovery key" too.
           const rkId = recoveryKeychainId(kcId);
-          if (normalizeRecoveryKey(password) === password && this.isSecureFolder(entry.folderPath, entry.keyId)
+          if (normalizeRecoveryKey(password) === password
+            && this.secureMarkNames(entry.folderPath, this.loadedKeyFile(entry.folderPath, entry.keyId))
             && this.rememberedFolderPassword(rkId) !== password) {
             await this.rememberFolder(rkId, password);
           }
         }
+        // 0.635.0: this key replaced older ones. Review round 2: they're
+        // retired on this device (never opened here again), and what this
+        // device saved for them is REMOVED (parked copies are still swept by
+        // auto-unlock, so parking left the old password able to open things).
+        await this.retireReplacedKeys(entry.folderPath, entry.keyId, opened.ring.map((k) => k.keyId));
         return true;
       } catch { /* try next slot */ }
     }
     return false;
   }
 
+  /** 0.635.0: open the older keys `owner`'s key `keyId` carries
+   *  (`previousKeys`, Replace key) with its `dek` (a copy is used; the caller
+   *  owns the returned keys). `valid` (review round 3): false for a key that
+   *  says it replaced another but doesn't carry that key, or whose proof
+   *  doesn't check with it: Replace key always makes both, so such a file
+   *  wasn't made by it. A carried key that doesn't open is left out of a valid
+   *  ring (its notes then show as "sealed with a different key"); the count is
+   *  logged, never a key id. */
+  private async openRing(owner: string, keyId: string, dek: Uint8Array): Promise<{ ring: RingKey[]; valid: boolean }> {
+    const sk = this.folderKeyFiles.get(owner);
+    if (!sk || sk.keyId !== keyId) return { ring: [], valid: true };
+    const replacing = replacedIds(sk).length > 0;
+    if (!previousKeysOf(sk).length) return { ring: [], valid: !replacing };
+    const copy = dek.slice();
+    let r: { keys: RingKey[]; failed: string[] };
+    try { r = await unwrapPreviousKeys(sk, copy); } finally { copy.fill(0); }
+    if (replacing) {
+      const direct = r.keys.find((k) => k.keyId === directlyReplaced(sk));
+      const ok = !!direct && (await checkReplaceProof(sk, direct.dek)) === "ok";
+      if (!ok) { for (const k of r.keys) k.dek.fill(0); return { ring: [], valid: false }; }
+    }
+    if (r.failed.length) console.warn(`[Stashpad] ${r.failed.length} older key(s) in ${owner}'s key file couldn't be opened.`);
+    return { ring: r.keys, valid: true };
+  }
+
+  /** 0.635.0 (review round 3): why the last unlockFolder said no, when it
+   *  wasn't a wrong password ("invalid-replacement": the password opened a
+   *  key file that claims to replace the folder's key without carrying it).
+   *  Read once (takeUnlockRefusal). */
+  /** Review round 4: per key-owning folder (a quiet auto-unlock of another
+   *  folder mustn't change what a typed password's window says). */
+  private unlockRefusals = new Map<string, "invalid-replacement">();
+  takeUnlockRefusal(folder: string): "invalid-replacement" | null {
+    const owner = this.owningFolder(folder) ?? this.cleanFolder(folder);
+    const r = this.unlockRefusals.get(owner) ?? null;
+    this.unlockRefusals.delete(owner);
+    return r;
+  }
+
+  /** 0.635.0 (review round 2): device-local record (local storage, key ids
+   *  only) of keys this device has seen replaced: every key in the line of a
+   *  replacing key it has opened, and every key it replaced itself. A retired
+   *  key is never unlocked here again, automatically or typed: a deleted,
+   *  damaged or planted visible copy can send the index back to it (0.633.0's
+   *  rules take a step back when the copy is gone or readable), and opening
+   *  it would seal new notes with a key that may have leaked. Only added after
+   *  a successful unlock of the replacing key (adding on mere adoption would
+   *  let a planted file retire the real key). */
+  private static readonly RETIRED_KEYS = "stashpad-retired-keys";
+  /** Review round 3: also held in memory, so a failed save still holds for
+   *  this run. */
+  private retiredThisRun = new Set<string>();
+  private retiredKeyIds(): Set<string> {
+    let stored: string[] = [];
+    try {
+      const v = this.app.loadLocalStorage(EncryptionService.RETIRED_KEYS) as unknown;
+      stored = Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0 && x.length <= 64) : [];
+    } catch { stored = []; }
+    return new Set([...stored, ...this.retiredThisRun]);
+  }
+  /** 0.635.0: `folder`'s key file is a key this device has seen replaced
+   *  (the unlock window says so instead of asking for a password). */
+  isRetiredFolderKey(folder: string): boolean {
+    const id = this.folderKeyEntry(folder)?.keyId;
+    return !!id && this.retiredKeyIds().has(id);
+  }
+
+  /** 0.635.0: retire every key that `owner`'s key `keyId` replaced, and
+   *  remove this device's saved values for them (unlock entry, recovery-key
+   *  entry and their backup copies, under any folder name: folderSecretIdBelongs).
+   *  Removed, not parked: auto-unlock sweeps parked copies too (0.136.0), so a
+   *  parked old password could still open a key file locked with it. Never a
+   *  value of the current key (its keychain characters differ:
+   *  pickReplacementKeyId). Best-effort; the retire record is written first. */
+  private async retireReplacedKeys(owner: string, keyId: string, verified: readonly string[]): Promise<void> {
+    const sk = this.folderKeyFiles.get(owner);
+    if (!sk || sk.keyId !== keyId) return;
+    // Review round 3: only keys this key really carries (opened from its
+    // proven ring): a `replaces` line alone could name any key, another
+    // folder's included.
+    const carried = new Set(verified);
+    const line = replacedIds(sk).filter((id) => carried.has(id));
+    if (!line.length) return;
+    const retired = this.retiredKeyIds();
+    let grew = false;
+    for (const id of line) {
+      if (id === keyId) continue;
+      this.retiredThisRun.add(id);
+      if (!retired.has(id)) { retired.add(id); grew = true; }
+    }
+    if (grew) {
+      // Newest last, capped: one entry per replaced key on this device.
+      const keep = [...retired].slice(-500);
+      try { this.app.saveLocalStorage(EncryptionService.RETIRED_KEYS, keep); } catch { /* per-device; the unlock checks still hold this run */ }
+    }
+    const ss = this.secretStore();
+    if (!ss) return;
+    const current = this.keychainIdForKey(owner, sk);
+    const keep = new Set([current, recoveryKeychainId(current)]);
+    const secure = this.secureMarkNames(owner, sk);
+    const vault = this.vaultTagValue();
+    for (const id of line) {
+      if (keychainKey6(id) === keychainKey6(keyId)) continue;   // never the current key's names
+      // A replaced key was a secure key too when the current one is (Replace
+      // key exists only for secure folders): the vault-scoped name.
+      const base = secure ? folderKeychainId(owner, id, vault) : this.folderKcId(owner, id);
+      // 0.639.0 (review round 19): a converted folder's replaced key can also
+      // have its password under the lockable-style name it had before
+      // conversion (exact name and its backups only).
+      // Round 20: among this vault's known ids only (a copied vault sharing
+      // the phone's keychain has the same name).
+      const lockKc = secure ? this.folderKcId(owner, id) : null;
+      const ids = new Set([...this.keychainCandidateIds(), base, recoveryKeychainId(base)]);
+      for (const kc of ids) {
+        if (keep.has(kc)) continue;
+        if (!folderSecretIdBelongs(kc, base, { secure, recoveryKey: secure }) && !(lockKc && isLockableIdOrBackup(kc, lockKc))) continue;
+        if (!this.isFolderRemembered(kc)) continue;
+        try { if (ss.removeSecret) await ss.removeSecret(kc); else await ss.setSecret(kc, ""); } catch { /* best-effort */ }
+      }
+    }
+  }
+
   /** Try the folder password saved in this device's keychain (no prompt). */
   async tryAutoUnlockFolder(folder: string): Promise<boolean> {
-    const entry = this.folderKeyEntry(folder);
+    let entry = this.folderKeyEntry(folder);
     if (!entry || this.isFolderUnlocked(folder)) return this.isFolderUnlocked(folder);
     const f = this.cleanFolder(folder);
+    const ss = this.secretStore();
+    // 0.615.1: re-read the key from disk before the first password is tried
+    // (and not at all when there's nothing saved to try).
+    if (!this.rememberedFolderPassword(this.folderKcIdFor(entry)) && (!ss || !this.keychainCandidateIds().length)) return false;
+    // 0.635.0: re-read it BEFORE choosing what to try: a key that replaced
+    // another gets only what was saved for itself (below), and the key on disk
+    // now is the one that decides.
+    await this.loadCurrentKeyFor(f);
+    entry = this.folderKeyEntry(f);
+    if (!entry) return false;
+    if (this.isFolderUnlocked(f)) return true;
+    // Review round 2: a key this device has seen replaced is never opened
+    // here, by any saved value (see retireReplacedKeys).
+    if (this.retiredKeyIds().has(entry.keyId)) return false;
     const kcId = this.folderKcIdFor(entry);
-    // 0.615.1: re-read the key from disk before the FIRST password tried, once,
-    // not before each keychain candidate (and not at all when there's none).
-    let loaded = false;
-    const attempt = async (password: string): Promise<boolean> => {
-      if (!loaded) { await this.loadCurrentKeyFor(f); loaded = true; }
-      return this.unlockWithLoadedKey(f, password, false);
-    };
+    const attempt = (password: string): Promise<boolean> => this.unlockWithLoadedKey(f, password, false);
+    // 0.635.0 (Replace key, 0.633.0's Known "key substitution"): a key file
+    // that says it replaced another wins over the old one by its line alone,
+    // and anyone who can write to the synced files can put one there. The
+    // sweep below tries EVERY password saved on this device; one of them (an
+    // old password, now leaked) could open a key file its maker locked with
+    // it, and new notes would be sealed with a key they know. So a replacing
+    // key gets only its own unlock entry and its own recovery-key entry, and
+    // none at all when its keychain name is a replaced key's (Replace key
+    // never makes such an id: pickReplacementKeyId; one that does was planted).
+    const sk = this.folderKeyFiles.get(entry.folderPath);
+    if (sk && sk.keyId === entry.keyId && replacedIds(sk).length) {
+      if (this.rejectedKeys.has(sk.keyId)) return false;
+      const mine = keychainKey6(sk.keyId);
+      if (replacedIds(sk).some((id) => keychainKey6(id) === mine)) return false;
+      const tried = new Set<string>();
+      for (const id of [kcId, recoveryKeychainId(kcId)]) {
+        const v = this.rememberedFolderPassword(id);
+        if (!v || tried.has(v)) continue;
+        tried.add(v);
+        if (await attempt(v)) return true;
+      }
+      return false;
+    }
     // Primary id first, then (0.136.0) cycle every other known candidate —
     // parked copies included. A hit from a non-primary id is promoted.
     const pw = this.rememberedFolderPassword(kcId);
     if (pw && await attempt(pw)) return true;
-    const ss = this.secretStore();
+    // 0.634.1: forgotten on this device → no sweep (another folder's saved
+    // copy of the same password would open it and save it back).
+    if (this.forgottenKeyIds().has(entry.keyId)) return false;
     if (!ss) return false;
     const tried = new Set<string>(pw ? [pw] : []);
     for (const id of this.keychainCandidateIds()) {
@@ -1310,9 +2714,9 @@ export class EncryptionService {
     if (!entry) throw new Error("This folder has no key.");
     // 0.617.0: a secure folder's primary slot IS its recovery key, and
     // changePassword replaces the primary slot, so this would silently make the
-    // saved recovery key useless. "Set your own password" (design step 7) moves
-    // the key into the recovery slot first; until it exists, refuse.
-    if (this.isSecureFolderKey(f)) throw new Error("Secure folders can't change their password yet. Their recovery key would stop working.");
+    // saved recovery key useless. 0.634.0: setSecureFolderPassword does it
+    // safely (the key moves into the recovery slot first); this stays refused.
+    if (this.isSecureFolderKey(f)) throw new Error("This is a secure folder: set or change its password in Settings → Encryption, with the folder selected, instead.");
     const owner = entry.folderPath; // inheritance: operate on the key-owning folder
     const dek = this.sessionKey(owner);                // 0.615.0: never a session from a replaced key
     if (!dek) throw new Error("Unlock this folder first.");
@@ -1323,8 +2727,14 @@ export class EncryptionService {
       const next = await this.folderKeystore.changePassword(skNow, dek, newPassword);
       await this.folderKeystore.write(owner, next);
       this.rememberKeyFolder(owner, next);
-      const kcId2 = this.keychainIdForKey(owner, next.keyId);   // 0.617.0: secure-aware
-      if (remember || this.isFolderRemembered(kcId2)) await this.rememberFolder(kcId2, newPassword);
+      // 0.639.0 (review round 26): a new password is the latest observation
+      // of a one-slot key (seen lists keep the latest; see notePasswordSeen).
+      this.noteSlotSecret(next, newPassword);
+      const kcId2 = this.keychainIdForKey(owner, next);   // 0.617.0: secure-aware
+      if (remember || this.isFolderRemembered(kcId2)) {
+        await this.rememberFolder(kcId2, newPassword);
+        if (this.rememberedFolderPassword(kcId2) === newPassword) this.setKeyForgotten(next.keyId, false);   // 0.634.1: saved again here
+      }
       return;
     }
     if (!this.kf) throw new Error("This folder has no key.");
@@ -1424,11 +2834,11 @@ export class EncryptionService {
   }
   /** 0.617.0: the keychain id for a `.stashkey` folder key: vault-scoped for a
    *  secure folder (see folderKeychainId), today's name for everything else. */
-  private keychainIdForKey(folderPath: string, keyId: string): string {
+  private keychainIdForKey(folderPath: string, sk: Pick<StashKey, "keyId"> & { replaces?: unknown }): string {
     const f = this.cleanFolder(folderPath);
-    return this.isSecureFolder(f, keyId)
-      ? folderKeychainId(f, keyId, this.vaultTagValue())
-      : this.folderKcId(f, keyId);
+    return this.secureMarkNames(f, sk)                   // 0.633.0: or a key it replaced
+      ? folderKeychainId(f, sk.keyId, this.vaultTagValue())
+      : this.folderKcId(f, sk.keyId);
   }
   private vaultTagValue(): string {
     const appId = (this.app as unknown as { appId?: string }).appId;
@@ -1461,6 +2871,105 @@ export class EncryptionService {
     catch (e) { console.warn("[Stashpad] couldn't clear folder keychain", e); }
   }
 
+  /** 0.634.1 (blind review): key ids whose saved values were forgotten on
+   *  this device ("Forget it on this device"); their auto-unlock skips the
+   *  sweep of other saved values. In this vault's local storage on this device
+   *  (never synced: forgetting is per device). Key ids aren't secret: every
+   *  key file carries its own. */
+  private static readonly FORGOTTEN_KEYS = "stashpad-keychain-forgotten";
+  /** 0.639.0 (review round 30): this run's latest mark per key, in memory too
+   *  (as seenThisRun), so a failed local-storage write can't let auto-unlock's
+   *  sweep run for a key this run marked. */
+  private forgottenThisRun = new Map<string, boolean>();
+  private storedForgottenKeyIds(): Set<string> {
+    try {
+      const v = this.app.loadLocalStorage(EncryptionService.FORGOTTEN_KEYS) as unknown;
+      return new Set(Array.isArray(v) ? v.filter((s): s is string => typeof s === "string") : []);
+    } catch { return new Set(); }
+  }
+  private forgottenKeyIds(): Set<string> {
+    const s = this.storedForgottenKeyIds();
+    for (const [id, on] of this.forgottenThisRun) { if (on) s.add(id); else s.delete(id); }
+    return s;
+  }
+  /** Returns whether local storage now holds the mark as asked (false: only
+   *  this run has it). */
+  private setKeyForgotten(keyId: string, on: boolean): boolean {
+    this.forgottenThisRun.set(keyId, on);
+    const s = this.storedForgottenKeyIds();
+    if (on === s.has(keyId)) return true;
+    if (on) s.add(keyId); else s.delete(keyId);
+    try { this.app.saveLocalStorage(EncryptionService.FORGOTTEN_KEYS, [...s]); return true; }
+    catch { return false; }
+  }
+
+  /** 0.634.1: the keychain ids holding THIS folder key's saved values on this
+   *  device (folderSecretIdBelongs: its unlock entry, parked backups, legacy
+   *  `-d-` copies; for a secure folder also the entry under an old folder name
+   *  and, with `recoveryKey`, the saved recovery key). Only ids this device
+   *  wrote are known (secretStorage can't list), plus the current two. */
+  private folderSecretIds(f: string, recoveryKey: boolean): string[] {
+    const entry = this.folderKeyEntry(f);
+    if (!entry) return [];
+    const kcId = this.folderKcIdFor(entry);
+    const secure = this.isSecureFolderKey(f);
+    // 0.639.0 (review round 18): a converted secure folder can still have its
+    // password under the lockable-style name it had before (no vault tag) and
+    // that name's backups: they're this key's too (Forget removes them).
+    // Round 19: that exact name only (isLockableIdOrBackup), and only for a
+    // folder known to have been converted: the old-name rule goes by the last
+    // six characters and would also match another vault's entries.
+    const converted = secure && (this.convertedKeyIds().has(entry.keyId) || this.passwordSeenKeyIds().has(entry.keyId));
+    const lockKc = converted ? this.folderKcId(entry.folderPath, entry.keyId) : null;
+    // Round 20: the old name only among this vault's known ids (not added
+    // here): a copied vault sharing the phone's keychain has the same name.
+    const ids = new Set([...this.keychainCandidateIds(), kcId, recoveryKeychainId(kcId)]);
+    return [...ids].filter((id) => folderSecretIdBelongs(id, kcId, { secure, recoveryKey: secure && recoveryKey })
+      || (!!lockKc && isLockableIdOrBackup(id, lockKc)));
+  }
+
+  /** 0.634.1: this device has something saved for `folder`'s key: its
+   *  password (under any id it was ever saved under here) or, for a secure
+   *  folder, its recovery key. Decides whether the unlock window asks
+   *  "replace / keep / forget" instead of showing the Remember box. */
+  hasSavedFolderSecret(folder: string): boolean {
+    return this.folderSecretIds(this.cleanFolder(folder), true).some((id) => this.isFolderRemembered(id));
+  }
+
+  /** 0.634.1: "Forget it on this device". Removes this folder key's saved
+   *  values from this device's keychain FOR REAL, backups included (user
+   *  decision Q2-A, 2026-12-02): parking them, as everything else here does
+   *  (0.135.1), would leave them where auto-unlock still tries them (0.136.0
+   *  sweeps every known id), so a password that still works would keep opening
+   *  the folder by itself. A secure folder's saved recovery key goes too
+   *  (Q3-A); the caller refuses that while the "recovery key not saved yet"
+   *  reminder is on. The key is marked forgotten on this device (no auto-
+   *  unlock sweep for it until a password is saved here again). Copies
+   *  outside this keychain (system backups, other devices, copies of the vault
+   *  or of Obsidian's settings) are out of reach: the window says so. */
+  async forgetFolderSecrets(folder: string): Promise<{ forgotten: number; failed: number }> {
+    const f = this.cleanFolder(folder);
+    const ss = this.secretStore();
+    if (!ss) return { forgotten: 0, failed: 0 };
+    // Blind review: auto-unlock tries EVERY saved value on a key, so another
+    // folder's entry holding the same password would open this one again and
+    // save it back. Until something is saved for this key here again, its
+    // auto-unlock tries only its own entry (gone now). Device-local.
+    const keyId = this.folderKeyEntry(f)?.keyId;
+    if (keyId) this.setKeyForgotten(keyId, true);
+    // Review round 2: the known-ids list is NOT pruned. It lives in the
+    // plugin's settings, which may sync, and another device may still hold a
+    // working copy under one of these names; the names are only names, and
+    // they hold nothing here any more.
+    let forgotten = 0, failed = 0;
+    for (const id of this.folderSecretIds(f, true)) {
+      if (!this.isFolderRemembered(id)) continue;
+      try { if (ss.removeSecret) await ss.removeSecret(id); else await ss.setSecret(id, ""); } catch { /* checked below */ }
+      if (this.isFolderRemembered(id)) failed++; else forgotten++;
+    }
+    return { forgotten, failed };
+  }
+
   // (0.143.0: the vault-wide encryption surface — setup/unlock/changePassword/
   // verifyPassword/setSharedPassword/device identities/getSessionKey — is removed.
   // Encryption is strictly per-folder; all key ops live in the per-folder methods
@@ -1472,6 +2981,7 @@ export class EncryptionService {
     for (const k of this.folderSessionKeys.values()) k.fill(0);
     this.folderSessionKeys.clear();
     this.folderSessionKeyIds.clear();                  // 0.615.0
+    for (const owner of [...this.folderSessionRings.keys()]) this.dropRing(owner);   // 0.635.0
   }
 
   /** Lock a SINGLE folder's key (leave the vault key + other folders unlocked).
@@ -1482,6 +2992,7 @@ export class EncryptionService {
     const k = this.folderSessionKeys.get(owner);
     if (k) { k.fill(0); this.folderSessionKeys.delete(owner); }
     this.folderSessionKeyIds.delete(owner);            // 0.615.0
+    this.dropRing(owner);                              // 0.635.0
   }
 
   private cleanFolder(p: string): string { return (p || "").replace(/\/+$/, ""); }

@@ -90,6 +90,32 @@ export class ImportLog {
     });
   }
 
+  /** 0.637.0 (Convert to secure folder, blind review round 10): drop every
+   *  import into `folder` (original file names and the notes' paths, which
+   *  carry their titles), on disk too. Loads first, so a rewrite never drops
+   *  entries it hadn't read. Resolves once the rewrite has landed. */
+  async forgetFolder(folder: string): Promise<number> {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    if (!f) return 0;
+    await this.load();
+    const inside = (p: unknown): boolean => typeof p === "string" && (p === f || p.startsWith(`${f}/`));
+    const keep = this.entries.filter((e) => !inside(e.folder) && !(e.notePaths ?? []).some(inside) && !inside(e.sourcePath));
+    const gone = this.entries.length - keep.length;
+    if (!gone) return 0;
+    this.entries = keep;
+    this.writeChain = this.writeChain.then(async () => {
+      try {
+        await this.ensureDir();
+        const body = this.entries.map((e) => JSON.stringify(e)).join("\n");
+        await this.app.vault.adapter.write(this.path, body ? body + "\n" : "");
+      } catch (e) {
+        console.warn("[Stashpad] import log rewrite failed", (e as Error)?.name ?? "error");
+      }
+    });
+    await this.writeChain;
+    return gone;
+  }
+
   private async ensureDir(): Promise<void> {
     if (this.dirOk) return;
     const adapter = this.app.vault.adapter;

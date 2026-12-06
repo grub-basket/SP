@@ -1,5 +1,5 @@
-import { trashVaultFile } from "./trash";
-import { Notice, Platform, Plugin, SuggestModal, FuzzySuggestModal, Modal, Setting, TFile, TFolder, WorkspaceLeaf, apiVersion, setIcon, debounce, type App, type CachedMetadata, type Events, type TAbstractFile } from "obsidian";
+import { deletedFilesGoTo, trashHiddenFile, trashVaultFile } from "./trash";
+import { FileSystemAdapter, Notice, Platform, Plugin, SuggestModal, FuzzySuggestModal, Modal, Setting, TFile, TFolder, WorkspaceLeaf, apiVersion, setIcon, debounce, type App, type CachedMetadata, type Events, type TAbstractFile } from "obsidian";
 import { SIBLINGS_KEY, wikilinkName } from "./sheets-versions";
 import { freshId, hasFmValue, newId, readId, sameId } from "./id-service";
 import { type ComposerDraft, STASHPAD_DETAIL_VIEW_TYPE, STASHPAD_FOLDER_PANEL_VIEW_TYPE, STASHPAD_PANELS_VIEW_TYPE, STASHPAD_VIEW_TYPE, STASHPAD_HOVER_SOURCE, parseAuthorRef, toAttachmentLink, owningFolder, isInReservedSubfolder, isArchiveSubfolderPath, archiveSubfolderOf, type PinnedNoteRef, type StashpadId , isReservedSubfolderName} from "./types";
@@ -54,17 +54,36 @@ import {
   secureHomeText, splitFrontmatter as splitHomeFrontmatter, type RememberedMarks,
 } from "./secure-home-mark";
 import { SECURE_NOTE_EXT, SECURE_TRASH_DIR, isSecureNotePath, secureTrashOwner, secureTrashPath } from "./secure-note-format";
-import { SecureNoteStore, isSecureNoteStagingFile } from "./secure-note-store";
+import { SECURE_FILES_DIR, SECURE_FILE_EXT, isSecureFilePath } from "./secure-file-format";
+import { SecureFileStore, isSecureFileStagingFile } from "./secure-file-store";
+import { installSnapshotScrub } from "./secure-snapshot-scrub";
+import { isSecureColor, secureColorPatch, secureNoteColor, type SecureRecolorTally } from "./secure-note-state";
+import { dropNestedPaths, isAuthorStubText, isOkfIndexText, leftoverFolderNames, leftoverItemCount, leftoverPaths, secureLeftoverSummary, type SecureLeftovers } from "./secure-leftovers";
+import { SecureNoteStore, isSecureNoteStagingFile, secureNoteStagingPaths } from "./secure-note-store";
+import type { SecureListRoute } from "./secure-view";
 import { SecureSession, bodyCacheCap, type SecureSessionDeps } from "./secure-session";
-import { setSecureWriteGuard } from "./secure-write-guard";
+import { inSecureFolder, setSecureWriteGuard } from "./secure-write-guard";
 import { cleanIdleRecords, idleLimitMin, idleVerdict, startVerdict, type IdleRecords } from "./secure-idle";
 import { markRecoveryKeySaved, remindUnsavedRecoveryKeys } from "./secure-key-reminder";
+import { openSecureOwnPassword } from "./secure-own-password";
+import { snapshotLockedSubtree, restoreLockedSnapshot, setGroupDirLocator, LOCKED_PARTS_DIR, STASHPART_EXT, readLockedEntries, isGroupIndex, isGroupId, STASHOLD_EXT, openGroupIndex, groupSignature, lockedSubtreeOpensFully } from "./locked-group";
+import { isConflictCopy } from "./conflict-copy";
+import { UnreadablePartsError, type UnlockBundleResult } from "./encryption-ops";
+import { CleanUpFolderPicker } from "./locked-leftovers";
+import { SECURE_OLD_KEY_DIR, OLD_KEY_FILE_NAME, inOldKeyDir, rekeyLeft, runRekey, secureOldKeyOwner, type RekeyReport } from "./secure-rekey";
+import { changedCopiesIn, forgetPlainRecordsOf } from "./secure-convert-run";
+import { CONVERT_JOURNAL, SETTINGS_KEYS_ABOUT_FOLDER, isConvertedChangedCopy, isConvertedOldCopy, settingsWithoutFolder } from "./secure-convert";
+import { isConverting } from "./convert-busy";
+import { SecureRekeyIO } from "./secure-rekey-io";
+import { unlockSavedChoice } from "./unlock-saved-choice";
+import { normalizeRecoveryKey } from "./recovery-key";
 import type { FolderPlacement } from "./types";
 import { openFolderSetup } from "./folder-setup-modal";
 import { runUnfoldFlow } from "./folder-split";
 import { DEFAULT_CONTEXT_SUBMENUS, CONTEXT_DEFAULT_ORDER, LEGACY_ROW_BUTTONS, DEFAULT_ROW_BUTTONS, defaultContextOrder, insertMissingDefaults, missingContextBuiltins, reconcileZapDefaults, seedRowOnlyButtons, cleanMenuPlatforms } from "./note-actions";
 import { getActiveView, onActiveViewChange } from "./active-view";
 import { importStashZip, buildStashZip, resolveNoteAttachmentFiles, STASH_EXT, splitFrontmatter } from "./stash-package";
+import { frontmatterParts } from "./frontmatter-patch";
 import { writeXvClipboard, readXvAck, writeXvAck, XV_MAX_BYTES } from "./cross-vault-clipboard";
 import { ensureOkfTemplate, okfFolders, rebuildOkfForFolder, OKF_DEFAULT_TEMPLATE_PATH } from "./okf";
 import { buildOkfBundleFiles, zipBundle, tarGzBundle } from "./okf-export";
@@ -104,13 +123,32 @@ const SECURE_ALLOWED_METHODS = new Set(["cmdLockSecureFolder", "cmdOpenFolderPic
 /** 0.623.0 (step 4c): view commands that a secure folder's tab runs its own
  *  way (sealed, memory-only undo) instead of refusing: the normal ones write
  *  plain text. Value: the secure list's own command (view.secureListCommand). */
-const SECURE_METHOD_ROUTES = new Map<string, "edit" | "editZoomed" | "delete" | "undo" | "redo">([
+const SECURE_METHOD_ROUTES = new Map<string, SecureListRoute>([
   ["cmdEditQueue", "edit"],
   ["beginComposerEdit", "edit"],
   ["cmdEditParent", "editZoomed"],
   ["cmdDelete", "delete"],
   ["cmdUndo", "undo"],
   ["cmdRedo", "redo"],
+  // 0.626.0 (step 4d): reorder, outdent, nest, move (sealed header changes).
+  ["cmdMoveUp", "moveUp"],
+  ["cmdMoveDown", "moveDown"],
+  ["cmdMoveToTop", "moveTop"],
+  ["cmdMoveToBottom", "moveBottom"],
+  ["cmdOutdent", "outdent"],
+  ["cmdNestIntoNeighbor", "nest"],
+  ["cmdMovePicker", "move"],
+  ["cmdInListPicker", "move"],
+  // 0.627.0 (step 4d): colour, task, tick, list pin (sealed header changes).
+  ["cmdSetColor", "color"],
+  ["cmdToggleTask", "task"],
+  ["cmdToggleComplete", "complete"],
+  ["cmdToggleListPin", "pin"],
+  // 0.628.0 (step 4d): Find in this list (memory only), Search (go to a note).
+  ["toggleFindInList", "find"],
+  ["openSearchModal", "search"],
+  ["cmdSearchScoped", "search"],
+  ["openSearchInParentModal", "searchHere"],
 ]);
 
 import { PreviewCache } from "./link-preview/store";
@@ -128,7 +166,7 @@ import { settleNewTab, buildHomeFilename, splitIntoChunks } from "./view-helpers
 import { makeNestChecker, nestBlockMessage, nestBlockReason, normalizeNestPath, headClaimsFolder, trivialNestVerdict, withReservedRule, rootRedirectName, redirectMessage, redirectWhy, type NestVerdict, type NewStashpadVerdict, type NewStashpadTarget, type NewStashpadResult } from "./nest-guard";
 import { returnToOriginOnClose } from "./leaf-return";
 import { resolveObscureAll } from "./obscure-scope";
-import { KEY_COPY_NAME, KEYSTORE_FILE_NAMES } from "./folder-keystore";
+import { KEY_COPY_NAME, KEYSTORE_FILE_NAMES, convertedKeyIdsOf } from "./folder-keystore";
 
 /** 0.89.1: localStorage key — set right before an update-triggered app reload so
  *  the next load knows to un-ghost the deferred Stashpad tabs. */
@@ -179,6 +217,9 @@ interface DeepLinkLanding {
   leaf: WorkspaceLeaf | null;
   how: "own-tab" | "already-showing" | "fresh-tab";
 }
+
+/** 0.635.0: this device's record of a Replace key (see rekeyRecs). */
+interface SecureRekeyRec { unfinished?: boolean; remindOldCopy?: boolean; forgetWhenSaved?: boolean; copyStuck?: boolean }
 
 export default class StashpadPlugin extends Plugin {
   settings: StashpadSettings = { ...DEFAULT_SETTINGS };
@@ -457,6 +498,33 @@ export default class StashpadPlugin extends Plugin {
     if (!disk && !this.errorBuffer.length) return "";
     const head = `# Stashpad captured errors — ${this.errorBuffer.length} this session`;
     return disk ? `${head}\n\n${disk}` : `${head}\n\n${this.errorBuffer.join("\n")}`;
+  }
+
+  /** 0.637.0 (Convert to secure folder, blind review round 55): the files of
+   *  the error log and the debug trace (this session's and the last one's),
+   *  with how each splits into records, for the converted folder's clean-up. */
+  diagnosticLogFiles(): { path: string; unit: "lines" | "entries" }[] {
+    const out: { path: string; unit: "lines" | "entries" }[] = [];
+    const e = this.errorLogPath();
+    if (e) out.push({ path: e, unit: "entries" });
+    for (const p of [this.tracePath(), this.tracePath(true)]) if (p) out.push({ path: p, unit: "lines" });
+    return out;
+  }
+
+  /** 0.637.0 (round 55): drop the in-memory diagnostic lines `names` matches
+   *  (a converted folder's paths), so a later trace flush or a copy command
+   *  doesn't put them back after the files were cleaned. The synchronous
+   *  trace mirror too (the next load writes it into the previous trace). */
+  forgetDiagnosticLines(names: (line: string) => boolean): void {
+    try {
+      this.errorBuffer = this.errorBuffer.filter((l) => !names(l));
+      this.debugBuffer = this.debugBuffer.filter((l) => !names(l));
+      const v = localStorage.getItem(StashpadPlugin.TRACE_LS_KEY);
+      if (v) {
+        const next = v.split("\n").filter((l) => !names(l)).join("\n");
+        if (next !== v) localStorage.setItem(StashpadPlugin.TRACE_LS_KEY, next);
+      }
+    } catch { /* best effort */ }
   }
 
   async clearCapturedErrors(): Promise<void> {
@@ -1091,8 +1159,25 @@ export default class StashpadPlugin extends Plugin {
     this._backupTimer = window.setTimeout(() => {
       this._backupTimer = null;
       this._lastBackupCore = str;
-      void this.settingsBackup.save(this.deviceId(), core);
+      // 0.637.1 (Convert to secure folder, blind review round 59): the
+      // snapshot was taken up to 90 s ago, maybe before a folder became
+      // secure (here, or by a marker that synced in) and after that folder's
+      // one-off clean-up of the backups: its entries are dropped as it's
+      // written, as a copy (drafts with text too; the live draft stays).
+      const snap = this.backupCopyOf(core);
+      if (!snap) return;   // skip this one rather than write what it should drop; the next save schedules another
+      void this.settingsBackup.save(this.deviceId(), snap);
     }, 90000);
+  }
+  /** 0.637.1 (round 59): settings as a backup may hold them: without the
+   *  entries about any secure folder (as a copy: drafts with text too).
+   *  Null when that couldn't be worked out. */
+  private backupCopyOf(core: Record<string, unknown>): Record<string, unknown> | null {
+    try {
+      let snap = core;
+      for (const sf of this.realSecureFolders()) { const next = settingsWithoutFolder(snap, sf, { copy: true }); if (next) snap = next; }
+      return snap;
+    } catch { return null; }
   }
   /** 0.341.0: restore a settings-backup snapshot — backs up the CURRENT settings
    *  first (so the restore is itself reversible), writes the snapshot to
@@ -1105,7 +1190,10 @@ export default class StashpadPlugin extends Plugin {
       const cur: Record<string, unknown> = {};
       const moved = this.store.movedKeys(); // 0.378.0: dynamic (history + config)
       for (const [k, v] of Object.entries(this.settings as unknown as Record<string, unknown>)) if (!moved.has(k)) cur[k] = v;
-      await this.settingsBackup.save(`${this.deviceId()}-before-restore`, cur);
+      // Round 59: as every backup, without secure folders' entries (if that
+      // can't be worked out, the copy as it is: it's what keeps a restore
+      // reversible).
+      await this.settingsBackup.save(`${this.deviceId()}-before-restore`, this.backupCopyOf(cur) ?? cur);
       // 0.586.0: restoring a backup brings its drafts back on purpose, so mark
       // every restored draft as edited now. Otherwise a deletion record (ours,
       // the backup's, or one still on its way from another device) would delete
@@ -1591,14 +1679,53 @@ export default class StashpadPlugin extends Plugin {
    *  repeated folder by folder. Returns the per-folder tally so the caller can
    *  report WHERE things changed — a single total would hide the case where one
    *  folder accounts for all of it. */
-  async recolorEverywhere(oldHex: string, newHex: string | null): Promise<{ total: number; byFolder: Record<string, number> }> {
+  async recolorEverywhere(oldHex: string, newHex: string | null): Promise<{ total: number; byFolder: Record<string, number>; secure: SecureRecolorTally }> {
     const byFolder: Record<string, number> = {};
     let total = 0;
-    for (const folder of this.discoverStashpadFolders()) {
+    for (const folder of this.plainStashpadFolders()) {   // 0.629.0: never a secure folder
       const n = await this.recolorAllInFolder(folder, oldHex, newHex);
       if (n > 0) { byFolder[folder] = n; total += n; }
     }
-    return { total, byFolder };
+    return { total, byFolder, secure: await this.recolorSecureFolders(oldHex, newHex) };
+  }
+
+  /** 0.632.0: the same recolour in every OPEN secure folder, through its
+   *  session (the header patch the list's own Set color uses), so nothing
+   *  plain is written: each note is sealed again with the new colour. One
+   *  undo entry per folder (Undo in that folder's tab, until it locks). An
+   *  edit in progress keeps running. A locked folder can't be read, so it is
+   *  left as it is and counted. Counts only, never a folder or note name
+   *  (the settings notice reports them). */
+  private async recolorSecureFolders(oldHex: string, newHex: string | null): Promise<SecureRecolorTally> {
+    const tally: SecureRecolorTally = { notes: 0, folders: 0, locked: 0, unavailable: 0, failed: 0 };
+    const want = oldHex.trim().toLowerCase();
+    if (newHex !== null && !isSecureColor(newHex)) return tally;
+    const patch = secureColorPatch(newHex === null ? null : newHex.trim());
+    for (const f of this.secureMarkerFolders()) {
+      // The marker's folder, when it's in this vault (a stale marker isn't a folder to count).
+      if (!(this.app.vault.getAbstractFileByPath(f) instanceof TFolder)) continue;
+      const s = this.secureSessionFor(f);
+      if (!s || !s.isOpen || s.isLocking) {
+        // Only "locked" when unlocking it here would work (blind review): its
+        // key is on this device and the startup-snapshot guard holds.
+        const openable = !this.snapshotGuardLost && this.encryption.hasOwnFolderKey(f) && this.encryption.isSecureFolderKey(f);
+        if (openable) tally.locked++; else tally.unavailable++;
+        continue;
+      }
+      const changes = s.headerList()
+        .filter((hd) => (secureNoteColor(hd) ?? "").toLowerCase() === want)
+        .map((hd) => ({ id: hd.id, patch }));
+      if (!changes.length) continue;
+      try {
+        const n = await s.changeHeaders(changes, changes.length === 1 ? "Color change" : `Color change (${changes.length} notes)`, { keepEdit: true });
+        if (n > 0) { tally.notes += n; tally.folders++; }
+      } catch {
+        // Locked meanwhile, a note changed elsewhere, a write failed: that
+        // folder is left as it was (all or nothing), and counted.
+        tally.failed++;
+      }
+    }
+    return tally;
   }
 
   async recolorAllInFolder(folder: string, oldHex: string, newHex: string | null): Promise<number> {
@@ -1608,6 +1735,7 @@ export default class StashpadPlugin extends Plugin {
     for (const file of this.app.vault.getMarkdownFiles()) {
       const dir = file.parent?.path?.replace(/\/+$/, "") ?? "";
       if (dir !== f && !dir.startsWith(f + "/")) continue;
+      if (this.secureFolderOf(dir)) continue;   // 0.629.0: a secure folder inside this one
       const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as
         | { color?: unknown } | undefined;
       const cur = typeof fm?.color === "string" ? fm.color.trim().toLowerCase() : "";
@@ -1876,6 +2004,17 @@ export default class StashpadPlugin extends Plugin {
     return this.stashpadFoldersMemo !== null;
   }
 
+  /** 0.629.0 (secure folders step 5): every Stashpad folder except the secure
+   *  ones. Whole-vault passes that WRITE to the notes or files in each folder
+   *  take their list from here, never from discoverStashpadFolders(): a secure
+   *  folder's only .md notes are its plain Home and plain files someone dropped
+   *  in, and nothing plain is written in a secure folder (recolour, link
+   *  previews, attachment links, the attachment split, date prefixes, Fix
+   *  orphan parents, the JD index destination). */
+  plainStashpadFolders(): string[] {
+    return this.discoverStashpadFolders().filter((f) => !this.secureFolderOf(f));
+  }
+
   discoverStashpadFolders(): string[] {
     // 0.291.0 (perf): callers treat the result as their own (`.sort()`,
     // `.filter()` chains, `folders[0]` reassignment), so hand out a copy —
@@ -2095,6 +2234,19 @@ export default class StashpadPlugin extends Plugin {
     return secureFolderOf(path, this.heldMarkerPrefs());
   }
 
+  /** 0.637.1 (Convert to secure folder, blind review round 57): the secure
+   *  folder `path` is in (as secureFolderOf), or else the folder being
+   *  converted on this device that it's in, or null. For paths that must not
+   *  write or record a plain note there. */
+  secureOrConvertingFolderOf(path: string): string | null {
+    const p = (path ?? "").replace(/^\/+|\/+$/g, "");
+    if (!p) return null;
+    const at = this.secureFolderOf(p);
+    if (at) return at;
+    for (let cur = p; cur; cur = cur.includes("/") ? cur.slice(0, cur.lastIndexOf("/")) : "") if (isConverting(cur)) return cur;
+    return null;
+  }
+
   /** 0.618.0: every folder with a secure marker (vault root excluded).
    *  0.620.0: including the ones known only from their Home note. */
   secureMarkerFolders(): string[] {
@@ -2180,7 +2332,9 @@ export default class StashpadPlugin extends Plugin {
     // folder, not for `_trash` (which would otherwise become a secure folder
     // of its own, with no key). A folder whose only encrypted notes are in
     // its trash still holds.
-    const folder = secureTrashOwner(path) ?? this.sealedParent(path);
+    // 0.635.0: and an old copy in `<folder>/_old-key/<key>/` (Replace key)
+    // counts for its secure folder too.
+    const folder = secureOldKeyOwner(path) ?? secureTrashOwner(path) ?? this.sealedParent(path);
     const n = this.sealedFolders.get(folder) ?? 0;
     if (present) { this.sealedPaths.add(path); this.sealedFolders.set(folder, n + 1); }
     else {
@@ -2241,6 +2395,7 @@ export default class StashpadPlugin extends Plugin {
   }
   private secureSessionDeps(): SecureSessionDeps {
     const store = this.secureNoteStore;
+    const files = this.secureFileStore;
     return {
       listNotes: (folder) => {
         const tf = this.app.vault.getAbstractFileByPath(folder);
@@ -2251,7 +2406,9 @@ export default class StashpadPlugin extends Plugin {
       inspect: (p) => store.inspect(p),
       readHeader: (p, k) => store.readHeader(p, k),
       read: (p, k) => store.read(p, k),
-      write: (folder, k, note) => store.write(folder, k, note),
+      // 0.635.0: a key that's no longer the folder's (a Replace key arrived
+      // from another device) locks the session (noteSecureKeyCurrent).
+      write: async (folder, k, note) => { this.noteSecureKeyCurrent(folder, k.keyId); return store.write(folder, k, note); },
       // 0.623.0: the edit autosave's timer (window's, not a pop-out's: a
       // pop-out's timers stop when it closes, and the save must still run).
       setTimer: (fn, ms) => window.setTimeout(fn, ms),
@@ -2259,13 +2416,76 @@ export default class StashpadPlugin extends Plugin {
       // 0.623.0: deleted notes move, still sealed, into <folder>/_trash/.
       trashPath: (folder, id) => secureTrashPath(folder, id),
       move: (from, to) => store.move(from, to),
+      // 0.625.0: "Delete forever" on the Deleted notes screen. Through
+      // trashVaultFile (Obsidian's "Deleted files" setting decides where; the
+      // file is still sealed), then its hidden backup the same way. Throws if
+      // the note is still there afterwards, so the screen can count it.
+      purge: async (path) => {
+        // Gone already (restored or deleted elsewhere since it was counted):
+        // "missing", so it isn't reported as deleted (blind review).
+        if (!(await this.app.vault.adapter.exists(path))) throw Object.assign(new Error("not there any more"), { code: "missing" });
+        const f = this.app.vault.getAbstractFileByPath(path);
+        if (f instanceof TFile) await trashVaultFile(this.app, f);
+        else await trashHiddenFile(this.app, path);      // not in Obsidian's index (yet)
+        if (this.app.vault.getAbstractFileByPath(path) || await this.app.vault.adapter.exists(path)) {
+          throw new Error("the file is still there");
+        }
+        try { await trashHiddenFile(this.app, secureNoteStagingPaths(path).bak); } catch { /* the note went; a stray backup is still sealed */ }
+      },
+      // 0.631.0: attached files (src/secure-file-store.ts), sealed in
+      // <folder>/_attachments/ and the folder's _trash/.
+      writeFile: async (folder, k, info, data) => { this.noteSecureKeyCurrent(folder, k.keyId); return files.write(folder, k, info, data); },
+      readFile: (p, k) => files.read(p, k),
+      moveFile: (from, to) => files.move(from, to),
+      fileExists: (p) => this.app.vault.adapter.exists(p),
+      listFiles: (dir) => {
+        const tf = this.app.vault.getAbstractFileByPath(dir);
+        if (!(tf instanceof TFolder)) return [];
+        return tf.children.filter((c): c is TFile => c instanceof TFile && c.extension === SECURE_FILE_EXT).map((c) => c.path);
+      },
+      // Deleted for good the way a trashed note is (Obsidian's "Deleted
+      // files" setting decides where; it is still sealed). Throws if it is
+      // still there afterwards.
+      purgeFile: async (path) => {
+        if (!(await this.app.vault.adapter.exists(path))) throw Object.assign(new Error("not there any more"), { code: "missing" });
+        const f = this.app.vault.getAbstractFileByPath(path);
+        if (f instanceof TFile) await trashVaultFile(this.app, f);
+        else await trashHiddenFile(this.app, path);
+        if (this.app.vault.getAbstractFileByPath(path) || await this.app.vault.adapter.exists(path)) throw new Error("the file is still there");
+      },
     };
+  }
+  private secureFileStoreInst: SecureFileStore | null = null;
+  /** 0.631.0: the startup-snapshot guard couldn't be kept in place (another
+   *  plugin keeps changing Obsidian's message call): for the rest of this
+   *  run no secure folder opens (src/secure-snapshot-scrub.ts onUnguarded). */
+  private snapshotUnguarded = false;
+  private snapshotUnguardedWarned = false;
+  private get secureFileStore(): SecureFileStore {
+    return this.secureFileStoreInst ??= new SecureFileStore(this.app);
   }
 
   /** The session for exactly this secure folder (opening or open), or null. */
   secureSessionFor(folder: string): SecureSession | null {
+    // 0.631.0: none while the startup-snapshot guard is lost (see onUnguarded).
+    if (this.snapshotGuardLost) return null;
     const s = this.secureSessions.get((folder ?? "").replace(/^\/+|\/+$/g, ""));
     return s && !s.isLocked ? s : null;
+  }
+
+  /** 0.631.0: the startup-snapshot guard was given up in this Obsidian run
+   *  (src/secure-snapshot-scrub.ts onUnguarded). Kept on the window too, so
+   *  turning Stashpad off and on (or an update) doesn't clear it: only an
+   *  Obsidian restart does (blind review). */
+  private get snapshotGuardLost(): boolean {
+    return this.snapshotUnguarded || (window as unknown as { __stashpadSnapshotGuardLost?: boolean }).__stashpadSnapshotGuardLost === true;
+  }
+  /** 0.631.0: why no secure folder can be opened right now (the Locked
+   *  screen says so, and its Unlock is off), or null. */
+  secureOpenBlockedReason(): string | null {
+    return this.snapshotGuardLost
+      ? "Secure folders can't be opened until Obsidian restarts: another plugin keeps changing how Obsidian saves its window, so Stashpad can't keep secure folders out of it."
+      : null;
   }
 
   /** Open `folder` (a secure folder whose own key file is the secure key on
@@ -2278,6 +2498,17 @@ export default class StashpadPlugin extends Plugin {
   async openSecureSession(folder: string, opts: { prompt: boolean; onProgress?: () => void }): Promise<SecureSession | null> {
     const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
     if (!f) return null;
+    // 0.631.0: refused before any password window (blind review: it asked for
+    // the password, then went back to Locked without a word).
+    const blocked = this.secureOpenBlockedReason();
+    if (blocked) {
+      // After a tick: the Unlock click that asked clears "locked here" right
+      // after starting this open; this has to land after that (review).
+      await Promise.resolve();
+      this.setSecureLockedHere(f, true);
+      if (opts.prompt) notify(blocked);
+      return null;
+    }
     const existing = this.secureSessionFor(f);
     if (existing?.isOpen) return existing;
     // One open at a time per folder: a second caller waits for the first
@@ -2298,6 +2529,24 @@ export default class StashpadPlugin extends Plugin {
   private async openSecureSessionNow(f: string, opts: { prompt: boolean; onProgress?: () => void }): Promise<SecureSession | null> {
     const existing = this.secureSessionFor(f);
     if (existing?.isOpen) return existing;
+    // 0.635.0: shut while its files are being encrypted again with a new key.
+    if (this.isSecureReplacing(f)) {
+      if (opts.prompt) notify(`“${f.split("/").pop() || f}” opens again when its new key is in place.`);
+      return null;
+    }
+    // Review round 3: or while the synced copy of its new key couldn't be
+    // written (this device's record; one repair is tried here).
+    if (this.secureCopyStuck(f)) {
+      if (await this.encryption.secureKeyCopyCurrent(f)) {
+        const id = this.secureCurrentKeyId(f);
+        if (id) this.setRekeyRec(id, { copyStuck: false });
+      } else {
+        // Review round 4: never left unlocked without a session here.
+        this.lockOwnFolderKey(f);
+        if (opts.prompt) notify(`“${f.split("/").pop() || f}” stays closed on this device until the copy of its new key that your other devices sync can be written. Use Continue in Encryption settings (or “Open it here anyway”), or restart Obsidian.`, 12000);
+        return null;
+      }
+    }
     const at = this.secureFolderOf(f);
     if (!at || at.replace(/^\/+|\/+$/g, "").toLowerCase() !== f.toLowerCase()) return null;   // the marker's own folder only
     const enc = this.encryption;
@@ -2329,10 +2578,15 @@ export default class StashpadPlugin extends Plugin {
     const raced = this.secureSessionFor(f);
     if (raced?.isOpen) return raced;
     if (raced) await raced.lock();
+    // 0.631.0: while the startup-snapshot guard can't be confirmed (another
+    // plugin keeps changing Obsidian's message call), no secure folder opens:
+    // checked here, after every wait, right before the session exists.
+    if (this.snapshotGuardLost) { this.lockOwnFolderKey(f); this.setSecureLockedHere(f, true); return null; }
     const key = enc.getSecureKey(f);
     if (!key) return null;
     const session = new SecureSession(f, key, this.secureSessionDeps(), bodyCacheCap(Platform.isMobile));
     key.dek.fill(0);                                   // the session copied it
+    for (const k of key.previous ?? []) k.dek.fill(0); // 0.635.0: and its older keys
     this.secureSessions.set(f, session);
     await session.open(opts.onProgress);
     if (session.isLocked) return null;
@@ -2344,6 +2598,7 @@ export default class StashpadPlugin extends Plugin {
       this.lockSecureByPolicy(f, "background");
       return null;
     }
+    this.offerSecureLeftoverCleanup(f);               // 0.632.0: once per run, only when there is something
     return session;
   }
 
@@ -2374,10 +2629,348 @@ export default class StashpadPlugin extends Plugin {
     const enc = this.encryption;
     if (f && enc?.hasOwnFolderKey?.(f)) enc.lockFolder(f);
   }
+  /** 0.639.0 (review round 17): lock `folder`'s own key again if no secure
+   *  session has it open. For a window that opened a locked folder's key
+   *  only to do one thing ("Make a recovery key…"): a key unlocked without a
+   *  session has no idle lock. */
+  lockKeyIfNoSession(folder: string): void {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    if (!this.secureSessionFor(f)) this.lockOwnFolderKey(f);
+  }
 
   /** Lock every open secure folder. */
   async lockAllSecureFolders(): Promise<void> {
+    // 0.635.0 (review rounds 3–4): a secure folder whose key is unlocked
+    // without a session (held by a Replace key, or closed until its synced
+    // copy works and unlocked from settings to Continue) locks too; a
+    // running re-encrypt stops when its key locks.
+    for (const f of this.sessionlessSecureKeys()) this.lockOwnFolderKey(f);
     for (const f of [...this.secureSessions.keys()]) await this.lockSecureFolder(f);
+  }
+
+  /** 0.635.0 (review round 4): secure folders (their own key here) whose key
+   *  is unlocked on this device but that have no open session. */
+  private sessionlessSecureKeys(): string[] {
+    const enc = this.encryption;
+    if (!enc) return [];
+    const out = new Set<string>();
+    // Review round 5: folders held by a Replace key first, by their own path
+    // (a marker's path may differ from the folder's in case).
+    for (const f of this.secureReplacing) if (!this.secureSessions.has(f) && enc.isFolderUnlocked(f)) out.add(f);
+    for (const raw of this.secureMarkerFolders()) {
+      const f = raw.replace(/^\/+|\/+$/g, "");
+      if (!f || this.secureSessions.has(f)) continue;
+      if (enc.hasOwnFolderKey(f) && enc.isSecureFolderKey(f) && enc.isFolderUnlocked(f)) out.add(f);
+    }
+    return [...out];
+  }
+
+  // ── 0.635.0: Replace key (design §4; windows in src/secure-replace-key.ts) ──
+  // The new key (EncryptionService.replaceSecureFolderKey), then every file
+  // encrypted again (src/secure-rekey.ts), old copies in `_old-key/`. While
+  // that runs the folder is held shut on this device: its session is closed
+  // (an edit saved first) but the key stays unlocked for the re-encrypt.
+
+  /** Folders held shut by a Replace key (or its Continue) running here. */
+  private secureReplacing = new Set<string>();
+  isSecureReplacing(folder: string): boolean {
+    return this.secureReplacing.has((folder ?? "").replace(/^\/+|\/+$/g, ""));
+  }
+  /** 0.635.0 (review round 2): folders whose re-encrypt is running right now
+   *  (a held folder that isn't running is waiting on its synced key copy). */
+  private secureRekeyRunning = new Set<string>();
+  isSecureRekeyRunning(folder: string): boolean {
+    return this.secureRekeyRunning.has((folder ?? "").replace(/^\/+|\/+$/g, ""));
+  }
+  private secureRekeyIOInst: SecureRekeyIO | null = null;
+  get secureRekeyIO(): SecureRekeyIO { return this.secureRekeyIOInst ??= new SecureRekeyIO(this.app); }
+
+  /** 0.635.0: this device's record of a Replace key that isn't finished (files
+   *  left on the old key) or whose old copy was kept ("Later"), keyed by the
+   *  NEW key's id (it follows the folder through renames). Device-local
+   *  storage only: key ids and flags, nothing else. */
+  private static readonly SECURE_REKEY_KEY = "stashpad-secure-rekey";
+  private secureRekeyRecs: Record<string, SecureRekeyRec> | null = null;
+  private rekeyRecs(): Record<string, SecureRekeyRec> {
+    if (this.secureRekeyRecs) return this.secureRekeyRecs;
+    let raw: unknown = null;
+    try { raw = this.app.loadLocalStorage(StashpadPlugin.SECURE_REKEY_KEY); } catch { raw = null; }
+    const out: Record<string, SecureRekeyRec> = {};
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof k !== "string" || !k || k.length > 64 || !v || typeof v !== "object") continue;
+        const r = v as { unfinished?: unknown; remindOldCopy?: unknown; forgetWhenSaved?: unknown; copyStuck?: unknown };
+        out[k] = { unfinished: r.unfinished === true, remindOldCopy: r.remindOldCopy === true, forgetWhenSaved: r.forgetWhenSaved === true, copyStuck: r.copyStuck === true };
+      }
+    }
+    return (this.secureRekeyRecs = out);
+  }
+  private setRekeyRec(keyId: string, patch: Partial<SecureRekeyRec> | null): void {
+    const recs = { ...this.rekeyRecs() };
+    if (patch === null) delete recs[keyId];
+    else {
+      const next = { ...recs[keyId], ...patch };
+      if (!next.unfinished && !next.remindOldCopy && !next.forgetWhenSaved && !next.copyStuck) delete recs[keyId]; else recs[keyId] = next;
+    }
+    this.secureRekeyRecs = recs;
+    try { this.app.saveLocalStorage(StashpadPlugin.SECURE_REKEY_KEY, recs); } catch { /* best-effort: it holds for this run */ }
+  }
+  /** The folder's current key id when it's a secure folder's own key here. */
+  private secureCurrentKeyId(folder: string): string | null {
+    return this.encryption?.secureKeyLine?.(folder)?.[0] ?? null;
+  }
+  /** Files of `folder` are still on an older key after a Replace key here
+   *  that didn't finish (stopped, a file changed meanwhile, a restart). */
+  secureRekeyUnfinished(folder: string): boolean {
+    const id = this.secureCurrentKeyId(folder);
+    if (id && this.rekeyRecs()[id]?.unfinished === true) return true;
+    // Review round 1: or, wherever the folder is open, notes listed there are
+    // still sealed with an older key (a device on the old key wrote them after
+    // the run, or the run happened elsewhere and stopped).
+    return (this.secureSessionFor(folder)?.oldKeyNoteCount() ?? 0) > 0;
+  }
+
+  /** 0.635.0: before a secure session writes: if the key it seals with is no
+   *  longer the folder's key here (a Replace key from another device moved
+   *  the index on) and its session is somehow still registered (the
+   *  onFolderKeyChanged lock didn't run), lock it now. The write itself goes
+   *  ahead (blind review round 1): refusing it lost the text of an edit that
+   *  the lock was saving, and a note sealed with the old key is harmless here,
+   *  since the new key carries the old one and a re-encrypt (Continue) moves
+   *  it on. */
+  private noteSecureKeyCurrent(folder: string, keyId: string): void {
+    const now = this.encryption?.folderKeyEntry?.(folder)?.keyId;
+    if (!now || now === keyId) return;
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    const owner = this.encryption.folderKeyEntry(folder)?.folderPath ?? f;
+    if (this.secureSessions.has(owner) && !this.isSecureReplacing(owner)) window.setTimeout(() => void this.lockSecureFolder(owner), 0);
+  }
+
+  /** Close `f`'s session without locking its key, and hold it shut. */
+  private async holdSecureForReplace(f: string): Promise<void> {
+    this.secureReplacing.add(f);
+    const s = this.secureSessions.get(f);
+    this.secureSessions.delete(f);
+    if (s) {
+      await s.lock();                                  // saves an edit in progress first
+      if (s.rescuedEdit) notify(`Your edit in “${f.split("/").pop() || f}” was saved as a new note, because the note had been ${s.rescuedEdit === "gone" ? "deleted" : "changed somewhere else"}.`);
+    }
+    this.refreshSecureTabs(f);
+  }
+  /** Let `f` open again (quietly, with the key that's unlocked now). */
+  private async releaseSecureReplaceHold(f: string): Promise<void> {
+    this.secureReplacing.delete(f);
+    let s: SecureSession | null = null;
+    try { s = await this.openSecureSession(f, { prompt: false }); } catch { s = null; }
+    // Review round 5: a quiet open that didn't happen (snapshot guard lost,
+    // marker gone, idle verdict) mustn't leave the key unlocked without a session.
+    if (!s) this.lockOwnFolderKey(f);
+    this.refreshSecureTabs(f);
+  }
+
+  /** 0.635.0: give the OPEN secure folder `folder` a new key (password: the
+   *  person's new own password, or null for a new recovery key only). Returns
+   *  the new recovery key for the §5 screen. On success the folder stays held
+   *  shut: the caller runs runSecureRekey next, which releases it. On failure
+   *  it opens again and this throws (nothing changed). */
+  async replaceSecureKeyNow(folder: string, password: string | null): Promise<{ recoveryKey: string; copyCurrent: boolean; wasForgotten: boolean }> {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    const at = this.secureFolderOf(f);
+    if (!at || at.replace(/^\/+|\/+$/g, "").toLowerCase() !== f.toLowerCase()) throw new Error("This isn't a secure folder.");
+    if (this.isSecureReplacing(f)) throw new Error("This folder's key is already being replaced.");
+    if (!this.encryption.isFolderUnlocked(f)) throw new Error("Open this folder first, then replace its key.");
+    // 0.637.0 (blind review round 9): a conversion's tidy-up that stopped
+    // part-way keeps its plan sealed with this key; finish it first.
+    const a = this.app.vault.adapter;
+    if (await a.exists(`${f}/${CONVERT_JOURNAL}`) || await a.exists(`${f}/${CONVERT_JOURNAL}.tmp`)) {
+      throw new Error("Converting this folder hasn't finished tidying up. Finish it first (Encryption settings → the folder → Finish converting).");
+    }
+    // Round 25: locked files from another device are sealed with this key, and
+    // a new key wouldn't re-seal them: unlock them first, or they'd be lost.
+    if ((await changedCopiesIn(this, f)).length) {
+      throw new Error("This folder still has locked files from another device, sealed with its current key. Unlock them into a normal folder first (Encryption settings → the folder → “Locked files from another device”), or move them out of the folder, then replace its key.");
+    }
+    await this.holdSecureForReplace(f);
+    try {
+      const io = this.secureRekeyIO;
+      const r = await this.encryption.replaceSecureFolderKey(f, password, { parkOldKey: (owner, old) => io.parkOldKey(owner, old) });
+      this.setRekeyRec(r.newKeyId, { unfinished: true, remindOldCopy: true, copyStuck: !r.copyCurrent });
+      // Review round 3: a forget still waiting on the OLD key (a second
+      // Replace key before its recovery key was saved) carries over.
+      const carried = this.rekeyRecs()[r.oldKeyId]?.forgetWhenSaved === true;
+      // Review round 1: the synced key copy didn't take the new key; the
+      // files aren't encrypted again until it does (Continue checks).
+      // Review round 2: and the folder stays closed meanwhile: notes saved
+      // with the new key would reach devices that can't get it.
+      return { recoveryKey: r.recoveryKey, copyCurrent: r.copyCurrent, wasForgotten: r.wasForgotten || carried };
+    } catch (e) {
+      await this.releaseSecureReplaceHold(f);
+      throw e;
+    }
+  }
+
+  /** 0.635.0: encrypt `folder`'s files again with its current key (after
+   *  replaceSecureKeyNow, or "Continue" later). Holds the folder shut while it
+   *  runs (Continue: the folder must be unlocked here), stops when asked or
+   *  when the folder's key locks (idle, background, Lock), then lets it open
+   *  again. Returns the report, or null when it couldn't start. */
+  async runSecureRekey(folder: string, ui: { onProgress?: (r: RekeyReport) => void; shouldStop?: () => boolean } = {}): Promise<RekeyReport | null> {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    const enc = this.encryption;
+    if (!this.isSecureReplacing(f)) {
+      if (!enc.isFolderUnlocked(f)) throw new Error("Open this folder first.");
+      await this.holdSecureForReplace(f);
+    }
+    let key: ReturnType<typeof enc.getSecureKey> = null;
+    let copyStuck = false;
+    this.secureRekeyRunning.add(f);
+    try {
+      // Review round 1: only once the synced key copy holds the current key,
+      // or other devices would get files they have no key for. Review round
+      // 2: the folder stays closed on this device until it does.
+      const curId = this.secureCurrentKeyId(f);
+      if (!(await enc.secureKeyCopyCurrent(f))) {
+        copyStuck = true;
+        if (curId) this.setRekeyRec(curId, { copyStuck: true });
+        throw new Error("The copy of the new key that your other devices sync couldn't be written yet, so the files weren't encrypted again (they still open) and the folder stays closed here until it can be. Try Continue in Encryption settings, or restart Obsidian (Stashpad tries the copy again at start-up).");
+      }
+      if (curId) this.setRekeyRec(curId, { copyStuck: false });
+      key = enc.getSecureKey(f);
+      if (!key) throw new Error("This folder isn't open here any more.");
+      const keyId = key.keyId;
+      const io = this.secureRekeyIO;
+      const items = await io.items(f);
+      const report = await runRekey(f, items, key, io, {
+        onProgress: ui.onProgress,
+        // The folder locked meanwhile (idle, background, Lock): stop, and drop
+        // the key copy below like any lock would.
+        // Also when every window goes to the background and secure folders
+        // lock then (the run holds a key copy, like an open folder would).
+        shouldStop: () => !!ui.shouldStop?.() || !enc.isFolderUnlocked(f) || enc.folderKeyEntry(f)?.keyId !== keyId
+          || (!!this.settings.secureLockOnBackground && this.secureAllWindowsHidden()),
+      });
+      this.setRekeyRec(keyId, { unfinished: report.stopped || rekeyLeft(report) > 0 });
+      return report;
+    } finally {
+      this.secureRekeyRunning.delete(f);
+      if (key) { key.dek.fill(0); for (const k of key.previous ?? []) k.dek.fill(0); }
+      if (copyStuck) {
+        // Review round 3: closed by the device-local record (survives a
+        // restart), not by the in-memory hold, and the key locks now: no
+        // idle or background lock reaches a folder without a session.
+        this.secureReplacing.delete(f);
+        this.lockOwnFolderKey(f);
+        this.refreshSecureTabs(f);
+      }
+      else if (enc.isFolderUnlocked(f)) await this.releaseSecureReplaceHold(f);
+      else { this.secureReplacing.delete(f); this.refreshSecureTabs(f); }
+    }
+  }
+
+  /** 0.635.0: how many files `folder`'s `_old-key/` holds (0 = none). */
+  secureOldCopyCount(folder: string): Promise<number> {
+    return this.secureRekeyIO.oldCopyCount(folder);
+  }
+  /** 0.635.0: "Remove the old copy": `_old-key/` through Obsidian's "Deleted
+   *  files" setting. Ends this device's "Later" reminder for the folder. */
+  async removeSecureOldCopy(folder: string): Promise<void> {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    await this.secureRekeyIO.removeOldCopy(f);
+    const id = this.secureCurrentKeyId(f);
+    if (id) this.setRekeyRec(id, { remindOldCopy: false });
+  }
+  /** 0.635.0 (review round 2): this device had been told to forget the
+   *  folder's password (0.634.1), but Replace key had to keep the new key's
+   *  secrets here until its recovery key is saved elsewhere. Marked for the
+   *  folder's current key; secureRecoveryKeyChecked forgets them then. */
+  forgetSecureKeyWhenSaved(folder: string): void {
+    const id = this.secureCurrentKeyId(folder);
+    if (id) this.setRekeyRec(id, { forgetWhenSaved: true });
+  }
+  /** 0.635.0: the recovery key for `folder`'s current key was just checked
+   *  as saved (paste-back, or typed to unlock). If this device was waiting to
+   *  forget the folder's secrets (forgetSecureKeyWhenSaved), it does now. */
+  async secureRecoveryKeyChecked(folder: string, opts: { drop?: boolean } = {}): Promise<void> {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    const id = this.secureCurrentKeyId(f);
+    if (!id || !this.rekeyRecs()[id]?.forgetWhenSaved) return;
+    this.setRekeyRec(id, { forgetWhenSaved: false });
+    if (opts.drop) return;
+    const name = f.split("/").pop() || f;
+    let r: { forgotten: number; failed: number } = { forgotten: 0, failed: 1 };
+    try { r = await this.encryption.forgetFolderSecrets(f); } catch { /* reported below */ }
+    // 0.639.0: worded for "Make a recovery key…" too (the password didn't change there).
+    if (r.failed) notify(`Stashpad couldn't forget what this device kept for “${name}” meanwhile (its keychain refused). Use “Forget it on this device” in the unlock window to try again.`, 12000);
+    else notify(`As before, this device doesn't keep the password or recovery key for “${name}”: what it kept meanwhile was forgotten again.`, 8000);
+  }
+
+  /** 0.635.0 (review round 3): the synced copy of `folder`'s current key
+   *  couldn't be written: the folder stays closed on this device (kept in
+   *  the device-local record, so it survives a restart and a rename) until
+   *  it can be (openSecureSessionNow and Continue retry). */
+  secureCopyStuck(folder: string): boolean {
+    const id = this.secureCurrentKeyId(folder);
+    return !!id && this.rekeyRecs()[id]?.copyStuck === true;
+  }
+  /** 0.635.0 (review round 4): a forget is waiting on this device for the
+   *  folder's current key (forgetSecureKeyWhenSaved). It fires on its own only
+   *  after a check made HERE; a check made elsewhere (a synced `keySaved`,
+   *  which anyone who can change the synced files could plant) never deletes
+   *  a key by itself: settings offers "Forget it on this device" instead. */
+  secureForgetPending(folder: string): boolean {
+    const id = this.secureCurrentKeyId(folder);
+    return !!id && this.rekeyRecs()[id]?.forgetWhenSaved === true;
+  }
+  /** 0.635.0 (review round 6): the current key's recovery key was skipped
+   *  ("Stop reminding…", or the reminder's Skip): a waiting forget is dropped,
+   *  since this device's copy may be the only one. */
+  secureRecoveryKeySkipped(folder: string): void {
+    const id = this.secureCurrentKeyId(folder);
+    if (id && this.rekeyRecs()[id]?.forgetWhenSaved) this.setRekeyRec(id, { forgetWhenSaved: false });
+  }
+
+  /** 0.635.0: settings' "Forget it on this device" for a waiting forget. */
+  async forgetSecureKeyNow(folder: string): Promise<void> {
+    const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+    const id = this.secureCurrentKeyId(f);
+    if (!id || !this.rekeyRecs()[id]?.forgetWhenSaved) return;
+    await this.secureRecoveryKeyChecked(f);
+  }
+  /** 0.635.0 (review round 4): "Open it here anyway": end the "closed until
+   *  the synced copy works" state for the folder's current key on this device
+   *  (the person accepts that notes saved meanwhile won't open elsewhere
+   *  until the copy is fixed; a copy holding an unrelated key, e.g. after two
+   *  devices replaced the key at once, can't be repaired here). */
+  clearSecureCopyStuck(folder: string): void {
+    const id = this.secureCurrentKeyId(folder);
+    if (id) this.setRekeyRec(id, { copyStuck: false });
+  }
+
+  /** 0.635.0: "Later" was chosen for the old copy (keeps the reminder). */
+  keepSecureOldCopyForNow(folder: string): void {
+    const id = this.secureCurrentKeyId(folder);
+    if (id) this.setRekeyRec(id, { remindOldCopy: true });
+  }
+
+  /** 0.635.0: at start-up (after the key index), one notice per secure folder
+   *  whose Replace key here isn't finished, or whose old copy was kept with
+   *  "Later" and is still there. Records whose key is gone are dropped. */
+  async remindSecureReplaceKey(): Promise<void> {
+    const recs = this.rekeyRecs();
+    if (!Object.keys(recs).length) return;
+    try { await this.encryption?.whenKeysReady?.(); } catch { return; }
+    for (const [keyId, rec] of Object.entries(recs)) {
+      const f = this.encryption.folderPathByKeyId(keyId);
+      if (!f || this.secureCurrentKeyId(f) !== keyId) { this.setRekeyRec(keyId, null); continue; }
+      const name = f.split("/").pop() || f;
+      const open = { label: "Encryption settings", onClick: () => this.settingTab?.openSettingsPage("🔒 Encryption") };
+      if (rec.unfinished) {
+        this.notifications.show({ message: `🔑 Replacing the key for **${name}** isn't finished: some files are still encrypted with the old key (they open as before). Continue it in Encryption settings.`, kind: "warning", category: "system", folder: f, duration: 0, actions: [open] });
+      } else if (rec.remindOldCopy) {
+        if (!(await this.secureOldCopyCount(f))) { this.setRekeyRec(keyId, { remindOldCopy: false }); continue; }
+        this.notifications.show({ message: `🔑 **${name}** still keeps the copy of its files from before its key was replaced. Until it's removed, the old password or recovery key opens that copy. Remove it in Encryption settings once everything opens with the new key.`, kind: "info", category: "system", folder: f, duration: 0, actions: [open] });
+      }
+    }
   }
 
   // ── 0.620.7: the idle lock and the background lock (src/secure-idle.ts) ──
@@ -2467,6 +3060,10 @@ export default class StashpadPlugin extends Plugin {
         if (this.secureIdleDirty) this.persistSecureIdle();
         if (this.settings.secureLockOnBackground) {
           for (const [f, s] of [...this.secureSessions]) if (s.isOpen) this.lockSecureByPolicy(f, "background");
+          // 0.635.0 (review round 4): keys unlocked without a session too,
+          // recorded as locked on purpose (so a Replace key's quiet reopen
+          // afterwards stays Locked).
+          for (const f of this.sessionlessSecureKeys()) this.lockSecureByPolicy(f, "background");
         }
       } else {
         this.checkSecureIdle();
@@ -2551,8 +3148,22 @@ export default class StashpadPlugin extends Plugin {
       // secure folders leaves one and arrives in the other).
       const seen = new Set<SecureSession>();
       for (const p of [path, oldPath]) {
-        if (!p || !isSecureNotePath(p)) continue;
-        const s = this.secureSessions.get(this.sealedParent(p));
+        if (!p) continue;
+        // 0.631.0: an attached file in `<folder>/_trash/` only changes whether
+        // the trash has anything (the bar's Deleted notes button).
+        if (isSecureFilePath(p)) {
+          const parts = p.split("/");
+          if (parts.length < 2 || parts[parts.length - 2] !== SECURE_TRASH_DIR) continue;
+          const fs = this.secureSessions.get(parts.slice(0, -2).join("/"));
+          if (!fs || fs.isLocked || seen.has(fs)) continue;
+          seen.add(fs);
+          void fs.fileEvent(kind, path, oldPath);
+          continue;
+        }
+        if (!isSecureNotePath(p)) continue;
+        // 0.625.0: a file in `<folder>/_trash/` reaches <folder>'s session
+        // (its Deleted notes screen), like the sealed-file count does.
+        const s = this.secureSessions.get(secureTrashOwner(p) ?? this.sealedParent(p));
         if (!s || s.isLocked || seen.has(s)) continue;
         seen.add(s);
         void s.fileEvent(kind, path, oldPath);
@@ -2602,6 +3213,19 @@ export default class StashpadPlugin extends Plugin {
         this.lockOwnFolderKey(moved);
         window.setTimeout(() => this.lockOwnFolderKey(moved), 0);
       }
+      // 0.635.0 (review round 6): a folder held by a Replace key has no
+      // session, so the loop above misses it. Its key locks at both names
+      // (the step under way stops or refuses, and the device-local record,
+      // kept by key id, offers Continue at the new name).
+      for (const f of [...this.secureReplacing]) {
+        if (f !== o && !f.startsWith(`${o}/`)) continue;
+        this.secureReplacing.delete(f);
+        this.lockOwnFolderKey(f);
+        if (!n) continue;
+        const moved = n + f.slice(o.length);
+        this.lockOwnFolderKey(moved);
+        window.setTimeout(() => this.lockOwnFolderKey(moved), 0);
+      }
     };
     this.registerEvent(this.app.vault.on("create", (file) => { if (file instanceof TFile) route("create", file.path); }));
     this.registerEvent(this.app.vault.on("modify", (file) => { if (file instanceof TFile) route("modify", file.path); }));
@@ -2623,7 +3247,7 @@ export default class StashpadPlugin extends Plugin {
     const enc = this.encryption;
     if (!enc) return true;
     if (!enc.keysIndexed?.()) return true;
-    return enc.ownKeyFileId?.(folder) === keyId;
+    return !!enc.ownKeyFileMatchesMark?.(folder, keyId);   // 0.633.0: or a key that replaced it
   };
   /** The key-file index finished. Every synced marker whose key file this
    *  device holds is remembered too, so a removal pressed on a device without
@@ -2635,7 +3259,7 @@ export default class StashpadPlugin extends Plugin {
     for (const [folder, p] of Object.entries(this.settings.folderEncPrefs ?? {})) {
       const f = folder.replace(/^\/+|\/+$/g, "");
       const k = cleanKeyId(p?.secure?.keyId);
-      if (!f || !k || next[f] === k || this.encryption?.ownKeyFileId?.(f) !== k) continue;
+      if (!f || !k || next[f] === k || !this.encryption?.ownKeyFileMatchesMark?.(f, k)) continue;
       if (next === this.homeMarks) next = { ...this.homeMarks };
       next[f] = k;
     }
@@ -2693,6 +3317,13 @@ export default class StashpadPlugin extends Plugin {
     return markerKeyIdOf(folder, this.settings.folderEncPrefs, this.heldMarkerState().live);
   }
 
+  /** 0.637.0 (Convert to secure folder): the folder just became secure with
+   *  `keyId`; remember the Home mark here as creation does. */
+  rememberSecureHomeMark(folder: string, keyId: string): void { this.rememberHomeMark(folder, keyId); }
+  /** 0.637.0: settings couldn't be read at load, so no save would reach disk
+   *  (guardedSave skips them). Convert refuses before changing anything. */
+  settingsUnsaveable(): boolean { return this.store.loadFailed(); }
+
   /** A Home note marked `keyId` was seen in `folder`: remember it here. */
   private rememberHomeMark(folder: string, keyId: string): void {
     const f = folder.replace(/^\/+|\/+$/g, "");
@@ -2702,7 +3333,7 @@ export default class StashpadPlugin extends Plugin {
     // file for the remembered one: the key file is the proof, so keep it. The
     // Home is NOT rewritten: another device may hold that other key (a folder
     // re-made there), and two devices rewriting it would never stop.
-    if (cur && this.encryption?.ownKeyFileId?.(f) === cur) return;
+    if (cur && this.encryption?.ownKeyFileMatchesMark?.(f, cur)) return;   // 0.633.0: or a key that replaced it
     const next = { ...this.homeMarks, [f]: keyId };
     // A removal of this key already synced here: nothing to remember.
     if (pruneRemembered(next, this.settings.secureMarkerStamps, Date.now(), this.keepHomeMark).marks[f] !== keyId) return;
@@ -2795,6 +3426,11 @@ export default class StashpadPlugin extends Plugin {
   async repairSecureHome(folder: string): Promise<void> {
     const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
     if (!f || this.homeRepairDone.has(f) || this.homeRepairInFlight.has(f)) return;
+    // 0.637.0 (blind review round 34): not while it's being converted (or
+    // its tidy-up finished): the run puts the Home's text in order itself;
+    // read before that, its own text would look left behind. The next open
+    // after the run does the check.
+    if (isConverting(f)) return;
     const at = this.secureFolderOf(f);
     if (!at || at.replace(/^\/+|\/+$/g, "").toLowerCase() !== f.toLowerCase()) return;   // the marker's own folder only
     const enc = this.encryption;
@@ -3705,13 +4341,18 @@ export default class StashpadPlugin extends Plugin {
     try { srcRaw = await this.app.vault.read(src); tgtRaw = await this.app.vault.read(tgt); }
     catch (e) { notify(`Couldn't read the notes: ${(e as Error).message}`); return false; }
 
-    const bodyOf = (raw: string): string => raw.replace(/^---\n[\s\S]*?\n---\n?/, "").trim();
+    // 0.640.0 (blind review round 1): through the shared split, so a CRLF
+    // note's frontmatter (id, parent…) isn't appended into the target as text
+    // (the old pattern only matched LF fences).
+    const bodyOf = (raw: string): string => (frontmatterParts(raw)?.body ?? raw).trim();
     const srcBody = bodyOf(srcRaw), tgtBody = bodyOf(tgtRaw);
+    // Round 3: the same text with other line endings (one copy CRLF) is the same body.
+    const sameText = (x: string, y: string): boolean => x.replace(/\r\n/g, "\n") === y.replace(/\r\n/g, "\n");
     const srcFm = (this.app.metadataCache.getFileCache(src)?.frontmatter ?? {}) as Record<string, unknown>;
     const srcName = sourcePath.slice(sourcePath.lastIndexOf("/") + 1).replace(/\.md$/, "");
 
     try {
-      if (srcBody && srcBody !== tgtBody) {
+      if (srcBody && !sameText(srcBody, tgtBody)) {
         // Attributed separator: after a merge you need to be able to see which
         // half came from where, and undo is not a substitute for that.
         await this.app.vault.append(tgt, `\n\n---\n\n_Merged from ${srcName}:_\n\n${srcBody}\n`);
@@ -3937,9 +4578,11 @@ export default class StashpadPlugin extends Plugin {
    *  requests, and starting that without saying how long it will take is
    *  indistinguishable from a hang. */
   async backfillLinkPreviews(): Promise<void> {
-    const folders = new Set(this.discoverStashpadFolders().map((f) => f.replace(/\/+$/, "")));
+    // 0.629.0: never a secure folder (nor one that ended up inside a plain one).
+    const folders = new Set(this.plainStashpadFolders().map((f) => f.replace(/\/+$/, "")));
     const files = this.app.vault.getMarkdownFiles().filter((f) => {
       const dir = f.parent?.path?.replace(/\/+$/, "") ?? "";
+      if (this.secureFolderOf(dir)) return false;
       return folders.has(dir) || [...folders].some((x) => dir.startsWith(x + "/"));
     });
     if (!files.length) { notify("No Stashpad notes found."); return; }
@@ -4075,6 +4718,13 @@ export default class StashpadPlugin extends Plugin {
     } catch (e) {
       console.warn("Stashpad: integrity sweep failed", e);
     }
+  }
+
+  /** 0.637.0 (Convert to secure folder): drop the plain list's undo / redo
+   *  for `folder` (snapshots of plain notes an undo would write back). */
+  forgetPlainUndo(folder: string): void {
+    const f = folder.replace(/^\/+|\/+$/g, "");
+    for (const [k, s] of this.undoStacks) if (k.replace(/^\/+|\/+$/g, "") === f) s.clear();
   }
 
   getUndoStack(folder: string): UndoStack {
@@ -4418,6 +5068,47 @@ export default class StashpadPlugin extends Plugin {
     // 0.620.2: vault changes reach the open secure folders' sessions.
     this.registerSecureSessionEvents();
     this.registerSecureIdleLock();
+    // 0.631.0: Obsidian 1.15's startup snapshot (the window's HTML, saved to
+    // app data on quit and whenever the window is unfocused for 2 s) never
+    // carries a secure screen's content (src/secure-snapshot-scrub.ts).
+    try {
+      const unscrub = installSnapshotScrub((window as unknown as { electron?: { ipcRenderer?: { send: (c: string, ...a: unknown[]) => void } } }).electron?.ipcRenderer, window, {
+        // Fail closed when the guard can't be confirmed (another plugin keeps
+        // replacing Obsidian's message call): right now, before Obsidian takes
+        // its snapshot, every secure screen in this window is emptied, and
+        // every open secure folder is locked (its tabs show Locked).
+        // Sticky for the rest of the run: no secure folder opens again until
+        // Obsidian restarts (openSecureSessionNow).
+        onUnguarded: () => {
+          this.snapshotUnguarded = true;
+          (window as unknown as { __stashpadSnapshotGuardLost?: boolean }).__stashpadSnapshotGuardLost = true;
+          for (const el of Array.from(document.querySelectorAll<HTMLElement>(".stashpad-secure-view"))) el.empty();
+          // Every session leaves the map AT ONCE (blind review: locking one
+          // after another left later ones open, and reachable, meanwhile).
+          const sessions = [...this.secureSessions.entries()];
+          this.secureSessions.clear();
+          const open = sessions.map(([f]) => f);
+          for (const f of open) { this.lockOwnFolderKey(f); this.setSecureLockedHere(f, true); }
+          for (const f of this.sessionlessSecureKeys()) { this.lockOwnFolderKey(f); this.setSecureLockedHere(f, true); }   // 0.635.0
+          for (const [f, s] of sessions) {
+            void s.lock().then(() => {
+              // As lockSecureFolder says it (review): an edit the lock had to
+              // save as a new note is reported. Folder name only.
+              if (s.rescuedEdit) {
+                const name = f.split("/").pop() || f;
+                notify(`“${name}” locked. Your edit was saved as a new note, because the note had been ${s.rescuedEdit === "gone" ? "deleted" : "changed somewhere else"}.`);
+              }
+              this.refreshSecureTabs(f);
+            }, () => this.refreshSecureTabs(f));
+          }
+          if (!this.snapshotUnguardedWarned) {
+            this.snapshotUnguardedWarned = true;
+            notify("Another plugin keeps changing how Obsidian saves its window for the next start, so Stashpad can't keep secure folders out of it. Secure folders are locked and won't open until Obsidian restarts.", { duration: 0 });
+          }
+        },
+      });
+      if (unscrub) this.register(unscrub);
+    } catch (e) { console.error("Stashpad: couldn't guard Obsidian's startup snapshot", e); }
     // 0.620.1: every plain-file writer (order, sort, snapshot, history, render
     // cache, recovery links, author pages) asks the hold first
     // (src/secure-write-guard.ts). Not removed at unload: a flush during
@@ -4478,7 +5169,29 @@ export default class StashpadPlugin extends Plugin {
     // 0.618.0: typing a secure folder's recovery key to unlock it (a second
     // device, a reinstall) proves the key was saved, so its reminder stops
     // (step-3 Q4-A). Only the password prompts reach this.
-    this.encryption.onRecoveryKeyTyped = (folder) => { void markRecoveryKeySaved(this, folder, "checked"); };
+    this.encryption.onRecoveryKeyTyped = (folder) => { void markRecoveryKeySaved(this, folder, "checked", { typedToUnlock: true }); };
+    // 0.639.0: which secure folders were converted (their one lock can be the
+    // person's own password, with no recovery key: ownPasswordOnly).
+    this.encryption.convertedKeyIds = () => convertedKeyIdsOf(this.settings.convertedSecureFolders);
+    // 0.635.0 (Replace key): a secure folder open here whose key changed (a
+    // Replace key from another device reached this one) locks: its session
+    // holds the old key and must not seal anything more with it. It opens
+    // again with the new password or recovery key, and old-key notes still
+    // open (the new key carries the old one). Not during a Replace key HERE:
+    // that closes the session itself and holds the folder (isSecureReplacing).
+    this.encryption.onFolderKeyChanged = (folder, _from, to) => {
+      const f = (folder ?? "").replace(/^\/+|\/+$/g, "");
+      const s = this.secureSessions.get(f);
+      if (!s || s.isLocked || s.keyId === to || this.isSecureReplacing(f)) return;
+      void this.lockSecureFolder(f);
+      notify(`“${f.split("/").pop() || f}” locked: its key was replaced on another device. Open it with the new password or the new recovery key.`, 12000);
+    };
+    // 0.635.0: a key file that says it replaced this folder's key but wasn't
+    // made with it was refused (EncryptionService.refuseReplacement).
+    this.encryption.onKeyRejected = (folder) => {
+      const name = (folder ?? "").split("/").pop() || folder;
+      notify(`A new key file arrived in “${name}”, but this device couldn't confirm it was made with the folder's key, so Stashpad kept the current key. If you replaced the key on another device, restart Obsidian here and open the folder with the new password or recovery key. If you didn't, someone who can change your synced files may have put it there.`, 0);
+    };
     // Load the `.stashkey` index (+ any legacy keyfile folderKeys) into the
     // service's cache. (0.143.0: no vault auto-unlock on load — each folder key
     // auto-unlocks lazily from the keychain the first time its content is accessed,
@@ -4809,6 +5522,23 @@ export default class StashpadPlugin extends Plugin {
     // or synced deletes so a stale pending entry can't falsely report "locked".
     this.registerEvent(this.app.vault.on("create", (f) => { if (f.path.endsWith(".stashenc")) this.pendingEncBlobs.delete(f.path); }));
     this.registerEvent(this.app.vault.on("delete", (f) => { if (f.path.endsWith(".stashenc")) this.pendingEncBlobs.delete(f.path); }));
+    // 0.636.0: a split locked subtree's `.stashenc` moved on its own (Obsidian's
+    // file explorer) still finds its `_locked/<groupId>` parts. Live parts win
+    // over a parked copy in `_old-bundles/`.
+    setGroupDirLocator((groupId) => {
+      const seg = `${LOCKED_PARTS_DIR}/${groupId}/`;
+      let parked: string | null = null;
+      for (const f of this.app.vault.getFiles()) {
+        if (f.extension !== STASHPART_EXT) continue;
+        const i = f.path.indexOf(seg);
+        if (i < 0 || (i > 0 && f.path[i - 1] !== "/")) continue;
+        const dir = f.path.slice(0, i + seg.length - 1);
+        if (!/(^|\/)_old-bundles\//.test(dir)) return dir;
+        parked ??= dir;
+      }
+      return parked;
+    });
+    this.register(() => setGroupDirLocator(null));
     this.app.workspace.onLayoutReady(() => {
       // First-run welcome. MUST wait for layout-ready + a settle delay: the
       // gate counts existing Stashpad folders, and discoverStashpadFolders()
@@ -4845,6 +5575,9 @@ export default class StashpadPlugin extends Plugin {
       // is populated: a null lookup then would mean "not indexed yet", and the
       // prune would eat live entries.
       window.setTimeout(() => this.renderCacheStore.pruneMissing(), 5000);
+      // 0.637.0 (blind review round 16): this device's own records about every
+      // secure folder (one converted elsewhere, or here in an earlier session).
+      window.setTimeout(() => this.forgetPlainRecordsOfSecureFolders(), 8000);
       // 0.294.0 (perf): the `.stashkey` walk (an adapter.list per directory) is
       // deferred to here unless a locked subtree is registered — in which case
       // keys are needed as soon as a placeholder is touched, so it started
@@ -4853,7 +5586,7 @@ export default class StashpadPlugin extends Plugin {
       // so a key dropped in by sync is still found.
       // 0.620.0: remembered Home marks kept only because the key-file index
       // wasn't complete yet are re-judged now (keepHomeMark).
-      void this.encryption.whenKeysReady().then(() => this.onKeysIndexedForHold(), () => { /* stays held */ });
+      void this.encryption.whenKeysReady().then(() => { this.onKeysIndexedForHold(); this.forgetPlainRecordsOfSecureFolders(); void this.remindUnfinishedConversions(); }, () => { /* stays held */ });
       void this.encryption.whenKeysReady().then(async () => {
         // keyfile-removal Phase 3: transparently relocate any legacy keyfile folder
         // keys into per-folder `.stashkey` files (additive; keyfile kept as backup).
@@ -4899,6 +5632,9 @@ export default class StashpadPlugin extends Plugin {
       // 0.618.0: secure folders whose recovery key wasn't saved yet (§5
       // "Remind me later"). Waits for the key index itself.
       window.setTimeout(() => void remindUnsavedRecoveryKeys(this), 9000);
+      // 0.635.0: a Replace key here that isn't finished, or whose old copy
+      // was kept ("Later"). Waits for the key index itself.
+      window.setTimeout(() => void this.remindSecureReplaceKey(), 9500);
       // 0.99.19: fire reminders for tasks that came due while Obsidian was
       // closed (delay so the metadata cache is populated), then re-check on an
       // interval so tasks coming due while it's open also surface.
@@ -5650,7 +6386,7 @@ export default class StashpadPlugin extends Plugin {
       // from the few commands that touch no plain note or file (0.620.6).
       const hold = v?.secureHoldHere?.() as string | null | undefined;
       const route = hold ? SECURE_METHOD_ROUTES.get(method) : undefined;
-      if (hold && route && v && typeof v.secureListCommand === "function") { v.secureListCommand(route); return; }
+      if (hold && route && v && typeof v.secureListCommand === "function") { v.secureListCommand(route, ...args); return; }
       if (hold && !SECURE_ALLOWED_METHODS.has(method)) {
         notify(`“${hold.split("/").pop() || hold}” is a secure folder. That command isn't available in it yet.`);
         return;
@@ -5669,17 +6405,32 @@ export default class StashpadPlugin extends Plugin {
       name: "Lock this secure folder",
       callback: () => call("cmdLockSecureFolder"),
     });
+    // 0.625.0: the open secure folder's Deleted notes screen (its `_trash`).
+    this.addCommand({
+      id: "secure-folder-deleted-notes",
+      name: "Show this secure folder's deleted notes",
+      callback: () => call("secureListCommand", "trash"),
+    });
     this.addCommand({
       id: "stashpad-lock-all-secure-folders",
       name: "Lock all secure folders",
       callback: async () => {
-        const open = [...this.secureSessions.keys()];
+        // 0.635.0 (review round 4): and folders whose key is unlocked without
+        // a session (a Replace key running, or one waiting to Continue).
+        const open = [...new Set([...this.secureSessions.keys(), ...this.sessionlessSecureKeys()])];
         if (!open.length) { notify("No secure folder is open."); return; }
         // Locked by the person: each folder's tabs show Locked, not a quiet reopen.
         for (const f of open) this.setSecureLockedHere(f, true);
         await this.lockAllSecureFolders();
         notify(open.length === 1 ? "Locked 1 secure folder." : `Locked ${open.length} secure folders.`);
       },
+    });
+    // 0.632.0: plain files versions before 0.629.0 left in secure folders
+    // (empty import / export folders, an OKF index, author pages). Asks first.
+    this.addCommand({
+      id: "secure-folder-clean-leftovers",
+      name: "Clean up leftover files in secure folders",
+      callback: () => { void this.cleanSecureLeftovers(); },
     });
     this.addCommand({
       id: "stashpad-fork-version",
@@ -5881,6 +6632,13 @@ export default class StashpadPlugin extends Plugin {
       id: "stashpad-encrypt-all-now",
       name: "Encrypt everything now (one-click, blocking)",
       callback: () => void this.encryptAllNow(),
+    });
+    // 0.644.0 (D, group 1): the same window as Encryption settings → the
+    // folder → "Clean up leftovers…", after picking a lockable folder.
+    this.addCommand({
+      id: "stashpad-clean-up-leftovers",
+      name: "Clean up leftover encrypted copies (lockable folder)…",
+      callback: () => new CleanUpFolderPicker(this).open(),
     });
     // (0.143.0: the "Encrypt existing Obsidian trash" command is gone with the
     // vault-DEK trash sweep — encryption is per-folder now.)
@@ -7194,6 +7952,9 @@ export default class StashpadPlugin extends Plugin {
     // autoImport toggle (the deliberate exception the user asked for). Otherwise
     // fall through to the normal root auto-import (gated on autoImport).
     const onLooseFileEvent = (file: TAbstractFile): void => {
+      // 0.629.0: something landing inside a dropped folder still waiting in
+      // the import queue: that folder is still arriving, so wait again.
+      this.importService.noteArrivalInside(file.path);
       // 0.618.0: nothing is imported into a secure folder before step 4 (the
       // import would write plain notes there). Leave the file, say so (Q5-A).
       if (this.secureFolderOf(file.path)) { this.warnPlainFileInSecureFolder(file); return; }
@@ -7588,7 +8349,9 @@ export default class StashpadPlugin extends Plugin {
     const name = (this.settings.authorName ?? "").trim();
     if (!id || !name) return;
     const safe = this.authorNameToSafe(name);
-    for (const folder of this.discoverStashpadFolders()) {
+    // 0.629.0: never a secure folder (an author page an older version left
+    // there is not renamed or rewritten either).
+    for (const folder of this.plainStashpadFolders()) {
       const dir = `${folder}/_authors`;
       if (!(await this.app.vault.adapter.exists(dir))) continue;
       for (const file of this.app.vault.getMarkdownFiles()) {
@@ -7816,7 +8579,9 @@ export default class StashpadPlugin extends Plugin {
     const slash = oldPath.lastIndexOf("/");
     const oldDir = (slash >= 0 ? oldPath.slice(0, slash) : "").replace(/\/+$/, "");
     if (newDir === oldDir) return;                                  // not a cross-folder move
-    if (!this.discoverStashpadFolders().includes(newDir)) return;   // not moved into a Stashpad
+    // 0.629.0: a secure folder's notes are .stashsec; a plain note moved into
+    // one is not re-homed (that writes its frontmatter there).
+    if (!this.plainStashpadFolders().includes(newDir)) return;   // not moved into a (plain) Stashpad
     if (this.reHomePending.has(file.path)) return;
     this.reHomePending.add(file.path);
     window.setTimeout(() => {
@@ -8190,7 +8955,11 @@ export default class StashpadPlugin extends Plugin {
       const id = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
       if (id !== ROOT_ID) continue;
       const folder = f.parent?.path;
-      if (folder) seen.add(folder);
+      // 0.629.0 (secure folders step 5, leak audit): a secure folder's Home is
+      // a plain note with the root id, so rebootstrap used to walk it and make
+      // plain `_imports` / `_exports` folders (and an OKF index.md) inside it.
+      // Nothing in it is a plain note to repair; leave it alone.
+      if (folder && !this.secureFolderOf(folder)) seen.add(folder);
     }
     // 0.118.4: progress weighting. Count each folder's notes ONCE here (no
     // persistent cache needed — we're about to walk everything anyway) so the
@@ -8515,9 +9284,13 @@ export default class StashpadPlugin extends Plugin {
       const srcDir = owningFolder(rawDir, folderSet) ?? rawDir;
       const srcFile = this.app.vault.getAbstractFileByPath(src);
       const fromNewNote = !!srcFile && this.rebootstrapIgnores(srcFile);
+      // 0.629.0: a note inside a secure folder (its plain Home, or a plain
+      // note dropped there, even in a secure folder nested in a plain one) is
+      // never rewritten, so a file it links to stays where it is too.
+      const fromSecure = !!this.secureFolderOf(rawDir);
       for (const target of Object.keys(targets ?? {})) {
         if (!target.includes("/_attachments/")) continue;
-        if (fromNewNote) { linkedFromNewNote.add(target); continue; }
+        if (fromNewNote || fromSecure) { linkedFromNewNote.add(target); continue; }
         let set = refFolders.get(target);
         if (!set) { set = new Set(); refFolders.set(target, set); }
         set.add(srcDir);
@@ -9552,7 +10325,7 @@ export default class StashpadPlugin extends Plugin {
       const last = p.split("/").filter(Boolean).pop() ?? "";
       if (!last) return false;
       const reserved = new Set(
-        [this.settings.importDropFolder, this.settings.exportFolder, "_attachments", "_processed", "_failed-imports", "_authors", "_exports", "_imports", "_archive", ".archive", "_deleted"]
+        [this.settings.importDropFolder, this.settings.exportFolder, "_attachments", "_processed", "_failed-imports", "_authors", "_exports", "_imports", "_archive", ".archive", "_deleted", "_locked", "_old-bundles"]
           .map((s) => (s ?? "").trim().replace(/^\/+|\/+$/g, ""))
           .filter(Boolean),
       );
@@ -10080,6 +10853,10 @@ export default class StashpadPlugin extends Plugin {
       if (f.extension !== "stashenc" || have.has(f.path)) continue;
       const folder = f.parent?.path?.replace(/\/+$/, "") ?? "";
       if (this.isTrashBlobPath(f.path)) continue;
+      // 0.637.0 (blind review round 21): a secure folder has no locked-note
+      // list; a locked file still there (a conversion's tidy-up cut short) must
+      // not put its plain title back into the synced settings.
+      if (this.secureFolderOf(f.path)) continue;
       const m = await readLockedMeta(this.app, f.path);
       if (!m) continue; // no sidecar → the scan still shows it at root (never stranded)
       reg.push({ folder, blob: f.path, parentId: m.parentId, title: m.title, count: m.count, created: m.created, rootId: m.rootId, prevSibling: m.prevSibling });
@@ -10470,6 +11247,200 @@ export default class StashpadPlugin extends Plugin {
     return true;
   }
 
+  // ── 0.632.0: plain files older versions left in secure folders ──
+  // (src/secure-leftovers.ts). Found by shape only, offered, never removed
+  // without a yes; to the trash, never deleted by Stashpad itself.
+
+  /** What older versions left in `folders` (default: every secure folder in
+   *  this vault). Reads only small plain files Stashpad itself writes;
+   *  changes nothing. */
+  async scanSecureLeftovers(folders?: readonly string[]): Promise<SecureLeftovers[]> {
+    const names = leftoverFolderNames([this.settings.importDropFolder, this.settings.exportFolder], [SECURE_TRASH_DIR, SECURE_FILES_DIR, SECURE_OLD_KEY_DIR, "_authors"]);
+    const out: SecureLeftovers[] = [];
+    const done = new Set<string>();
+    for (const raw of folders ?? this.secureMarkerFolders()) {
+      const f = raw.replace(/^\/+|\/+$/g, "");
+      if (!f || done.has(f.toLowerCase())) continue;
+      done.add(f.toLowerCase());
+      // The marker's own folder only, and only when it's in this vault.
+      const at = this.secureFolderOf(f);
+      if (!at || at.replace(/^\/+|\/+$/g, "").toLowerCase() !== f.toLowerCase()) continue;
+      if (!(this.app.vault.getAbstractFileByPath(f) instanceof TFolder)) continue;
+      const l: SecureLeftovers = { folder: f, emptyFolders: [], okfIndex: null, authorPages: [], authorsDir: null };
+      for (const n of names) {
+        const p = `${f}/${n}`;
+        if (await this.holdsNoFiles(p)) l.emptyFolders.push(p);
+      }
+      const idx = `${f}/index.md`;
+      if (await this.isOkfIndexFile(idx)) l.okfIndex = idx;
+      const ad = `${f}/_authors`;
+      if (await this.holdsNoFiles(ad)) {
+        l.emptyFolders.push(ad);
+      } else {
+        const pages = await this.authorPagesIn(ad);
+        if (pages) { l.authorPages = pages.pages; if (pages.pages.length && pages.onlyPages) l.authorsDir = ad; }
+      }
+      // A nested import / export setting: its folder goes with its parent.
+      l.emptyFolders = dropNestedPaths(l.emptyFolders);
+      if (leftoverItemCount(l)) out.push(l);
+    }
+    return out;
+  }
+
+  /** The untouched author pages directly in `ad` (isAuthorStubText), and
+   *  whether nothing else is in it; null when it isn't a folder. */
+  private async authorPagesIn(ad: string): Promise<{ pages: string[]; onlyPages: boolean } | null> {
+    const a = this.app.vault.adapter;
+    let ls: { files: string[]; folders: string[] };
+    try {
+      if ((await a.stat(ad))?.type !== "folder") return null;
+      ls = await a.list(ad);
+    } catch { return null; }
+    const pages: string[] = [];
+    let other = ls.folders.length;
+    for (const p of ls.files) {
+      const nm = p.split("/").pop() ?? "";
+      if (nm === ".DS_Store") continue;
+      if (await this.isUntouchedAuthorPage(p)) pages.push(p); else other++;
+    }
+    return { pages, onlyPages: other === 0 };
+  }
+  /** 0.637.0 (Convert to secure folder, blind review round 5): only an
+   *  untouched author page is Stashpad's own to remove. */
+  isUntouchedAuthorPageAt(p: string): Promise<boolean> { return this.isUntouchedAuthorPage(p, true); }
+  /** Round 40: `coworkers` (Convert only, which moves such a page to the
+   *  trash) also accepts a coworker's page whose role and department match
+   *  the registry; the secure-folder leftovers clean-up keeps the stricter
+   *  test it had. */
+  private async isUntouchedAuthorPage(p: string, coworkers = false): Promise<boolean> {
+    if (!p.toLowerCase().endsWith(".md")) return false;
+    const a = this.app.vault.adapter;
+    try {
+      const st = await a.stat(p);
+      if (st?.type !== "file" || st.size > 64 * 1024) return false;
+      // Role / department are accepted only as this person's own settings
+      // put them on their own page, and the name only as one this device
+      // knows for that author (isAuthorStubText).
+      await this.authorRegistry.load();
+      const selfId = (this.settings.authorId ?? "").trim();
+      const names = (id: string): string[] => {
+        const rec = this.authorRegistry.get(id);
+        const out = rec ? [rec.name, ...(rec.renames ?? []).flatMap((r) => [r.from, r.to])] : [];
+        if (id === selfId && this.settings.authorName) out.push(this.settings.authorName);
+        return out;
+      };
+      return isAuthorStubText(await a.read(p), {
+        id: selfId, role: this.settings.authorRole, department: this.settings.authorDepartment,
+      }, names, coworkers ? (id) => {
+        // 0.637.0 (blind review round 10): a coworker's page carries the role
+        // and department from their settings; accepted when they're the ones
+        // this device's registry knows for them.
+        const rec = id === selfId ? null : this.authorRegistry.get(id);
+        return rec ? { role: rec.role, department: rec.department } : null;
+      } : undefined);
+    } catch { return false; }
+  }
+  private async isOkfIndexFile(p: string): Promise<boolean> {
+    const a = this.app.vault.adapter;
+    try {
+      const st = await a.stat(p);
+      return st?.type === "file" && st.size <= 256 * 1024 && isOkfIndexText(await a.read(p));
+    } catch { return false; }
+  }
+
+  /** Whether `p`, one item of `l`, is still the leftover it was found as.
+   *  Asked right before that item goes (blind review: a file synced into
+   *  one of these folders after the folder-wide look must keep it in place). */
+  private async stillLeftover(l: SecureLeftovers, p: string): Promise<boolean> {
+    if (l.emptyFolders.includes(p)) return this.holdsNoFiles(p);
+    if (p === l.okfIndex) return this.isOkfIndexFile(p);
+    if (p === l.authorsDir) { const r = await this.authorPagesIn(p); return !!r && r.onlyPages && r.pages.length > 0; }
+    if (l.authorPages.includes(p)) return this.isUntouchedAuthorPage(p);
+    return false;
+  }
+
+  /** Whether `p` is a folder with no file anywhere in it (a macOS .DS_Store
+   *  doesn't count). False when it isn't a folder, or can't be read. */
+  private async holdsNoFiles(p: string, depth = 0): Promise<boolean> {
+    if (depth > 8) return false;
+    const a = this.app.vault.adapter;
+    try {
+      const st = await a.stat(p);
+      if (!st || st.type !== "folder") return false;
+      const ls = await a.list(p);
+      if (ls.files.some((x) => (x.split("/").pop() ?? "") !== ".DS_Store")) return false;
+      for (const sub of ls.folders) if (!(await this.holdsNoFiles(sub, depth + 1))) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Ask, then move what older versions left in `folders` (default: every
+   *  secure folder) to the trash. Counts only, never a name. */
+  async cleanSecureLeftovers(folders?: readonly string[]): Promise<void> {
+    const found = await this.scanSecureLeftovers(folders);
+    if (!found.length) {
+      notify(folders ? "Nothing older versions of Stashpad left is in this secure folder." : "No secure folder has files older versions of Stashpad left in it.");
+      return;
+    }
+    const where = deletedFilesGoTo(this.app);
+    const dest = where === "none"
+      ? "Obsidian is set to delete files for good (Settings → Files and links → Deleted files), so they can't be restored."
+      : where === "local" ? "They go to this vault's .trash folder, where you can restore them." : "They go to your system's trash, where you can restore them.";
+    const n = found.length;
+    const shown = new Set(found.flatMap((l) => leftoverPaths(l)));
+    new ConfirmModal(this.app, "Remove leftover files?",
+      `Older versions of Stashpad left ${secureLeftoverSummary(found)} in ${n === 1 ? "a secure folder" : `${n} secure folders`}. `
+      + "Stashpad made them itself, they hold no secure notes and none of their text, and secure folders don't use them. " + dest,
+      where === "none" ? "Delete them" : "Move to trash",
+      (ok) => { if (ok) void this.trashSecureLeftovers(found.map((l) => l.folder), shown); },
+      "Keep them", true).open();                       // Enter keeps them (blind review)
+  }
+
+  /** Looked at again right before: only what was asked about AND still has
+   *  the same shape goes (a file put into one of those folders meanwhile
+   *  keeps it, and its folder, where they are). */
+  private async trashSecureLeftovers(folders: readonly string[], asked: ReadonlySet<string>): Promise<void> {
+    const now = await this.scanSecureLeftovers(folders);
+    let moved = 0, failed = 0, skipped = 0;
+    for (const l of now) {
+      for (const p of leftoverPaths(l)) {
+        if (!asked.has(p)) { skipped++; continue; }
+        // Each item looked at once more just before it goes: the scan above
+        // ran over the whole folder, and moving the items one by one takes time.
+        if (!(await this.stillLeftover(l, p))) { skipped++; continue; }
+        const tf = this.app.vault.getAbstractFileByPath(p);
+        if (!tf) { failed++; continue; }
+        try { await trashVaultFile(this.app, tf); moved++; } catch { failed++; }
+      }
+    }
+    const left = asked.size - moved;
+    const parts: string[] = [];
+    parts.push(moved ? `Removed ${moved} leftover item${moved === 1 ? "" : "s"}.` : "Nothing was removed.");
+    if (failed) parts.push(`${failed} couldn't be removed.`);
+    else if (left > 0 || skipped) parts.push("Some had changed since, so they were left in place.");
+    notify(parts.join(" "));
+  }
+
+  /** Once per secure folder per Obsidian run, when it opens: tell the person
+   *  when older versions left files in it, with a button to review them. */
+  private secureLeftoversOffered = new Set<string>();
+  private offerSecureLeftoverCleanup(f: string): void {
+    const k = f.toLowerCase();
+    if (this.secureLeftoversOffered.has(k)) return;
+    this.secureLeftoversOffered.add(k);
+    void this.scanSecureLeftovers([f]).then((found) => {
+      if (!found.length) return;
+      const one = found.reduce((n, l) => n + leftoverItemCount(l), 0) === 1;
+      this.notifications.show({
+        message: `This secure folder has ${secureLeftoverSummary(found)} that older versions of Stashpad left in it. ${one ? "It doesn't" : "They don't"} hold any of the folder's notes.`,
+        kind: "info", category: "system", folder: f, duration: 0,
+        actions: [{ label: "Review…", onClick: () => { void this.cleanSecureLeftovers([f]); } }],
+      });
+    }, () => { /* a failed look offers nothing */ });
+  }
+
   /** 0.618.0: a file appeared inside a secure folder (dropped in Obsidian's
    *  file explorer, synced, copied by another app). Before step 4 Stashpad
    *  can't import it, and the design's auto-import (§10b) waits for step 4, so
@@ -10485,11 +11456,41 @@ export default class StashpadPlugin extends Plugin {
     if (file.path.replace(/\/+$/, "").toLowerCase() === at.replace(/^\/+|\/+$/g, "").toLowerCase()) return;
     // 0.623.0: nor is its trash subfolder (made by the first delete).
     if (file.path.replace(/\/+$/, "") === `${at.replace(/^\/+|\/+$/g, "")}/${SECURE_TRASH_DIR}`) return;
+    // 0.630.0: nor its files folder (made by the first attached file).
+    if (file.path.replace(/\/+$/, "") === `${at.replace(/^\/+|\/+$/g, "")}/${SECURE_FILES_DIR}`) return;
+    // 0.635.0: nor Replace key's `_old-key` folder, its subfolders and the old
+    // key file kept there (the sealed copies are covered below).
+    if (inOldKeyDir(at, file.path) && (!(file instanceof TFile) || file.name === OLD_KEY_FILE_NAME)) return;
+    // 0.637.0: nor the old locked files Convert to secure folder parked in
+    // `_old-key/converted/` (sealed `.stashenc` / `.stashpart`, random names).
+    if (file instanceof TFile && isConvertedOldCopy(at, file.path)) return;
+    // Round 10: nor a locked file it left in place because it changed after
+    // it was converted (renamed `_changed-…`; the outcome said why).
+    if (file instanceof TFile && isConvertedChangedCopy(at, file.path)) return;
+    // Round 25: a locked file (or its sidecar or part) from a device that
+    // hadn't caught up: its name may be a title, so it isn't named; where to
+    // unlock it is said instead.
+    // Round 43: a sidecar is a locked file's only when that locked file is
+    // there (a deleted-notes bundle's sidecar is plain, and says so below).
+    if (file instanceof TFile && (["stashenc", "stashpart"].includes(file.extension)
+      || (file.extension === "stashmeta" && !!this.app.vault.getAbstractFileByPath(file.path.replace(/\.stashmeta$/, ".stashenc"))))) { this.showLockedArrivalWarning(at); return; }
     const name = file.name;
     if (file instanceof TFile && file.parent?.path === at
       && (name === buildHomeFilename(at) || KEYSTORE_FILE_NAMES.includes(name))) return;
+    // 0.637.0 (blind review round 42): in a folder that was converted, a
+    // plain note or deleted-notes bundle arriving now (from a device that
+    // hadn't caught up) is named by its title: not named, so the saved
+    // notification history doesn't keep it.
+    // Round 43: any plain file there, not only notes (an Edit History file is
+    // named after its note); and known from settings alone (the mark's key id
+    // recorded at converting), before the key files are read.
+    const markKey = this.secureMarkerKeyId(at);
+    const converted = !!markKey && Object.values(this.settings.convertedSecureFolders ?? {}).includes(markKey);
+    const shownName = converted ? null : name;
     // 0.620.1: an encrypted note (or its hidden staging copy) isn't a plain file.
     if (file instanceof TFile && (isSecureNotePath(file.path) || isSecureNoteStagingFile(file.path))) return;
+    // 0.630.0: nor is an encrypted attached file (or its hidden staging copy).
+    if (file instanceof TFile && (isSecureFilePath(file.path) || isSecureFileStagingFile(file.path))) return;
     // 0.620.0: a renamed secure folder's Home keeps its old file name; it is
     // still the Home note (id __root__), not a dropped-in file. On a rename
     // the index may not have the moved file yet, so a small Markdown file at
@@ -10499,21 +11500,36 @@ export default class StashpadPlugin extends Plugin {
       if (cache?.frontmatter?.id === ROOT_ID) return;
       if (!cache && file.stat.size <= 64 * 1024) {
         void this.app.vault.cachedRead(file).then(
-          (t) => { if (!isHomeText(t)) this.showPlainFileWarning(at, name); },
-          () => this.showPlainFileWarning(at, name),
+          (t) => { if (!isHomeText(t)) this.showPlainFileWarning(at, shownName); },
+          () => this.showPlainFileWarning(at, shownName),
         );
         return;
       }
     }
-    this.showPlainFileWarning(at, name);
+    this.showPlainFileWarning(at, shownName);
   }
-  private showPlainFileWarning(at: string, name: string): void {
+  /** Round 43: its own once-a-minute limit (a locked file's notice mustn't
+   *  hold back the warning about a plain one arriving with it). */
+  private lockedArrivalWarnedAt = new Map<string, number>();
+  private showLockedArrivalWarning(at: string): void {
+    const now = Date.now();
+    if (now - (this.lockedArrivalWarnedAt.get(at) ?? 0) < 60_000) return;
+    this.lockedArrivalWarnedAt.set(at, now);
+    const folderName = at.split("/").pop() || at;
+    this.notifications.show({
+      message: `A locked file from another device arrived in the secure folder **${folderName}**. It's still encrypted. A secure folder can't hold it as notes: unlock it into a normal folder from Encryption settings → the folder → “Locked files from another device”.`,
+      kind: "warning", category: "system", folder: at, duration: 0,
+    });
+  }
+  private showPlainFileWarning(at: string, name: string | null): void {
     const now = Date.now();
     if (now - (this.secureDropWarnedAt.get(at) ?? 0) < 60_000) return;
     this.secureDropWarnedAt.set(at, now);
     const folderName = at.split("/").pop() || at;
     this.notifications.show({
-      message: `“${name}” was added to the secure folder **${folderName}** as a plain, unencrypted file. Stashpad can't import files into a secure folder yet, so it left it as it is. Move it out, or delete it if it shouldn't be readable.`,
+      message: name === null
+        ? `A plain, unencrypted file was added to the secure folder **${folderName}** (from a device that hadn't caught up with its conversion?). Stashpad can't import files into a secure folder yet, so it left it as it is. Move it out, or delete it if it shouldn't be readable.`
+        : `“${name}” was added to the secure folder **${folderName}** as a plain, unencrypted file. Stashpad can't import files into a secure folder yet, so it left it as it is. Move it out, or delete it if it shouldn't be readable.`,
       kind: "warning", category: "system", folder: at, duration: 0,
     });
   }
@@ -10575,29 +11591,115 @@ export default class StashpadPlugin extends Plugin {
     if (this.encryption.isFolderUnlocked(folder)) return this.encryption.getFolderKey(folder);
     if (await this.encryption.tryAutoUnlockFolder(folder)) return this.encryption.getFolderKey(folder);
     const name = folder.split("/").pop() || folder;
+    // 0.635.0 (review round 2): the folder's key file holds a key this device
+    // has seen replaced (the new key's synced copy was deleted, damaged or
+    // swapped). It's never opened here again: say why instead of asking.
+    if (this.encryption.isRetiredFolderKey(folder)) {
+      notify(`“${name}” can't be opened here: its key file holds the folder's OLD key, which was replaced. Stashpad won't use it again on this device, so nothing new is sealed with a key that may have leaked. The new key's file (_stashpad-key.stashkey in the folder) may have been deleted or changed: restore it from your sync service's history, or from the device that replaced the key.`, 0);
+      return null;
+    }
     // 0.617.0: a secure folder opened for the first time on this device (phone,
     // new computer, reinstall) takes its password OR its recovery key.
     const secure = this.encryption.isSecureFolderKey(folder);
+    // 0.634.0: one that has a password of the person's own gets "Forgot your
+    // password? Use the recovery key" (design §4). The box takes either way in
+    // regardless; the link makes the recovery key findable, and a recovery
+    // key entered through it goes on to "Choose a new password".
+    const ownPw = secure && this.encryption.secureHasOwnPassword(folder);
+    // 0.639.0: a converted folder with no recovery key opens with the
+    // person's password only: no "or recovery key", no Forgot link.
+    const pwOnly = secure && !ownPw && this.encryption.secureNoRecoveryKey(folder);
+    // 0.634.1: something already saved here for this folder (it didn't open
+    // it, or this window wouldn't be up) → ask what happens to it instead of
+    // showing the Remember box (user decision 2026-12-02: Replace by default,
+    // Forget removes it and its backups for real, a secure folder's saved
+    // recovery key too, not while its "not saved yet" reminder is on).
+    const savedChoice = this.encryption.keychainAvailable() && this.encryption.hasSavedFolderSecret(folder)
+      ? unlockSavedChoice(secure, this.encryption.folderKeyEntry(folder)?.folderPath ?? folder, this.settings.folderEncPrefs ?? {}, this.encryption.secureKeyLine(this.encryption.folderKeyEntry(folder)?.folderPath ?? folder), pwOnly, this.encryption.mayHoldRecoveryKey(folder))   // round 65: strict reads
+      : undefined;
+    const remembering = this.encryption.keychainAvailable() && !savedChoice
+      ? " You only need to do this once on this device if you keep “Remember on this device” ticked." : "";
+    let forgot = false;
+    let cancelled = false;      // 0.639.0 (review round 49)
+    let rememberBox = true;     // review round 5: handed on, so an unticked box is respected
+    let savedAnswer: "replace" | "keep" | "forget" | undefined;
     const ok = await new Promise<boolean>((resolve) => {
       new EncryptionPasswordModal(this.app, {
-        mode: "unlock", offerKeychain: true,
+        mode: "unlock", offerKeychain: true, savedChoice,
         title: `Unlock “${name}”`,
         // 0.617.1: mention the checkbox only when it's shown (no keychain → no box).
         intro: !secure ? "Enter this folder's password."
-          : this.encryption.keychainAvailable()
-            ? "Enter this folder's password or recovery key. You only need to do this once on this device if you keep “Remember on this device” ticked."
-            : "Enter this folder's password or recovery key.",
-        currentPlaceholder: secure ? "Password or recovery key" : undefined,
-        onSubmit: async ({ current, remember }) => {
-          const okPw = await this.encryption.unlockFolder(folder, current!, remember);
-          if (!okPw) return "Wrong password. Try again.";
+          : ownPw || pwOnly ? `Enter your password for this folder.${remembering}`
+            : `Enter this folder's password or recovery key.${remembering}`,
+        currentPlaceholder: !secure ? undefined : ownPw || pwOnly ? "Password" : "Password or recovery key",
+        altLink: ownPw ? {
+          text: "Forgot your password? Use the recovery key",
+          intro: "Enter this folder's recovery key. Once it opens, you can choose a new password.",
+          placeholder: "Recovery key",
+          backText: "Use your password instead",
+        } : undefined,
+        onSubmit: async ({ current, remember, alt, saved }) => {
+          const okPw = await this.encryption.unlockFolder(folder, current!, remember, saved);
+          if (!okPw) {
+            // 0.635.0 (review round 3): the password opened a key file that
+            // claims to replace the folder's key without carrying it.
+            if (this.encryption.takeUnlockRefusal(folder) === "invalid-replacement") {
+              return "That opened this folder's key file, but the file says it replaced the folder's key without carrying it, so it may have been planted. Stashpad won't use it. Restore the folder's key file (_stashpad-key.stashkey) from your sync service's history, or from the device that last changed the key.";
+            }
+            return alt ? "That recovery key doesn't open this folder. Check it and try again." : "Wrong password. Try again.";
+          }
+          // Typed the password into the recovery-key box: they remembered it.
+          forgot = !!alt && normalizeRecoveryKey(current!) !== null;
+          rememberBox = remember;
+          savedAnswer = saved;
+          // 0.634.1: forget only after a successful unlock (a wrong password
+          // changes nothing).
+          if (saved === "forget") {
+            // The folder is open by now: a keychain failure here must not
+            // keep the window up over it (it reports what it couldn't do).
+            try { await this.reportForgottenSecrets(folder, name, secure && !pwOnly); }
+            catch { notify(`“${name}” is unlocked, but its saved password couldn't be forgotten on this device.`); }
+          }
+          // 0.639.0 (review round 49): the window was closed while it was
+          // checking (allowed) and the caller has gone on without it. A
+          // secure folder's key opened now would stay open with no session
+          // and so no idle lock: lock it again (unless a session has it).
+          if (cancelled) {
+            if (secure) this.lockKeyIfNoSession(this.encryption.folderKeyEntry(folder)?.folderPath ?? folder);
+            return null;
+          }
           resolve(true);
           return null;
         },
-        onCancel: () => resolve(false),
+        onCancel: () => { cancelled = true; resolve(false); },
       }).open();
     });
+    if (ok && forgot) {
+      // After the unlock window has closed (it closes right after this
+      // resolves), and without holding up the folder's opening.
+      const owner = this.encryption.folderKeyEntry(folder)?.folderPath ?? folder;
+      // 0.634.1: "Keep the saved one" holds for the new password too.
+      const keepSaved = savedAnswer === "keep";
+      window.setTimeout(() => { void openSecureOwnPassword(this, owner, "forgot", undefined, { remember: rememberBox, keepSaved }); }, 0);
+    }
     return ok ? this.encryption.getFolderKey(folder) : null;
+  }
+
+  /** 0.634.1: "Forget it on this device", then a notice that says what went
+   *  and that copies may remain elsewhere. Counts only, never a value. Used by
+   *  this unlock window and settings' own (ordinary folders). */
+  async reportForgottenSecrets(folder: string, name: string, secure: boolean): Promise<void> {
+    const r = await this.encryption.forgetFolderSecrets(folder);
+    const what = secure ? "password and recovery key" : "password";
+    const entries = (n: number): string => `${n} saved ${n === 1 ? "entry" : "entries"}`;
+    const lines = [r.forgotten > 0
+      ? `Forgot “${name}”'s saved ${what} on this device.`
+      : r.failed > 0
+        ? `Couldn't forget “${name}”'s saved ${what} on this device.`
+        : `Nothing was saved for “${name}” on this device any more.`];
+    if (r.failed > 0) lines.push(`${entries(r.failed)} couldn't be removed from the keychain.`);
+    lines.push("Copies may remain in backups, on other devices or in copies of this vault.");
+    notify(lines.join(" "), 12000);
   }
 
   /** 0.112.0: FAST encryption-state check — replaces a full recursive adapter
@@ -10629,6 +11731,17 @@ export default class StashpadPlugin extends Plugin {
     const isTrash = (p: string): boolean => this.isTrashBlobPath(p);
     let live = false, trash = false;
     for (const f of this.app.vault.getFiles()) {
+      // 0.636.0 (blind review round 3): a split cut short (`.stashsplit`) or a
+      // parked copy (`.stashold`) is sealed with a folder key too; removing
+      // encryption must not drop the key under it unnoticed.
+      // Round 5: only the ones that may hold the ONLY copy: a split cut short
+      // and an "Unlock what's here" remainder (`-unread`). The old one-file
+      // copies a split parked duplicate notes that are split (or unlocked)
+      // now, so they don't hold "Decrypt everything" up.
+      // 0.641.0: "-unread" anywhere in the name, any case: a sync app's
+      // conflict copy ("…-unread (1)") is the same remainder. The strict check
+      // below also reads the bytes of every other parked copy.
+      if (f.extension === "stashsplit" || (f.extension === "stashold" && /-unread/i.test(f.basename))) { live = true; continue; }
       if (f.extension !== "stashenc") continue;
       if (isTrash(f.path)) trash = true; else live = true;
       if (live && trash) return { live, trash };
@@ -10647,20 +11760,137 @@ export default class StashpadPlugin extends Plugin {
    *  returns, so a `.stashenc` the user trashed there would otherwise be erased
    *  silently. Two listings, not a full vault walk. Live blobs only ever live in
    *  normal (indexed) Stashpad folders, so live detection stays on the fast path. */
-  async encryptionStateStrict(): Promise<{ live: boolean; trash: boolean }> {
+  async encryptionStateStrict(): Promise<{ live: boolean; trash: boolean; parked: number; liveOther: boolean }> {
     const s = this.encryptionState();
     let trash = s.trash;
+    // 0.641.0: a parked "Unlock what's here" remainder holds notes no other
+    // copy has, and is told apart by its BYTES (a split group index), as
+    // Convert does: a renamed or conflict copy must still count as locked, or
+    // "Remove encryption" would drop the key under the only copy. Counted
+    // apart (`parked`) so the caller can say what it is: "Decrypt everything"
+    // can't clear it, and "Delete locked content" would destroy it.
+    // `liveOther`: anything else still locked (a locked bundle, a split cut
+    // short, a lock still being written).
+    let liveOther = false, parked = 0;
+    for (const f of this.app.vault.getFiles()) {
+      if (f.extension === "stashsplit") { liveOther = true; continue; }
+      if (f.extension === "stashenc") { if (!this.isTrashBlobPath(f.path)) liveOther = true; continue; }
+      if (f.extension === STASHOLD_EXT && await this.isParkedGroupFile(f.path)) parked++;
+    }
+    for (const p of this.pendingEncBlobs) if (!this.isTrashBlobPath(p)) liveOther = true;
     if (!trash) {
       try { trash = (await listDeletedBlobs(this.app, this.trashSubfolderDirs())).length > 0; } catch { /* ignore */ }
     }
     if (!trash) {
+      // Obsidian's vault-local trash (a dot-folder vault.getFiles() never
+      // lists), top level only, as before 0.641.0. Review round 4: walking it
+      // into subfolders brought false alarms and cost; what can sit deeper
+      // (a deleted folder or `_old-bundles`) is item D's "Remove encryption"
+      // step, which lists leftovers properly.
       try {
         const t = await this.app.vault.adapter.list(OBSIDIAN_TRASH_DIR);
         trash = t.files.some((f) => f.endsWith(".stashenc"));
       } catch { /* no .trash dir — fine */ }
     }
-    return { live: s.live, trash };
+    return { live: liveOther || parked > 0, trash, parked, liveOther };
   }
+
+  /** 0.644.0 (D, group 1): sealed leftovers that keep "Remove encryption" on
+   *  "still locked" although "Decrypt everything" can't clear them: splits
+   *  into separate files cut short (`.stashsplit`), with the lockable folders
+   *  they're in (names only, for the message). */
+  lockedLeftoverSummary(): { splits: number; folders: string[] } {
+    const keyFolders = this.encryption.ownKeyFolders();
+    const folders = new Set<string>();
+    let splits = 0;
+    for (const f of this.app.vault.getFiles()) {
+      if (f.extension !== "stashsplit") continue;
+      splits++;
+      const owner = keyFolders.filter((k) => f.path.startsWith(`${k}/`)).sort((x, y) => y.length - x.length)[0];
+      folders.add((owner ?? f.parent?.path ?? "").split("/").pop() || "(vault)");
+    }
+    return { splits, folders: [...folders].sort() };
+  }
+  /** The words for lockedLeftoverSummary, or "" when there's nothing. */
+  lockedLeftoverWords(): string {
+    const s = this.lockedLeftoverSummary();
+    if (!s.splits) return "";
+    const where = s.folders.map((n) => `“${n}”`).join(", ");
+    return `${s.splits === 1 ? "A split into separate files was" : `${s.splits} splits into separate files were`} cut short in ${where} and still ${s.splits === 1 ? "holds" : "hold"} locked notes. Finish ${s.splits === 1 ? "it" : "them"} with “Split into separate files…” (Per-Folder Passwords, pick the folder); “Clean up leftovers…” there shows any that can simply go.`;
+  }
+
+  /** 0.641.0: is this `.stashold` a parked "Unlock what's here" remainder
+   *  (notes no other copy has)? Its name says "-unread", or its bytes are a
+   *  split group index; one that can't be read can't be ruled out (true). A
+   *  split's own old copies are named by their 32-hex group id
+   *  (`_old-bundles/<group id>.stashold`, one-file bundles of notes that are
+   *  split now), and a sync app's conflict copy keeps that id at the start
+   *  ("<id> (1)"). The name alone never rules a file out (review round 3: a
+   *  remainder renamed by hand to "<id>.stashold" slipped through). Round 5:
+   *  no size guess either (a remainder keeps its manifest inline, so it can
+   *  pass 1 MB): on desktop only the first 8 bytes are read (Node's file API
+   *  through the adapter), so large old copies cost nothing; elsewhere the
+   *  whole file is read, except an old-copy-named file over 16 MB (an index
+   *  that big would need ~100k held-back notes). A file that's in the index
+   *  but no longer on disk isn't counted; any other read failure can't be
+   *  ruled out (true). */
+  private async isParkedGroupFile(path: string): Promise<boolean> {
+    const a = this.app.vault.adapter;
+    const name = path.slice(path.lastIndexOf("/") + 1);
+    const base = name.slice(0, name.length - STASHOLD_EXT.length - 1);
+    if (/-unread/i.test(base)) return await a.exists(path).catch(() => true);   // round 6: listed but gone → not counted
+    const oldCopyName = isGroupId(base.slice(0, 32)) && !/^[0-9a-f]/.test(base.slice(32));
+    let st: { size?: number; mtime?: number } | null = null;
+    try { st = await a.stat(path); } catch { st = null; }
+    if (!st) return await a.exists(path).catch(() => true);   // round 3: gone from disk → not counted
+    const size = typeof st.size === "number" ? st.size : Infinity;
+    // Review round 4: the removal flow runs this check 3-4 times; a file
+    // unchanged since the last read (same size and modified time) isn't read
+    // again. Only definite answers are kept.
+    const memo = `${path}\u0000${size}\u0000${st.mtime ?? 0}`;
+    const known = this.parkedFileMemo.get(memo);
+    if (known !== undefined) return known;
+    try {
+      let head = await this.readFirstBytes(path, 8);
+      if (!head) {
+        if (oldCopyName && size > 16 * 1024 * 1024) return false;
+        head = new Uint8Array(await a.readBinary(path));
+      }
+      const yes = isGroupIndex(head);
+      if (this.parkedFileMemo.size > 2000) this.parkedFileMemo.clear();
+      this.parkedFileMemo.set(memo, yes);
+      return yes;
+    } catch {
+      // Round 6: a file named like a split's old copy that can't be read
+      // right now (evicted to the cloud while offline, say) is taken as the
+      // old copy its name says: counting it left only "Delete locked
+      // content" as a way out. Any other unreadable file can't be ruled out.
+      if (oldCopyName) return false;
+      return await a.exists(path).catch(() => true);
+    }
+  }
+  /** 0.641.0 (review round 5): the first `n` bytes of a vault file without
+   *  reading the rest, where the desktop adapter exposes Node's file API;
+   *  null elsewhere (the caller reads the whole file). Throws on a read
+   *  error. */
+  /** 0.644.0: also used by Clean up leftovers (src/locked-leftovers.ts) to
+   *  read the plain header of every locked file without reading it whole. */
+  async readFirstBytes(path: string, n: number): Promise<Uint8Array | null> {
+    const adapter = this.app.vault.adapter;
+    if (!Platform.isDesktopApp || !(adapter instanceof FileSystemAdapter)) return null;
+    type Handle = { read(b: Uint8Array, off: number, len: number, pos: number): Promise<{ bytesRead: number }>; close(): Promise<void> };
+    const fsp = (adapter as unknown as { fsPromises?: { open?: (p: string, flags: string) => Promise<Handle> } }).fsPromises;
+    if (!fsp || typeof fsp.open !== "function") return null;
+    const fh = await fsp.open(adapter.getFullPath(path), "r");
+    try {
+      const buf = new Uint8Array(n);
+      const r = await fh.read(buf, 0, n, 0);
+      return buf.slice(0, r.bytesRead);
+    } finally { try { await fh.close(); } catch { /* best effort */ } }
+  }
+  /** 0.641.0 (review round 4): isParkedGroupFile's answers by path, size and
+   *  modified time, for this session. */
+  private parkedFileMemo = new Map<string, boolean>();
 
   // ---- 0.138.0: re-encrypt watchlist (smart sweep) ----
   // A subtree that WAS encrypted and got unlocked to plaintext goes on the
@@ -10762,6 +11992,7 @@ export default class StashpadPlugin extends Plugin {
     const lockedRoots = new Set((this.settings.lockedSubtrees ?? []).map((e) => e.rootId));
     for (const [folder, p] of Object.entries(this.settings.folderEncPrefs ?? {})) {
       if (!p?.encryptContent) continue;
+      if (this.secureOrConvertingFolderOf(folder)) continue;   // 0.637.1 (round 59)
       const plain = this.app.vault.getMarkdownFiles().filter((f) => {
         if ((f.parent?.path?.replace(/\/+$/, "") ?? "") !== folder) return false;
         const id = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
@@ -10818,6 +12049,10 @@ export default class StashpadPlugin extends Plugin {
     };
     for (const f of this.app.vault.getFiles()) {
       const folder = f.parent?.path?.replace(/\/+$/, "") ?? "";
+      // 0.637.0 (blind review round 46): a secure folder's plain leftovers
+      // (a companion a conversion had to keep) aren't Lock's to fold: its
+      // fold does nothing there, and the sweep would call that done.
+      if (this.secureFolderOf(folder)) continue;
       if (f.extension === "stashenc") managed.add(folder);
       if (extFor(f.name)) { const arr = byFolder.get(folder) ?? []; arr.push(f.path); byFolder.set(folder, arr); }
     }
@@ -10852,6 +12087,9 @@ export default class StashpadPlugin extends Plugin {
    *  whole folder needlessly. */
   async foldOrphanedCompanions(folder: string): Promise<{ folded: number; standalone: number; failed: number }> {
     const cleaned = folder.replace(/\/+$/, "");
+    // Round 23: a secure folder has no plain notes or companions to fold (and
+    // its old locked files must never be unlocked there).
+    if (this.secureFolderOf(cleaned)) return { folded: 0, standalone: 0, failed: 0 };
     const dek = await this.ensureFolderUnlocked(cleaned);
     if (!dek) return { folded: 0, standalone: 0, failed: 0 };
     const exts = (this.settings.encryptCompanionExts ?? [])
@@ -10883,9 +12121,10 @@ export default class StashpadPlugin extends Plugin {
       try { rootId = (await readLockedMeta(this.app, blob))?.rootId as StashpadId | undefined; } catch { /* unreadable meta */ }
       if (!rootId) continue; // not a note-subtree blob (e.g. a rawfolder bundle) — skip
       try {
-        if (await this.unlockBundleAt(blob, { silent: true })) {
-          await this.lockNoteSubtree(cleaned, rootId, null, { silent: true });
-        }
+        // 0.642.0: re-lock the root by the id it came back with (an id clash
+        // renames it; the old id would lock a different note).
+        const u = await this.unlockBundleAtResult(blob, { silent: true });
+        if (u.ok) await this.lockNoteSubtree(cleaned, u.rootId ?? rootId, null, { silent: true });
       } catch (e) { console.warn("[Stashpad] orphan-fold cycle failed", blob, e); failed++; }
     }
     const afterFold = orphanFilesNow();
@@ -10951,11 +12190,41 @@ export default class StashpadPlugin extends Plugin {
     ).open();
   }
 
+  /** 0.636.0 (§10a): does a lock whose `.stashenc` lands in `folder` write a
+   *  split subtree (one sealed file per note)? Yes when "Split into separate
+   *  files" ran on that folder or on the nearest enclosing folder that has
+   *  encryption prefs (an archive subfolder follows its Stashpad folder). */
+  isSplitLockFolder(folder: string): boolean {
+    const prefs = this.settings.folderEncPrefs ?? {};
+    const f = folder.replace(/^\/+|\/+$/g, "");
+    if (prefs[f]) return prefs[f].splitLocked === true;
+    // Blind review round 4: only the folder's own archive (`<F>/archive/…`)
+    // follows F; a nested Stashpad folder never inherits the split (an older
+    // Stashpad on another device couldn't open what it then locks).
+    const at = f.search(/(^|\/)archive(\/|$)/);
+    if (at <= 0) return false;
+    return prefs[f.slice(0, at)]?.splitLocked === true;
+  }
+
   async lockNoteSubtree(folder: string, rootId: StashpadId, prevSibling: StashpadId | null = null, opts: { silent?: boolean; blobFolder?: string; hideTitle?: boolean } = {}): Promise<LockResult | null> {
     // Encrypt under the key of the folder the BLOB will live in (archive moves put
     // the blob in opts.blobFolder, not the source folder), so opening that folder
     // later decrypts it. Falls back to the vault DEK when the folder has no own key.
     const keyFolder = (opts.blobFolder ?? folder).replace(/\/+$/, "");
+    // 0.637.0 (blind review round 1): never while the folder is being
+    // converted to a secure folder (the idle re-lock, Lock folder, a menu):
+    // a new locked file made then would be left behind in the secure folder.
+    if (isConverting(folder) || isConverting(keyFolder)) {
+      if (!opts.silent) notify("This folder is being converted to a secure folder. Wait for it to finish.");
+      return null;
+    }
+    // 0.637.1 (round 59): the backstop for every caller (a stale "Encrypt
+    // again", Encrypt all, a menu): Lock never makes a locked file, named by
+    // the note's title, inside a secure folder.
+    if (this.secureFolderOf(folder) || this.secureFolderOf(keyFolder)) {
+      if (!opts.silent) notify("A secure folder's notes are always encrypted: Lock doesn't apply there.");
+      return null;
+    }
     const dek = await this.ensureFolderUnlocked(keyFolder);
     if (!dek) return null;
     try {
@@ -10975,7 +12244,7 @@ export default class StashpadPlugin extends Plugin {
         const v = leaf.view as { flushFrontmatterSync?: () => Promise<void> };
         if (typeof v.flushFrontmatterSync === "function") await v.flushFrontmatterSync();
       }
-      const r = await lockSubtree(this.app, folder, rootId, dek, prevSibling, hideTitle, opts.blobFolder, this.settings.encryptCompanionExts ?? []);
+      const r = await lockSubtree(this.app, folder, rootId, dek, prevSibling, hideTitle, opts.blobFolder, this.settings.encryptCompanionExts ?? [], { split: this.isSplitLockFolder(keyFolder) });
       this.pendingEncBlobs.add(r.blobPath); // fast-state index: cover the pre-vault-index window
       // 0.211.6 (L7): a hide-title lock removes the plaintext file, but a structure
       // snapshot written moments earlier still holds that note's title — and the
@@ -11019,18 +12288,121 @@ export default class StashpadPlugin extends Plugin {
     }
   }
 
+  /** 0.637.0 (blind review round 28): unlock a locked file left in a secure
+   *  folder (from another device) into the normal folder `destFolder`, with
+   *  the first of `deks` that opens it (its key may be one from before a
+   *  Replace key). Nothing changes on a key that doesn't open it. */
+  async unlockLockedFileWith(blobPath: string, destFolder: string, deks: readonly Uint8Array[]): Promise<boolean> {
+    const dest = destFolder.replace(/\/+$/, "");
+    if (!dest || this.secureFolderOf(dest)) return false;
+    // Round 47: the key that opens it is found first (reading changes
+    // nothing); then ONE unlock with it. A failure from there on (part-way
+    // through the import, removing the locked file) is thrown, not taken for
+    // a wrong key: the caller says it stopped part-way.
+    let dek: Uint8Array | null = null;
+    for (const d of deks) {
+      try {
+        const r = await readLockedEntries(this.app.vault.adapter as unknown as Parameters<typeof readLockedEntries>[0], blobPath, d);
+        if (r.damaged.length) return false;   // parts that won't open here: it stays as it is
+        dek = d;
+        break;
+      } catch { /* not this key */ }
+    }
+    if (!dek) return false;
+    await this.unlockBundleCore(blobPath, dek, dest);
+    this.pendingEncBlobs.delete(blobPath);
+    this.settings.lockedSubtrees = (this.settings.lockedSubtrees ?? []).filter((e) => e.blob !== blobPath);
+    try { await this.saveSettings(); } catch { /* the registry line stays until the next save; the notes are out */ }
+    return true;
+  }
+  /** 0.637.0 (blind review round 23): a converted secure folder may still
+   *  hold old locked files (its old copy in `_old-key/converted/`, a
+   *  `_changed-…` file): unlocking one there would write plain notes into the
+   *  secure folder. Every unlock refuses a destination inside a secure folder. */
+  private static readonly SECURE_NO_UNLOCK = "A secure folder holds only encrypted notes, so a locked file can't be unlocked into it. One from another device (changed or locked there after this folder was converted) can be unlocked into a normal folder: Encryption settings → the folder → “Locked files from another device”.";
   /** 0.98.0 (Phase 2): unlock a `.stashenc` bundle back into its folder. */
   /** Decrypt ONE bundle into its folder and return the unlock result. Does NOT
    *  touch `lockedSubtrees` / settings — the caller updates them — so bulk callers
    *  can batch a single save instead of one `data.json` write per bundle. Throws
    *  on failure (caller decides how loud). */
-  private async unlockBundleCore(blobPath: string, dek: Uint8Array, destFolder?: string): Promise<{ notesWritten: number; restoredTo: string }> {
+  /** 0.643.0 review: is `blobPath` a split index whose notes another split
+   *  index next to it also holds (identical entries)? Only looked at when one
+   *  of them has a sync-conflict name (that's how a twin arises), so a normal
+   *  unlock reads nothing extra. Anything that can't be read: no twin. True
+   *  only when one of the copies opens completely (Clean up keeps that one). */
+  private async splitCopyHasTwin(blobPath: string, dek: Uint8Array): Promise<boolean> {
+    const dir = blobPath.slice(0, Math.max(0, blobPath.lastIndexOf("/")));
+    const siblings = this.app.vault.getFiles()
+      .filter((f) => f.extension === "stashenc" && f.path !== blobPath && (f.parent?.path ?? "").replace(/^\/$/, "") === dir && !this.isTrashBlobPath(f.path))
+      .map((f) => f.path);
+    if (!siblings.length || !(isConflictCopy(blobPath) || siblings.some((p) => isConflictCopy(p)))) return false;
+    const a = this.app.vault.adapter;
+    const sig = async (p: string): Promise<string | null> => {
+      try {
+        // A one-file bundle is never a twin: check the header before reading it whole.
+        const head = await this.readFirstBytes(p, 16);
+        if (head && !isGroupIndex(head)) return null;
+        const bytes = new Uint8Array(await a.readBinary(p));
+        return isGroupIndex(bytes) ? groupSignature(await openGroupIndex(bytes, dek)) : null;
+      } catch { return null; }
+    };
+    const mine = await sig(blobPath);
+    if (!mine) return false;
+    const twins: string[] = [];
+    for (const p of siblings) if (await sig(p) === mine) twins.push(p);
+    if (!twins.length) return false;
+    // Re-review: refuse only when Clean up can settle it, i.e. one of the
+    // copies opens completely (it keeps that one). If none does, refusing
+    // would lock the readable notes away for good: the unlock goes ahead
+    // (and offers "Unlock what's here" as usual).
+    for (const p of [blobPath, ...twins]) if (await lockedSubtreeOpensFully(a, p, dek)) return true;
+    return false;
+  }
+
+  private async unlockBundleCore(blobPath: string, dek: Uint8Array, destFolder?: string, allowMissing = false, rootBefore: StashpadId | null = null): Promise<UnlockBundleResult> {
     const folder = (destFolder ?? blobPath.replace(/\/[^/]*$/, "")).replace(/\/+$/, "");
+    // Round 23: the backstop for every caller (the callers refuse first, quietly).
+    if (this.secureFolderOf(folder)) throw new Error("its destination is a secure folder");
     // Disk frontmatter, not metadataCache (lags after lock churn) — a stale
     // miss here re-pins an unlocked nested note to ROOT in importStashZip.
     // 0.517.7: via idsInFolder (same disk scan, up to 8 reads requested at once; still serial on desktop).
     const existing = await this.idsInFolder(folder);
-    return unlockBundle(this.app, blobPath, dek, existing, destFolder, this.stashpadFolderTest());
+    // 0.643.0 review (stored twice): two devices that split the same group
+    // leave two split copies of the same notes (one under a sync-conflict
+    // name). Unlocking both would bring every note back twice, so a copy
+    // with a twin is refused; Clean up keeps the one that opens completely.
+    if (await this.splitCopyHasTwin(blobPath, dek)) {
+      throw new Error("these locked notes are stored twice (two devices split this folder at the same time). Run “Clean up leftovers…” in this folder's Encryption settings first: it keeps the copy that opens completely and moves the other to the trash. Then unlock");
+    }
+    // Round 58: an attached file is never reused from inside a secure folder
+    // (a plain leftover there): the unlocked note gets its own copy.
+    const r = await unlockBundle(this.app, blobPath, dek, existing, destFolder, this.stashpadFolderTest(), { allowMissing, noReuse: (p) => !!this.secureOrConvertingFolderOf(p) });
+    this.reportDamagedUnlock(r, !!rootBefore && r.damaged > 0 && r.idRemap[rootBefore] === undefined);
+    return r;
+  }
+
+  /** 0.636.0: a split locked subtree unlocked with some files that wouldn't
+   *  open. Counts only (no titles or names): the readable notes are back, the
+   *  encrypted copies are parked in `_old-bundles/`. Stays until dismissed.
+   *  0.642.0 (D, group 2): files held back WITH the unreadable ones are
+   *  counted apart from them, and it says when the top note is among them and
+   *  when notes came back without the note they were under (they go back
+   *  under it once it's put back and unlocked). */
+  private reportDamagedUnlock(r: UnlockBundleResult, rootHeld = false): void {
+    if (!r.damaged) return;
+    const dir = r.parkedAt ? r.parkedAt.slice(0, r.parkedAt.lastIndexOf("/")) : "_old-bundles";
+    const n = r.damaged, k = r.keptWith ?? 0, w = r.waiting ?? 0;
+    const files = (x: number): string => (x === 1 ? "1 file" : `${x} files`);
+    // Only after "Unlock what's here" (anything unreadable refuses otherwise).
+    const parts = [
+      `⚠️ Unlocked what could be read. ${n === 1 ? "1 of its files" : `${n} of its files`} couldn't be read and stay${n === 1 ? "s" : ""} locked`
+        + (k ? `, with ${files(k)} kept with ${n === 1 ? "it" : "them"} so nothing comes back in pieces` : "")
+        + `, in “${dir}”.`,
+      rootHeld ? "Its top note is one of them." : "",
+      w ? `${w === 1 ? "1 note" : `${w} notes`} came back without the note ${w === 1 ? "it was" : "they were"} under, so ${w === 1 ? "it's" : "they're"} at the top for now; ${w === 1 ? "it goes" : "they go"} back under it when that note is unlocked.` : "",
+      `Put ${n + k === 1 ? "it" : "them"} back from Encryption settings once the missing ${n === 1 ? "file arrives" : "files arrive"}.`,
+    ];
+    notify(parts.filter(Boolean).join(" "), 0);
   }
 
   /** 0.559.0 (fold): move ONE locked bundle into another folder, re-encrypted
@@ -11051,22 +12423,29 @@ export default class StashpadPlugin extends Plugin {
     const resident = blobPath.replace(/\/[^/]*$/, "").replace(/\/+$/, "");
     const dest = destFolder.replace(/\/+$/, "");
     const keyFolder = (opts.blobFolder ?? dest).replace(/\/+$/, "");
+    // Round 23: never through plain notes inside a secure folder.
+    if (this.secureFolderOf(dest) || this.secureFolderOf(keyFolder)) return { status: "left", reason: "the destination is a secure folder" };
     const meta = await readLockedMeta(this.app, blobPath);
     if (!meta?.rootId) return { status: "left", reason: "its sidecar is missing" };
     if (!(await this.encryption.recheckFolderKeyOnDisk(dest))) return { status: "left", reason: `“${dest.split("/").pop()}” has no encryption key` };
     const srcKey = await this.ensureFolderUnlocked(resident);
     if (!srcKey) return { status: "left", reason: "the old folder's key wasn't unlocked" };
+    // Re-review (0.644.0): a fold / folder split moves locked notes by
+    // unlocking and re-locking them; a copy stored twice would come out as two
+    // separately locked copies under fresh names. Same refusal as an unlock.
+    if (await this.splitCopyHasTwin(blobPath, srcKey)) return { status: "left", reason: "its notes are stored twice (two devices split the folder at once): run “Clean up leftovers…” on the folder these locked notes are in (Encryption settings) first" };
     if (!(await this.ensureFolderUnlocked(keyFolder))) return { status: "left", reason: "the destination's key wasn't unlocked" };
     const sidecar = blobPath.replace(/\.stashenc$/, ".stashmeta");
-    const blobBytes = await adapter.readBinary(blobPath);
-    const sideText = await adapter.read(sidecar).catch(() => null);
+    // 0.636.0: every file of the locked subtree (a split one's parts too), so
+    // putting it back never leaves an index pointing at missing parts.
+    const original = await snapshotLockedSubtree(adapter, blobPath, sidecar);
+    if (!original) return { status: "left", reason: "its locked file couldn't be read" };
     const regEntry = (this.settings.lockedSubtrees ?? []).find((e) => e.blob === blobPath);
     const restoreOriginal = async (): Promise<void> => {
       // Its folder may be gone by now (an unfold removes the emptied
       // from-<name> folders), and writeBinary doesn't create parents.
       await this.ensureVaultFolder(blobPath.slice(0, blobPath.lastIndexOf("/")));
-      if (!(await adapter.exists(blobPath))) await adapter.writeBinary(blobPath, blobBytes);
-      if (sideText !== null && !(await adapter.exists(sidecar))) await adapter.write(sidecar, sideText);
+      await restoreLockedSnapshot(adapter, original, blobPath);
       if (regEntry && !(this.settings.lockedSubtrees ?? []).some((e) => e.blob === blobPath)) {
         this.settings.lockedSubtrees = [...(this.settings.lockedSubtrees ?? []), regEntry];
         await this.saveSettings();
@@ -11078,7 +12457,8 @@ export default class StashpadPlugin extends Plugin {
     const before = new Set(this.filesUnder(dest));
     try {
       const existing = await this.idsInFolder(dest);
-      const r = await unlockBundle(this.app, blobPath, srcKey, existing, dest, this.stashpadFolderTest(), { reparentRootsTo: opts.reparentTo });
+      const r = await unlockBundle(this.app, blobPath, srcKey, existing, dest, this.stashpadFolderTest(), { reparentRootsTo: opts.reparentTo, noReuse: (p) => !!this.secureOrConvertingFolderOf(p) });
+      this.reportDamagedUnlock(r);
       this.pendingEncBlobs.delete(blobPath);
       this.settings.lockedSubtrees = (this.settings.lockedSubtrees ?? []).filter((e) => e.blob !== blobPath);
       await this.saveSettings();
@@ -11104,11 +12484,14 @@ export default class StashpadPlugin extends Plugin {
         // Original FIRST, then drop the new copy: if writing the original back
         // fails, this throws with the new blob still on disk — never zero copies.
         undo: async () => {
+          // 0.637.0 (blind review round 35): never back into a folder that is
+          // secure now (a locked file with its plain-title sidecar there).
+          if (this.secureFolderOf(blobPath.slice(0, Math.max(0, blobPath.lastIndexOf("/"))))) throw new Error("its old place is in a secure folder now, so it stays where it is");
           await restoreOriginal();
           if (!(await adapter.exists(blobPath))) throw new Error(`couldn't write ${blobPath} back — kept ${relocked.blobPath}`);
           if (relocked.blobPath === blobPath) return;
-          try { await adapter.remove(relocked.blobPath); } catch { /* gone */ }
-          try { await adapter.remove(relocked.blobPath.replace(/\.stashenc$/, ".stashmeta")); } catch { /* gone */ }
+          // purgeDeletedBlob: the file, its sidecar and (split) its parts.
+          try { await purgeDeletedBlob(this.app, relocked.blobPath); } catch { /* gone */ }
           this.settings.lockedSubtrees = (this.settings.lockedSubtrees ?? []).filter((e) => e.blob !== relocked.blobPath);
           await this.saveSettings();
         },
@@ -11146,32 +12529,88 @@ export default class StashpadPlugin extends Plugin {
     return null;
   }
 
-  async unlockBundleAt(blobPath: string, opts: { silent?: boolean; destFolder?: string } = {}): Promise<boolean> {
+  async unlockBundleAt(blobPath: string, opts: { silent?: boolean; destFolder?: string; allowMissing?: boolean } = {}): Promise<boolean> {
+    return (await this.unlockBundleAtResult(blobPath, opts)).ok;
+  }
+
+  /** 0.642.0: unlockBundleAt, plus the id the locked subtree's top note has
+   *  NOW (`rootId`): an unlock into a folder where another note already had
+   *  that id renames it (`<id>-xxxx-Imported`), and a caller following up on
+   *  the root (its slot in a manual order, the cursor, an Undo that locks it
+   *  again, the orphan fold's re-lock) must act on the renamed note, never on
+   *  the other one. `rootId` is null when the top note isn't known or didn't
+   *  come back; `ok` is false then after "Unlock what's here". */
+  async unlockBundleAtResult(blobPath: string, opts: { silent?: boolean; destFolder?: string; allowMissing?: boolean } = {}): Promise<{ ok: boolean; rootId: StashpadId | null; idRemap: Record<string, StashpadId> }> {
+    const fail = { ok: false, rootId: null, idRemap: {} };
     // The blob was encrypted under the key of the folder it RESIDES in (its
     // parent), regardless of where it unlocks TO (destFolder, for archive-undo).
     const residentFolder = blobPath.replace(/\/[^/]*$/, "").replace(/\/+$/, "");
+    // Round 23: never into a secure folder (before any password prompt).
+    if (this.secureFolderOf((opts.destFolder ?? residentFolder).replace(/\/+$/, ""))) {
+      if (!opts.silent) notify(StashpadPlugin.SECURE_NO_UNLOCK);
+      return fail;
+    }
     const dek = await this.ensureFolderUnlocked(residentFolder);
-    if (!dek) return false;
+    if (!dek) return fail;
     const folder = (opts.destFolder ?? blobPath.replace(/\/[^/]*$/, "")).replace(/\/+$/, "");
+    // Round 7: the root's id, read before the unlock removes the sidecar, so a
+    // partial unlock can tell whether the root itself came back. 0.642.0: read
+    // for every unlock, so the caller learns the id the root came back with.
+    let rootBefore: StashpadId | null = null;
+    try { rootBefore = readId((await readLockedMeta(this.app, blobPath))?.rootId) as StashpadId | null; } catch { /* no sidecar */ }
+    rootBefore ??= (readId((this.settings.lockedSubtrees ?? []).find((e) => e.blob === blobPath)?.rootId) as StashpadId | null) ?? null;
     try {
-      const r = await this.unlockBundleCore(blobPath, dek, opts.destFolder);
+      const r = await this.unlockBundleCore(blobPath, dek, opts.destFolder, opts.allowMissing === true, rootBefore);
       // Blob is removed via raw adapter (no vault 'delete' event) — prune the
       // fast-index pending entry directly so it can't falsely report "locked".
       this.pendingEncBlobs.delete(blobPath);
+      // 0.642.0: the root as it is now (undefined: it didn't come back).
+      const rootNow = rootBefore ? r.idRemap[rootBefore] as StashpadId | undefined : undefined;
       // 0.138.0: this subtree WAS encrypted and is now plaintext → watchlist.
       // Grab its registry entry (rootId/title/count) before filtering it out.
+      // 0.642.0: under the id the root came back with, and only if it did.
       const wasLocked = (this.settings.lockedSubtrees ?? []).find((e) => e.blob === blobPath);
       if (wasLocked?.rootId) {
-        this.watchReEncrypt({ folder, rootId: wasLocked.rootId, title: wasLocked.title ?? "", count: wasLocked.count ?? r.notesWritten, via: "unlock" });
+        const watchId = (r.idRemap[String(wasLocked.rootId)] ?? (r.damaged ? undefined : wasLocked.rootId)) as StashpadId | undefined;
+        if (watchId) this.watchReEncrypt({ folder, rootId: watchId, title: wasLocked.title ?? "", count: wasLocked.count ?? r.notesWritten, via: "unlock" });
       }
       this.settings.lockedSubtrees = (this.settings.lockedSubtrees ?? []).filter((e) => e.blob !== blobPath);
       await this.saveSettings();
-      if (!opts.silent) this.notifications.show({ message: `Unlocked ${r.notesWritten} note${r.notesWritten === 1 ? "" : "s"}.`, kind: "success", category: "system", folder });
-      return true;
+      if (!opts.silent) {
+        // 0.642.0: and the notes an earlier partial unlock left at the top
+        // that went back under their parent with this one.
+        const back = r.rejoined ? ` ${r.rejoined === 1 ? "1 note that came back earlier is" : `${r.rejoined} notes that came back earlier are`} back under it.` : "";
+        this.notifications.show({ message: `Unlocked ${r.notesWritten} note${r.notesWritten === 1 ? "" : "s"}.${back}`, kind: "success", category: "system", folder });
+      }
+      // Round 7: after "Unlock what's here", report success to the caller only
+      // if the ROOT came back: its follow-up (order slot, cursor, Undo that
+      // re-locks the root) means nothing for a root still held back. 0.642.0
+      // (D, group 2c): "came back" = the import wrote it (its idRemap entry),
+      // never "a note with that id is in the folder": with the root held
+      // back, a DIFFERENT note there sharing its id made this report success
+      // and the follow-up acted on that note.
+      if (r.damaged && rootBefore) {
+        if (!rootNow) return { ok: false, rootId: null, idRemap: r.idRemap };
+        return { ok: !!(await this.findNoteFileOnDisk(folder, rootNow)), rootId: rootNow, idRemap: r.idRemap };
+      }
+      return { ok: true, rootId: rootNow ?? rootBefore, idRemap: r.idRemap };
     } catch (e) {
+      // 0.636.0 (blind review rounds 2–3): a split group with files that
+      // won't open here. Asked, never automatic: wait for sync, or unlock
+      // what's here (a file gone for good must not lock the rest away forever).
+      if (e instanceof UnreadablePartsError && !opts.silent && !opts.allowMissing) {
+        // Round 6: wait for the answer, so the caller's follow-up (its slot in
+        // a manual order, the cursor, the Undo entry) runs for this unlock too.
+        const go = await new Promise<boolean>((resolve) => {
+          new ConfirmModal(this.app, "Some of its files can't be read yet",
+            `${e.message} If they're still syncing, wait and unlock it later. Otherwise unlock what's here: the notes that can't be read stay locked (with anything that has to come back with them), kept in “_old-bundles”, and you can put them back from Encryption settings once their files arrive.`,
+            "Unlock what's here", resolve, "Wait").open();
+        });
+        return go ? this.unlockBundleAtResult(blobPath, { ...opts, allowMissing: true }) : fail;
+      }
       console.warn("[Stashpad] unlock failed", e);
       notify(`Couldn't unlock: ${(e as Error).message}`);
-      return false;
+      return fail;
     }
   }
 
@@ -11182,6 +12621,9 @@ export default class StashpadPlugin extends Plugin {
    *  OrderStore. Returns how many bundles were created. */
   async lockFolder(folder: string): Promise<number> {
     const cleaned = folder.replace(/\/+$/, "");
+    // 0.637.1 (round 59): nothing to lock in a secure folder or one being
+    // converted (and no password prompt first). lockNoteSubtree refuses too.
+    if (this.secureOrConvertingFolderOf(cleaned)) return 0;
     if (!(await this.ensureFolderUnlocked(cleaned))) return 0;
     // Enumerate root-level notes from disk (frontmatter), excluding the Home note.
     const roots: StashpadId[] = [];
@@ -11224,6 +12666,7 @@ export default class StashpadPlugin extends Plugin {
    *  were already removed, so a bad one never aborts the batch. Returns the count. */
   async unlockFolder(folder: string): Promise<number> {
     const cleaned = folder.replace(/\/+$/, "");
+    if (this.secureFolderOf(cleaned)) { notify(StashpadPlugin.SECURE_NO_UNLOCK); return 0; }   // round 23
     if (!(await this.ensureFolderUnlocked(cleaned))) return 0;
     const blobs = this.app.vault.getFiles()
       .filter((f) => f.extension === "stashenc" && (f.parent?.path?.replace(/\/+$/, "") ?? "") === cleaned)
@@ -11253,10 +12696,15 @@ export default class StashpadPlugin extends Plugin {
     // them INTO the reserved trash dir (invisible to every view). Use the
     // trash-restore flow for those. 0.140.1: was `_deleted`-only — per-folder
     // trash blobs leaked through and got restored into `<folder>/trash/`.
+    // Round 23: locked files inside a secure folder (a converted folder's old
+    // copy) stay as they are: unlocking them would write plain notes there.
+    let inSecure = 0;
     const blobs = this.app.vault.getFiles()
       .filter((f) => f.extension === "stashenc" && !this.isTrashBlobPath(f.path))
+      .filter((f) => { if (this.secureFolderOf(f.parent?.path ?? "")) { inSecure++; return false; } return true; })
       .map((f) => f.path);
-    if (blobs.length === 0) { notify("No locked notes anywhere in the vault."); return 0; }
+    const leftNote = inSecure ? ` ${inSecure} locked file${inSecure === 1 ? "" : "s"} inside secure folders stay${inSecure === 1 ? "s" : ""} as ${inSecure === 1 ? "it is" : "they are"} (a secure folder holds only encrypted notes).` : "";
+    if (blobs.length === 0) { notify(`No locked notes anywhere in the vault.${leftNote}`); return 0; }
     const prog = blobs.length > 3 ? notify("", 0) : null;
     // Per-folder keys: each blob is decrypted with the key of the folder it RESIDES
     // in. Cache per folder so each key is attempted once. Folder-keyed folders
@@ -11303,6 +12751,7 @@ export default class StashpadPlugin extends Plugin {
     for (const k of keyCache.values()) { try { k?.fill(0); } catch { /* */ } }
     const folder = blobs[0].replace(/\/[^/]*$/, "");
     if (notes > 0) this.notifications.show({ message: `Unlocked ${notes} note${notes === 1 ? "" : "s"} across the vault.`, kind: "success", category: "system", folder });
+    if (leftNote) notify(leftNote.trim());
     if (skippedFolders.size > 0) {
       notify(`Skipped ${skippedFolders.size} locked folder${skippedFolders.size === 1 ? "" : "s"} (no key unlocked): ${[...skippedFolders].map((f) => f.split("/").pop() || f).join(", ")}. Open each to unlock it, then run this again.`, 0);
     }
@@ -11481,6 +12930,19 @@ export default class StashpadPlugin extends Plugin {
     const blob = await rawFolderBlobIn(this.app, folder);
     if (!blob) { notify("No Stashpad bundle found in this folder."); return; }
     const name = folder.split("/").pop() || folder;
+    // 0.637.0 (Convert to secure folder, blind review round 56): its files go
+    // back where they came from (the sidecar's folder): never into a secure
+    // folder or one being converted, and one sitting in a secure folder is
+    // unlocked from that folder's settings (with its key, into a normal folder).
+    {
+      let origin = "";
+      try { origin = ((await readDeletedMeta(this.app, blob))?.originalFolder ?? "").replace(/^\/+|\/+$/g, ""); } catch { /* none */ }
+      const s = this.secureOrConvertingFolderOf(folder) ?? this.secureOrConvertingFolderOf(origin);
+      if (s) {
+        notify(`This bundle belongs to the secure folder “${s.split("/").pop() || s}”, which can't hold plain files. Put it back in that folder if it was moved out, then unlock it from its Encryption settings (Locked files from another device), into a normal folder.`, 12000);
+        return;
+      }
+    }
     const dek = await this.ensureFolderUnlocked(folder);
     if (!dek) return; // ensureFolderUnlocked prompts/notices on failure
     try {
@@ -11572,9 +13034,19 @@ export default class StashpadPlugin extends Plugin {
         // Existing ids from DISK frontmatter (cache lags after restore churn), same
         // as the encrypted path — prevents importStashZip re-pinning a child to ROOT.
         const destGuess = await deletedRestoreDest(this.app, blobPath, meta);
+        // 0.637.0 (blind review round 24): a plain trash bundle from a folder
+        // that is a secure folder now (one left in its trash because it
+        // changed during the conversion, or synced in after): restoring would
+        // write plain notes into it.
+        const container = this.foldContainerForTrashBlob(blobPath, meta, destGuess);
+        if (this.secureFolderOf(destGuess)) {
+          if (!opts.silent) notify("This deleted note came from a folder that is a secure folder now, so it can't be restored there as a plain note. It stays in the trash.", 10000);
+          return false;
+        }
         // 0.517.7: via idsInFolder (same disk scan, up to 8 reads requested at once; still serial on desktop).
         const existing = await this.idsInFolder(destGuess);
-        const r = await restorePlaintextDeleted(this.app, blobPath, existing, this.stashpadFolderTest(), this.foldContainerForTrashBlob(blobPath, meta, destGuess));
+        // Round 60: never reusing a plain leftover inside a secure folder.
+        const r = await restorePlaintextDeleted(this.app, blobPath, existing, this.stashpadFolderTest(), container, (p) => !!this.secureOrConvertingFolderOf(p));
         this.pendingEncBlobs.delete(blobPath);
         try { await this.newLog().append({ type: "restore", id: meta?.rootId || ROOT_ID, payload: { to: r.restoredTo, from: "trash", encrypted: false } }); } catch { /* log best-effort */ }
         // 0.211.6 (L3): an incomplete restore KEEPS the bundle, so say so — the user
@@ -11625,11 +13097,18 @@ export default class StashpadPlugin extends Plugin {
       // kept) when a trash blob's origin is unknowable instead of dumping
       // plaintext into `_deleted/`.
       const dest = await deletedRestoreDest(this.app, blobPath, meta, dek);
+      // 0.637.0: a folder that was converted to a secure folder since: a
+      // restore would write its notes back into it as plain files. Kept in
+      // the trash (still encrypted) instead.
+      if (this.secureFolderOf(dest)) {
+        notify("This deleted note came from a folder that is a secure folder now, so it can't be restored there as a plain note. It stays in the trash, still encrypted.", 10000);
+        return false;
+      }
       // Existing ids from DISK frontmatter, not metadataCache — the cache lags
       // after lock/restore churn, and a stale miss makes importStashZip re-pin
       // a restored child to ROOT. 0.517.7: via idsInFolder (up to 8 reads requested at once; still serial on desktop).
       const existing = await this.idsInFolder(dest);
-      const r = await restoreDeleted(this.app, blobPath, dek, existing, this.stashpadFolderTest());
+      const r = await restoreDeleted(this.app, blobPath, dek, existing, this.stashpadFolderTest(), (p) => !!this.secureOrConvertingFolderOf(p));   // round 60
       this.pendingEncBlobs.delete(blobPath);
       try { await this.newLog().append({ type: "restore", id: meta?.rootId || ROOT_ID, payload: { to: r.restoredTo, from: "trash", encrypted: true } }); } catch { /* log best-effort */ }
       // 0.138.0: restore-from-trash counts as an unlock (user decision) — the
@@ -11672,6 +13151,8 @@ export default class StashpadPlugin extends Plugin {
     const isTrash = (p: string): boolean => this.isTrashBlobPath(p);
     const blobs = new Set<string>();
     for (const f of this.app.vault.getFiles()) if (f.extension === "stashenc" && !isTrash(f.path)) blobs.add(f.path);
+    // 0.636.0: a split cut short and parked copies (with their parts), too.
+    for (const f of this.app.vault.getFiles()) if (f.extension === "stashsplit" || f.extension === "stashold") blobs.add(f.path);
     for (const p of this.pendingEncBlobs) if (!isTrash(p)) blobs.add(p);
     let n = 0;
     for (const b of blobs) {
@@ -11720,6 +13201,10 @@ export default class StashpadPlugin extends Plugin {
   async restoreRawTrashNote(path: string): Promise<boolean> {
     const dest = (this.settings.folder || "Stashpad").trim().replace(/^\/+|\/+$/g, "") || "Stashpad";
     const base = path.split("/").pop() || path;
+    // 0.637.1 (Convert to secure folder, blind review round 57): never a
+    // plain note into a secure folder (a converted default folder's own
+    // deleted notes are what fill Obsidian's trash), nor one being converted.
+    if (this.secureOrConvertingFolderOf(dest)) { notify(`“${dest.split("/").pop() || dest}” is a secure folder (or being converted), so this note can't go back there as a plain note. It stays in Obsidian's trash.`); return false; }
     try {
       if (!(await this.app.vault.adapter.exists(dest))) { try { await this.app.vault.createFolder(dest); } catch { /* exists race */ } }
       let target = `${dest}/${base}`;
@@ -11764,6 +13249,10 @@ export default class StashpadPlugin extends Plugin {
       ? segs.slice(0, archIdx).join("/")
       : ((this.settings.folder || "Stashpad").trim().replace(/^\/+|\/+$/g, "") || "Stashpad");
     if ((file.parent?.path ?? "") === dest) { notify("Already in the default folder."); return false; }
+    // 0.637.0 (Convert to secure folder, blind review round 36): never a
+    // plain note into a secure folder (or one on its hold).
+    // Round 57: or one being converted.
+    if (this.secureOrConvertingFolderOf(dest)) { notify(`“${dest.split("/").pop() || dest}” is a secure folder (or being converted), so this note can't go back there as a plain note. It stays in the archive.`); return false; }
     try {
       if (!(await this.app.vault.adapter.exists(dest))) { try { await this.app.vault.createFolder(dest); } catch { /* race */ } }
       let target = `${dest}/${file.name}`;
@@ -11969,7 +13458,8 @@ export default class StashpadPlugin extends Plugin {
     const unsafePaths: string[] = [];
     try {
       const { quoteNumericIdsInFile } = await import("./numeric-id-quote");
-      const folders = new Set(this.discoverStashpadFolders().map((f) => f.replace(/\/+$/, "")));
+      // 0.629.0: never a secure folder (its plain Home or a plain note dropped in).
+      const folders = new Set(this.plainStashpadFolders().map((f) => f.replace(/\/+$/, "")));
       for (const f of this.app.vault.getMarkdownFiles()) {
         // 0.528.2: plugin unloaded mid-run → stop; done flag stays unset, so it resumes next session.
         if (this.numericIdSweepCancelled) return null;
@@ -12205,8 +13695,11 @@ export default class StashpadPlugin extends Plugin {
    *  excluded-folders can never accidentally trigger the process. */
   okfActiveFolders(): string[] {
     if (!this.settings.okfEnabled) return [];
+    // 0.629.0 (leak audit): never a secure folder. Rebuild All and rebootstrap
+    // read this list and would write a plain index.md inside one (only the
+    // per-file event path checked secureFolderOf).
     return okfFolders(this.settings.noteTemplates, this.okfTemplatePathOrDefault())
-      .filter((f) => !this.isArchiveFolder(f));
+      .filter((f) => !this.isArchiveFolder(f) && !this.secureFolderOf(f));
   }
 
   /** Per-folder debounce timers for OKF auto-rebuild. */
@@ -12603,8 +14096,13 @@ export default class StashpadPlugin extends Plugin {
         if (f) { try { await trashVaultFile(this.app, f); } catch { /* already gone */ } }
       }
     };
+    // Round 13: refused BEFORE the copies here are removed, when the folder
+    // they came from has become a secure folder since.
+    const notBackIntoSecure = (snaps: FileSnapshot[]): void => {
+      if (snaps.some((s) => inSecureFolder(s.path))) throw new Error("The folder these notes came from is a secure folder now, and they would go back into it unencrypted, so nothing was changed.");
+    };
     const undo = mode === "cut"
-      ? async () => { await removeCreated(); await this.restoreSnapshot(srcSnapshot); }
+      ? async () => { notBackIntoSecure(srcSnapshot); await removeCreated(); await this.restoreSnapshot(srcSnapshot); }
       : async () => { await removeCreated(); };
     const redo = mode === "cut"
       ? async () => { await this.restoreSnapshot(destSnapshot); for (const s of srcSnapshot) { const f = this.app.vault.getAbstractFileByPath(s.path); if (f) { try { await trashVaultFile(this.app, f); } catch { /* gone */ } } } }
@@ -12730,6 +14228,12 @@ export default class StashpadPlugin extends Plugin {
   /** Recreate files from a snapshot (parents are created as needed). Overwrites an
    *  existing file at the same path. */
   async restoreSnapshot(snaps: FileSnapshot[]): Promise<void> {
+    // 0.637.0 (Convert to secure folder, blind review round 13): never a plain
+    // file into a secure folder. An undo or redo recorded while a folder was
+    // lockable (a move from it, in another folder's history) would otherwise
+    // write its notes back in the clear after it was converted. Checked for
+    // every file before any is written.
+    if (snaps.some((s) => inSecureFolder(s.path))) throw new Error("Those notes would go back into a secure folder unencrypted, so nothing was changed.");
     // 0.519.1: one Set for this pass only, so files sharing a folder don't each
     // re-run exists() on every ancestor. The adapter serialises its calls, so on
     // a network share every skipped check is a full round trip saved.
@@ -13370,6 +14874,11 @@ export default class StashpadPlugin extends Plugin {
     const dir = cur.parent?.path?.replace(/\/+$/, "") ?? "";
     const folders = this.discoverStashpadFolders().map((f) => f.replace(/\/+$/, ""));
     if (!folders.includes(dir)) return; // not a Stashpad note folder
+    // 0.637.1 (Convert to secure folder, blind review round 57): a plain note
+    // arriving in a secure folder (from a device that hadn't caught up) gets
+    // the arrival warning, which never names it; a notice here would keep its
+    // title in the saved history. Nor one in a folder being converted.
+    if (this.secureOrConvertingFolderOf(dir)) return;
 
     const fm = this.app.metadataCache.getFileCache(cur)?.frontmatter as Record<string, unknown> | undefined;
     if (!fm || typeof fm.id !== "string" || !fm.id) {
@@ -14898,6 +16407,12 @@ export default class StashpadPlugin extends Plugin {
       const f = this.app.vault.getAbstractFileByPath(path);
       if (!(f instanceof TFile)) { this.dueIndex?.delete(path); continue; }
       if (f.path.includes("/_authors/")) continue;
+      // 0.637.1 (Convert to secure folder, blind review round 58): a plain
+      // note in a secure folder (left by a cut-short tidy-up, or from a device
+      // that hadn't caught up) or in one being converted: no reminder (it
+      // would keep the title in the saved history), no auto-fail or
+      // auto-complete edit, no next occurrence written there.
+      if (this.secureOrConvertingFolderOf(f.path)) continue;
       const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as { id?: unknown; due?: unknown; completed?: unknown; repeat?: unknown; autoDoneAfter?: unknown; remindEvery?: unknown } | undefined;
       if (!fm || fm.due == null) continue;
       const id = typeof fm.id === "string" ? fm.id : "";
@@ -15074,6 +16589,7 @@ export default class StashpadPlugin extends Plugin {
       const f = this.app.vault.getAbstractFileByPath(path);
       if (!(f instanceof TFile)) continue;
       if (f.path.includes("/_authors/")) continue;
+      if (this.secureOrConvertingFolderOf(f.path)) continue;   // round 58, as checkDueReminders
       const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as { id?: unknown; due?: unknown; completed?: unknown } | undefined;
       if (!fm || fm.due == null) continue;
       const id = typeof fm.id === "string" ? fm.id : "";
@@ -15094,7 +16610,7 @@ export default class StashpadPlugin extends Plugin {
   async syncAuthorsAcrossFolders(): Promise<void> {
     await this.rebuildAuthorRegistry(); // learn every author from the vault first
     const authors = this.collectKnownAuthors();
-    const folders = this.discoverStashpadFolders();
+    const folders = this.plainStashpadFolders();   // 0.629.0: author pages are plain notes
     if (!authors.length || !folders.length) { notify("No authors or Stashpad folders to sync."); return; }
     const prog = folders.length * authors.length > 8 ? notify("", 0) : null;
     let created = 0;
@@ -15235,7 +16751,9 @@ export default class StashpadPlugin extends Plugin {
   async restoreMissingAuthorStubs(): Promise<{ created: number; folders: number }> {
     await this.authorRegistry.load();
     const authors = this.authorRegistry.all().filter((a) => a.id && a.name);
-    const folders = this.discoverStashpadFolders();
+    // 0.629.0: never a secure folder: author pages are plain notes, and this
+    // also runs on switching or adopting an identity.
+    const folders = this.plainStashpadFolders();
     const allFiles = this.app.vault.getMarkdownFiles();
     let created = 0;
     for (const folder of folders) {
@@ -15549,11 +17067,13 @@ export default class StashpadPlugin extends Plugin {
   async convertAttachmentsToLinks(): Promise<number> {
     let converted = 0;
     const isLink = (s: string) => /^\[\[.*\]\]$/.test(s.trim());
-    for (const folder of this.discoverStashpadFolders()) {
+    // 0.629.0: never a secure folder (nor one that ended up inside a plain one).
+    for (const folder of this.plainStashpadFolders()) {
       const dir = folder.replace(/\/+$/, "");
       for (const f of this.app.vault.getMarkdownFiles()) {
         const fdir = f.parent?.path?.replace(/\/+$/, "") ?? "";
         if (fdir !== dir && !fdir.startsWith(dir + "/")) continue;
+        if (this.secureFolderOf(fdir)) continue;
         if (isInReservedSubfolder(f.path)) continue; // skip _archive/_attachments/…
         if (this.rebootstrapIgnores(f)) continue; // 0.604.0
         const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as any;
@@ -16558,6 +18078,10 @@ export default class StashpadPlugin extends Plugin {
     this.pendingForkDeletes.clear();
     if (!names.size) return;
     for (const f of this.app.vault.getMarkdownFiles()) {
+      // 0.637.0 (blind review round 46): never into a folder being converted
+      // or secure (a write mid-purge makes the run keep that note plain).
+      const dir = f.parent?.path ?? "";
+      if (isConverting(dir) || this.secureFolderOf(dir)) continue;
       const sibs = this.app.metadataCache.getFileCache(f)?.frontmatter?.[SIBLINGS_KEY];
       if (!Array.isArray(sibs)) continue;
       if (!sibs.some((s) => names.has(wikilinkName(s) ?? ""))) continue;
@@ -16798,6 +18322,9 @@ export default class StashpadPlugin extends Plugin {
         if (r.changed) anyChanged = true;
         if (r.heldChanged) forceRender = true;
         if (markerMerge.otherLags) void this.persistSettingsQuiet("secure-markers");
+        // 0.637.0 (blind review round 21): a folder another device made secure,
+        // arriving while this app is open: this device's records go now.
+        if (r.heldChanged) this.forgetPlainRecordsOfSecureFolders();
       }
       // 0.586.0: drafts merge draft by draft (every draft on either side kept,
       // the later edit wins), then deletion records remove what they cover.
@@ -17032,6 +18559,136 @@ export default class StashpadPlugin extends Plugin {
     };
   }
 
+  /** 0.637.0 (blind review round 16): once per session per secure folder (by
+   *  its synced marker), drop what this device's own records keep about it
+   *  (forgetPlainRecordsOf). Background, best effort. */
+  private plainRecordsForgotten = new Set<string>();
+  /** Round 18: which folders this DEVICE has already done (device-local
+   *  storage, never synced): once per device per folder, not per session. */
+  private static readonly RECORDS_FORGOTTEN_KEY = "stashpad-secure-records-forgotten";
+  private recordsForgottenDone(): Set<string> {
+    let done: string[] = [];
+    try { const raw = this.app.loadLocalStorage(StashpadPlugin.RECORDS_FORGOTTEN_KEY) as unknown; if (typeof raw === "string") done = (JSON.parse(raw) as unknown[]).filter((x): x is string => typeof x === "string"); } catch { /* none yet */ }
+    return new Set(done);
+  }
+  /** 0.637.0 (blind review round 28): a conversion cut short (Obsidian quit
+   *  or crashed mid-run) leaves its record in the folder: said once per
+   *  session, with where to finish or redo it (folder names only). */
+  private unfinishedConvertReminded = new Set<string>();
+  async remindUnfinishedConversions(): Promise<void> {
+    const a = this.app.vault.adapter;
+    for (const f of this.encryption?.ownKeyFolders?.() ?? []) {
+      if (!f || this.unfinishedConvertReminded.has(f) || isConverting(f)) continue;
+      let has = false;
+      try { has = await a.exists(`${f}/${CONVERT_JOURNAL}`) || await a.exists(`${f}/${CONVERT_JOURNAL}.tmp`); } catch { /* skip */ }
+      if (!has) continue;
+      this.unfinishedConvertReminded.add(f);
+      const name = f.split("/").pop() || f;
+      // Round 34: by the real mark, not the hold (sealed files left by a run
+      // cut short before its switch hold a lockable folder too).
+      const secure = !!this.secureMarkerKeyId(f);
+      this.notifications.show({
+        message: secure
+          ? `Converting **${name}** to a secure folder hasn't finished tidying up (on this device or another), so old plain files may still be in it. On the device that converted it: Settings → Stashpad → Encryption → the folder → Finish converting.`
+          : `A conversion of **${name}** to a secure folder hasn't finished (on this device or another). If it stopped here, run Convert to secure folder on it again (Settings → Stashpad → Encryption → the folder): it clears what the stopped run left.`,
+        kind: "warning", category: "system", folder: f, duration: 0,
+      });
+    }
+  }
+  /** 0.637.0 (blind review round 27): the device that converted `folder`
+   *  cleared its own records in the run: done here for that folder and key,
+   *  so the once-per-device clean-up never drops the notices that come later. */
+  markPlainRecordsForgotten(folder: string, keyId: string): void {
+    const k = `${(folder ?? "").replace(/^\/+|\/+$/g, "")}\u0000${keyId}`;
+    this.plainRecordsForgotten.add(k);
+    const done = this.recordsForgottenDone();
+    if (done.has(k)) return;
+    done.add(k);
+    try { this.app.saveLocalStorage(StashpadPlugin.RECORDS_FORGOTTEN_KEY, JSON.stringify([...done])); } catch { /* best effort */ }
+  }
+  forgetPlainRecordsOfSecureFolders(): void {
+    const doneSet = this.recordsForgottenDone();
+    // Round 21: done per folder AND key (a new plain folder at an old secure
+    // folder's path, converted later, has another key: it's done again).
+    // Round 23: by the folder's name when it was converted (this device's
+    // records name that path, even after a rename).
+    const keyOf = (c: { was: string; keyId: string }): string => `${c.was}\u0000${c.keyId}`;
+    const todo: { was: string; now: string; keyId: string }[] = [];
+    for (const c of this.convertedSecureFoldersNow()) {
+      const k = keyOf(c);
+      if (this.plainRecordsForgotten.has(k) || doneSet.has(k)) continue;
+      this.plainRecordsForgotten.add(k);
+      todo.push(c);
+    }
+    // Round 17: one folder after another (their rewrites of one file would race).
+    if (todo.length) void (async () => {
+      for (const c of todo) {
+        // A folder renamed since, with another folder at its old name now:
+        // that folder's undo history isn't this one's to drop.
+        const keepUndo = c.was !== c.now && !!this.app.vault.getAbstractFileByPath(c.was);
+        // Round 34: skipped (that path is being converted here right now):
+        // not marked done, so a later trigger tries again.
+        if (!(await forgetPlainRecordsOf(this, c.was, { keepUndo }))) { this.plainRecordsForgotten.delete(keyOf(c)); continue; }
+        // Round 27: read again before saving (a run may have added its own
+        // folder meanwhile: markPlainRecordsForgotten).
+        const cur = this.recordsForgottenDone();
+        cur.add(keyOf(c));
+        try { this.app.saveLocalStorage(StashpadPlugin.RECORDS_FORGOTTEN_KEY, JSON.stringify([...cur])); } catch { /* best effort */ }
+      }
+    })();
+  }
+  /** Round 18: the folders that ARE secure: marked, and their own key file is
+   *  the key the mark names (forgetSecureMarker's test). A leftover mark on a
+   *  lockable folder (one renamed onto an old secure folder's name) isn't. */
+  private realSecureFolders(): string[] {
+    return Object.keys(markerMapOf(this.settings.folderEncPrefs))
+      .filter((sf) => !!this.encryption?.hasOwnFolderKey?.(sf) && !!this.encryption?.isSecureFolderKey?.(sf));
+  }
+  /** Round 22: real secure folders that were made secure by converting them
+   *  (one created secure has no plain records to clear). Round 23: matched by
+   *  key id, so a folder renamed after converting is still found: `was` is
+   *  its path when converted (what the records name), `now` its path today. */
+  private convertedSecureFoldersNow(): { was: string; now: string; keyId: string }[] {
+    const conv = this.settings.convertedSecureFolders ?? {};
+    const byKey = new Map<string, string>();
+    for (const sf of this.realSecureFolders()) { const k = this.secureMarkerKeyId(sf); if (k) byKey.set(k, sf); }
+    const out: { was: string; now: string; keyId: string }[] = [];
+    for (const [k, keyId] of Object.entries(conv)) {
+      if (typeof keyId !== "string" || !keyId) continue;
+      // Round 47: keys are "<path>\u0000<key id>" (older ones: the path).
+      const cut = k.indexOf("\u0000");
+      const was = cut >= 0 ? k.slice(0, cut) : k;
+      const now = byKey.get(keyId);
+      if (now) out.push({ was, now, keyId });
+    }
+    return out;
+  }
+
+  /** 0.637.0 (blind review round 15): drop the entries about every secure
+   *  folder (by its synced marker) from the settings lists that hold note
+   *  titles or text (settingsWithoutFolder). Returns the keys changed. */
+  private dropSecureFolderEntries(): string[] {
+    const s = this.settings as unknown as Record<string, unknown>;
+    const changed = new Set<string>();
+    // Round 18: only folders that ARE secure (not a leftover mark on a
+    // lockable folder, whose entries are its own and live).
+    for (const sf of this.realSecureFolders()) {
+      const next = settingsWithoutFolder(s, sf);
+      if (!next) continue;
+      for (const k of SETTINGS_KEYS_ABOUT_FOLDER) if (next[k] !== s[k]) { s[k] = next[k]; changed.add(k); }
+    }
+    return [...changed];
+  }
+
+  /** 0.637.0 (Convert to secure folder, blind review round 11): after a save
+   *  that failed and whose caller rolled `folderEncPrefs` back, bring the
+   *  marker bookkeeping (its stamps, base and this device's local copy, which
+   *  the failed save had already updated) in line now: a quit before the
+   *  next save would otherwise merge the marker back in at load. */
+  resyncSecureMarkers(): void {
+    try { this.applySecureMarkers(this.mergeSecureMarkers(null)); } catch { /* best effort; the next save does it */ }
+  }
+
   private saveLocalTombstones(t: DraftTombstones): void {
     const json = JSON.stringify(t);
     if (json === this.localTombstonesJson) return;
@@ -17066,6 +18723,14 @@ export default class StashpadPlugin extends Plugin {
    *  Keys absent from disk keep the in-memory value — `guardedSave` skips them
    *  anyway (`disk[k] === undefined`). Post-save callers pass nothing: by then
    *  memory IS what disk says, which is what the baseline should mean. */
+  /** 0.637.0 (Convert to secure folder, blind review round 52): count these
+   *  keys as edited here since `values` (their JSON as a save that failed was
+   *  about to write them), so the next save keeps ours for them instead of
+   *  adopting what that save may have left on disk. Only these keys change. */
+  rebaseSettingsKeys(values: Record<string, string | undefined>): void {
+    for (const [k, v] of Object.entries(values)) { if (k !== "settingsRev") this.settingsBaseline[k] = v; }
+  }
+
   private snapshotSettingsBaseline(cur?: Map<string, string>, diskRaw?: Record<string, string>): void {
     const all = this.settings as unknown as Record<string, unknown>;
     const moved = cur ? this.store.movedKeys() : null; // 0.378.0: dynamic
@@ -17092,6 +18757,7 @@ export default class StashpadPlugin extends Plugin {
    *  whole-value semantics, which is correct for scalars and ordered arrays. */
   private static UNION_MERGE_KEYS: readonly string[] = [
     "drafts", "composerDrafts", "lastSubmitted", "noteTemplates", "colorAliases", "viewModes", "commandIcons",
+    "convertedSecureFolders",
   ];
 
   private async guardedSave(): Promise<void> {
@@ -17298,6 +18964,15 @@ export default class StashpadPlugin extends Plugin {
       if (markerMerge.otherLags) adoptedAny = true;
       markersHeldChanged = r.heldChanged;
     }
+    // 0.637.0 (Convert to secure folder, blind review round 15): no plain
+    // entry about a secure folder (titles, sent text, drafts) is kept or
+    // written, whichever device put it there: one that hadn't seen a folder
+    // become secure merges its own back otherwise. Secure folders keep none
+    // of these themselves.
+    for (const k of this.dropSecureFolderEntries()) {
+      if (!movedSet.has(k)) { const str = JSON.stringify(ours0[k]); if (str !== undefined) curStr.set(k, str); else curStr.delete(k); }
+      adoptedAny = true;
+    }
     // 0.607.0: the file is behind our icons (it lost some to a stale copy):
     // write, even if nothing else of ours changed, so the repair reaches it.
     if (iconRewrite) adoptedAny = true;
@@ -17342,6 +19017,9 @@ export default class StashpadPlugin extends Plugin {
     // device's marker or removal arrived): repaint every open view now. Quiet
     // saves (persistSettingsQuiet) run no listeners otherwise.
     if (markersHeldChanged) setSettings(this.settings, true);
+    // 0.637.0 (blind review round 16): a folder another device made secure:
+    // this device's own records about it go too.
+    if (markersHeldChanged) this.forgetPlainRecordsOfSecureFolders();
   }
 
   async saveSettings(): Promise<void> {
@@ -17419,7 +19097,9 @@ export default class StashpadPlugin extends Plugin {
    *  are skipped (the scan reports zero work for them).
    */
   async fixOrphanParents(): Promise<void> {
-    const stashpadFolders = new Set(this.discoverStashpadFolders());
+    // 0.629.0: a plain note in a secure folder is not one of its notes (they're
+    // .stashsec); never stamp it. The per-file adopt path already refuses.
+    const stashpadFolders = new Set(this.plainStashpadFolders());
     if (stashpadFolders.size === 0) {
       notify("No Stashpad folders found.");
       return;

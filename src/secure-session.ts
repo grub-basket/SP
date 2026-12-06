@@ -23,12 +23,19 @@
  *  Pure: no `obsidian` import. The vault and the note store come in as
  *  `SecureSessionDeps`, so scripts/tests/secure-session.test.ts can drive it. */
 import {
-  isSecureNotePath, secureNoteIdFromPath,
+  SECURE_TRASH_DIR, isSecureNotePath, secureKeyFor, secureNoteIdFromPath,
   type SecureFailure, type SecureKey, type SecureNoteHeader, type SecureNoteInput, type SecurePrefix,
   type SecureResult,
 } from "./secure-note-format";
-import { buildSecureTree, secureSubtreeIds, secureTitleFromBody } from "./secure-tree";
+import { buildSecureTree, secureSubtreeIds, secureTitleFromBody, secureTrashRestorePlan, type SecureTreeNode } from "./secure-tree";
 import { SecureHistory, type SecureHistoryEntry } from "./secure-history";
+import { withBodyTags } from "./secure-tags";
+import { applyHeaderPatch, isEmptyPatch, type SecureHeaderPatch } from "./secure-header-patch";
+import {
+  SECURE_FILE_MAX_BYTES, cleanSecureFileName, cleanSecureFileType, isSecureFilePath, newSecureFileId, secureFileIdFromPath,
+  secureFilePath, secureFileTooBigMessage, secureFileTrashPath,
+  type SecureFileInfo, type SecureFileRef,
+} from "./secure-file-format";
 import { ROOT_ID } from "./types";
 
 /** 0.623.0: why an edit couldn't be saved. "conflict": the note was changed
@@ -64,8 +71,11 @@ export interface SecureEdit {
 
 /** updateNote's options. `expect`: the save id the note must still have;
  *  `expectText`: a different save id is still fine when the note's text
- *  (cached) is exactly this; `force`: overwrite whatever is there. */
-export interface SecureUpdateOpts { expect?: string; expectText?: string; force?: boolean }
+ *  (cached) is exactly this; `force`: overwrite whatever is there.
+ *  `expectFrom` (0.631.0): read the expected save id when the save RUNS, not
+ *  when it was asked for (an edit's autosave: a file attached to the note
+ *  while the save waited moves the edit's expected id on). */
+export interface SecureUpdateOpts { expect?: string; expectText?: string; force?: boolean; expectFrom?: () => string }
 
 /** What the session needs from the vault and the note store. */
 export interface SecureSessionDeps {
@@ -85,10 +95,33 @@ export interface SecureSessionDeps {
    *  is refused with an error whose `code` is "exists"). */
   trashPath?(folder: string, noteId: string): string;
   move?(from: string, to: string): Promise<void>;
+  /** 0.625.0: delete a file in the folder's trash for good, with its hidden
+   *  `.bak` (Obsidian's "Deleted files" setting decides where it goes; it
+   *  stays sealed). */
+  purge?(path: string): Promise<void>;
+  /** 0.631.0: attached files (secure-file-store.ts): write one (once, never
+   *  replacing), open one, move one (trash and back; `code` "exists" /
+   *  "missing" like `move`), whether one is there, every `.stashatt` directly
+   *  in a folder, and delete one for good (still sealed). */
+  writeFile?(folder: string, key: SecureKey, info: SecureFileInfo, data: Uint8Array): Promise<{ path: string }>;
+  readFile?(path: string, key: SecureKey): Promise<SecureResult<{ info: SecureFileInfo; data: Uint8Array }>>;
+  moveFile?(from: string, to: string): Promise<void>;
+  fileExists?(path: string): Promise<boolean>;
+  listFiles?(dir: string): string[];
+  purgeFile?(path: string): Promise<void>;
 }
 
 /** 0.623.0: one note a delete moved, for its undo. */
 export interface SecureTrashed { id: string; from: string; to: string }
+
+/** 0.625.0: one deleted note in the folder's trash (header only, memory only). */
+export interface SecureTrashItem { id: string; path: string; header: SecureNoteHeader }
+
+/** 0.625.0: what a restore from the trash screen did. `taken`: left in the
+ *  trash because a note with that id is in the folder again (sync brought it
+ *  back); `gone`: its file had gone from the trash meanwhile; `toTop`: came
+ *  back at the folder's top level, because the note it was in isn't there. */
+export interface SecureRestoreResult { restored: SecureTrashed[]; taken: number; gone: number; toTop: number }
 
 /** A note that couldn't be opened, for the "couldn't be opened" Details list.
  *  `reason` is the store's failure, or "conflict-copy" for a file whose name
@@ -172,6 +205,16 @@ export class SecureSession {
   private headers = new Map<string, SecureNoteHeader>();
   /** note id → the save id of the version indexed. */
   private saveIds = new Map<string, string>();
+  /** 0.635.0: notes in the list whose file is sealed with an OLDER key of the
+   *  ring (Replace key not finished, or a device still on the old key wrote
+   *  them since). Settings offers Continue while there are some. */
+  private oldKeyIds = new Set<string>();
+  private recordSave(id: string, prefix: SecurePrefix): void {
+    this.saveIds.set(id, prefix.saveId);
+    if (this.key && prefix.keyId !== this.key.keyId) this.oldKeyIds.add(id); else this.oldKeyIds.delete(id);
+  }
+  /** 0.635.0: how many listed notes are still sealed with an older key. */
+  oldKeyNoteCount(): number { return this.oldKeyIds.size; }
   /** path → why it couldn't be opened. */
   private problemsByPath = new Map<string, SecureProblem>();
   readonly bodies: BodyCache;
@@ -201,7 +244,10 @@ export class SecureSession {
 
   constructor(folder: string, key: SecureKey, deps: SecureSessionDeps, cacheCapBytes: number) {
     this.folder = folder.replace(/^\/+|\/+$/g, "");
-    this.key = { keyId: key.keyId, dek: key.dek.slice() };   // our own copy
+    // Our own copy. 0.635.0: with copies of the older keys too (Replace key's
+    // read-only ring: notes and files sealed with one still open; every write
+    // seals with the current key). All zeroed on lock.
+    this.key = { keyId: key.keyId, dek: key.dek.slice(), previous: (key.previous ?? []).map((k) => ({ keyId: k.keyId, dek: k.dek.slice() })) };
     this.deps = deps;
     this.bodies = new BodyCache(cacheCapBytes);
     // An edit entry keeps two copies of a note's text: cap the history at a
@@ -268,6 +314,10 @@ export class SecureSession {
   private gens = new Map<string, number>();
   private gen(id: string): number { return this.gens.get(id) ?? 0; }
   private bump(id: string): void { this.gens.set(id, this.gen(id) + 1); }
+  /** 0.628.0: a note's version in this session: it goes up whenever the note
+   *  is saved, changed elsewhere or deleted (Find reuses what it worked out
+   *  for a note only while this stays the same). Read-only. */
+  noteVersion(id: string): number { return this.gen(id); }
   /** path → the load of it in progress; loads of one file run one at a time,
    *  so a newer event's read never loses to an older one finishing later. */
   private loads = new Map<string, Promise<boolean>>();
@@ -307,7 +357,7 @@ export class SecureSession {
       if (this.saveIds.get(id) === pre.value.saveId && this.headers.has(id)) {
         return this.clearProblem(path);                // unchanged (our own save, or a no-op event)
       }
-      if (pre.value.keyId !== key.keyId) {
+      if (!secureKeyFor(key, pre.value.keyId)) {           // 0.635.0: or an older key of the ring
         return this.failId(id, path, "other-key", "sealed with a different folder key");
       }
     } else if (pre.reason === "missing") {
@@ -324,7 +374,7 @@ export class SecureSession {
       return this.failId(id, path, r.reason, r.detail);
     }
     this.headers.set(id, r.value.header);
-    this.saveIds.set(id, r.value.prefix.saveId);
+    this.recordSave(id, r.value.prefix);
     this.bodies.delete(id);
     this.problemsByPath.delete(path);
     this.bump(id);
@@ -344,6 +394,7 @@ export class SecureSession {
   private failId(id: string, path: string, reason: SecureFailure, detail: string): boolean {
     const had = this.headers.delete(id);
     this.saveIds.delete(id);
+    this.oldKeyIds.delete(id);
     this.bodies.delete(id);
     this.bump(id);
     return this.setProblem({ path, reason, detail }) || had;
@@ -355,13 +406,15 @@ export class SecureSession {
     if (id) {
       changed = this.headers.delete(id) || changed;
       this.saveIds.delete(id);
+      this.oldKeyIds.delete(id);
       this.bodies.delete(id);
       this.bump(id);
     }
     return changed;
   }
 
-  /** A vault event for a file in this folder. `oldPath` for a rename. */
+  /** A vault event for a file in this folder or its trash. `oldPath` for a
+   *  rename. */
   async fileEvent(kind: "create" | "modify" | "delete" | "rename", path: string, oldPath?: string): Promise<void> {
     if (this.isLocked || this.closing) return;
     let changed = false;
@@ -370,7 +423,559 @@ export class SecureSession {
       if (kind === "delete") changed = this.dropPath(path) || changed;
       else changed = (await this.queueLoad(path)) || changed;
     }
+    // 0.625.0: the trash. Read into the trash index only once the Deleted
+    // notes screen asked for it; before that, only whether the trash has any
+    // files matters (the bar's Deleted notes button).
+    const touchesTrash = this.inTrash(path) || (kind === "rename" && !!oldPath && this.inTrash(oldPath));
+    if (touchesTrash) {
+      if (this.trashIdx) {
+        if (kind === "rename" && oldPath && this.inTrash(oldPath)) changed = this.dropTrashPath(oldPath) || changed;
+        if (this.inTrash(path)) {
+          if (kind === "delete") changed = this.dropTrashPath(path) || changed;
+          else changed = (await this.queueTrashLoad(path)) || changed;
+        }
+      }
+      changed = this.noteTrashCount() || changed;
+    }
+    // 0.631.0: an attached file arriving in or leaving the trash only changes
+    // whether the trash has anything (the bar's button).
+    if (this.inTrashFiles(path) || (!!oldPath && this.inTrashFiles(oldPath))) changed = this.noteTrashCount() || changed;
     if (changed && !this.isLocked) this.changed();
+  }
+
+  // ------------------------------------------------------------ 0.625.0 trash
+  // The Deleted notes screen. Deleted notes sit in `<folder>/_trash/`, still
+  // sealed (trashNotes). Their HEADERS are read (never their bodies) into an
+  // index of their own when the screen first asks (loadTrash), kept up to date
+  // from vault events and this session's own moves, and dropped on lock like
+  // everything else. Titles stay in memory only.
+
+  /** The folder's trash subfolder. */
+  get trashDir(): string { return this.folder ? `${this.folder}/${SECURE_TRASH_DIR}` : SECURE_TRASH_DIR; }
+
+  /** A `.stashsec` path directly in this folder's trash. */
+  private inTrash(path: string): boolean {
+    if (!isSecureNotePath(path)) return false;
+    const i = path.lastIndexOf("/");
+    return (i < 0 ? "" : path.slice(0, i)) === this.trashDir;
+  }
+
+  /** id → the deleted note's file and header; null until loadTrash. */
+  private trashIdx: Map<string, { path: string; header: SecureNoteHeader; saveId: string }> | null = null;
+  private trashProblemsByPath = new Map<string, SecureProblem>();
+  private trashGens = new Map<string, number>();
+  private trashLoads = new Map<string, Promise<boolean>>();
+  private trashLoading: Promise<void> | null = null;
+  /** The trash has been read (loadTrash finished). */
+  trashReady = false;
+  /** Deleted notes read so far / to read, while the trash loads. */
+  trashProgress = { done: 0, total: 0 };
+  /** Whether the trash had files when last looked (the bar's button). */
+  private trashHadFiles: boolean | null = null;
+
+  /** How many files are in the folder's trash (vault index; nothing read).
+   *  0.631.0: attached files there count too (Empty deletes them). */
+  trashFileCount(): number {
+    return this.isLocking ? 0 : this.deps.listNotes(this.trashDir).length + (this.deps.listFiles?.(this.trashDir).length ?? 0);
+  }
+  /** Whether the trash holds any file (the bar's Deleted notes button). */
+  trashHasFiles(): boolean {
+    this.trashHadFiles = this.trashFileCount() > 0;
+    return this.trashHadFiles;
+  }
+  /** After a trash event: whether the button's answer flipped (a redraw is
+   *  needed). One redraw per flip, not per file (a delete of 500 notes sends
+   *  500 events). */
+  private noteTrashCount(): boolean {
+    const was = this.trashHadFiles;
+    const now = this.trashFileCount() > 0;
+    this.trashHadFiles = now;
+    return was !== now;
+  }
+
+  private trashGen(path: string): number { return this.trashGens.get(path) ?? 0; }
+  private bumpTrash(path: string): void { this.trashGens.set(path, this.trashGen(path) + 1); }
+
+  /** Read every deleted note's header into the trash index (once; later
+   *  changes arrive as events). Notes that can't be opened go to
+   *  trashProblems(). */
+  loadTrash(onProgress?: () => void): Promise<void> {
+    if (this.trashLoading) return this.trashLoading;
+    const key = this.key;
+    if (!key || this.isLocking) return Promise.resolve();
+    this.trashIdx = new Map();
+    this.trashProblemsByPath.clear();
+    this.trashReady = false;
+    const run = (async () => {
+      const paths = this.deps.listNotes(this.trashDir).filter((p) => this.inTrash(p));
+      this.trashProgress = { done: 0, total: paths.length };
+      for (const p of paths) {
+        if (this.key !== key || this.isLocking) return;
+        await this.queueTrashLoad(p);
+        this.trashProgress.done++;
+        onProgress?.();
+      }
+      if (this.key !== key || this.isLocking) return;
+      this.trashReady = true;
+      this.noteTrashCount();
+      this.changed();
+    })();
+    this.trashLoading = run;
+    return run;
+  }
+
+  /** Every deleted note read so far (copies; the headers are shared). */
+  trashList(): SecureTrashItem[] {
+    return [...(this.trashIdx?.entries() ?? [])].map(([id, e]) => ({ id, path: e.path, header: e.header }));
+  }
+  /** Files in the trash that couldn't be opened. */
+  trashProblems(): SecureProblem[] {
+    return [...this.trashProblemsByPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+  }
+  /** The trash's own tree (deleted notes whose parent isn't deleted too are
+   *  its top level). */
+  trashTree(): Map<string, SecureTreeNode> {
+    return buildSecureTree(this.trashList().map((t) => t.header));
+  }
+  /** What restoring `ids` would bring back (see secureTrashRestorePlan). */
+  planTrashRestore(ids: readonly string[]): { ids: string[]; ancestors: number } {
+    return secureTrashRestorePlan(this.trashTree(), ids);
+  }
+
+  /** Load one trash file after any load of it in progress and any move of it. */
+  private queueTrashLoad(path: string): Promise<boolean> {
+    const prevLoad = this.trashLoads.get(path);
+    const run = (async () => {
+      if (prevLoad) { try { await prevLoad; } catch { /* its own error */ } }
+      const pending = this.inFlight.get(path);
+      if (pending) { try { await pending; } catch { /* the move's own error */ } }
+      return this.loadTrashPath(path);
+    })();
+    this.trashLoads.set(path, run);
+    run.finally(() => { if (this.trashLoads.get(path) === run) this.trashLoads.delete(path); }).catch(() => { /* the caller's */ });
+    return run;
+  }
+
+  /** (Re)read one trash file's header. Returns whether anything changed. */
+  private async loadTrashPath(path: string): Promise<boolean> {
+    const key = this.key;
+    if (!key || this.closing || !this.trashIdx) return false;
+    const id = secureNoteIdFromPath(path);
+    if (!id) return this.setTrashProblem({ path, reason: "conflict-copy", detail: "a copy made by a sync conflict (its name isn't a note id)" });
+    const g = this.trashGen(path);
+    const stale = (): boolean => this.key !== key || this.closing || !this.trashIdx || this.trashGen(path) !== g;
+    const pre = await this.deps.inspect(path);
+    if (stale()) return false;
+    if (pre.ok) {
+      const cur = this.trashIdx!.get(id);
+      if (cur && cur.path === path && cur.saveId === pre.value.saveId) return this.trashProblemsByPath.delete(path);
+      if (!secureKeyFor(key, pre.value.keyId)) return this.failTrash(id, path, "other-key", "sealed with a different folder key");
+    } else if (pre.reason === "missing") {
+      return this.dropTrashPath(path);
+    } else if (pre.reason === "id-mismatch") {
+      return this.failTrash(id, path, pre.reason, pre.detail);
+    }
+    const r = await this.deps.readHeader(path, key);
+    if (stale()) return false;
+    if (!r.ok) {
+      if (r.reason === "missing") return this.dropTrashPath(path);
+      return this.failTrash(id, path, r.reason, r.detail);
+    }
+    this.trashIdx!.set(id, { path, header: r.value.header, saveId: r.value.prefix.saveId });
+    this.trashProblemsByPath.delete(path);
+    this.bumpTrash(path);
+    return true;
+  }
+
+  private setTrashProblem(p: SecureProblem): boolean {
+    const cur = this.trashProblemsByPath.get(p.path);
+    if (cur && cur.reason === p.reason && cur.detail === p.detail) return false;
+    this.trashProblemsByPath.set(p.path, p);
+    return true;
+  }
+  private failTrash(id: string, path: string, reason: SecureFailure, detail: string): boolean {
+    const cur = this.trashIdx?.get(id);
+    const had = !!cur && cur.path === path;
+    if (had) this.trashIdx!.delete(id);
+    this.bumpTrash(path);
+    return this.setTrashProblem({ path, reason, detail }) || had;
+  }
+  /** The trash file is gone (restored, deleted for good, synced away). */
+  private dropTrashPath(path: string): boolean {
+    let changed = this.trashProblemsByPath.delete(path);
+    const id = secureNoteIdFromPath(path);
+    const cur = id ? this.trashIdx?.get(id) : undefined;
+    if (id && cur && cur.path === path) { this.trashIdx!.delete(id); changed = true; }
+    this.bumpTrash(path);
+    return changed;
+  }
+
+  /** 0.625.0: restore deleted notes from the Deleted notes screen. Each of
+   *  `ids` comes back with the deleted notes inside it, and the deleted notes
+   *  it was in (planTrashRestore), parents first, byte for byte (no
+   *  re-sealing). One that can't come back (its place is taken, or its file
+   *  went meanwhile) stays where it is and is counted. Adds one undo entry
+   *  ("Restore N notes": undo sends them back to the trash).
+   *  `maxAncestors`: how many notes-it-was-in the person agreed to bring
+   *  back (the screen's question); a plan that grew meanwhile is refused. */
+  restoreFromTrash(ids: readonly string[], onEntry?: (e: SecureHistoryEntry) => void,
+    opts: { maxAncestors?: number } = {}): Promise<SecureRestoreResult> {
+    return this.track(this.restoreFromTrashNow(ids, onEntry, opts));
+  }
+  private async restoreFromTrashNow(ids: readonly string[], onEntry: ((e: SecureHistoryEntry) => void) | undefined,
+    opts: { maxAncestors?: number }): Promise<SecureRestoreResult> {
+    const move = this.deps.move;
+    if (!move) throw new Error("Restoring isn't available here.");
+    if (!this.key || this.isLocking) throw new SecureEditError("locked", "The secure folder is locked.");
+    if (!this.trashIdx) throw new Error("The deleted notes haven't been read yet.");
+    // 0.625.0 (blind review): planned with nothing in flight, and no await
+    // between the plan and runMoves holding the paths (trashNotes' rule). A
+    // delete of the note's parent still running would otherwise finish after
+    // the note came back, leaving it pointing at a parent in the trash; once
+    // it has finished, the plan includes that parent.
+    while (this.inFlight.size) await Promise.allSettled([...this.inFlight.values()]);
+    if (!this.key || this.isLocking || !this.trashIdx) throw new SecureEditError("locked", "The secure folder is locked.");
+    const plan = this.planTrashRestore(ids);
+    if (opts.maxAncestors !== undefined && plan.ancestors > opts.maxAncestors) {
+      throw new SecureEditError("conflict", "The deleted notes changed meanwhile. Look again, then restore.");
+    }
+    // As trashNotes records them (from: the note's place, to: the trash),
+    // deepest first; restoreNotes reverses that.
+    const moved: SecureTrashed[] = [];
+    for (const id of plan.ids) {
+      const t = this.trashIdx.get(id);
+      if (t) moved.push({ id, from: this.deps.notePath(this.folder, id), to: t.path });
+    }
+    const empty: SecureRestoreResult = { restored: [], taken: 0, gone: 0, toTop: 0 };
+    if (!moved.length) return empty;
+    const skipped: { id: string; code: string }[] = [];
+    let done: SecureTrashed[];
+    try {
+      done = await this.restoreNotes(moved, skipped);
+    } catch (err) {
+      // A move failed and the ones already back couldn't all be put in the
+      // trash again (`leftMoved`): those are restored. Read them in now (the
+      // list shows them; they can be deleted again as usual), then report.
+      const left = (err as { leftMoved?: SecureTrashed[] } | null)?.leftMoved ?? [];
+      for (const d of left) { try { await this.queueLoad(d.to); } catch { /* its file event reads it in */ } }
+      if (left.length && !this.isLocked) this.changed();
+      throw err;
+    }
+    const back = new Set(done.map((d) => d.id));
+    const restored = moved.filter((m) => back.has(m.id));
+    const entry = this.deleteEntry(restored, move, "restore");
+    if (!this.isLocking) onEntry?.(entry);
+    this.pushHistory(entry);
+    let toTop = 0;
+    for (const m of restored) {
+      const p = this.headers.get(m.id)?.parent;
+      if (p && p !== ROOT_ID && !this.headers.has(p)) toTop++;
+    }
+    return {
+      restored,
+      taken: skipped.filter((s) => s.code === "exists").length,
+      gone: skipped.filter((s) => s.code === "missing").length,
+      toTop,
+    };
+  }
+
+  /** 0.625.0: the trash files "Delete forever" on `ids` takes: each with
+   *  every deleted note inside it (not the notes it was in). Worked out when
+   *  the question is asked, so the purge deletes exactly what was counted
+   *  (blind review: worked out after the confirm, a note arriving meanwhile
+   *  would be deleted unseen). */
+  trashPurgePaths(ids: readonly string[]): string[] {
+    if (!this.trashIdx) return [];
+    return secureSubtreeIds(this.trashTree(), ids).map((id) => this.trashIdx!.get(id)?.path).filter((p): p is string => !!p);
+  }
+  /** Every file in the trash now ("Empty", the unreadable ones too). */
+  trashAllPaths(): string[] {
+    return this.isLocking ? [] : this.deps.listNotes(this.trashDir).filter((p) => this.inTrash(p));
+  }
+
+  /** 0.625.0: delete these trash files for good (from trashPurgePaths /
+   *  trashAllPaths, taken when the question was asked; anything not in this
+   *  folder's trash is skipped). They go where Obsidian's "Deleted files"
+   *  setting sends them, still sealed. Not undoable; undo entries that would
+   *  bring one back skip it. Held like a move, so a restore or lock waits for
+   *  it. `gone`: files no longer there (restored or deleted elsewhere
+   *  meanwhile; the store's "missing"), not counted as deleted. */
+  async purgeTrash(paths: readonly string[], opts: { looseFiles?: readonly string[]; onFiles?: (purged: number) => void } = {}):
+    Promise<{ purged: number; failed: number; gone: number }> {
+    const purge = this.deps.purge;
+    if (!purge) throw new Error("Deleting for good isn't available here.");
+    if (!this.key || this.isLocking) throw new SecureEditError("locked", "The secure folder is locked.");
+    const list = [...new Set(paths)].filter((p) => this.inTrash(p));
+    // 0.631.0: the deleted notes' files go with them (worked out now, from
+    // the trash index, before the notes are gone). `looseFiles` (Empty): the
+    // trash's files on no note, as COUNTED when the question was asked
+    // (trashRemovedFiles), by path (a sync conflict copy has no id).
+    const files = this.trashFilesOf(list);
+    const loose = [...new Set(opts.looseFiles ?? [])].filter((p) => this.inTrashFiles(p));
+    if (!list.length) {
+      // (Not `onFiles?.(await …)`: an optional call skips its arguments too.)
+      const n = await this.purgeFileSet(files, loose);
+      opts.onFiles?.(n);
+      return { purged: 0, failed: 0, gone: 0 };
+    }
+    const token = `\u0000purge:${++this.moveSeq}`;
+    const prior = new Map(list.map((p) => [p, this.inFlight.get(p)]));
+    let purged = 0, failed = 0, gone = 0;
+    const run = (async () => {
+      for (const p of list) {
+        const pending = prior.get(p);
+        if (pending) { try { await pending; } catch { /* its own error */ } }
+        try {
+          await purge(p);
+          purged++;
+          this.dropTrashPath(p);
+        } catch (e) {
+          if ((e as { code?: string } | null)?.code === "missing") { gone++; this.dropTrashPath(p); }
+          else failed++;
+        }
+      }
+    })();
+    const held = [token, ...list];
+    for (const p of held) this.inFlight.set(p, run);
+    try { await run; } finally { for (const p of held) if (this.inFlight.get(p) === run) this.inFlight.delete(p); }
+    // 0.631.0: then the files (a note that failed to go keeps its files: only
+    // files no note lists, in the folder or still in the trash, go).
+    if ((files.length || loose.length) && this.key && !this.isLocking) {
+      try {
+        const n = await this.purgeFileSet(files, loose);
+        opts.onFiles?.(n);
+      } catch { /* sealed leftovers; Empty takes them later */ }
+    }
+    this.noteTrashCount();
+    if (!this.isLocked) this.changed();
+    return { purged, failed, gone };
+  }
+
+  // ------------------------------------------------- 0.631.0: attached files
+  // Each attached file is its own sealed `.stashatt` (secure-file-format.ts),
+  // in `<folder>/_attachments/` while its note is in the folder and in the
+  // folder's `_trash/` while its note is deleted (or after it was taken off
+  // its note). The note's sealed header lists them (`files`: id, name, type,
+  // size), so showing them reads nothing; opening one decrypts it into memory
+  // only. Names and types never leave memory except sealed.
+
+  /** The new-note box's files (memory only): written already (sealed), not
+   *  on any note yet. Sent with the next new note; deleted on lock. Change it
+   *  through setPendingFiles, so every tab on the folder redraws its box. */
+  pendingFiles: SecureFileRef[] = [];
+  setPendingFiles(list: readonly SecureFileRef[]): void {
+    this.pendingFiles = [...list];
+    if (!this.isLocking) this.changed();
+  }
+  /** Files a change is busy with right now: on a note being saved (not in
+   *  the index yet), on notes being moved to the trash or back (between
+   *  leaving one index and arriving in the other), on a header change adding
+   *  or removing them (an undo of "Remove file"). A cleanup must not take
+   *  them for files on no note (blind review: × in a second tab during a send
+   *  deleted the file just sent; round 2: Empty during a restore or an undo
+   *  deleted the files coming back). id → how many changes hold it. */
+  private busyFiles = new Map<string, number>();
+  /** Hold `ids` until the returned release is called (once). */
+  private pinFiles(ids: readonly string[]): () => void {
+    for (const id of ids) this.busyFiles.set(id, (this.busyFiles.get(id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const id of ids) {
+        const n = (this.busyFiles.get(id) ?? 1) - 1;
+        if (n > 0) this.busyFiles.set(id, n); else this.busyFiles.delete(id);
+      }
+    };
+  }
+
+  filePath(id: string): string { return secureFilePath(this.folder, id); }
+  fileTrashPath(id: string): string { return secureFileTrashPath(this.folder, id, SECURE_TRASH_DIR); }
+
+  /** A `.stashatt` path directly in this folder's trash. */
+  private inTrashFiles(path: string): boolean {
+    if (!isSecureFilePath(path)) return false;
+    const i = path.lastIndexOf("/");
+    return (i < 0 ? "" : path.slice(0, i)) === this.trashDir;
+  }
+
+  /** Seal one file into the folder (`_attachments/<new id>.stashatt`), on no
+   *  note yet. Refuses a file over the cap (design §7) and a locked folder.
+   *  Held like a save, so a lock waits for it; a lock that began meanwhile
+   *  takes the file away again. Resolves to its reference. */
+  async addFile(input: { name: string; type: string; data: Uint8Array }): Promise<SecureFileRef> {
+    const write = this.deps.writeFile;
+    if (!write) throw new Error("Files can't be added here.");
+    const key = this.key;
+    if (!key || this.isLocking) throw new SecureEditError("locked", "The secure folder is locked.");
+    if (input.data.length > SECURE_FILE_MAX_BYTES) throw new Error(secureFileTooBigMessage());
+    const ref: SecureFileRef = {
+      id: newSecureFileId(), name: cleanSecureFileName(input.name), type: cleanSecureFileType(input.type), size: input.data.length,
+    };
+    const info: SecureFileInfo = { v: 1, ...ref, created: new Date().toISOString() };
+    const path = this.filePath(ref.id);
+    const run = write(this.folder, key, info, input.data);
+    this.inFlight.set(path, run);
+    try { await run; } finally { if (this.inFlight.get(path) === run) this.inFlight.delete(path); }
+    if (this.key !== key || this.isLocking) {
+      await this.discardFiles([ref.id]);
+      throw new SecureEditError("locked", "The secure folder is locked.");
+    }
+    return ref;
+  }
+
+  /** Delete files that are on no note (a pending file taken off the box, a
+   *  file whose note couldn't be saved), wherever they are. Best effort;
+   *  resolves to how many went. Never one a note in the folder lists. */
+  async discardFiles(ids: readonly string[]): Promise<number> {
+    const purge = this.deps.purgeFile;
+    if (!purge) return 0;
+    const onNote = this.listedFileIds();
+    let n = 0;
+    for (const id of ids) {
+      if (onNote.has(id)) continue;
+      for (const p of [this.filePath(id), this.fileTrashPath(id)]) {
+        try { if (await this.fileThere(p)) { await purge(p); n++; } } catch { /* a sealed leftover; nothing else to do */ }
+      }
+    }
+    return n;
+  }
+
+  private async fileThere(path: string): Promise<boolean> {
+    try { return (await this.deps.fileExists?.(path)) ?? false; } catch { return false; }
+  }
+
+  /** (Blind review round 4) True only when file `id` is surely in neither
+   *  place: each look answered "not there". A look that fails (a network
+   *  share's hiccup) or no way to look means "can't tell": not gone. */
+  private async fileSurelyGone(id: string): Promise<boolean> {
+    const exists = this.deps.fileExists;
+    if (!exists) return false;
+    for (const p of [this.filePath(id), this.fileTrashPath(id)]) {
+      try { if (await exists(p)) return false; } catch { return false; }
+    }
+    return true;
+  }
+
+  /** Put file `id` in its live place or in the trash, when it's in the other
+   *  one. Best effort; true when it moved. */
+  private async placeFile(id: string, where: "live" | "trash"): Promise<boolean> {
+    const move = this.deps.moveFile;
+    if (!move) return false;
+    const live = this.filePath(id), trash = this.fileTrashPath(id);
+    const [from, to] = where === "live" ? [trash, live] : [live, trash];
+    try {
+      if (await this.fileThere(to) || !(await this.fileThere(from))) return false;
+      await move(from, to);
+      return true;
+    } catch { return false; }
+  }
+
+  /** 0.631.0: add files (already sealed by addFile) to note `noteId`: one
+   *  sealed header change, one undo entry ("Add file"; undo takes them off
+   *  again, into the trash). `keepEdit`: the note may be the one being
+   *  edited (the edit box), and stays so. When the change fails, the files
+   *  are deleted (they are on no note). */
+  async attachFiles(noteId: string, refs: readonly SecureFileRef[], opts: { keepEdit?: boolean } = {}): Promise<number> {
+    if (!refs.length) return 0;
+    try {
+      const n = await this.changeHeaders([{ id: noteId, patch: { filesAdd: [...refs] } }],
+        refs.length === 1 ? "Add file" : `Add ${refs.length} files`, opts);
+      if (!n) await this.discardFiles(refs.map((r) => r.id));
+      return n;
+    } catch (err) {
+      await this.discardFiles(refs.map((r) => r.id));
+      throw err;
+    }
+  }
+
+  /** 0.631.0: take file `fileId` off note `noteId` (into the folder's trash,
+   *  still sealed). One undo entry ("Remove file") puts it back. */
+  removeFile(noteId: string, fileId: string, opts: { keepEdit?: boolean } = {}): Promise<number> {
+    return this.changeHeaders([{ id: noteId, patch: { filesRemove: [fileId] } }], "Remove file", opts);
+  }
+
+  /** 0.631.0: open file `id` (its live place, else the trash) into memory.
+   *  Fails like the store does ("missing" when it's in neither place). */
+  async readFile(id: string): Promise<SecureResult<{ info: SecureFileInfo; data: Uint8Array }>> {
+    const read = this.deps.readFile;
+    const key = this.key;
+    const locked: SecureResult<{ info: SecureFileInfo; data: Uint8Array }> = { ok: false, reason: "io", detail: "the folder is locked" };
+    if (!read || !key || this.isLocking) return locked;
+    let r = await read(this.filePath(id), key);
+    if (!r.ok && r.reason === "missing" && this.key === key) r = await read(this.fileTrashPath(id), key);
+    if (this.key !== key || this.isLocking) return locked;
+    return r;
+  }
+
+  /** 0.631.0: every file id a note lists, in the folder or (once the trash
+   *  was read) in its trash. No cleanup deletes one of these. */
+  private listedFileIds(): Set<string> {
+    const ids = new Set(this.headerList().flatMap((h) => (h.files ?? []).map((f) => f.id)));
+    for (const t of this.trashIdx?.values() ?? []) for (const f of t.header.files ?? []) ids.add(f.id);
+    for (const id of this.busyFiles.keys()) ids.add(id);
+    return ids;
+  }
+
+  /** 0.631.0: the `.stashatt` files in the trash that no note lists, in the
+   *  folder or in the trash (files taken off notes; a sync conflict copy,
+   *  whose name isn't an id). Only once the trash has been read (the Deleted
+   *  notes screen): before that a deleted note's files can't be told apart,
+   *  so none count. Empty deletes them; the screen counts them. */
+  trashRemovedFiles(): string[] {
+    if (this.isLocking || !this.trashIdx || !this.trashReady) return [];
+    const listed = this.listedFileIds();
+    return (this.deps.listFiles?.(this.trashDir) ?? []).filter((p) => {
+      if (!this.inTrashFiles(p)) return false;
+      const id = secureFileIdFromPath(p);
+      return !id || !listed.has(id);
+    });
+  }
+
+  /** 0.631.0: delete files for good (still sealed): `ids` wherever they are,
+   *  and the trash files at `paths`; never one a note lists (checked now,
+   *  after any purge of notes). Not undoable. Resolves to how many went. */
+  private async purgeFileSet(ids: readonly string[], paths: readonly string[]): Promise<number> {
+    const purge = this.deps.purgeFile;
+    if (!purge) return 0;
+    if (!this.key || this.isLocking) throw new SecureEditError("locked", "The secure folder is locked.");
+    const listed = this.listedFileIds();
+    const targets = new Set<string>();
+    for (const id of new Set(ids)) {
+      if (!listed.has(id)) { targets.add(this.filePath(id)); targets.add(this.fileTrashPath(id)); }
+    }
+    for (const p of paths) {
+      const id = secureFileIdFromPath(p);
+      if (this.inTrashFiles(p) && (!id || !listed.has(id))) targets.add(p);
+    }
+    let purged = 0;
+    // (Blind review round 3) Held like a save in flight: a header change (an
+    // undo of "Remove file") waits for it instead of writing the file back
+    // onto a note while it is being deleted. Nothing here waits on in-flight
+    // work, so this can't wait for itself.
+    const run = (async () => {
+      for (const p of targets) {
+        if (!(await this.fileThere(p))) continue;
+        // (Blind review round 2) Checked again right before each: a restore
+        // or an undo that began meanwhile has pinned its files (busyFiles).
+        const id = secureFileIdFromPath(p);
+        if (id && this.listedFileIds().has(id)) continue;
+        try { await purge(p); purged++; } catch { /* a sealed leftover */ }
+      }
+    })();
+    const token = `\u0000filepurge:${++this.moveSeq}`;
+    this.inFlight.set(token, run);
+    try { await run; } finally { if (this.inFlight.get(token) === run) this.inFlight.delete(token); }
+    if (this.noteTrashCount() && !this.isLocked) this.changed();
+    return purged;
+  }
+
+  /** 0.631.0: the files of the deleted notes at `paths` (from the trash
+   *  index), taken before they're deleted for good, so purgeFiles can follow. */
+  trashFilesOf(paths: readonly string[]): string[] {
+    if (!this.trashIdx) return [];
+    const want = new Set(paths);
+    return [...this.trashIdx.values()].filter((t) => want.has(t.path)).flatMap((t) => (t.header.files ?? []).map((f) => f.id));
   }
 
   /** The decrypted body of `id`: from the cache, else read (and cached when it
@@ -399,7 +1004,7 @@ export class SecureSession {
       // the index when its event hasn't been handled yet.
       if (this.saveIds.get(id) !== r.value.prefix.saveId) {
         this.headers.set(id, r.value.header);
-        this.saveIds.set(id, r.value.prefix.saveId);
+        this.recordSave(id, r.value.prefix);
         this.problemsByPath.delete(path);
         this.bump(id);
         this.changed();
@@ -427,6 +1032,8 @@ export class SecureSession {
     // pointing at a note in the trash; blind review).
     const parent = note.header.parent;
     const parentMove = parent && parent !== ROOT_ID ? this.inFlight.get(this.deps.notePath(this.folder, parent)) : undefined;
+    // 0.631.0: its files count as on a note from now on (listedFileIds).
+    const release = this.pinFiles((note.header.files ?? []).map((f) => f.id));
     const run = (async () => {
       if (prev) { try { await prev; } catch { /* earlier save's own error */ } }
       if (parentMove) { try { await parentMove; } catch { /* its own error */ } }
@@ -441,13 +1048,14 @@ export class SecureSession {
       const res = await run;
       if (this.key !== key) return;                    // locked right after: written, nothing to update
       this.headers.set(id, note.header);
-      this.saveIds.set(id, res.prefix.saveId);
+      this.recordSave(id, res.prefix);
       this.problemsByPath.delete(path);
       this.bodies.set(id, note.body);
       this.bump(id);
       this.changed();
     } finally {
       if (this.inFlight.get(path) === run) this.inFlight.delete(path);
+      release();
     }
   }
 
@@ -484,7 +1092,8 @@ export class SecureSession {
       if (this.key !== key) throw new SecureEditError("locked", "The secure folder is locked.");
       const cur = this.headers.get(id);
       if (!cur) throw new SecureEditError("gone", "The note was deleted.");
-      if (!opts.force && opts.expect !== undefined && this.saveIds.get(id) !== opts.expect) {
+      const expect = opts.expectFrom ? opts.expectFrom() : opts.expect;
+      if (!opts.force && expect !== undefined && this.saveIds.get(id) !== expect) {
         // 0.623.1: a newer save that put back exactly the text expected (an
         // edit here that was Cancelled after its autosave) isn't a conflict.
         const c = this.bodies.get(id);
@@ -494,7 +1103,8 @@ export class SecureSession {
       }
       const cached = this.bodies.get(id);
       if (cached && cached.text === body) return null;  // nothing to write
-      note = { header: { ...cur, title: secureTitleFromBody(body), modified: new Date().toISOString() }, body };
+      // 0.632.0: the #tags in the new text go into the header with it.
+      note = { header: withBodyTags({ ...cur, title: secureTitleFromBody(body), modified: new Date().toISOString() }, body), body };
       return this.deps.write(this.folder, key, note);
     })();
     this.inFlight.set(path, run);
@@ -503,7 +1113,7 @@ export class SecureSession {
       if (!res || !note || this.key !== key) return false;
       const written: SecureNoteInput = note;
       this.headers.set(id, written.header);
-      this.saveIds.set(id, res.prefix.saveId);
+      this.recordSave(id, res.prefix);
       this.problemsByPath.delete(path);
       this.bodies.set(id, written.body);
       this.bump(id);
@@ -589,7 +1199,9 @@ export class SecureSession {
     if (!forLock && this.isLocking) return;
     const text = e.text;
     try {
-      await this.runUpdate(key, e.id, text, { expect: e.expect });
+      // 0.631.0: the expected save id is read when the save runs: a file
+      // attached to this note meanwhile (changeHeaders, keepEdit) moved it on.
+      await this.runUpdate(key, e.id, text, { expect: e.expect, expectFrom: () => e.expect });
       if (this.editing !== e) return;
       e.saved = text;
       e.expect = this.saveIds.get(e.id) ?? e.expect;
@@ -624,10 +1236,10 @@ export class SecureSession {
     if (!key) throw new SecureEditError("locked", "The secure folder is locked.");
     if (!forLock && this.isLocking) throw new SecureEditError("locked", "The secure folder is locked.");
     const parent = e.parent !== ROOT_ID && !this.headers.has(e.parent) ? ROOT_ID : e.parent;
-    const header: SecureNoteHeader = {
+    const header: SecureNoteHeader = withBodyTags({
       v: 1, id: e.spareId, parent, created: new Date().toISOString(),
       title: secureTitleFromBody(e.text), tags: [], links: [], attachments: [], fm: {},
-    };
+    }, e.text);
     const path = this.deps.notePath(this.folder, e.spareId);
     const prev = this.inFlight.get(path);
     const run = (async () => {
@@ -640,7 +1252,7 @@ export class SecureSession {
       const res = await run;
       if (this.key !== key) return;
       this.headers.set(e.spareId, header);
-      this.saveIds.set(e.spareId, res.prefix.saveId);
+      this.recordSave(e.spareId, res.prefix);
       this.bodies.set(e.spareId, e.text);
       this.bump(e.spareId);
       this.changed();
@@ -686,7 +1298,10 @@ export class SecureSession {
    *  nothing: if one move fails, the ones done are moved back and it throws.
    *  An edit of one of them is saved and ended first (a stuck one refuses
    *  the delete). Adds one undo entry. Resolves to what moved. */
-  async trashNotes(roots: readonly string[], onEntry?: (e: SecureHistoryEntry) => void): Promise<SecureTrashed[]> {
+  trashNotes(roots: readonly string[], onEntry?: (e: SecureHistoryEntry) => void): Promise<SecureTrashed[]> {
+    return this.track(this.trashNotesNow(roots, onEntry));
+  }
+  private async trashNotesNow(roots: readonly string[], onEntry?: (e: SecureHistoryEntry) => void): Promise<SecureTrashed[]> {
     const { move, trashPath } = this.deps;
     if (!move || !trashPath) throw new Error("Deleting isn't available here.");
     if (!this.key || this.isLocking) throw new SecureEditError("locked", "The secure folder is locked.");
@@ -727,54 +1342,84 @@ export class SecureSession {
    *  from a move that fails halfway (0.623.3, third review): notes left
    *  where they shouldn't be still get an undo entry, so none is stranded in
    *  the trash with no way back. */
-  private deleteEntry(moved: readonly SecureTrashed[], move: (from: string, to: string) => Promise<void>): SecureHistoryEntry {
-    /** What a redo moves: all of `moved` until an undo skipped some. */
+  private deleteEntry(moved: readonly SecureTrashed[], move: (from: string, to: string) => Promise<void>,
+    kind: "delete" | "restore" = "delete"): SecureHistoryEntry {
+    /** What the entry acts on now: all of `moved` until an undo skipped some,
+     *  plus (0.625.0) notes added under them that a move into the trash took
+     *  along. */
     let current: readonly SecureTrashed[] = moved;
+    /** Back out of the trash (a delete's undo, a restore's redo). */
+    const bringBack = async (): Promise<void> => {
+      const attempt = current;
+      try {
+        const done = await this.restoreNotes(attempt);
+        // 0.623.6: redo moves only the notes that came back (a skipped one,
+        // gone or its place taken, would fail the redo every time; sixth review).
+        const backIds = new Set(done.map((d) => d.id));
+        current = attempt.filter((m) => backIds.has(m.id));
+      } catch (err) {
+        // A restore that failed (a disk error, not "locked" / "their place is
+        // taken", which a retry can't fix) put everything back in the trash
+        // except `leftMoved` (those are back in the folder: read them in).
+        // The rest keeps an undo entry, so trying again stays possible
+        // (fourth review: a clean failure lost the entry, stranding them all).
+        // Only when a MOVE failed (0.623.5: a failure reading the notes in
+        // after they all came back must not push an entry for notes that
+        // aren't in the trash any more; fifth review).
+        if (this.key && !this.isLocking && !(err instanceof SecureEditError) && (err as { fromMove?: boolean } | null)?.fromMove) {
+          const left = (err as { leftMoved?: SecureTrashed[] }).leftMoved ?? [];
+          const back = new Set(left.map((d) => d.id));
+          const still = attempt.filter((m) => !back.has(m.id));
+          // The entry first: reading the returned notes in may fail too, and
+          // must not cost the rest their undo (sixth review).
+          if (still.length) this.pushHistory(this.deleteEntry(still, move), { keepRedo: true });
+          for (const d of left) { try { await this.queueLoad(d.to); } catch { /* its file event reads it in */ } }
+          if (left.length) this.changed();
+        }
+        throw err;
+      }
+    };
+    /** Into the trash again (a delete's redo, a restore's undo). */
+    const sendAgain = async (): Promise<void> => {
+      const trashPath = this.deps.trashPath;
+      if (!trashPath) throw new Error("Deleting isn't available here.");
+      // 0.625.0 (blind review): worked out with nothing in flight and no
+      // await before runMoves holds the paths (trashNotes' rule), from the
+      // notes as they are NOW: a note added under one of them since (a new
+      // note under a restored one, then Undo) goes along, or it would stay in
+      // the folder pointing at a parent in the trash. Notes no longer in the
+      // folder (deleted again by hand) are left out.
+      while (this.inFlight.size) await Promise.allSettled([...this.inFlight.values()]);
+      if (!this.key || this.isLocking) throw new SecureEditError("locked", "The secure folder is locked.");
+      const known = new Map(current.map((m) => [m.id, m]));
+      const live = current.filter((m) => this.headers.has(m.id)).map((m) => m.id);
+      if (!live.length) throw new SecureEditError("conflict", "Those notes aren't in the folder any more.");
+      const ids = secureSubtreeIds(buildSecureTree(this.headerList()), live);
+      if (this.editing && ids.includes(this.editing.id)) throw new Error("Finish the edit of that note first.");
+      const batch = ids.map((id) => known.get(id) ?? { id, from: this.deps.notePath(this.folder, id), to: trashPath(this.folder, id) });
+      let again: SecureTrashed[] | null;
+      try {
+        again = await this.runMoves(batch.map((m) => ({ ...m })), move);
+      } catch (err) {
+        throw this.strandedInTrash(err, move, { newChange: false });
+      }
+      if (!again) throw new SecureEditError("locked", "The secure folder is locked.");
+      current = batch;
+    };
+    // 0.625.0: a restore from the Deleted notes screen is the same pair the
+    // other way round. A recovery entry made inside either (notes left in the
+    // trash by a move that failed halfway) is a delete entry: its undo brings
+    // them back.
+    const noun = kind === "delete" ? "Delete" : "Restore";
     return {
       // 0.623.7: counts what the entry acts on NOW. History reads the label
       // after running an undo, so an undo that skipped a note (its trashed
       // file gone, or its place taken) says how many came back, and the redo
       // how many it deletes again (it used to keep saying the first count).
-      get label(): string { return current.length === 1 ? "Delete note" : `Delete ${current.length} notes`; },
+      get label(): string { return current.length === 1 ? `${noun} note` : `${noun} ${current.length} notes`; },
       bytes: 64 * moved.length,
-      undo: async () => {
-        try {
-          const done = await this.restoreNotes(moved);
-          // 0.623.6: redo moves only the notes that came back (a skipped one,
-          // gone or its place taken, would fail the redo every time; sixth review).
-          const backIds = new Set(done.map((d) => d.id));
-          current = moved.filter((m) => backIds.has(m.id));
-        } catch (err) {
-          // A restore that failed (a disk error, not "locked" / "their place is
-          // taken", which a retry can't fix) put everything back in the trash
-          // except `leftMoved` (those are back in the folder: read them in).
-          // The rest keeps an undo entry, so trying again stays possible
-          // (fourth review: a clean failure lost the entry, stranding them all).
-          // Only when a MOVE failed (0.623.5: a failure reading the notes in
-          // after they all came back must not push an entry for notes that
-          // aren't in the trash any more; fifth review).
-          if (this.key && !this.isLocking && !(err instanceof SecureEditError) && (err as { fromMove?: boolean } | null)?.fromMove) {
-            const left = (err as { leftMoved?: SecureTrashed[] }).leftMoved ?? [];
-            const back = new Set(left.map((d) => d.id));
-            const still = moved.filter((m) => !back.has(m.id));
-            // The entry first: reading the returned notes in may fail too, and
-            // must not cost the rest their undo (sixth review).
-            if (still.length) this.pushHistory(this.deleteEntry(still, move), { keepRedo: true });
-            for (const d of left) { try { await this.queueLoad(d.to); } catch { /* its file event reads it in */ } }
-            if (left.length) this.changed();
-          }
-          throw err;
-        }
-      },
-      redo: async () => {
-        let again: SecureTrashed[] | null;
-        try {
-          again = await this.runMoves(current.map((m) => ({ ...m })), move);
-        } catch (err) {
-          throw this.strandedInTrash(err, move, { newChange: false });
-        }
-        if (!again) throw new SecureEditError("locked", "The secure folder is locked.");
-      },
+      undo: kind === "delete" ? bringBack : sendAgain,
+      redo: kind === "delete" ? sendAgain : bringBack,
     };
   }
 
@@ -800,14 +1445,20 @@ export class SecureSession {
   /** Bring deleted notes back from the trash (parents first). A note whose
    *  place was taken meanwhile (sync brought it back, say) is left in the
    *  trash; if none could come back it throws "conflict". */
-  async restoreNotes(moved: readonly SecureTrashed[]): Promise<SecureTrashed[]> {
+  async restoreNotes(moved: readonly SecureTrashed[], skipped: { id: string; code: string }[] = []): Promise<SecureTrashed[]> {
     const move = this.deps.move;
     if (!move) throw new Error("Restoring isn't available here.");
     if (!this.key || this.isLocking) throw new SecureEditError("locked", "The secure folder is locked.");
     const back = [...moved].reverse().map((m) => ({ id: m.id, from: m.to, to: m.from }));
-    const done = await this.runMoves(back, move, { skipTaken: true, reload: true });
+    const done = await this.runMoves(back, move, { skipTaken: true, reload: true, skipped });
     if (done === null) throw new SecureEditError("locked", "The secure folder is locked.");
-    if (!done.length && back.length) throw new SecureEditError("conflict", "Those notes are back already, or their place is taken.");
+    if (!done.length && back.length) {
+      // 0.625.0: every one of them was deleted for good (Deleted notes screen,
+      // or another device) since: say so, not "their place is taken".
+      throw new SecureEditError("conflict", skipped.length && skipped.every((s) => s.code === "missing")
+        ? (back.length === 1 ? "That note was deleted for good." : "Those notes were deleted for good.")
+        : "Those notes are back already, or their place is taken.");
+    }
     return done;                                       // (0.623.6: which came back, not a count)
   }
 
@@ -817,7 +1468,17 @@ export class SecureSession {
    *  read them into the index; otherwise the moved-from paths leave it.
    *  Null when a lock began before it started. */
   private async runMoves(batch: { id: string; from: string; to: string }[], move: (from: string, to: string) => Promise<void>,
-    opts: { skipTaken?: boolean; reload?: boolean } = {}): Promise<SecureTrashed[] | null> {
+    opts: { skipTaken?: boolean; reload?: boolean; skipped?: { id: string; code: string }[] } = {}): Promise<SecureTrashed[] | null> {
+    // 0.631.0 (blind review round 2): the moving notes' files are busy from
+    // now until the notes are listed again (a restored note is read back in
+    // after its move, and its files placed after that): Empty must not take
+    // them for files on no note in between.
+    const release = this.pinFiles(batch.flatMap((m) =>
+      ((this.headers.get(m.id) ?? this.trashIdx?.get(m.id)?.header)?.files ?? []).map((f) => f.id)));
+    try { return await this.runMovesNow(batch, move, opts); } finally { release(); }
+  }
+  private async runMovesNow(batch: { id: string; from: string; to: string }[], move: (from: string, to: string) => Promise<void>,
+    opts: { skipTaken?: boolean; reload?: boolean; skipped?: { id: string; code: string }[] }): Promise<SecureTrashed[] | null> {
     const key = this.key;
     if (!key || this.isLocking) return null;
     const token = `\u0000moves:${++this.moveSeq}`;
@@ -825,6 +1486,9 @@ export class SecureSession {
     // Saves already in flight to these notes, taken BEFORE this batch holds
     // their paths (below), or it would wait for itself.
     const prior = new Map(batch.map((m) => [m.from, this.inFlight.get(m.from)]));
+    // 0.631.0: each note's files, as known before it moves (a deleted note
+    // leaves the index; a restored one is read in again afterwards).
+    const filesBefore = new Map(batch.map((m) => [m.id, (this.headers.get(m.id) ?? this.trashIdx?.get(m.id)?.header)?.files ?? []]));
     const run = (async () => {
       for (const m of batch) {
         // After any save to the same note.
@@ -837,7 +1501,7 @@ export class SecureSession {
           // A restore skips a note whose place is taken, or (0.623.5) whose
           // trashed file is gone: neither can ever come back by retrying.
           const code = (e as { code?: string } | null)?.code;
-          if (opts.skipTaken && (code === "exists" || code === "missing")) continue;
+          if (opts.skipTaken && (code === "exists" || code === "missing")) { opts.skipped?.push({ id: m.id, code }); continue; }
           // All or nothing: put back what this batch moved, newest first.
           // 0.623.2: one that can't be put back is reported on the error
           // (`leftMoved`), so the caller can still offer to undo it (blind
@@ -861,13 +1525,232 @@ export class SecureSession {
     try { await run; } finally { for (const p of held) if (this.inFlight.get(p) === run) this.inFlight.delete(p); }
     if (this.key !== key) return done;                 // locked meanwhile: memory is cleared anyway
     for (const d of done) {
+      // 0.625.0: the trash index (once the Deleted notes screen read it)
+      // follows this session's own moves: a note leaving the trash leaves it
+      // at once, and a note going in is listed with the header and save id it
+      // had (so its vault event, which finds that save id, reads nothing).
+      if (this.trashIdx && this.inTrash(d.from)) this.dropTrashPath(d.from);
+      if (this.trashIdx && this.inTrash(d.to)) {
+        const hd = this.headers.get(d.id), sid = this.saveIds.get(d.id);
+        if (hd && sid) {
+          this.trashIdx.set(d.id, { path: d.to, header: hd, saveId: sid });
+          this.trashProblemsByPath.delete(d.to);
+          this.bumpTrash(d.to);
+        } else {
+          void this.queueTrashLoad(d.to).then((c) => { if (c && !this.isLocked) this.changed(); }, () => { /* listed by its event */ });
+        }
+      }
       if (opts.reload) await this.queueLoad(d.to);
       else { this.dropPath(d.from); }
     }
+    // 0.631.0: a note's files go with it: into the folder's trash when it is
+    // deleted, back out when it is restored. Best effort (reading a file looks
+    // in both places, so a move that fails loses nothing).
+    for (const d of done) {
+      const toTrash = this.inTrash(d.to);
+      const files = (toTrash ? undefined : this.headers.get(d.id)?.files) ?? filesBefore.get(d.id) ?? [];
+      for (const f of files) await this.placeFile(f.id, toTrash ? "trash" : "live");
+    }
+    this.noteTrashCount();
     this.changed();
     return done;
   }
   private moveSeq = 0;
+
+  // ---------------------------------------------- 0.626.0: header changes
+  /** 0.626.0 (step 4d): change header fields of notes (move, reorder,
+   *  colour, task, pin). Each note is read again from disk, patched
+   *  (applyHeaderPatch: field by field) and sealed again with its body
+   *  unchanged, so a change made on another device to anything else in the
+   *  note is kept. Worked out with nothing in flight and no await before the
+   *  writes hold their paths (trashNotes' rule). Refused when a note isn't in
+   *  the folder, a new parent isn't a note here (or the top level), or a move
+   *  would put a note inside itself. All or nothing: if a write fails, the
+   *  notes already changed get their old values back. One undo entry,
+   *  `label` (a kind and a count, never a title); its undo writes back only
+   *  the fields it changed. An edit of one of these notes is saved and ended
+   *  first. Resolves to how many notes changed. */
+  changeHeaders(changes: readonly { id: string; patch: SecureHeaderPatch }[], label: string,
+    opts: { keepEdit?: boolean } = {}): Promise<number> {
+    return this.track(this.changeHeadersNow(changes, label, opts.keepEdit ? "keep" : "end"));
+  }
+  private async changeHeadersNow(changes: readonly { id: string; patch: SecureHeaderPatch }[], label: string,
+    mode: "end" | "keep"): Promise<number> {
+    const done = await this.runHeaderChanges(changes, mode);
+    if (!done.length) return 0;
+    const fwd = done.map((d) => ({ id: d.id, patch: d.forward }));
+    const inv = [...done].reverse().map((d) => ({ id: d.id, patch: d.inverse }));
+    this.pushHistory({
+      label,
+      bytes: 256 * done.length,
+      undo: async () => { await this.runHeaderChanges(inv, "refuse"); },
+      redo: async () => { await this.runHeaderChanges(fwd, "refuse"); },
+    });
+    return done.length;
+  }
+
+  /** `mode` for a note being edited: "end" saves and ends the edit first (a
+   *  new change from the list); "keep" (0.631.0: a file attached to the note
+   *  in the edit box) leaves the edit running, its expected save id moving on
+   *  to the change's write; "refuse" (an undo / redo) refuses. */
+  private async runHeaderChanges(changes: readonly { id: string; patch: SecureHeaderPatch }[], mode: "end" | "keep" | "refuse"):
+    Promise<{ id: string; forward: SecureHeaderPatch; inverse: SecureHeaderPatch }[]> {
+    // 0.631.0 (blind review round 2): files a change adds or takes off are
+    // busy until it has written and placed them (an undo of "Remove file"
+    // lists the file only once its write lands): Empty must not take them.
+    const release = this.pinFiles(changes.flatMap((c) => [...(c.patch.filesAdd ?? []).map((f) => f.id), ...(c.patch.filesRemove ?? [])]));
+    try { return await this.runHeaderChangesNow(changes, mode); } finally { release(); }
+  }
+  private async runHeaderChangesNow(changes: readonly { id: string; patch: SecureHeaderPatch }[], mode: "end" | "keep" | "refuse"):
+    Promise<{ id: string; forward: SecureHeaderPatch; inverse: SecureHeaderPatch }[]> {
+    const locked = (): SecureEditError => new SecureEditError("locked", "The secure folder is locked.");
+    if (!this.key || this.isLocking) throw locked();
+    let list = changes.filter((c) => !isEmptyPatch(c.patch));
+    if (!list.length) return [];
+    const ids = list.map((c) => c.id);
+    if (new Set(ids).size !== ids.length) throw new Error("A note can only be changed once in one step.");
+    /** A new change (not an undo / redo). */
+    const endEdit = mode !== "refuse";
+    for (;;) {
+      while (this.inFlight.size) await Promise.allSettled([...this.inFlight.values()]);
+      if (!this.key || this.isLocking) throw locked();
+      if (!this.editing || !ids.includes(this.editing.id) || mode === "keep") break;
+      if (mode === "refuse") throw new Error("Finish the edit of that note first.");
+      await this.endEdit();
+      if (this.editing && ids.includes(this.editing.id)) throw new Error("Finish the edit of that note first.");
+    }
+    // 0.631.0 (blind review round 3): a file being put back on a note (an
+    // undo of "Remove file", a redo of "Add file") must still be there: Empty
+    // may have deleted it for good. Missing ones are left out; a change that
+    // was only those is refused ("gone"), as a restore of a note deleted for
+    // good is. Checked with nothing in flight, and checked again when
+    // something began meanwhile (no await may sit between the last wait and
+    // the writes below holding their paths).
+    if (list.some((c) => c.patch.filesAdd?.length)) {
+      for (;;) {
+        const checked: typeof list = [];
+        let dropped = 0;
+        for (const c of list) {
+          const add = c.patch.filesAdd;
+          if (!add?.length) { checked.push(c); continue; }
+          const keep: SecureFileRef[] = [];
+          for (const f of add) {
+            if (!(await this.fileSurelyGone(f.id))) keep.push(f);
+          }
+          dropped += add.length - keep.length;
+          const patch = keep.length === add.length ? c.patch : { ...c.patch, filesAdd: keep };
+          if (!isEmptyPatch(patch)) checked.push({ id: c.id, patch });
+        }
+        if (!this.key || this.isLocking) throw locked();
+        if (this.inFlight.size) {
+          while (this.inFlight.size) await Promise.allSettled([...this.inFlight.values()]);
+          if (!this.key || this.isLocking) throw locked();
+          continue;
+        }
+        if (!checked.length) throw new SecureEditError("gone", dropped === 1 ? "That file was deleted for good." : "Those files were deleted for good.");
+        list = checked;
+        break;
+      }
+    }
+    // Checked against the index as it is now (nothing in flight).
+    for (const c of list) {
+      if (!this.headers.has(c.id)) throw new SecureEditError("gone", "That note isn't in the folder any more.");
+      const np = c.patch.parent;
+      if (np === undefined) continue;
+      if (np === c.id) throw new Error("A note can't go inside itself.");
+      if (np !== ROOT_ID && !this.headers.has(np)) {
+        // 0.626.0 (blind review): an undo / redo may put back a parent that
+        // isn't in the folder (a note shown at the top level because its
+        // parent is gone for good): it shows at the top level again. Never
+        // one in this folder's trash, so no note points into the trash (the
+        // 0.625.0 rule). A new move always names a note that's here.
+        const inTrash = this.deps.listNotes(this.trashDir).some((p) => secureNoteIdFromPath(p) === np);
+        if (endEdit || inTrash) throw new SecureEditError("gone", "The note it would go under isn't in the folder any more.");
+      }
+    }
+    const parentOf = new Map(this.headerList().map((h) => [h.id, h.parent || ROOT_ID]));
+    for (const c of list) if (c.patch.parent !== undefined) parentOf.set(c.id, c.patch.parent);
+    for (const c of list) {
+      if (c.patch.parent === undefined) continue;
+      let p = parentOf.get(c.id);
+      for (let i = 0; p && p !== ROOT_ID && i <= parentOf.size; i++) {
+        if (p === c.id) throw new Error("A note can't go inside a note that's inside it.");
+        p = parentOf.get(p);
+      }
+    }
+    const key = this.key;
+    const done: { id: string; forward: SecureHeaderPatch; inverse: SecureHeaderPatch; path: string }[] = [];
+    /** Anything was written (a change, or a put-back): listeners are told. */
+    let touched = false;
+    /** Write one note's patch (read fresh, patch, seal) and index the result. */
+    const writeOne = async (id: string, patch: SecureHeaderPatch): Promise<{ inverse: SecureHeaderPatch; changed: boolean }> => {
+      const path = this.deps.notePath(this.folder, id);
+      const r = await this.deps.read(path, key);
+      if (this.key !== key) throw locked();
+      if (!r.ok) {
+        throw r.reason === "missing"
+          ? new SecureEditError("gone", "That note isn't in the folder any more.")
+          : new Error("A note couldn't be opened to change it.");
+      }
+      const { next, inverse, changed } = applyHeaderPatch(r.value.header, patch);
+      if (!changed) return { inverse, changed };
+      const res = await this.deps.write(this.folder, key, { header: next, body: r.value.body });
+      touched = true;
+      if (this.key !== key) return { inverse, changed };
+      // 0.626.0 (blind review): an edit of this note that began from the
+      // version just read (begun while this change ran) moves on to the new
+      // one: same text, only header fields changed. Otherwise its next
+      // autosave would call this device's own move "changed somewhere else".
+      const e = this.editing;
+      if (e && e.id === id && e.expect === r.value.prefix.saveId) e.expect = res.prefix.saveId;
+      this.headers.set(id, next);
+      this.recordSave(id, res.prefix);
+      this.problemsByPath.delete(path);
+      this.bodies.set(id, r.value.body);
+      this.bump(id);
+      return { inverse, changed };
+    };
+    const run = (async () => {
+      try {
+        for (const c of list) {
+          const w = await writeOne(c.id, c.patch);
+          if (w.changed) done.push({ id: c.id, forward: c.patch, inverse: w.inverse, path: this.deps.notePath(this.folder, c.id) });
+        }
+      } catch (err) {
+        // All or nothing: put back what this step changed, newest first. A
+        // note that can't be put back keeps the new value (it is a real,
+        // sealed note either way) and the error says so.
+        let stuck = 0;
+        for (const d of [...done].reverse()) {
+          try { await writeOne(d.id, d.inverse); } catch { stuck++; }
+        }
+        done.length = 0;
+        if (stuck) throw new Error(`${(err as Error)?.message ?? String(err)} ${stuck === 1 ? "1 note" : `${stuck} notes`} kept the change.`);
+        throw err;
+      }
+    })();
+    const held = [`\u0000headers:${++this.moveSeq}`, ...ids.map((id) => this.deps.notePath(this.folder, id))];
+    for (const p of held) this.inFlight.set(p, run);
+    try {
+      await run;
+    } finally {
+      for (const p of held) if (this.inFlight.get(p) === run) this.inFlight.delete(p);
+      // 0.626.0 (blind review): also when it failed. A note that couldn't be
+      // put back is indexed at its new place, and the list must show it there
+      // (the next move works out positions from what is shown).
+      if (touched && !this.isLocked) this.changed();
+    }
+    // 0.631.0: a file taken off a note goes to the folder's trash (still
+    // sealed); one put back on (an undo) comes out of it. Best effort: reading
+    // a file looks in both places, so a move that fails loses nothing.
+    let placed = false;
+    for (const d of done) {
+      for (const fid of d.inverse.filesRemove ?? []) placed = (await this.placeFile(fid, "live")) || placed;
+      for (const f of d.inverse.filesAdd ?? []) placed = (await this.placeFile(f.id, "trash")) || placed;
+    }
+    if (placed && this.noteTrashCount() && !this.isLocked) this.changed();
+    return done.map(({ id, forward, inverse }) => ({ id, forward, inverse }));
+  }
 
   /** 0.623.0: add an undo entry (dropped once a lock has begun). */
   pushHistory(e: SecureHistoryEntry, opts: { keepRedo?: boolean } = {}): void {
@@ -880,16 +1763,35 @@ export class SecureSession {
    *  do (or the folder is locking). An entry that fails is dropped; its error
    *  is thrown. */
   async undo(): Promise<string | null> {
+    await this.settlePending();
     if (this.isLocking) return null;
     if (this.editing) await this.endEdit();
     if (this.editing) return null;                     // a stuck edit has to be settled first
     try { return await this.history.undo(); } finally { if (!this.isLocked) this.changed(); }
   }
   async redo(): Promise<string | null> {
+    await this.settlePending();
     if (this.isLocking) return null;
     if (this.editing) await this.endEdit();
     if (this.editing) return null;
     try { return await this.history.redo(); } finally { if (!this.isLocked) this.changed(); }
+  }
+
+  /** 0.626.0 (blind review): changes still running that push an undo entry
+   *  when they finish (a delete, a restore, a header change). Undo and redo
+   *  wait for them first: Mod+Z pressed during one used to undo the change
+   *  BEFORE it, and that change then lost its redo (the new entry's push
+   *  counts as a newer change). */
+  private pendingOps = new Set<Promise<unknown>>();
+  private track<T>(p: Promise<T>): Promise<T> {
+    this.pendingOps.add(p);
+    // Registered first, so the set is up to date when a waiter resumes.
+    const done = (): void => { this.pendingOps.delete(p); };
+    p.then(done, done);
+    return p;
+  }
+  private async settlePending(): Promise<void> {
+    while (this.pendingOps.size) await Promise.allSettled([...this.pendingOps]);
   }
 
   /** Lock: save the edit in progress first (into a new note when its note
@@ -915,17 +1817,32 @@ export class SecureSession {
       }
       this.closing = true;
       while (this.inFlight.size) await Promise.allSettled([...this.inFlight.values()]);
-      if (this.key) this.key.dek.fill(0);
+      if (this.key) {
+        this.key.dek.fill(0);
+        for (const k of this.key.previous ?? []) k.dek.fill(0);   // 0.635.0: the older keys too
+      }
       this.key = null;
       this.state = "locked";
+      // 0.631.0: files waiting in the new-note box are dropped with its text
+      // (Q7-A): their sealed files are deleted (they are on no note). Taken
+      // while the index still says which files notes list (never one of those).
+      const pending = this.pendingFiles.map((f) => f.id);
+      this.pendingFiles = [];
+      if (pending.length) { try { await this.discardFiles(pending); } catch { /* sealed leftovers */ } }
       this.headers.clear();
       this.saveIds.clear();
+      this.oldKeyIds.clear();
       this.problemsByPath.clear();
       this.bodies.clear();
       this.draft = "";
       this.editing = null;
       this.history.clear();
       this.progress = { done: 0, total: 0 };
+      // 0.625.0: the trash index (deleted notes' titles) goes too.
+      this.trashIdx = null;
+      this.trashProblemsByPath.clear();
+      this.trashReady = false;
+      this.trashProgress = { done: 0, total: 0 };
       this.changed();
       this.listeners.clear();
       this.editTextListeners.clear();

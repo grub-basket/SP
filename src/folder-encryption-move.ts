@@ -169,6 +169,17 @@ export async function encryptPendingFolder(plugin: StashpadPlugin, folder: strin
   const f = clean(folder);
   const e = plugin.settings.encryptionPendingFolders?.[f];
   if (!plugin.app.vault.getAbstractFileByPath(f)) { notify(`“${f}” no longer exists.`); return; }
+  // 0.637.1 (Convert to secure folder, blind review round 59): a notice still
+  // on screen from before the folder was converted (or while it's being
+  // converted): a secure folder's notes are always encrypted; Lock's switch
+  // and locked files don't belong in it.
+  if (plugin.secureOrConvertingFolderOf(f)) {
+    notify(`“${baseName(f)}” is a secure folder now (or being converted): its notes are always encrypted, so there's nothing to encrypt again.`);
+    // Only once it IS secure (a conversion still running may be taken back,
+    // and then the reminder is still wanted).
+    if (e && plugin.secureFolderOf(f)) await clearEncryptionPending(plugin, f);
+    return;
+  }
   // 0.600.4 (review): the key index is built in the background after start-up,
   // and the start-up reminder can be clicked before it's done.
   try { await plugin.encryption?.whenKeysReady?.(); } catch { /* fall through to the check */ }

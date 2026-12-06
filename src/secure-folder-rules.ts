@@ -41,16 +41,42 @@ export function secureFolderOf(path: string, prefs: PrefsMap): string | null {
   return best;
 }
 
-/** True while the recovery key for the marker's CURRENT key hasn't been saved
- *  or skipped. */
-export function keySavePending(m: SecureMarker | undefined): boolean {
-  return !!m && m.keySaved?.keyId !== m.keyId;
+/** True while the recovery key for the folder's CURRENT key hasn't been saved
+ *  or skipped.
+ *
+ *  0.635.0 (Replace key): the marker keeps naming the folder's FIRST key
+ *  (0.633.0), so a new key can't be told from the marker alone. `line` is the
+ *  folder's key line on this device (EncryptionService.secureKeyLine: the
+ *  current key, then every key it replaced). With a replaced key, the
+ *  reminder is pending when `keySaved` names one of the OLDER keys (or
+ *  nothing), and not when it names the current key, or a key this device
+ *  doesn't know yet (a newer key whose file hasn't arrived here: reminding
+ *  here would show the OLD recovery key as the one to save). Without a line,
+ *  or for a key never replaced, the rule is as before. */
+export function keySavePending(m: SecureMarker | undefined, line?: readonly string[] | null): boolean {
+  if (!m) return false;
+  const saved = m.keySaved?.keyId;
+  if (!line || !line.length) return saved !== m.keyId;
+  if (saved === line[0]) return false;
+  // Blind review round 1: also with a one-key line (a device whose copy of a
+  // NEW key hasn't arrived yet sees `keySaved` naming that key): a key this
+  // device doesn't know is never "pending" here, or its reminder would show
+  // the OLD recovery key to save.
+  return saved === undefined || line.includes(saved);
 }
 
-/** Folders whose markers still wait for the key to be saved, sorted. */
-export function pendingKeyFolders(prefs: PrefsMap): string[] {
+/** 0.635.0: the key id a "saved" / "skipped" record names: the folder's
+ *  current key when this device knows its line, else the marker's. */
+export function keySavedIdFor(m: SecureMarker, line?: readonly string[] | null): string {
+  return line && line.length ? line[0] : m.keyId;
+}
+
+/** Folders whose markers still wait for the key to be saved, sorted.
+ *  `lineOf` (0.635.0): each folder's key line on this device (see
+ *  keySavePending). */
+export function pendingKeyFolders(prefs: PrefsMap, lineOf?: (folder: string) => readonly string[] | null): string[] {
   return Object.entries(prefs ?? {})
-    .filter(([f, v]) => !!clean(f) && keySavePending(v?.secure))
+    .filter(([f, v]) => !!clean(f) && keySavePending(v?.secure, lineOf?.(f)))
     .map(([f]) => f)
     .sort((a, b) => a.localeCompare(b));
 }
@@ -74,6 +100,9 @@ export function pasteBackVerdict(input: string, key: string): PasteBack {
  *  (`SECURE_TRASH_DIR` in secure-note-format.ts; repeated here to keep this
  *  module free of the crypto imports, and checked equal by the tests). */
 const SECURE_TRASH_NAME = "_trash";
+/** 0.635.0: `SECURE_OLD_KEY_DIR` in secure-rekey.ts (repeated for the same
+ *  reason; checked equal by the tests). */
+export const SECURE_OLD_KEY_NAME = "_old-key";
 
 /** 0.623.7: why a secure folder can't be at `path`, going by its name, or
  *  null. A secure folder named `_trash` would be read as its parent folder's
@@ -81,6 +110,11 @@ const SECURE_TRASH_NAME = "_trash";
  *  name). Case-insensitive, like the file systems that matter here. */
 export function secureTrashNameRefusal(path: string): string | null {
   const name = clean(path).split("/").pop() ?? "";
+  // 0.635.0: nor `_old-key`, where Replace key keeps the old copies (its
+  // files count for the folder above it: secureOldKeyOwner goes by the name).
+  if (name.toLowerCase() === SECURE_OLD_KEY_NAME) {
+    return `A secure folder can't be called “${name}”: secure folders keep the copy made when their key is replaced in a folder with that name.`;
+  }
   if (name.toLowerCase() !== SECURE_TRASH_NAME) return null;
   return `A secure folder can't be called “${name}”: secure folders keep their deleted notes in a folder with that name.`;
 }

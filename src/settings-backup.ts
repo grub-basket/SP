@@ -57,6 +57,26 @@ export class SettingsBackupStore {
     } catch { return []; }
   }
 
+  /** 0.637.0 (Convert to secure folder, blind review round 10): rewrite every
+   *  device's backups through `fn` (it returns the changed copy, or null when
+   *  nothing in that backup changes). Best effort; returns how many changed. */
+  async rewriteAll(fn: (core: Record<string, unknown>) => Record<string, unknown> | null): Promise<number> {
+    let n = 0;
+    for (const d of await this.list()) {
+      for (const b of d.backups) {
+        try {
+          const core = await this.read(b.path);
+          if (!core) continue;
+          const next = fn(core);
+          if (!next) continue;
+          await this.app.vault.adapter.write(b.path, JSON.stringify(next));
+          n++;
+        } catch { /* best effort */ }
+      }
+    }
+    return n;
+  }
+
   async read(path: string): Promise<Record<string, unknown> | null> {
     try { return JSON.parse(await this.app.vault.adapter.read(path)); } catch { return null; }
   }

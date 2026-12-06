@@ -252,6 +252,8 @@ export async function unfoldStashpadFolder(plugin: StashpadPlugin, srcRaw: strin
       critical: true,
       run: async () => {
         if (await a.exists(shell)) throw new Error(`“${shell}” exists again`);
+        if (plugin.secureFolderOf(src)) throw new Error(`“${src}” is a secure folder now`);
+        if (plugin.secureFolderOf(shell)) throw new Error(`“${shell}” is in a secure folder now`);
         remapLockedRegistry(plugin, src, shell);
         await plugin.saveSettings();
         plugin.closeStashpadTabsFor(src);
@@ -379,6 +381,12 @@ export async function unfoldStashpadFolder(plugin: StashpadPlugin, srcRaw: strin
         // Still THIS unfold? A re-fold or a new folder at the archived path since
         // then makes the steps below wrong.
         const live = await a.exists(src) && !(await a.exists(shell)) && !plugin.settings.foldedFolders?.[src];
+        // Round 30: made a secure folder since: folding it back would move its
+        // encrypted notes into the archive and plain copies back.
+        if (plugin.secureFolderOf(src)) { notify(`Nothing to undo: “${name}” is a secure folder now.`); return; }
+        // Round 35: or the folder it was merged into is (its notes and locked
+        // files would go back into it unencrypted, or with plain titles).
+        if (plugin.secureFolderOf(dest)) { notify(`Nothing to undo: “${baseName(dest)}” is a secure folder now.`); return; }
         undone = true;
         if (!live) { notify(`Nothing to undo: “${name}” was merged again or changed since this unmerge.`); return; }
         const { failed, aborted } = await runUndoSteps(steps);
@@ -540,6 +548,8 @@ export async function splitNoteOut(plugin: StashpadPlugin, fromRaw: string, note
     run: async () => {
       // Only an empty shell (Home + sidecars) is parked. If notes are still in
       // it — moving them back failed, or new ones were added since — leave it.
+      // Round 30: never a secure folder (its notes aren't `.md` files).
+      if (plugin.secureFolderOf(created)) throw new Error(`“${created}” is a secure folder now, so it was left in place`);
       const notes = app.vault.getFiles().filter((f) => f.path.startsWith(`${created}/`) && f.extension === "md"
         && f.parent?.path === created && f.name !== buildHomeFilename(created));
       if (notes.length) throw new Error(`“${created}” still has ${notes.length} note${notes.length === 1 ? "" : "s"} in it, so it was left in place`);
@@ -572,6 +582,13 @@ export async function splitNoteOut(plugin: StashpadPlugin, fromRaw: string, note
       folder: created, noteCount: r.noteCount, problems,
       undo: async () => {
         if (undone) { notify("That split was already undone."); return; }
+        // 0.637.0 (Convert to secure folder, blind review round 30): the new
+        // folder was made a secure folder since: its notes are encrypted ones
+        // the steps below can't see (it would be parked in the trash whole,
+        // and plain copies written back). Nothing to undo then.
+        if (plugin.secureFolderOf(created)) { notify(`Nothing to undo: “${baseName(created)}” is a secure folder now.`); return; }
+        // Round 35: or the folder it was split out of is (its notes would go back unencrypted).
+        if (plugin.secureFolderOf(from)) { notify(`Nothing to undo: “${baseName(from)}” is a secure folder now.`); return; }
         undone = true;
         if (!(await a.exists(created))) { notify(`Nothing to undo: “${baseName(created)}” was moved or deleted since.`); return; }
         const { failed } = await runUndoSteps(steps);

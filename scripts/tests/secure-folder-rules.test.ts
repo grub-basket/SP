@@ -4,7 +4,7 @@
 // the recovery key still needs saving, the "I saved it" paste-back check, and
 // the Move / Merge refusals. Each rule has a negative control next to it.
 import {
-  secureFolderOf, keySavePending, pendingKeyFolders, pasteBackVerdict,
+  secureFolderOf, keySavePending, keySavedIdFor, pendingKeyFolders, pasteBackVerdict,
   secureMoveRefusal, secureFoldRefusal, secureTrashNameRefusal,
 } from "../../src/secure-folder-rules";
 import { generateRecoveryKey } from "../../src/recovery-key";
@@ -46,6 +46,24 @@ eq(pendingKeyFolders({
   "D": {},
   "": { secure: { keyId: "r" } },
 }), ["A", "B"], "pending folders: sorted, saved/skipped/unmarked/root left out");
+
+// 0.635.0: after Replace key the marker still names the FIRST key (k1); the
+// folder's line on this device decides.
+{
+  const saved = (keyId: string) => ({ keyId: "k1", keySaved: { keyId, how: "checked" as const, at: "t" } });
+  const line = ["k2", "k1"];                           // k2 replaced k1
+  eq(keySavePending(saved("k1"), line), true, "saved for the replaced key → the new recovery key is pending");
+  eq(keySavePending(saved("k2"), line), false, "saved for the current key → done");
+  eq(keySavePending({ keyId: "k1" }, line), true, "nothing saved → pending");
+  eq(keySavePending(saved("k3"), line), false, "saved for a key this device doesn't know (newer, elsewhere) → no reminder here");
+  eq(keySavePending(saved("k1"), ["k1"]), false, "a key never replaced: as before (done)");
+  eq(keySavePending(saved("k0"), ["k1"]), false, "a one-key line and keySaved naming a key this device doesn't know (the new key, not arrived here yet) → no reminder for the OLD key (review round 1)");
+  eq(keySavePending({ keyId: "k1" }, ["k1"]), true, "a one-key line with nothing saved → pending");
+  eq(keySavePending(saved("k2"), null), true, "no line (no key file here): the marker's rule, as before");
+  eq(keySavedIdFor({ keyId: "k1" }, line), "k2", "a save records the current key");
+  eq(keySavedIdFor({ keyId: "k1" }, null), "k1", "without a line, the marker's key");
+  eq(pendingKeyFolders({ "S": { secure: saved("k1") }, "T": { secure: saved("k1") } }, (f) => (f === "S" ? line : ["k1"])), ["S"], "pending folders use each folder's line");
+}
 
 // --- pasteBackVerdict -----------------------------------------------------------
 const key = generateRecoveryKey();
@@ -91,6 +109,13 @@ assert(secureMoveRefusal("S", "Work/S2/S", mprefs, keyedAt) !== null, "secure in
   eq(secureTrashNameRefusal("Work/trash"), null, "control: plain 'trash' is a normal folder's name, not this one");
   eq(secureTrashNameRefusal("_trash/Work"), null, "control: only the folder's own name counts");
   eq(secureTrashNameRefusal("Work/_trashcan"), null, "control: a longer name");
+  // 0.635.0: nor `_old-key` (Replace key's old copies).
+  const { SECURE_OLD_KEY_DIR } = await import("../../src/secure-rekey");
+  const { SECURE_OLD_KEY_NAME } = await import("../../src/secure-folder-rules");
+  eq(SECURE_OLD_KEY_NAME, SECURE_OLD_KEY_DIR, "the rules' copy of the name equals secure-rekey's");
+  assert(secureTrashNameRefusal(`Work/${SECURE_OLD_KEY_DIR}`) !== null, "a secure folder can't be called _old-key");
+  assert(secureTrashNameRefusal("Work/_Old-Key/") !== null, "any case");
+  eq(secureTrashNameRefusal("Work/old-key"), null, "control: without the underscore it's an ordinary name");
 }
 
 // --- secureFoldRefusal --------------------------------------------------------------

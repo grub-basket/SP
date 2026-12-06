@@ -1,4 +1,5 @@
 import { trashVaultFile } from "./trash";
+import { snapshotLockedSubtree, restoreLockedSnapshot, groupDirOf, removeGroupDir } from "./locked-group";
 import { App, Menu, Notice, Platform } from "obsidian";
 import { notify } from "./notify";
 import type StashpadPlugin from "./main";
@@ -31,11 +32,12 @@ export async function deleteLockedBundleWithUndo(
   const blobPath = d.blob;
   const metaPath = blobPath.replace(/\.stashenc$/, ".stashmeta");
   const adapter = app.vault.adapter;
-  let blobData: ArrayBuffer | null = null;
-  let metaData: string | null = null;
-  try { blobData = await adapter.readBinary(blobPath); } catch { blobData = null; }
-  if (!blobData) { notify("Couldn't read the encrypted file to delete it."); return; }
-  try { if (await adapter.exists(metaPath)) metaData = await adapter.read(metaPath); } catch { metaData = null; }
+  // 0.636.0: every file of the locked subtree (a split one's parts too) and its
+  // sidecar, so undo puts back exactly what was there.
+  const snap = await snapshotLockedSubtree(adapter, blobPath, metaPath);
+  if (!snap) { notify("Couldn't read the encrypted file to delete it."); return; }
+  const partPaths = snap.files.map((f) => f.path).filter((p) => p !== blobPath && p !== metaPath);
+  const groupDir = await groupDirOf(adapter, blobPath);
   const prevEntry = (plugin.settings.lockedSubtrees ?? []).find((x) => x.blob === blobPath) ?? null;
 
   // Trash both files: Obsidian trash when the TFile is indexed (recoverable
@@ -47,15 +49,32 @@ export async function deleteLockedBundleWithUndo(
     try { if (await adapter.exists(path)) await adapter.remove(path); } catch { /* non-fatal */ }
   };
   const doDelete = async (): Promise<void> => {
+    // The handle first: once it's gone nothing shows this locked note, and
+    // the parts left (if a trash below fails) are sealed and harmless.
     await trashByPath(blobPath);
     await trashByPath(metaPath);
+    // Blind review round 3: the parts folder goes to the trash WHOLE (as
+    // `<groupId>/` with `0.stashpart`, `1.stashpart`, …) so a split note can
+    // still be put back from the trash by hand after the undo is gone.
+    const gdf = groupDir ? app.vault.getAbstractFileByPath(groupDir) : null;
+    let trashedWhole = false;
+    if (gdf) { try { await trashVaultFile(app, gdf); trashedWhole = !(await adapter.exists(groupDir!)); } catch { /* per file below */ } }
+    if (!trashedWhole) for (const p of partPaths) await trashByPath(p);
+    await removeGroupDir(adapter, groupDir);
     plugin.settings.lockedSubtrees = (plugin.settings.lockedSubtrees ?? []).filter((x) => x.blob !== blobPath);
     await plugin.saveSettings();
     onChange();
   };
   const doRestore = async (): Promise<void> => {
-    await adapter.writeBinary(blobPath, blobData!);
-    if (metaData != null) { try { await adapter.write(metaPath, metaData); } catch { /* non-fatal */ } }
+    // 0.637.0 (Convert to secure folder, blind review round 45): never back
+    // into a folder that is secure now, or on its hold (a title-named locked
+    // file and its plain sidecar there).
+    if (plugin.secureFolderOf(blobPath.slice(0, Math.max(0, blobPath.lastIndexOf("/"))))) {
+      throw new Error("Its folder is a secure folder now, so the encrypted note can't be put back there. It stays in the trash.");
+    }
+    // Parts before the handle (restoreLockedSnapshot's order); skips any file
+    // that's already back.
+    await restoreLockedSnapshot(adapter, snap, blobPath);
     if (prevEntry && !(plugin.settings.lockedSubtrees ?? []).some((x) => x.blob === blobPath)) {
       plugin.settings.lockedSubtrees = [...(plugin.settings.lockedSubtrees ?? []), prevEntry];
       await plugin.saveSettings();

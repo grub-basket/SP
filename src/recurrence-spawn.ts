@@ -2,6 +2,7 @@ import { App, TFile } from "obsidian";
 import { newId } from "./id-service";
 import { FOCUS_KEYS } from "./focus-time";
 import { redateStem, createdMsOf } from "./slug-service";
+import { inSecureFolder } from "./secure-write-guard";
 
 /** 0.197.0 — clone a repeating task into its NEXT occurrence.
  *
@@ -26,6 +27,10 @@ export async function spawnNextOccurrence(
   /** 0.210.3: MUST be plugin.mintNoteId. See the note in this file's mintId use. */
   mintId: () => string = newId,
 ): Promise<TFile | null> {
+  // 0.637.1 (Convert to secure folder, blind review round 58): a plain task
+  // left in a secure folder (a cut-short tidy-up, or from a device that
+  // hadn't caught up) never gets a plain, title-named copy written beside it.
+  if (inSecureFolder(src.path)) return null;
   try {
     const id = mintId();
     // Keep the human part of the filename, swap the trailing -<id>.
@@ -101,6 +106,7 @@ export async function archiveOccurrenceSnapshot(
   dueIso: string | null,
   mintId: () => string = newId,
 ): Promise<TFile | null> {
+  if (inSecureFolder(src.path)) return null;   // round 58, as spawnNextOccurrence
   try {
     const dir = `${src.parent?.path ? `${src.parent.path}/` : ""}archive`;
     if (!(await app.vault.adapter.exists(dir))) await app.vault.createFolder(dir);

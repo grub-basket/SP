@@ -33,6 +33,7 @@ import { formatDateOnly } from "./format";
 import { formatGroupedPaths } from "./notification-text";
 import { buildAttachmentName } from "./slug-service";
 import { archiveSubfolderOf, attachmentLinkPath, owningFolder, toAttachmentLink } from "./types";
+import { inSecureFolder } from "./secure-write-guard";
 
 const ORIGINALS_DIR = "_attachment-originals";
 const LOG_PREFIX = "split-";
@@ -153,7 +154,10 @@ function collectRefs(app: App, folders: ReadonlySet<string>, targets: ReadonlyMa
       if (!dest || !targets.has(dest.path)) continue;
       let info = out.get(dest.path);
       if (!info) { info = { byFolder: new Map(), outside: new Set() }; out.set(dest.path, info); }
-      const owner = owningFolder(parentOf(note.path), folders);
+      // 0.629.0: a note inside a secure folder (also one nested in a plain
+      // folder) counts as outside: the original stays, and the note is never
+      // rewritten.
+      const owner = inSecureFolder(note.path) ? null : owningFolder(parentOf(note.path), folders);
       if (!owner) { info.outside.add(note); continue; }
       let set = info.byFolder.get(owner);
       if (!set) { set = new Set(); info.byFolder.set(owner, set); }
@@ -209,7 +213,9 @@ async function stillLinked(app: App, path: string, handled: ReadonlySet<string>)
 export async function planAttachmentSplit(plugin: StashpadPlugin): Promise<SplitPlan> {
   const app = plugin.app;
   const s = plugin.settings;
-  const folders = plugin.discoverStashpadFolders().map((f) => f.replace(/\/+$/, ""));
+  // 0.629.0: never a secure folder: a plain note dropped into one would
+  // otherwise get a plain copy of the attachment written there.
+  const folders = plugin.plainStashpadFolders().map((f) => f.replace(/\/+$/, ""));
   const plan: SplitPlan = { supported: (s.attachmentLocation ?? "per-folder") === "per-folder", items: [], keptShared: [], folders: folders.length };
   if (!plan.supported) return plan;
   const folderSet = new Set(folders);

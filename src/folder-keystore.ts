@@ -67,6 +67,166 @@ export interface StashKeySlot {
   /** True for the optional recovery slot (an ALTERNATE password that unlocks the
    *  same DEK). Absent/false on the primary slot. */
   recovery?: boolean;
+  /** 0.634.0: true on a secure folder's GENERATED recovery key once the person
+   *  has set their own password ("Set your own password"): the key's slot moves
+   *  behind the new primary, unchanged, and is marked so a later change can
+   *  tell it apart from the password. Always together with `recovery: true`,
+   *  so older builds (which keep `recovery` slots on a password change and try
+   *  every slot on unlock) keep it working. Absent while the generated key is
+   *  still the only slot. */
+  recoveryKey?: boolean;
+}
+
+/** 0.634.0: labels for a secure folder's two slots (display only; nothing
+ *  matches on them). */
+export const OWN_PASSWORD_LABEL = "Your password";
+export const RECOVERY_KEY_LABEL = "Recovery key";
+
+/** 0.634.0: refusal when a key file's slots don't have a shape "Set your own
+ *  password" knows. Guessing would risk dropping the generated key. */
+export const CANT_TELL_RECOVERY_KEY = "Stashpad can't tell which lock on this folder's key is the recovery key, so it won't change the password. Nothing was changed.";
+
+/** 0.634.0: refusal when Argon2id didn't run for an own password. */
+export const ARGON2_NEEDED = "This device couldn't run the strong password lock (Argon2id) just now, so your password wasn't set: it would have been locked with the weaker fallback. Nothing was changed. Close other apps and try again.";
+
+/** 0.634.0 (blind review): refusal for the ordinary recovery-PASSWORD
+ *  actions on a key that holds a secure folder's recovery key. Since 0.634.0
+ *  that key's slot is a `recovery` slot, and setRecovery / removeRecovery act
+ *  on every `recovery` slot: they would replace or drop it. Reachable only
+ *  where the folder isn't treated as secure (a forgotten marker). */
+export const RECOVERY_KEY_HELD = "This folder's key holds a secure folder's recovery key, and a recovery password would replace it. Nothing was changed.";
+
+/** 0.634.0: true once the person has set their own password on this key (a
+ *  slot is marked as the generated recovery key). */
+export function hasOwnPassword(sk: Pick<StashKey, "slots">): boolean {
+  return Array.isArray(sk.slots) && sk.slots.some((s) => !!s && s.recoveryKey === true);
+}
+
+/** 0.639.0: the key ids of every folder made secure by converting it: the
+ *  values of `settings.convertedSecureFolders` (0.637.0; synced, merged by
+ *  union, never pruned). Anything that isn't a key-id-sized string is
+ *  ignored. */
+export function convertedKeyIdsOf(raw: unknown): Set<string> {
+  const out = new Set<string>();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const v of Object.values(raw as Record<string, unknown>)) {
+    if (typeof v === "string" && v.length > 0 && v.length <= 64) out.add(v);
+  }
+  return out;
+}
+
+/** 0.639.0: the key has exactly one slot and it's an ordinary one (not a
+ *  recovery password, not a marked recovery key). That's both a fresh
+ *  secure folder's key (the slot is the generated recovery key) and a
+ *  converted folder's (the slot is the person's own password); only
+ *  ownPasswordOnly can tell them apart. */
+function oneOrdinarySlot(sk: Pick<StashKey, "slots">): boolean {
+  const slots = Array.isArray(sk.slots) ? sk.slots : [];
+  if (slots.length !== 1) return false;
+  const s = slots[0];
+  return !!s && typeof s === "object" && !s.recovery && s.recoveryKey !== true;
+}
+
+/** 0.639.0: a secure folder's key whose one lock is the person's OWN
+ *  password, with no recovery key: the folder was converted from a lockable
+ *  folder (0.637.0 keeps the key file exactly as it was), so its key id is in
+ *  `converted` (convertedKeyIdsOf), and nothing has added a recovery key
+ *  since. The key file alone can't tell (same shape and label as a fresh
+ *  secure folder's generated key). A key made by Replace key has a new id,
+ *  so it's never read this way. hasOwnPassword covers the folder once a
+ *  recovery key is added ("Make a recovery key…"). Pure. */
+export function ownPasswordOnly(sk: Pick<StashKey, "keyId" | "slots">, converted: ReadonlySet<string>): boolean {
+  return oneOrdinarySlot(sk) && typeof sk.keyId === "string" && converted.has(sk.keyId);
+}
+
+/** 0.639.0: refusal when "Make a recovery key…" or the no-recovery-key
+ *  password change meets a key that isn't one ordinary slot (a recovery key
+ *  made on another device has arrived, say). */
+export const NOT_PASSWORD_ONLY = "This folder's key isn't locked with your password alone any more (a recovery key may have been added on another device). Nothing was changed. Close this and look again.";
+
+/** 0.639.0 (review rounds 14-15): "Make a recovery key…" wrote the key file,
+ *  the write reported a failure, and the file couldn't be read back: the
+ *  recovery key may or may not be in it. The caller shows this as it is (it's
+ *  not a failure). */
+/** 0.639.0 (review rounds 34-35): unlockStrict couldn't tell whether a value
+ *  opens the key (a check failed for a reason other than a wrong password), or
+ *  a keychain read failed during Make's checks. */
+export const KEY_CHECK_FAILED = "Stashpad couldn't check this device's saved passwords just now (it may be short of memory, or the keychain didn't answer), so nothing was changed. Try again.";
+/** 0.639.0 (review round 49): an error from write() that is known to have
+ *  changed nothing on disk (a refusal before writing, a failed staging step,
+ *  or the target put back byte for byte). Callers that otherwise judge a
+ *  failed write by reading the file back (Make, Change password) use it when
+ *  the file can't be read: "nothing written", not "can't tell". */
+export type UnwrittenError = Error & { nothingWritten?: boolean };
+function unwritten(message: string): UnwrittenError {
+  const e: UnwrittenError = new Error(message);
+  e.nothingWritten = true;
+  return e;
+}
+/** True for an error write() raised before changing anything on disk. */
+export function wroteNothing(e: unknown): boolean {
+  return !!(e as UnwrittenError | null)?.nothingWritten;
+}
+
+/** 0.639.0 (review round 40): "Write it again" found a newer key file than
+ *  the one it would write (a later change from another device): nothing
+ *  written, and the button isn't offered again. */
+export const REWRITE_STALE = "This folder's key file has changed since (probably on another device), so there's nothing to write again. Look at the folder in Encryption settings.";
+// Round 59: the copy of the key file that syncs is never written on this
+// path (write() puts the hidden file first), and nothing brings it up to
+// date later, so the text says so and names the step that does.
+export const MAKE_RK_UNKNOWN = "Stashpad couldn't read this folder's key file back after writing it, so it can't tell whether the recovery key was added. The key is kept in this device's keychain. Restart Obsidian and look at the folder in Encryption settings: if it says the recovery key isn't saved yet, use “Save it…” there. Your other devices may not have the recovery key even then; to give every device the same key file, use “Replace key…” there too.";
+
+/** 0.639.0: the slots after "Make a recovery key…": the person's password,
+ *  unchanged, then the new recovery key, marked as one (0.634.0's shape, so
+ *  every rule for a secure folder with its own password applies from then
+ *  on). Throws NOT_PASSWORD_ONLY unless the key is one ordinary slot. Pure. */
+export function withRecoveryKeySlot(sk: Pick<StashKey, "slots">, key: StashKeySlot): StashKeySlot[] {
+  if (!oneOrdinarySlot(sk)) throw new Error(NOT_PASSWORD_ONLY);
+  if (key.id === sk.slots[0].id) throw new Error(NOT_PASSWORD_ONLY);
+  return [sk.slots[0], { ...key, label: RECOVERY_KEY_LABEL, recovery: true, recoveryKey: true }];
+}
+
+/** 0.634.0: the generated key's slot as it must be kept when a secure folder
+ *  gets (or changes) its own password, or throws CANT_TELL_RECOVERY_KEY.
+ *  Two shapes are known:
+ *  - FIRST TIME: exactly one slot, not a `recovery` slot. Since 0.617.1 a
+ *    secure folder's key is made with one slot (the generated key) and the
+ *    recovery-password actions are refused on it, so that slot IS the key.
+ *  - CHANGE: exactly one slot marked `recoveryKey`, plus at most one other
+ *    slot (the current own password), which isn't a `recovery` slot.
+ *  Anything else (two marked slots; a 0.617.0 test build's recovery password
+ *  next to the key; extra slots) is refused rather than guessed at.
+ *  The returned slot keeps its id, wrap, KDF and date exactly; it only gains
+ *  `recovery: true, recoveryKey: true` and the "Recovery key" label. Pure. */
+export function recoveryKeySlotOf(sk: Pick<StashKey, "slots">): StashKeySlot {
+  const slots = Array.isArray(sk.slots) ? sk.slots : [];
+  if (slots.some((s) => !s || typeof s !== "object")) throw new Error(CANT_TELL_RECOVERY_KEY);
+  const marked = slots.filter((s) => s.recoveryKey === true);
+  let key: StashKeySlot;
+  if (marked.length === 0) {
+    if (slots.length !== 1 || slots[0].recovery) throw new Error(CANT_TELL_RECOVERY_KEY);
+    key = slots[0];
+  } else {
+    if (marked.length !== 1 || slots.length > 2) throw new Error(CANT_TELL_RECOVERY_KEY);
+    key = marked[0];
+    const other = slots.find((s) => s !== key);
+    if (other && (other.recovery || other.recoveryKey)) throw new Error(CANT_TELL_RECOVERY_KEY);
+  }
+  return { ...key, label: RECOVERY_KEY_LABEL, recovery: true, recoveryKey: true };
+}
+
+/** 0.634.0: a secure folder's slots after "Set your own password": the new
+ *  password first (the primary), then the generated key, kept (see
+ *  recoveryKeySlotOf, which throws when it can't tell). The old own password,
+ *  if any, is dropped: that's the change. Pure. */
+export function ownPasswordSlots(sk: Pick<StashKey, "slots">, newPrimary: StashKeySlot): StashKeySlot[] {
+  const key = recoveryKeySlotOf(sk);
+  if (newPrimary.id === key.id) throw new Error(CANT_TELL_RECOVERY_KEY);
+  const primary: StashKeySlot = { ...newPrimary };
+  delete primary.recovery;
+  delete primary.recoveryKey;
+  return [primary, key];
 }
 
 export interface StashKey {
@@ -86,11 +246,121 @@ export interface StashKey {
    *  device clocks: a change made on another device is always built on the file
    *  it read there, so it carries a higher number. Absent (= 0) before 0.615.0. */
   rev?: number;
+  /** 0.633.0: the ids of every key this key replaced, oldest first (secure
+   *  folders' "Replace key"). A device whose hidden `.stashkey` still holds one
+   *  of these adopts this key when it arrives as the visible copy, instead of
+   *  keeping the old one (different key ids → the primary, before 0.633.0). The
+   *  whole line is kept, not just the last one, so a device that missed a
+   *  replacement in between still recognises the newest key. Read only through
+   *  replacedIds(): a malformed value counts as "replaces nothing", it never
+   *  makes the file unreadable. Absent on every key made before 0.633.0. */
+  replaces?: string[];
+  /** 0.635.0 (Replace key, Q2-A): every older folder key, each locked under
+   *  THIS key (secure-key-replace.ts), kept for good, so whoever opens this key
+   *  can still read notes and files sealed with an older one. Read only through
+   *  previousKeysOf(): a malformed value reads as "none", never makes the file
+   *  unreadable. Kept as is by every slot change (they spread the key). */
+  previousKeys?: StashPreviousKey[];
+  /** 0.635.0: HMAC under the key this one directly replaced, over this key's
+   *  id, that key's id and `previousKeys` (secure-key-replace.ts
+   *  checkReplaceProof). Proves the maker had the old key. */
+  proof?: string;
+}
+
+/** 0.635.0: one older folder key inside a replacement key file. */
+export interface StashPreviousKey {
+  keyId: string;
+  /** base64 of a raw-key STASHENC envelope of the old 32-byte key, sealed with
+   *  the key file's own key (both ids in the authenticated data). */
+  wrapped: string;
 }
 
 /** A key file's revision (0 before 0.615.0). */
 export function keyRev(sk: StashKey): number {
   return typeof sk.rev === "number" && Number.isFinite(sk.rev) && sk.rev > 0 ? Math.floor(sk.rev) : 0;
+}
+
+/** 0.633.0: how many replaced key ids a key file keeps (the newest ones). */
+export const MAX_REPLACED_KEYS = 32;
+
+/** 0.633.0: the key ids `sk` says it replaced, cleaned: strings of 1–64
+ *  characters, never its own id, no repeats, at most MAX_REPLACED_KEYS (the
+ *  newest). Anything else in the field is ignored. */
+export function replacedIds(sk: Pick<StashKey, "keyId"> & { replaces?: unknown }): string[] {
+  const r = sk.replaces;
+  if (!Array.isArray(r)) return [];
+  // From the newest end, stopping at the cap: one pass however long (or
+  // malformed) the list is. It runs on every secure check (blind review: the
+  // first version was quadratic on a long list).
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = r.length - 1; i >= 0 && out.length < MAX_REPLACED_KEYS; i--) {
+    const x: unknown = r[i];
+    if (typeof x !== "string" || !x || x.length > 64 || x === sk.keyId || seen.has(x)) continue;
+    seen.add(x);
+    out.push(x);
+  }
+  return out.reverse();
+}
+
+/** 0.633.0: true when `newer` replaced `older` (a key file or a key id): its
+ *  `replaces` names it, and `older` doesn't also claim to replace `newer` (two
+ *  files naming each other are garbage, and garbage never wins). Never true for
+ *  the same key id. */
+export function supersedes(newer: StashKey, older: StashKey | string): boolean {
+  const olderId = typeof older === "string" ? older : older.keyId;
+  if (!olderId || olderId === newer.keyId) return false;
+  if (!replacedIds(newer).includes(olderId)) return false;
+  if (typeof older !== "string" && replacedIds(older).includes(newer.keyId)) return false;
+  return true;
+}
+
+/** 0.633.0: the `replaces` line for a key that replaces `old`: everything `old`
+ *  replaced, then `old` itself (newest last, capped). For "Replace key". */
+export function replacesLineFor(old: StashKey): string[] {
+  return [...replacedIds(old).filter((id) => id !== old.keyId), old.keyId].slice(-MAX_REPLACED_KEYS);
+}
+
+/** 0.633.0: the key ids a secure mark may name for this key to be the marked
+ *  folder's key: its own, then every key it replaced. */
+export function keyLineage(sk: Pick<StashKey, "keyId"> & { replaces?: unknown }): string[] {
+  return [sk.keyId, ...replacedIds(sk)];
+}
+
+/** 0.615.1 / 0.633.0 (pure, for tests): may EncryptionService.reloadFolderKey
+ *  replace the loaded key `now` with the key just read from disk?
+ *  - an identical file: no;
+ *  - a step back (isStepBack: an older revision of the same key, or a key `now`
+ *    replaced) while the visible copy looks mid-sync (`copyMidSync`, see
+ *    FolderKeystore.copyLooksMidSync): no. read() returns the older hidden
+ *    `.stashkey` then, and the newer file is still arriving (0.615.1, and
+ *    0.633.0 for replaced keys);
+ *  - a step back otherwise (the copy is gone, readable, or damaged for a
+ *    while): the disk is the truth, taken like any other change (0.633.0 review
+ *    round 2: keeping the loaded key there kept a key no file holds any more);
+ *  - if the entry changed while the disk was being read (`changedMeanwhile`):
+ *    only a strictly newer revision, or a key that replaced `now`;
+ *  - otherwise yes (a newer revision, or a different key: the walk would load
+ *    it too). */
+export function shouldReloadKey(now: StashKey, disk: StashKey, changedMeanwhile: boolean, copyMidSync: boolean): boolean {
+  if (JSON.stringify(disk) === JSON.stringify(now)) return false;
+  if (isStepBack(now, disk) && copyMidSync) return false;
+  const sameKey = disk.keyId === now.keyId;
+  const forward = (sameKey && keyRev(disk) > keyRev(now)) || supersedes(disk, now);
+  if (changedMeanwhile && !forward) return false;
+  return true;
+}
+
+/** 0.633.0 (pure, for tests): the key just read from disk is a step BACK from
+ *  the key already loaded for that folder: a key the loaded one replaced, or an
+ *  older revision of the same key. Happens while the visible copy is half-synced
+ *  and unreadable (read() then returns the older hidden `.stashkey`), and also
+ *  when the copy is really gone. Publishers keep the loaded key only in the
+ *  first case (the copy looks mid-sync): reloadFolderKey via shouldReloadKey,
+ *  and the whole-index publish after a walk or the registry fast path. */
+export function isStepBack(loaded: StashKey, fromDisk: StashKey): boolean {
+  if (supersedes(loaded, fromDisk)) return true;
+  return loaded.keyId === fromDisk.keyId && keyRev(fromDisk) < keyRev(loaded);
 }
 
 /** When a key file was last written: `updatedAt`, else the newest slot or
@@ -105,13 +375,18 @@ export function keyStamp(sk: StashKey): string {
 
 /** Which of the two key files `read()` should use. Pure, for tests.
  *  - only one readable → that one;
- *  - different keyIds → the primary (two unrelated keys; never mix them up);
+ *  - different keyIds → the one that replaced the other (0.633.0: Replace key
+ *    on another device reaches this one only as the visible copy), else the
+ *    primary (two unrelated keys; never mix them up);
  *  - otherwise the higher revision, then the later stamp, the primary on a tie. */
 export function pickKeyFile(primary: StashKey | null, copy: StashKey | null): { sk: StashKey; from: "primary" | "copy" } | null {
   if (primary && !copy) return { sk: primary, from: "primary" };
   if (copy && !primary) return { sk: copy, from: "copy" };
   if (!primary || !copy) return null;
-  if (primary.keyId !== copy.keyId) return { sk: primary, from: "primary" };
+  if (primary.keyId !== copy.keyId) {
+    if (supersedes(copy, primary)) return { sk: copy, from: "copy" };
+    return { sk: primary, from: "primary" };
+  }
   const rp = keyRev(primary), rc = keyRev(copy);
   if (rc !== rp) return rc > rp ? { sk: copy, from: "copy" } : { sk: primary, from: "primary" };
   return keyStamp(copy) > keyStamp(primary) ? { sk: copy, from: "copy" } : { sk: primary, from: "primary" };
@@ -133,9 +408,17 @@ function unb64(s: string): Uint8Array {
   return out;
 }
 const iso = (): string => new Date().toISOString();
+/** 0.633.0: a cheap fingerprint (FNV-1a) to tell one unreadable copy from the next. */
+function fnv1a(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(16);
+}
 
 export class FolderKeystore {
-  constructor(private app: App) {}
+  /** `clock` (0.633.0): this session's monotonic clock, for copyLooksMidSync;
+   *  tests pass their own. */
+  constructor(private app: App, private clock: () => number = () => performance.now()) {}
   private get a() { return this.app.vault.adapter; }
 
   /** 0.615.0: one key operation per folder at a time. write() and ensureCopy()
@@ -169,11 +452,20 @@ export class FolderKeystore {
   }
 
   /** Read + parse one key file. Never throws — null on absent/corrupt. */
+  /** 0.639.0 (review round 51): a key file's text (from readCopyText /
+   *  readPrimaryText) parsed and checked as read() does, or null. */
+  parseKeyText(text: string | null | undefined): StashKey | null {
+    if (!text) return null;
+    try { const j = JSON.parse(text); return this.validate(j) ? j : null; } catch { return null; }
+  }
+
   private async readPath(path: string): Promise<StashKey | null> {
     try {
       if (!(await this.a.exists(path))) return null;
       const j = JSON.parse(await this.a.read(path));
-      return this.validate(j) ? j : null;
+      if (!this.validate(j)) return null;
+      this.unreadableSince.delete(path);     // 0.633.0: a readable copy ends any "unreadable" record (copyLooksMidSync)
+      return j;
     } catch { return null; }
   }
 
@@ -182,6 +474,46 @@ export class FolderKeystore {
    *  0.615.0: before this, only `.stashkey` was read. */
   async read(folder: string): Promise<StashKey | null> {
     return (await this.readWithSource(folder))?.sk ?? null;
+  }
+
+  /** 0.635.0: just the visible copy (null when absent or unreadable). */
+  async readCopy(folder: string): Promise<StashKey | null> {
+    return this.readPath(this.copyPath(folder));
+  }
+
+  /** 0.639.0 (review round 18): just the hidden `.stashkey` (null when
+   *  absent or unreadable). write() puts it first and the copy after, so
+   *  after a failed write this is the file that says whether it landed;
+   *  read() could fall back to the older copy. */
+  /** 0.639.0 (review round 39): the hidden `.stashkey`'s text as it is, or
+   *  null when absent or unreadable. Compared before and after a failed
+   *  write: the same text means nothing was written, even when it doesn't
+   *  parse (a hidden file damaged before, the visible copy in use). */
+  async readPrimaryText(folder: string): Promise<string | null> {
+    try { return await this.a.read(this.keyPath(folder)); } catch { return null; }
+  }
+
+  /** 0.639.0 (review round 41): the visible copy's text as it is; null when
+   *  there is no copy. Round 54: `undefined` when it couldn't be read (tried
+   *  twice), which callers must not mistake for "no copy". */
+  async readCopyText(folder: string): Promise<string | null | undefined> {
+    const p = this.copyPath(folder);
+    for (let i = 0; i < 2; i++) {
+      try { return (await this.a.exists(p)) ? await this.a.read(p) : null; } catch { /* once more */ }
+    }
+    return undefined;
+  }
+
+  async readPrimary(folder: string): Promise<StashKey | null> {
+    return this.readPath(this.keyPath(folder));
+  }
+
+  /** 0.639.0 (review round 20): the hidden `.stashkey` exists (readable or
+   *  not). A device that only ever had the visible copy (Obsidian Sync never
+   *  carries the hidden file) has none until a write makes one. True when it
+   *  can't tell (the safe side for its caller: "unknown"). */
+  async hasPrimary(folder: string): Promise<boolean> {
+    try { return await this.a.exists(this.keyPath(folder)); } catch { return true; }
   }
 
   /** `read()`, plus which file the answer came from. */
@@ -230,6 +562,21 @@ export class FolderKeystore {
       // read() can tell it from an older file without trusting clocks.
       const primary = await this.readPath(path);
       const copy = await this.readPath(this.copyPath(folder));
+      // 0.633.0: never put back a key that a file on disk says it replaced. The
+      // callers already refuse (freshKeyFor checks the disk key against the
+      // session's), this keeps a stale caller from undoing a Replace key.
+      for (const f of [primary, copy]) {
+        if (f && supersedes(f, sk)) throw unwritten("This folder's key was replaced. Nothing was changed.");
+      }
+      // 0.633.0 (blind review): a copy that exists but can't be read may still be
+      // arriving by sync, possibly a key that replaced this one, which the check
+      // above can't see. Overwriting it would send this key back over it to every
+      // device. Refuse; nothing is written. Once this device has seen it
+      // unreadable for COPY_STALE_MS it counts as damaged, and the write repairs
+      // it as before (copyLooksMidSync).
+      if (!copy && await this.copyLooksMidSync(folder)) {
+        throw unwritten("This folder's key file can't be read right now (it may still be arriving by sync). Nothing was changed. Try again in a few minutes.");
+      }
       const rev = Math.max(
         keyRev(sk),
         primary && primary.keyId === sk.keyId ? keyRev(primary) : 0,
@@ -241,8 +588,10 @@ export class FolderKeystore {
       // fails the write: the primary is on disk and verified, which is everything
       // this device needs; backfillKeyCopies() retries a missing copy next start.
       // Never replace a readable copy that holds a DIFFERENT key: on a device that
-      // only has the copy, it may be the only file of that key.
-      if (copy && copy.keyId !== sk.keyId) {
+      // only has the copy, it may be the only file of that key. 0.633.0: unless
+      // this key replaced it. Then the copy MUST move on, or the new key would
+      // stay in the hidden `.stashkey`, which Obsidian Sync never carries.
+      if (copy && copy.keyId !== sk.keyId && !supersedes(sk, copy)) {
         console.warn(`[Stashpad] ${this.copyPath(folder)} holds a different key than the one just written; left it alone.`);
         return;
       }
@@ -256,6 +605,7 @@ export class FolderKeystore {
     const base = folder.replace(/\/+$/, "");
     try {
       await this.writeAtomic(this.copyPath(base), `${base}/${KEY_COPY_TMP}`, `${base}/${KEY_COPY_BAK}`, body);
+      this.unreadableSince.delete(this.copyPath(base));   // 0.633.0: written and verified → readable
       return true;
     } catch (e) {
       console.warn(`[Stashpad] couldn't write the sync copy of a folder key (${this.copyPath(base)}): ${(e as Error).message}`);
@@ -270,8 +620,11 @@ export class FolderKeystore {
    *  been unreadable for COPY_STALE_MS. A readable copy is never overwritten, even
    *  an older-looking one: it may carry a change made on another device, and
    *  write() keeps both files in step on this one. A copy holding a DIFFERENT key
-   *  is left alone (it could be the only file of that key on some device). */
-  async ensureCopy(folder: string): Promise<"created" | "repaired" | "current" | "skipped"> {
+   *  is left alone (it could be the only file of that key on some device).
+   *  0.633.0, one exception: a copy holding a key the primary REPLACED is brought
+   *  forward ("upgraded"). That's a Replace key on this device whose copy write
+   *  failed; without this the new key would never reach the other devices. */
+  async ensureCopy(folder: string): Promise<"created" | "repaired" | "upgraded" | "current" | "skipped"> {
     return this.withLock(folder, async () => {
       const primaryPath = this.keyPath(folder);
       const copyPath = this.copyPath(folder);
@@ -302,10 +655,18 @@ export class FolderKeystore {
         copy = this.validate(j) ? j : null;
       } catch { copy = null; }
       if (copy) {
-        if (copy.keyId !== primary.keyId) console.warn(`[Stashpad] ${copyPath} holds a different key than ${primaryPath}; leaving both alone.`);
+        if (copy.keyId !== primary.keyId) {
+          if (supersedes(primary, copy)) return (await this.writeCopy(folder, raw)) ? "upgraded" : "skipped";
+          // The copy replaced the primary's key: the expected state on a device
+          // that adopted a Replace key from sync. Only an unrelated key is odd.
+          if (!supersedes(copy, primary)) console.warn(`[Stashpad] ${copyPath} holds a different key than ${primaryPath}; leaving both alone.`);
+        }
         return "current";
       }
       // Present but unreadable. Recently changed → probably still arriving by sync.
+      // (0.633.0 review round 2: kept exactly as in 0.615.0. A copy that vanishes
+      // between the checks has no stat → mtime 0 → skipped, so a removed copy is
+      // never written back.)
       let mtime = 0;
       try { mtime = (await this.a.stat(copyPath))?.mtime ?? 0; } catch { mtime = 0; }
       if (!mtime || Date.now() - mtime < COPY_STALE_MS) {
@@ -315,6 +676,43 @@ export class FolderKeystore {
       console.warn(`[Stashpad] ${copyPath} has been unreadable for a while; replacing it with this device's key.`);
       return (await this.writeCopy(folder, raw)) ? "repaired" : "skipped";
     });
+  }
+
+  /** 0.633.0: copy path → when THIS device first saw it present but unreadable
+   *  (this session's clock) and a fingerprint of what it held then. See
+   *  copyLooksMidSync. Cleared whenever the copy is found absent, read
+   *  successfully (readPath, which every read and write goes through) or written
+   *  (writeCopy); review round 3: clearing it only inside copyLooksMidSync left a
+   *  record from an earlier, settled sync that made the next arrival look old. */
+  private unreadableSince = new Map<string, { first: number; sig: string }>();
+
+  /** 0.633.0 (blind review round 2): the visible copy is present but can't be
+   *  read, and this device first saw it that way less than COPY_STALE_MS ago:
+   *  probably a file still arriving by sync, which may be a key that REPLACED
+   *  the one this device has. Timed by this session's own clock, never the
+   *  file's modified time: Obsidian Sync writes a downloaded file with the
+   *  SENDING device's mtime, so that says nothing about when it arrived, and a
+   *  sender whose clock runs ahead would make it look "recent" for good. A copy
+   *  that's absent or readable clears the record. Used by write() (refuse rather
+   *  than overwrite it) and by EncryptionService (keep the loaded key rather than
+   *  step back to the older hidden file). Bounded: after COPY_STALE_MS of the SAME
+   *  unreadable bytes it counts as damaged, not arriving; different bytes (a new
+   *  arrival, or one still growing) start the clock again. */
+  async copyLooksMidSync(folder: string): Promise<boolean> {
+    const p = this.copyPath(folder);
+    let present = true;
+    try { present = await this.a.exists(p); } catch { present = true; }   // can't tell → assume it's there
+    if (!present) { this.unreadableSince.delete(p); return false; }
+    let raw: string | null = null;
+    try { raw = await this.a.read(p); } catch { raw = null; }
+    if (raw !== null) {
+      try { if (this.validate(JSON.parse(raw))) { this.unreadableSince.delete(p); return false; } } catch { /* unreadable */ }
+    }
+    const sig = raw === null ? "(can't read)" : `${raw.length}:${fnv1a(raw)}`;
+    const t = this.clock();
+    const rec = this.unreadableSince.get(p);
+    if (!rec || rec.sig !== sig) { this.unreadableSince.set(p, { first: t, sig }); return true; }
+    return t - rec.first < COPY_STALE_MS;
   }
 
   /** True when `folder` contains no visible file or subfolder (dot-named entries
@@ -337,15 +735,18 @@ export class FolderKeystore {
       if ((await this.a.read(tmp)) !== body) throw new Error("verify failed");
     } catch (e) {
       try { if (await this.a.exists(tmp)) await this.a.remove(tmp); } catch { /* best-effort */ }
-      throw new Error(`Couldn't stage the folder key file (${path}): ${(e as Error).message}. Nothing was changed.`);
+      throw unwritten(`Couldn't stage the folder key file (${path}): ${(e as Error).message}. Nothing was changed.`);
     }
 
     // Preserve the previous good key so a failed overwrite is recoverable.
     let hadPrev = false;
+    let prevBody: string | null = null;    // round 52: kept in memory for the restore
     try {
       if (await this.a.exists(path)) {
         const prev = await this.a.read(path);
-        if (prev) { await this.a.write(bak, prev); hadPrev = true; }
+        // Round 53: `hadPrev` = there was an old file to put back (kept in
+        // memory), whether or not its `.bak` write works.
+        if (prev) { prevBody = prev; hadPrev = true; await this.a.write(bak, prev); }
       }
     } catch { /* best-effort — a missing backup must not block the write */ }
 
@@ -363,8 +764,27 @@ export class FolderKeystore {
     let ok = false;
     try { ok = placed && (await this.a.read(path)) === body; } catch { ok = false; }
     if (!ok) {
-      if (hadPrev) { try { await this.a.write(path, await this.a.read(bak)); } catch { /* nothing more we can do */ } }
-      throw new Error(`Couldn't write the folder key file (${path}). ${hadPrev ? "The previous key was restored." : "No key file was created."} Don't encrypt this folder until this is resolved.`);
+      // 0.639.0 (review round 29): say "restored" only when putting it back worked.
+      let restored = false;
+      // Round 51: "restored" only when the file reads back as the old one.
+      if (hadPrev) {
+        // Round 52: from the copy in memory, checked against it (the `.bak`
+        // write is never read back and could itself be damaged).
+        try {
+          const body0 = prevBody ?? await this.a.read(bak);
+          await this.a.write(path, body0);
+          restored = prevBody !== null && (await this.a.read(path)) === prevBody;
+        } catch { /* nothing more we can do */ }
+      }
+      // Round 30: with no previous file, a new one may still have been placed.
+      const what = restored ? "The previous key was restored."
+        : hadPrev ? "Putting the previous key back failed too, so the file may hold the new key."
+        : placed ? "A new key file may have been left in place."
+        : "No key file was created.";
+      const err = new Error(`Couldn't write the folder key file (${path}). ${what} Don't encrypt this folder until this is resolved.`);
+      // Round 49: put back as it was (byte for byte) = nothing written.
+      if (restored) (err as UnwrittenError).nothingWritten = true;
+      throw err;
     }
     try { if (await this.a.exists(bak)) await this.a.remove(bak); } catch { /* harmless leftover */ }
   }
@@ -411,6 +831,27 @@ export class FolderKeystore {
     return null;
   }
 
+  /** 0.639.0 (review round 34): as unlock(), but a check that couldn't RUN is
+   *  not read as "wrong password". A wrong password fails AES-GCM's tag check
+   *  (OperationError); anything else (Argon2id short of memory, a damaged
+   *  slot) throws KEY_CHECK_FAILED when no slot opened. For decisions where
+   *  "doesn't open" changes what happens next (Make a recovery key's "does
+   *  this device keep the password"). */
+  async unlockStrict(sk: StashKey, password: string): Promise<Uint8Array | null> {
+    let unsure = false;
+    for (const slot of sk.slots) {
+      try {
+        const dek = await decryptStash(unb64(slot.wrapped), password);
+        if (dek.length !== DEK_LEN) { dek.fill(0); continue; }
+        return dek;
+      } catch (e) {
+        if ((e as { name?: unknown } | null)?.name !== "OperationError") unsure = true;
+      }
+    }
+    if (unsure) throw new Error(KEY_CHECK_FAILED);
+    return null;
+  }
+
   /** Re-wrap the PRIMARY slot under a new password. Content is untouched — the DEK
    *  is unchanged, only its wrap changes (instant password change). The recovery
    *  slot, if any, is preserved (it still wraps the same DEK). */
@@ -422,10 +863,58 @@ export class FolderKeystore {
     return { ...sk, slots: [primary, ...others] };
   }
 
+  /** 0.634.0: a secure folder's "Set your own password": lock the SAME DEK with
+   *  `password` as the new primary and keep the generated key's slot unchanged
+   *  behind it (ownPasswordSlots). Content is untouched. The slot shape is
+   *  checked BEFORE the Argon2id run, so a refusal is quick. The caller has
+   *  checked the password (securePasswordProblem) and that `dek` is this key's. */
+  async setOwnPassword(sk: StashKey, dek: Uint8Array, password: string): Promise<StashKey> {
+    if (!password) throw new Error("Password required.");
+    recoveryKeySlotOf(sk);                               // throws before the slow part
+    const w = await encryptStash(dek, password);
+    // Blind review: encryptStash quietly falls back to PBKDF2 when Argon2id
+    // fails (e.g. its memory can't be had on a phone just then). A person's
+    // own password is far weaker than the generated key, and this key file
+    // syncs to every device, so it must get the strong lock or none.
+    if (w.kdf !== "argon2id") { w.data.fill(0); throw new Error(ARGON2_NEEDED); }
+    const primary: StashKeySlot = { id: newId(8), label: OWN_PASSWORD_LABEL, wrapped: b64(w.data), kdf: w.kdf, createdAt: iso() };
+    return { ...sk, slots: ownPasswordSlots(sk, primary) };
+  }
+
+  /** 0.639.0: "Make a recovery key…" for a secure folder whose one lock is
+   *  the person's own password (ownPasswordOnly; the caller checks the
+   *  converted list). Locks the SAME key with `recoveryKey` too, as a marked
+   *  recovery-key slot behind the password (withRecoveryKeySlot). Nothing is
+   *  re-encrypted, the password's slot is kept byte for byte. No Argon2id
+   *  requirement: the key is generated (as Replace key's). The shape is
+   *  checked before the slow lock step. */
+  async addRecoveryKey(sk: StashKey, dek: Uint8Array, recoveryKey: string): Promise<StashKey> {
+    if (!recoveryKey) throw new Error("Recovery key required.");
+    if (!oneOrdinarySlot(sk)) throw new Error(NOT_PASSWORD_ONLY);   // before the slow part
+    const w = await encryptStash(dek, recoveryKey);
+    const slot: StashKeySlot = { id: newId(8), label: RECOVERY_KEY_LABEL, wrapped: b64(w.data), kdf: w.kdf, createdAt: iso() };
+    return { ...sk, slots: withRecoveryKeySlot(sk, slot) };
+  }
+
+  /** 0.639.0: "Change password…" for a secure folder whose one lock is the
+   *  person's own password and that has no recovery key (ownPasswordOnly):
+   *  the one slot is replaced by `password`'s, so the old password stops
+   *  opening it. Content is untouched. Argon2id or nothing, as
+   *  setOwnPassword. The shape is checked before the slow lock step. */
+  async replaceOwnPasswordOnly(sk: StashKey, dek: Uint8Array, password: string): Promise<StashKey> {
+    if (!password) throw new Error("Password required.");
+    if (!oneOrdinarySlot(sk)) throw new Error(NOT_PASSWORD_ONLY);   // before the slow part
+    const w = await encryptStash(dek, password);
+    if (w.kdf !== "argon2id") { w.data.fill(0); throw new Error(ARGON2_NEEDED); }
+    const primary: StashKeySlot = { id: newId(8), label: OWN_PASSWORD_LABEL, wrapped: b64(w.data), kdf: w.kdf, createdAt: iso() };
+    return { ...sk, slots: [primary] };
+  }
+
   /** Add or replace the OPTIONAL recovery slot (a second password that unlocks the
    *  same DEK). Decision #2 in the plan — start with recovery, simplify later. */
   async setRecovery(sk: StashKey, dek: Uint8Array, recoveryPassword: string): Promise<StashKey> {
     if (!recoveryPassword) throw new Error("Recovery password required.");
+    if (hasOwnPassword(sk)) throw new Error(RECOVERY_KEY_HELD);   // 0.634.0
     const w = await encryptStash(dek, recoveryPassword);
     const primary = sk.slots.filter((s) => !s.recovery);
     const rec: StashKeySlot = { id: newId(8), label: "Recovery password", wrapped: b64(w.data), kdf: w.kdf, createdAt: iso(), recovery: true };
@@ -434,6 +923,7 @@ export class FolderKeystore {
 
   /** Drop the recovery slot (keeps only the primary password). */
   removeRecovery(sk: StashKey): StashKey {
+    if (hasOwnPassword(sk)) throw new Error(RECOVERY_KEY_HELD);   // 0.634.0
     return { ...sk, slots: sk.slots.filter((s) => !s.recovery) };
   }
 

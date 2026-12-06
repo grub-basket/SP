@@ -232,7 +232,8 @@ export async function buildJdIndexNotes(
   // Validate the destination is a known Stashpad folder (the user can
   // override by including it via the include-stashpads toggle — but
   // it must at least exist as a Stashpad folder somewhere).
-  const stashpads = new Set(plugin.discoverStashpadFolders());
+  // 0.629.0: a secure folder is never the destination (the index notes are plain).
+  const stashpads = new Set(plugin.plainStashpadFolders());
   if (!stashpads.has(destFolder)) {
     return { created: 0, updated: 0, skipped: 0, destFolder, error: "dest-not-stashpad" };
   }

@@ -70,6 +70,28 @@ export function isCanonicalRecoveryKey(s: string): boolean {
   return normalizeRecoveryKey(s) === s;
 }
 
+/** 0.634.0: the shortest password a person may set on a secure folder (user
+ *  decision, 2026-12-01: 20). The folder's key file syncs to every device, so
+ *  anyone who gets a copy can try passwords against it offline for as long as
+ *  they like; the generated key it sits next to has about 150 bits. Counted in
+ *  UTF-16 units, like the password window's counter. */
+export const SECURE_PASSWORD_MIN = 20;
+
+/** 0.634.0: why `pw` can't be a secure folder's own password, or null when it
+ *  can. A password that reads as a recovery key is refused: the unlock path
+ *  treats a key-shaped input as the recovery key (it saves it for "Show
+ *  recovery key" and stops the save-your-key reminder), and "Show recovery
+ *  key" would show the password. The messages name no part of the password. */
+export function securePasswordProblem(pw: string): string | null {
+  if (typeof pw !== "string" || pw.length < SECURE_PASSWORD_MIN) return `Use at least ${SECURE_PASSWORD_MIN} characters.`;
+  if (pw.trim().length === 0) return "A password can't be only spaces.";
+  // 0.639.0 (review round 16): no "the recovery key keeps working": the
+  // windows that ask include a folder with no recovery key (Change password
+  // on a converted folder) and Replace key (the old key stops working).
+  if (normalizeRecoveryKey(pw) !== null) return "That's in the form of a recovery key, which can't be a password of your own. Choose a different password.";
+  return null;
+}
+
 /** Six characters that tell this vault apart from others on the same device.
  *  Obsidian mobile's keychain is reportedly shared by every vault on the device
  *  (design §4), so secure folders put this in their keychain names. Built from
@@ -98,4 +120,67 @@ export function folderKeychainId(label: string, keyId: string, vault?: string): 
  *  unlock id's value, so "Show recovery key" keeps reading this one. */
 export function recoveryKeychainId(unlockId: string): string {
   return `${unlockId}-rk`;
+}
+
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** 0.634.1: does keychain id `id` hold one of THIS folder key's saved values
+ *  on this device ("Forget it on this device")? `kcId` is the folder's unlock
+ *  id now. Counted:
+ *  - the unlock entry `kcId`, its parked backups `kcId-r<stamp>` (parkThenSet:
+ *    the stamp is base 36, never just "k") and legacy `kcId-d-<slot>` copies;
+ *  - `secure`: the same for the key's unlock entry under any OLD folder name
+ *    (a secure id ends `-<vault tag>-<key id 6>` and that ending survives a
+ *    rename; the path part before it may be empty);
+ *  - `recoveryKey` (secure only): `<base>-rk` and its parked backups.
+ *  - ordinary folders: their entry under an old name too (`sp-…-<key6>`; a
+ *    clash needs another key whose id starts with the same 6 characters).
+ *  Pure. */
+/** 0.639.0 (review round 19): `id` is EXACTLY a lockable-style keychain
+ *  entry `lockKc` (`sp-<path>-<key6>`, no vault tag) or one of its backups:
+ *  parked (`<lockKc>-r<stamp>`) or a legacy copy (`<lockKc>-d-<slot>`, parked
+ *  or not). Unlike folderSecretIdBelongs' old-name rule (which goes by the
+ *  last six characters and so also matches another vault's entries for the
+ *  same key), only this exact name: for a converted folder's password saved
+ *  while it was lockable. Pure. */
+export function isLockableIdOrBackup(id: string, lockKc: string): boolean {
+  if (typeof id !== "string" || !lockKc || !id.startsWith(lockKc)) return false;
+  const rest = id.slice(lockKc.length);
+  return rest === "" || /^-r[0-9a-z]{7,}$/.test(rest) || /^-d-[A-Za-z0-9]{8}(?:-r[0-9a-z]{7,})?$/.test(rest);
+}
+
+export function folderSecretIdBelongs(id: string, kcId: string, opts: { secure: boolean; recoveryKey: boolean }): boolean {
+  if (typeof id !== "string" || !id || !kcId) return false;
+  // The key's unlock entry under any of the folder's names. A secure id ends
+  // `-<vault tag>-<key6>`; an ordinary one `-<key6>` (blind review: counting
+  // only the current name let auto-unlock find the old-name copy after a
+  // Forget). Legacy ids (not `sp-…`) have no name part: only themselves.
+  const parts = kcId.split("-");
+  let tailRe: RegExp | null = null;
+  if (kcId.startsWith("sp-") && parts.length >= 3) {
+    tailRe = opts.secure
+      ? new RegExp(`^sp-(?:[a-z0-9-]*-)?${escapeRe(parts.slice(-2).join("-"))}$`)
+      : new RegExp(`^sp-(?:[a-zA-Z0-9-]*-)?${escapeRe(parts[parts.length - 1])}$`);
+  }
+  const isBase = (b: string): boolean => b === kcId || (!!tailRe && tailRe.test(b));
+  // Every way `id` could be one of the key's entries, tried in turn (review
+  // round 2: one greedy reading missed `…-d-r2345678`, a legacy copy whose
+  // slot id starts with "r").
+  //  - the entry itself (checked first: a key id may start with "r");
+  //  - a parked copy `<entry>-r<stamp>`: the stamp is Date.now() in base 36,
+  //    8 characters for decades, so `{7,}` never takes a 6-character key id;
+  //  - `<entry>-rk` (a secure folder's recovery key, when asked for) or a
+  //    legacy `<entry>-d-<slot>` (slot ids are newId(8): exactly 8, so another
+  //    folder's 6-character key id can't pass for one);
+  //  - a parked copy of either.
+  const readings = [id];
+  const parked = id.match(/^(.*)-r[0-9a-z]{7,}$/);
+  if (parked) readings.push(parked[1]);
+  for (const s of readings) {
+    if (isBase(s)) return true;
+    let m: RegExpMatchArray | null;
+    if ((m = s.match(/^(.*)-rk$/)) && isBase(m[1])) { if (opts.secure && opts.recoveryKey) return true; continue; }
+    if ((m = s.match(/^(.*)-d-[0-9a-z]{8}$/)) && isBase(m[1])) return true;
+  }
+  return false;
 }

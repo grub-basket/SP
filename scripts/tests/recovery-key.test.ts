@@ -78,17 +78,32 @@ for (let i = 0; i < 32; i++) {
     if (normalizeRecoveryKey(typo) === null) caught++;
   }
 }
-// A 10-bit check misses about 1 in 1,024 substitutions.
-assert(caught / total > 0.99, `single-character typos caught: ${caught}/${total}`);
-// Swapped neighbours (the other common typo).
+// Every single-character typo is caught, not just most: the check is the low 10
+// bits of FNV-1a, and each FNV-1a step maps the previous low 10 bits and the
+// character's code (< 128) to the next low 10 bits one-to-one (xor, then a
+// multiply by an odd number, mod 2^10). So changing one character always
+// changes the check. (A typo in the 2 check characters fails the compare.)
+eq(caught, total, `single-character typos caught: ${caught}/${total}`);
+// Swapped neighbours (the other common typo) are NOT always caught: a swap
+// keeps the same characters, and the check misses about 1 swap in 200
+// (measured 2026-12-03: 0.50% of 600,820 swaps over 20,000 keys). Until 0.637.3
+// this asserted "at most 1 miss in one random key", which failed in about 1 run
+// in 100. Measure the rate over many keys instead: 2,000 keys give ~62,000
+// swaps and ~310 expected misses, so the 1% bar sits ~17 standard deviations
+// away and the test can't flake. Swaps that touch a check character are always
+// caught (a check character moves), and so are counted with the rest.
 let swapsCaught = 0, swaps = 0;
-for (let i = 0; i < 31; i++) {
-  if (bare[i] === bare[i + 1]) continue;
-  swaps++;
-  const s = bare.slice(0, i) + bare[i + 1] + bare[i] + bare.slice(i + 2);
-  if (normalizeRecoveryKey(s) === null) swapsCaught++;
+for (let k = 0; k < 2000; k++) {
+  const b = generateRecoveryKey().replace(/-/g, "");
+  for (let i = 0; i < 31; i++) {
+    if (b[i] === b[i + 1]) continue;
+    swaps++;
+    const s = b.slice(0, i) + b[i + 1] + b[i] + b.slice(i + 2);
+    if (normalizeRecoveryKey(s) === null) swapsCaught++;
+  }
 }
-assert(swapsCaught >= swaps - 1, `swapped neighbours caught: ${swapsCaught}/${swaps}`);
+assert(swaps > 55_000, `enough swaps tried: ${swaps}`);
+assert(swapsCaught / swaps > 0.99, `swapped neighbours caught: ${swapsCaught}/${swaps}`);
 
 // A user-chosen generated PASSPHRASE is never mistaken for a recovery key (so
 // unlock never tries an altered form of it).

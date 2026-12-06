@@ -18,7 +18,8 @@
 //   sp cat <target>             full body + key frontmatter
 //   sp find <query...>          Sift-style search (all tokens, any order)
 //   sp path <target>            breadcrumb from root
-//   sp info                     folder stats
+//   sp info [--live]            folder stats (--live: a secure folder's state
+//                               from the obs-dev instance, no secrets)   [CDP]
 //   sp open <target>            open the note in the obs-dev instance   [CDP]
 //   sp add <target|/> <text>    create a note under target (undoable)   [CDP]
 //   sp done <target>            toggle task completion (undoable-ish)   [CDP]
@@ -31,16 +32,36 @@
 // may ever drive), --folder <name> (default Stashpad). Reads may point at any
 // vault path; WRITE verbs always go through obs-dev, which hard-verifies the
 // Claude Dev Vault sentinel before driving anything.
+//
+// SECURE FOLDERS (secure folders step 9+, 2026-12-05): their notes are
+// encrypted files (`.stashsec`), so the reads would look empty. Instead every
+// read says "secure folder: N encrypted notes (+M deleted)" and stops; `info`
+// adds what the disk shows (attachments, an old copy left by Replace key).
+// This CLI never decrypts anything and never takes a password or recovery key
+// on its command line (shell history). `add`, `done` and `move` refuse up
+// front (the plugin refuses plain-note writes there anyway). `open` still
+// works: the app asks for the password itself.
+//
+// SP_SLOT=<x> picks the obs-dev slot the CDP verbs drive (default a; any slot
+// a–z, aa–zz, same ports and sentinels as obs-dev). SP_PORT is gone.
 
-import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve, join } from "node:path";
+import { dirname, resolve, join, basename } from "node:path";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "..");
 const ROOT_ID = "__root__";
-// Mirror of RESERVED_SUBFOLDER_NAMES / SUBFOLDER_ONLY_RESERVED_NAMES in src/types.ts.
-const RESERVED = new Set(["_attachments", "_authors", "_exports", "_imports", "_processed", "_archive", ".archive", "archive", "trash"]);
+// Mirror of RESERVED_SUBFOLDER_NAMES / SUBFOLDER_ONLY_RESERVED_NAMES in src/types.ts,
+// plus a secure folder's own subfolders (SECURE_TRASH_DIR "_trash",
+// SECURE_OLD_KEY_DIR "_old-key"; its attachments share "_attachments").
+const RESERVED = new Set([
+  "_attachments", "_authors", "_exports", "_imports", "_processed", "_failed-imports",
+  "_archive", ".archive", "_locked", "_old-bundles", "archive", "trash",
+  "_trash", "_old-key",
+]);
+const SECURE_NOTE_EXT = ".stashsec";   // src/secure-note-format.ts
+const SECURE_FILE_EXT = ".stashatt";   // src/secure-file-format.ts
 
 // ---- args -----------------------------------------------------------------
 const argv = process.argv.slice(2);
@@ -50,12 +71,50 @@ for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--vault" || a === "--folder") flags[a.slice(2)] = argv[++i];
   else if (a === "-d" || a === "--depth") flags.depth = parseInt(argv[++i], 10);
+  else if (a === "--live") flags.live = true;
   else pos.push(a);
 }
 const CMD = pos.shift();
 const VAULT = resolve(flags.vault ?? resolve(REPO, "..", "Claude Dev Vault"));
 const FOLDER = flags.folder ?? "Stashpad";
 const FOLDER_ABS = join(VAULT, FOLDER);
+
+// ---- secure folders: detected from the disk, never opened -----------------
+// A folder is secure when its Home note carries the secure mark
+// (`stashpadSecure: <key id>`, src/secure-home-mark.ts) or when encrypted
+// notes are in it. Counts only: nothing here reads past a file's name.
+function countExt(dir, ext, recurse) {
+  let n = 0;
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
+  for (const e of entries) {
+    if (e.isFile() && e.name.endsWith(ext)) n++;
+    else if (recurse && e.isDirectory() && !e.name.startsWith(".")) n += countExt(join(dir, e.name), ext, true);
+  }
+  return n;
+}
+function secureFacts() {
+  if (!existsSync(FOLDER_ABS)) return null;
+  let marked = false;
+  try {
+    for (const e of readdirSync(FOLDER_ABS)) {
+      if (!e.endsWith(".md")) continue;
+      const [fm] = parseFrontmatter(readFileSync(join(FOLDER_ABS, e), "utf8"));
+      if (fm.id === ROOT_ID && fm.stashpadSecure) { marked = true; break; }
+    }
+  } catch { /* unreadable: decided by the files below */ }
+  const notes = countExt(FOLDER_ABS, SECURE_NOTE_EXT, false);
+  if (!marked && !notes) return null;
+  return {
+    notes,
+    deleted: countExt(join(FOLDER_ABS, "_trash"), SECURE_NOTE_EXT, true),
+    files: countExt(join(FOLDER_ABS, "_attachments"), SECURE_FILE_EXT, true),
+    oldKey: existsSync(join(FOLDER_ABS, "_old-key")),
+  };
+}
+function secureLine(s) {
+  return `“${FOLDER}” is a secure folder: ${s.notes} encrypted note${s.notes === 1 ? "" : "s"}${s.deleted ? ` (+${s.deleted} deleted)` : ""}. They can't be read from the terminal (this CLI never decrypts or takes a password); open the folder in Stashpad.`;
+}
 
 // ---- tiny YAML frontmatter parser (Stashpad's schema is simple) -----------
 function parseFrontmatter(text) {
@@ -221,17 +280,33 @@ function breadcrumb(nodes, n) {
 // Self-contained client for the obs-dev instance on :9222 (same protocol as
 // scripts/obs-dev.mjs, including the SAME safety interlock: refuse to drive
 // unless the target is the Claude Dev Vault, verified by name + sentinel).
-// SP_PORT=9223 targets the slot-B instance (Claude Dev Vault B).
-const PORT = Number(process.env.SP_PORT) || 9222;
-const SENTINELS = new Map([
-  ["Claude Dev Vault", "claude-dev-vault-7f3a9c2e-do-not-delete"],
-  ["Claude Dev Vault B", "claude-dev-vault-b-4e8d1f6a-do-not-delete"],
-]);
+// SP_SLOT=<x> targets that obs-dev slot (default a). 2026-12-05: any slot, not
+// just a and b. Same table as obs-dev (_obs-dev/scripts/obs-dev.mjs): a/b/c
+// are hand-set; d..z, aa..zz derive port 9222+index, vault "Claude Dev Vault
+// <X>", sentinel file CLAUDE-DEV-VAULT-<X>-SENTINEL.md holding
+// claude-dev-vault-<x>-do-not-delete.
+const FIXED_SLOTS = {
+  a: { port: 9222, vault: "Claude Dev Vault", sentinelFile: "CLAUDE-DEV-VAULT-SENTINEL.md", sentinel: "claude-dev-vault-7f3a9c2e-do-not-delete" },
+  b: { port: 9223, vault: "Claude Dev Vault B", sentinelFile: "CLAUDE-DEV-VAULT-B-SENTINEL.md", sentinel: "claude-dev-vault-b-4e8d1f6a-do-not-delete" },
+  c: { port: 9224, vault: "Claude Dev Vault C", sentinelFile: "CLAUDE-DEV-VAULT-C-SENTINEL.md", sentinel: "claude-dev-vault-c-9b2e5d31-do-not-delete" },
+};
+function slotCfg(s) {
+  if (Object.prototype.hasOwnProperty.call(FIXED_SLOTS, s)) return FIXED_SLOTS[s];
+  const idx = /^[a-z]$/.test(s) ? s.charCodeAt(0) - 97 : /^[a-z]{2}$/.test(s) ? (s.charCodeAt(0) - 96) * 26 + (s.charCodeAt(1) - 97) : -1;
+  if (idx < 3) return null;
+  const U = s.toUpperCase();
+  return { port: 9222 + idx, vault: `Claude Dev Vault ${U}`, sentinelFile: `CLAUDE-DEV-VAULT-${U}-SENTINEL.md`, sentinel: `claude-dev-vault-${s}-do-not-delete` };
+}
+const SLOT = (process.env.SP_SLOT || "a").toLowerCase();
+const SLOT_CFG = slotCfg(SLOT);
+const PORT = SLOT_CFG?.port ?? 0;
 
 async function cdpEvalRaw(body) {
+  if (!SLOT_CFG) die(`SP_SLOT="${SLOT}" isn't an obs-dev slot (a–z, aa–zz).`);
   let targets;
   try { targets = await (await fetch(`http://localhost:${PORT}/json`, { signal: AbortSignal.timeout(1500) })).json(); }
-  catch { die("obs-dev instance not reachable on :9222 — run: scripts/obs-dev start"); }
+  catch { die(`obs-dev slot ${SLOT} isn't reachable on :${PORT} — run: OBS_DEV_SLOT=${SLOT} scripts/obs-dev start`); }
+  if (!Array.isArray(targets)) die(`:${PORT} isn't an Obsidian debug port (slot ${SLOT}).`);
   const page = targets.find((t) => t.type === "page" && /obsidian\.md|app:\/\/obsidian/.test(t.url)) || targets[0];
   if (!page) die("no CDP page target");
   const ws = new WebSocket(page.webSocketDebuggerUrl);
@@ -246,25 +321,36 @@ async function cdpEvalRaw(body) {
   return out.result?.value;
 }
 
-let vaultVerified = false;
+// Blind review (2026-12-05): the safety check runs INSIDE every eval, in the
+// same page as the action. Each eval re-picks a CDP page, so a check done once
+// in one window could otherwise vouch for an action run in another vault's
+// window. It also checks the instance's vault folder on disk against --vault,
+// not just the name (a stale copy named "Claude Dev Vault" elsewhere passed).
+// realpathSync.native: the on-disk letter case (plain realpathSync keeps a
+// typed lowercase path, which would never match the app's basePath).
+function vaultReal() { try { return realpathSync.native(VAULT); } catch { return VAULT; } }
+function guardJs() {
+  return `
+    if (app.vault.getName() !== ${JSON.stringify(SLOT_CFG.vault)}) return { __safety: "the window is " + JSON.stringify(app.vault.getName()) };
+    { const __f = app.vault.getAbstractFileByPath(${JSON.stringify(SLOT_CFG.sentinelFile)}); let __b = "";
+      if (__f) { try { __b = await app.vault.cachedRead(__f); } catch {} }
+      if (!__b.includes(${JSON.stringify(SLOT_CFG.sentinel)})) return { __safety: "no sentinel token" }; }
+    { let __bp = (app.vault.adapter && app.vault.adapter.basePath) || "";
+      try { __bp = require("fs").realpathSync.native(__bp); } catch {}
+      if (__bp !== ${JSON.stringify(vaultReal())}) return { __safety: "its vault folder is " + JSON.stringify(__bp) }; }
+  `;
+}
 async function obsDevEval(js) {
-  if (!vaultVerified) {
-    const raw = await cdpEvalRaw(`
-      const name = app.vault.getName();
-      const fname = name === "Claude Dev Vault B" ? "CLAUDE-DEV-VAULT-B-SENTINEL.md" : "CLAUDE-DEV-VAULT-SENTINEL.md";
-      const f = app.vault.getAbstractFileByPath(fname);
-      let body = "";
-      if (f) { try { body = await app.vault.cachedRead(f); } catch {} }
-      return { name, body };`);
-    let v; try { v = JSON.parse(raw); } catch { v = null; }
-    const expected = v ? SENTINELS.get(v.name) : null;
-    if (!v || !expected || !(v.body || "").includes(expected)) {
-      die(`SAFETY ABORT — instance on :${PORT} is NOT the Claude Dev Vault (${raw}). Refusing to drive.`);
-    }
-    vaultVerified = true;
-  }
-  const raw = await cdpEvalRaw(js);
+  if (!SLOT_CFG) die(`SP_SLOT="${SLOT}" isn't an obs-dev slot (a–z, aa–zz).`);
+  // 2026-12-05: the targets were resolved in --vault; the app verbs act in the
+  // slot's vault. They must be the same vault, or an id read in one is acted
+  // on in the other.
+  if (basename(VAULT) !== SLOT_CFG.vault) die(`--vault is “${basename(VAULT)}” but SP_SLOT=${SLOT} drives “${SLOT_CFG.vault}”. Point both at the same vault.`);
+  // The slot's own vault, by name AND sentinel token (obs-dev's interlock)
+  // AND folder on disk, checked in the same eval as the action.
+  const raw = await cdpEvalRaw(guardJs() + js);
   let v; try { v = JSON.parse(raw); } catch { return raw; }
+  if (v && v.__safety) die(`SAFETY ABORT — the instance on :${PORT} is not ${SLOT_CFG.vault} at ${vaultReal()} (slot ${SLOT}): ${v.__safety}. Refusing to drive.`);
   if (v && v.__error) die(`in-app error: ${v.__error}`);
   return v;
 }
@@ -279,6 +365,46 @@ const FIND_VIEW = (folder) => `
 
 // ---- commands -------------------------------------------------------------
 function die(msg) { console.error(msg); process.exit(1); }
+
+// 2026-12-05: a secure folder. Reads say what it is and stop (an empty list
+// would look like data loss); add/done/move refuse before touching the app;
+// info adds what the disk shows and, with --live, the app's state (no
+// secrets: open or locked, which keys it has, a Replace key unfinished).
+const SECURE = ["ls", "tree", "cat", "find", "path", "info", "add", "done", "move"].includes(CMD) ? secureFacts() : null;
+if (SECURE) {
+  if (["add", "done", "move"].includes(CMD)) {
+    die(`“${FOLDER}” is a secure folder: notes can't be added, completed or moved from the terminal (the CLI never decrypts or takes a password). Do it in Stashpad.`);
+  }
+  if (CMD !== "info") { console.log(secureLine(SECURE)); process.exit(0); }
+  console.log(`${FOLDER} @ ${VAULT}`);
+  console.log(secureLine(SECURE));
+  if (SECURE.files) console.log(`${SECURE.files} encrypted attached file${SECURE.files === 1 ? "" : "s"}.`);
+  if (SECURE.oldKey) console.log("An old copy from “Replace key” is in “_old-key” (encrypted with the old key). Remove it in Stashpad once every device has the new key.");
+  if (flags.live) {
+    const r = await obsDevEval(`
+      const p = app.plugins.plugins.stashpad;
+      const enc = p.encryption;
+      const f = ${JSON.stringify(FOLDER)};
+      const s = p.secureSessionFor?.(f) ?? null;
+      return {
+        secure: !!enc.isSecureFolderKey?.(f),
+        open: !!s,
+        ownPassword: !!enc.secureHasOwnPassword?.(f),
+        noRecoveryKey: !!enc.secureNoRecoveryKey?.(f),
+        rekeyUnfinished: !!p.secureRekeyUnfinished?.(f),
+        olderKeyNotes: s && typeof s.oldKeyNoteCount === "function" ? s.oldKeyNoteCount() : null,
+      };`);
+    if (!r.secure) console.log(`In the app (slot ${SLOT}): this device doesn't have the folder's secure key.`);
+    else {
+      const keys = r.noRecoveryKey ? "opens with your own password; no recovery key yet"
+        : r.ownPassword ? "opens with your own password or the recovery key" : "opens with the recovery key only";
+      console.log(`In the app (slot ${SLOT}): ${r.open ? "open" : "locked"}; ${keys}.`);
+      if (r.rekeyUnfinished) console.log("A “Replace key” isn't finished: continue it in Stashpad.");
+      if (r.olderKeyNotes) console.log(`${r.olderKeyNotes} note${r.olderKeyNotes === 1 ? " is" : "s are"} still on the older key.`);
+    }
+  }
+  process.exit(0);
+}
 
 const nodesNeeded = ["ls", "tree", "cat", "find", "path", "info", "open", "add", "done", "move"].includes(CMD);
 const nodes = nodesNeeded ? loadTree() : null;
@@ -342,7 +468,7 @@ switch (CMD) {
   }
   case "open": {
     const t = resolveTarget(nodes, pos[0] ?? die("open needs a target"));
-    await obsDevEval(`await app.plugins.plugins.stashpad.openDeepLinkTarget(${JSON.stringify(FOLDER)}, ${JSON.stringify(t.id)}); return "opened ${t.id}"`);
+    await obsDevEval(`await app.plugins.plugins.stashpad.openDeepLinkTarget(${JSON.stringify(FOLDER)}, ${JSON.stringify(t.id)}); return ${JSON.stringify(`opened ${t.id}`)}`);
     console.log(`opened ${t.id} — ${t.title.slice(0, 60)}`);
     break;
   }
@@ -354,7 +480,7 @@ switch (CMD) {
     // null as "the view's current drill-in focus", which is NOT necessarily root.
     const parentArg = JSON.stringify(t.id);
     const r = await obsDevEval(`${FIND_VIEW(FOLDER)}
-      if (!view) return { __error: "no open Stashpad view on folder ${FOLDER} — run: sp open / first" };
+      if (!view) return { __error: ${JSON.stringify(`no open Stashpad view on folder ${FOLDER} — run: sp open / first`)} };
       const id = await view.createNoteUnder(${JSON.stringify(text)}, ${parentArg});
       return { id };`);
     console.log(`created ${r.id} under ${t.id}`);
@@ -364,7 +490,7 @@ switch (CMD) {
     const t = resolveTarget(nodes, pos[0] ?? die("done needs a target"));
     if (t.id === ROOT_ID) die("can't toggle the root");
     const r = await obsDevEval(`${FIND_VIEW(FOLDER)}
-      if (!view) return { __error: "no open Stashpad view on folder ${FOLDER} — run: sp open / first" };
+      if (!view) return { __error: ${JSON.stringify(`no open Stashpad view on folder ${FOLDER} — run: sp open / first`)} };
       const node = view.tree.get(${JSON.stringify(t.id)});
       if (!node) return { __error: "id not in live tree (view on a different folder?)" };
       await view.toggleCompletedForNode(node);
@@ -388,7 +514,7 @@ switch (CMD) {
     if (t.id === ROOT_ID) die("can't move the root");
     if (t.id === dest.id) die("a note cannot be its own parent");
     const r = await obsDevEval(`${FIND_VIEW(FOLDER)}
-      if (!view) return { __error: "no open Stashpad view on folder ${FOLDER} — run: sp open / first" };
+      if (!view) return { __error: ${JSON.stringify(`no open Stashpad view on folder ${FOLDER} — run: sp open / first`)} };
       const node = view.tree.get(${JSON.stringify(t.id)});
       if (!node) return { __error: "id not in live tree (view on a different folder?)" };
       // Guard the cycle here as well as in the plugin: a CLI is exactly where
@@ -408,6 +534,6 @@ switch (CMD) {
   }
   default:
     console.log(`sp — Stashpad CLI. Commands: ls tree cat find path info open add done move
-Flags: --vault <path> --folder <name> -d <depth>
+Flags: --vault <path> --folder <name> -d <depth> --live (info)   Env: SP_SLOT=<obs-dev slot> (default a)
 Targets: id | id-prefix | Title/Path/Segments (Sift match) | "/" for root`);
 }

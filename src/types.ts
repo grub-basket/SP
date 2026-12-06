@@ -253,6 +253,7 @@ export interface ComposerDraft {
 export const RESERVED_SUBFOLDER_NAMES: ReadonlySet<string> = new Set([
   "_attachments", "_authors", "_exports", "_imports", "_processed", "_failed-imports",
   "_archive", ".archive", // .archive is legacy (pre-0.79.10)
+  "_locked", "_old-bundles", // 0.636.0: split locked notes' sealed parts; parked old bundles
 ]);
 
 /** 0.136.0 (per-folder archive/trash overhaul): every Stashpad folder owns an
@@ -327,8 +328,9 @@ export function attachmentLinkPath(entry: string): string {
 
 /** File extensions Stashpad never surfaces in link/search (plugin-internal
  *  formats users don't link to). `.edtz` = Encrypted Templater; `.stashsec`
- *  (0.620.1) = a secure folder's encrypted note, named by its id only. */
-export const IGNORED_FILE_EXTENSIONS: ReadonlySet<string> = new Set(["edtz", "stashsec"]);
+ *  (0.620.1) = a secure folder's encrypted note, named by its id only;
+ *  `.stashatt` (0.630.0) = a secure folder's encrypted attached file. */
+export const IGNORED_FILE_EXTENSIONS: ReadonlySet<string> = new Set(["edtz", "stashsec", "stashatt"]);
 export function isIgnoredFileExtension(path: string): boolean {
   const m = path.match(/\.([^./]+)$/);
   return !!m && IGNORED_FILE_EXTENSIONS.has(m[1].toLowerCase());

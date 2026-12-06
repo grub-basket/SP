@@ -1,5 +1,6 @@
 import { encryptWithKey, decryptWithKey } from "./stash-crypto";
 import { ROOT_ID } from "./types";
+import { secureKeyFor, validateSecureFileRefs, type SecureFileRef } from "./secure-file-format";
 
 /** 0.616.0 — secure folders, step 1: the `.stashsec` file that holds ONE note of
  *  a secure folder. Pure encode/decode (no vault access; secure-note-store.ts
@@ -84,7 +85,15 @@ export interface SecureKey {
   keyId: string;
   /** The 32-byte folder key, unwrapped. Never written anywhere by this module. */
   dek: Uint8Array;
+  /** 0.635.0 (Replace key): older folder keys, for READING only. A file
+   *  sealed with one of these opens; every write seals with `keyId`/`dek`
+   *  above, never with these (secureKeyFor). */
+  previous?: readonly SecureKey[];
 }
+
+/** 0.635.0: defined in secure-file-format.ts (this module already imports
+ *  from it; the other way round would be a cycle at run time). */
+export { secureKeyFor };
 
 export interface SecureExtension { type: number; data: Uint8Array; }
 
@@ -111,10 +120,23 @@ export interface SecureNoteHeader {
   created: string;
   modified?: string;
   title: string;
-  /** Every tag the list filters on (frontmatter, inline, "task"). */
+  /** The tags set on the note itself ("task", and any carried in with its
+   *  frontmatter). Header patches change these; "task" here makes it a task. */
   tags: string[];
+  /** 0.632.0: the #tags written in the text, worked out on every save
+   *  (secure-tags.ts). Search and Find use these as well as `tags`; they
+   *  never make a note a task. Absent when the text has none (and on notes
+   *  last saved before 0.632.0). */
+  bodyTags?: string[];
   links: string[];
+  /** The ids of the note's attached files (0.630.0: `files` below, in the
+   *  same order; kept so the header reads like a plain note's frontmatter). */
   attachments: string[];
+  /** 0.630.0 (step 6): the note's attached files, each sealed in its own
+   *  `.stashatt` (secure-file-format.ts). Name, type and size are kept HERE
+   *  so the list can show the files without opening any of them. Absent on
+   *  notes without files (and on every note written before 0.630.0). */
+  files?: SecureFileRef[];
   /** The rest of the note's frontmatter (due, completed, color, author, …),
    *  minus the keys this header holds itself (SECURE_HEADER_OWNED_KEYS). */
   fm: Record<string, unknown>;
@@ -124,7 +146,7 @@ export interface SecureNoteHeader {
  *  they're recovery links that would name other notes in the clear if the note
  *  were ever exported as-is. */
 export const SECURE_HEADER_OWNED_KEYS: readonly string[] = [
-  "id", "parent", "position", "created", "modified", "attachments",
+  "id", "parent", "position", "created", "modified", "attachments", "files", "bodyTags",
   "parentLink", "children", "okfParent", "okfChildren", "__proto__",
 ];
 
@@ -347,6 +369,16 @@ export function validateSecureHeader(h: unknown): string | null {
     const v = x[k];
     if (!Array.isArray(v) || !v.every((s) => typeof s === "string")) return `header ${k} is not a list of text`;
   }
+  // 0.632.0: the #tags from the text, when it has any.
+  if (x.bodyTags !== undefined) {
+    const v = x.bodyTags;
+    if (!Array.isArray(v) || !v.every((s) => typeof s === "string" && s !== "")) return "header bodyTags is not a list of text";
+  }
+  // 0.630.0: attached files, when the note has any.
+  if (x.files !== undefined) {
+    const bad = validateSecureFileRefs(x.files);
+    if (bad) return `header files: ${bad}`;
+  }
   const fm = x.fm;
   if (!fm || typeof fm !== "object" || Array.isArray(fm)) return "header fm is not an object";
   for (const k of Object.keys(fm)) {
@@ -498,7 +530,7 @@ function openable(bytes: Uint8Array, key: SecureKey, opts: SecureDecodeOptions):
   if (opts.expectedNoteId !== undefined && opts.expectedNoteId !== prefix.noteId) {
     return fail("id-mismatch", `file name says ${opts.expectedNoteId ?? "(not a note name)"}, the note inside is ${prefix.noteId}`, prefix);
   }
-  if (prefix.keyId !== key.keyId) return fail("other-key", `sealed with key ${prefix.keyId}`, prefix);
+  if (!secureKeyFor(key, prefix.keyId)) return fail("other-key", `sealed with key ${prefix.keyId}`, prefix);
   return parsed;
 }
 
@@ -519,7 +551,8 @@ export async function decodeSecureHeader(bytes: Uint8Array, key: SecureKey, opts
   checkKey(key);
   const p = openable(bytes, key, opts);
   if (!p.ok) return p;
-  const h = await openHeader(p.value, key);
+  const use = secureKeyFor(key, p.value.prefix.keyId)!;   // openable checked it
+  const h = await openHeader(p.value, use);
   if (!h.ok) return h;
   return { ok: true, value: { prefix: p.value.prefix, header: h.value } };
 }
@@ -529,9 +562,10 @@ export async function decodeSecureNote(bytes: Uint8Array, key: SecureKey, opts: 
   checkKey(key);
   const p = openable(bytes, key, opts);
   if (!p.ok) return p;
-  const h = await openHeader(p.value, key);
+  const use = secureKeyFor(key, p.value.prefix.keyId)!;   // openable checked it
+  const h = await openHeader(p.value, use);
   if (!h.ok) return h;
-  const plain = await openPart(p.value.bodyEnvelope, key, p.value.prefixBytes, PART_BODY);
+  const plain = await openPart(p.value.bodyEnvelope, use, p.value.prefixBytes, PART_BODY);
   if (!plain) return fail("decrypt-failed", "the note text won't open (damaged or changed)", p.value.prefix);
   let body: string;
   try { body = utf8Strict().decode(plain); }

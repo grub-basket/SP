@@ -1,9 +1,11 @@
 import { App, TFile } from "obsidian";
 import { FolderKeystore, isKeystoreFile } from "./folder-keystore";
-import { buildStashZip, importStashZip, splitFrontmatter, resolveNoteAttachmentFiles } from "./stash-package";
+import { buildStashZip, importStashZip, importFromFileMap, splitFrontmatter, resolveNoteAttachmentFiles } from "./stash-package";
+import { holdBackSet, writeGroup, readLockedEntries, removeGroupDir, groupDirOf, groupDirFor, partPath, sealRemainderIndex, splitTmpPath, sameBytes, isGroupIndex, groupIdOf, OLD_BUNDLES_DIR, STASHOLD_EXT, type GroupIndex } from "./locked-group";
 import { encryptWithKey, decryptWithKey, isEncryptedStash } from "./stash-crypto";
-import { type StashpadId } from "./types";
+import { ROOT_ID, type StashpadId } from "./types";
 import { readId } from "./id-service";
+import { heldBackParents, splitRejoin, pickRejoinTarget, rejoinWouldCycle, sameInstant, type NoteLink, type RejoinPair, type RejoinCandidate } from "./locked-rejoin";
 import { unzipFiles, zipFiles } from "./zip";
 import { safeFileName } from "./safe-filename";
 import { titleFromBasename } from "./slug-service";
@@ -309,6 +311,19 @@ function safeBlobBase(title: string): string {
  *  and reported in `unpurged`; its companions follow it. A normal lock/delete is
  *  unchanged: gather baselines every attachment it resolves and the builder
  *  bundles the same set, so every candidate passes both tests. */
+/** 0.637.0: the same purge for Convert to secure folder (secure-convert-run.ts),
+ *  which bundles the folder's plain notes the way Lock does, then removes them
+ *  once the folder has switched. Same rules, nothing loosened. */
+export function purgeBundledPlaintext(
+  app: App, all: { file: TFile }[], mtimes: Map<string, number> | undefined, companions: TFile[],
+  attachmentCompanions: { file: TFile; attPath: string }[], bundledAttachmentPaths: Set<string> | undefined,
+  /** Blind review round 56: note companion path → its note's path. */
+  companionOwner?: ReadonlyMap<string, string>,
+): Promise<{ unpurged: string[] }> {
+  // Blind review round 9: the folder is secure by now, so the purge's
+  // warnings carry no file path (a note's file name is its title).
+  return purgeSubtreePlaintext(app, all, mtimes, companions, attachmentCompanions, bundledAttachmentPaths, true, true, companionOwner);
+}
 async function purgeSubtreePlaintext(
   app: App, all: { file: TFile }[], mtimes?: Map<string, number>,
   /** 0.277.0: plaintext companion sidecars (already bundled into the blob) to
@@ -325,7 +340,19 @@ async function purgeSubtreePlaintext(
   /** 0.516.0: vault paths of the attachments the bundle builder actually wrote
    *  (`ExportInput.bundledAttachmentPaths`). See the invariant above. */
   bundledAttachmentPaths?: Set<string>,
+  /** 0.637.0: log the warnings without paths or error details (Convert to
+   *  secure folder runs this after the folder has switched). */
+  quiet = false,
+  /** 0.637.0 (Convert to secure folder, blind review round 29): a note or
+   *  companion with no baseline at its CURRENT path (the folder was renamed
+   *  meanwhile, so the paths moved), or whose time can't be read, is kept,
+   *  never deleted unchecked. Round 32: attachments and their companions too. */
+  strict = false,
+  /** 0.637.0 (round 56): with `strict`, note companion path → its note's
+   *  path: a companion (Edit History) of a note kept below stays with it. */
+  companionOwner?: ReadonlyMap<string, string>,
 ): Promise<{ unpurged: string[] }> {
+  const warn = (msg: string, ...rest: unknown[]): void => { if (quiet) console.warn(msg); else console.warn(msg, ...rest); };
   // 0.516.0: membership test for attachments (and, via their owner, attachment
   // companions). Each half is skipped only when its source wasn't supplied; every
   // caller supplies both, and a caller that forgot the bundle set still gets the
@@ -348,25 +375,41 @@ async function purgeSubtreePlaintext(
   const unpurged: string[] = [];
   for (const n of all) {
     const baseline = mtimes?.get(n.file.path);
+    if (strict && mtimes && baseline == null) { warn("[Stashpad] note moved since it was bundled — keeping plaintext", n.file.path); unpurged.push(n.file.path); continue; }
     if (baseline != null) {
       try {
         const st = await app.vault.adapter.stat(n.file.path);
         if (st && st.mtime !== baseline) {
-          console.warn("[Stashpad] note changed since it was bundled — keeping plaintext", n.file.path);
+          warn("[Stashpad] note changed since it was bundled — keeping plaintext", n.file.path);
           unpurged.push(n.file.path);
           continue;
         }
-      } catch { /* stat failed — fall through and let delete try */ }
+        if (strict && !st) { unpurged.push(n.file.path); continue; }
+      } catch { if (strict) { unpurged.push(n.file.path); continue; } /* stat failed — fall through and let delete try */ }
     }
     try { await app.vault.delete(n.file); }
-    catch (e) { console.warn("[Stashpad] couldn't delete plaintext note", n.file.path, e); unpurged.push(n.file.path); }
+    catch (e) { warn("[Stashpad] couldn't delete plaintext note", n.file.path, e); unpurged.push(n.file.path); }
+  }
+  // 0.637.0 (Convert to secure folder, blind review round 51): a note kept
+  // above (changed since it was bundled, unreadable, or not removable) is
+  // still a plain note using its attached files: they stay with it, as for a
+  // note outside the subtree (moved out, it would otherwise lose them).
+  // Only for the strict purge, so Lock is unchanged.
+  const keptNotes = new Set(strict ? unpurged : []);
+  if (strict) {
+    for (const n of all) {
+      if (!keptNotes.has(n.file.path)) continue;
+      for (const target of Object.keys(resolved[n.file.path] ?? {})) if (subtreeAtts.has(target)) sharedExternally.add(target);
+      try { for (const af of await resolveNoteAttachmentFiles(app, n.file)) if (subtreeAtts.has(af.path)) sharedExternally.add(af.path); }
+      catch { /* its cached links above are used */ }
+    }
   }
   for (const [path, af] of subtreeAtts) {
     if (sharedExternally.has(path)) continue;
     // 0.516.0: not in the bundle (embedded after it was built, or never
     // baselined) — deleting it would be permanent with no copy in the blob.
     if (!inBundle(path)) {
-      console.warn("[Stashpad] attachment isn't in the bundle (embedded after it was built) — keeping plaintext", path);
+      warn("[Stashpad] attachment isn't in the bundle (embedded after it was built) — keeping plaintext", path);
       unpurged.push(path);
       continue;
     }
@@ -374,18 +417,20 @@ async function purgeSubtreePlaintext(
     // baselined (re-pasted image, sync write) its newer bytes aren't in the blob
     // — keep the plaintext rather than destroy the newer copy. (0.140.8)
     const baseline = mtimes?.get(path);
+    if (strict && mtimes && baseline == null) { unpurged.push(path); continue; }   // round 32: see `strict`
     if (baseline != null) {
       try {
         const st = await app.vault.adapter.stat(path);
         if (st && st.mtime !== baseline) {
-          console.warn("[Stashpad] attachment changed since it was bundled — keeping plaintext", path);
+          warn("[Stashpad] attachment changed since it was bundled — keeping plaintext", path);
           unpurged.push(path);
           continue;
         }
-      } catch { /* stat failed — fall through and let delete try */ }
+        if (strict && !st) { unpurged.push(path); continue; }
+      } catch { if (strict) { unpurged.push(path); continue; } /* stat failed — fall through and let delete try */ }
     }
     try { await app.vault.delete(af); }
-    catch (e) { console.warn("[Stashpad] couldn't delete exclusive attachment", path, e); unpurged.push(path); }
+    catch (e) { warn("[Stashpad] couldn't delete exclusive attachment", path, e); unpurged.push(path); }
   }
   // Companion sidecars: same mid-op edit guard, then permanent delete (the blob
   // holds the recoverable copy). A companion we can't remove is still readable
@@ -395,23 +440,29 @@ async function purgeSubtreePlaintext(
   // so it's frequently gone before we get here; reporting it unpurged would wrongly
   // claim readable plaintext remains.
   for (const cf of companions) {
+    // 0.637.0 (round 56): a kept note (strict purge) keeps its own history:
+    // a newer copy of it may still be on its way from another device.
+    const owner = strict ? companionOwner?.get(cf.path) : undefined;
+    if (owner && keptNotes.has(owner)) continue;
     if (!(await app.vault.adapter.exists(cf.path))) continue; // already removed = purged
     const baseline = mtimes?.get(cf.path);
+    if (strict && mtimes && baseline == null) { unpurged.push(cf.path); continue; }   // round 29: see `strict`
     if (baseline != null) {
       try {
         const st = await app.vault.adapter.stat(cf.path);
         if (st && st.mtime !== baseline) {
-          console.warn("[Stashpad] companion changed since it was bundled — keeping plaintext", cf.path);
+          warn("[Stashpad] companion changed since it was bundled — keeping plaintext", cf.path);
           unpurged.push(cf.path);
           continue;
         }
-      } catch { /* stat failed — fall through and let delete try */ }
+        if (strict && !st) { unpurged.push(cf.path); continue; }
+      } catch { if (strict) { unpurged.push(cf.path); continue; } /* stat failed — fall through and let delete try */ }
     }
     try { await app.vault.delete(cf); }
     catch (e) {
       // Lost a race with the history plugin between the exists check and here? If
       // it's gone now, it's purged; only a still-present file is a real leak.
-      if (await app.vault.adapter.exists(cf.path)) { console.warn("[Stashpad] couldn't delete companion sidecar", cf.path, e); unpurged.push(cf.path); }
+      if (await app.vault.adapter.exists(cf.path)) { warn("[Stashpad] couldn't delete companion sidecar", cf.path, e); unpurged.push(cf.path); }
     }
   }
   // 0.451.0: attachment companions — skip those whose attachment is shared with an
@@ -424,24 +475,26 @@ async function purgeSubtreePlaintext(
     // bundles their attachment — an embed removed between gather and the bundle
     // read leaves the companion OUT of the blob. Follow the owner's membership.
     if (!inBundle(attPath)) {
-      console.warn("[Stashpad] attachment companion's attachment isn't in the bundle — keeping plaintext", cf.path);
+      warn("[Stashpad] attachment companion's attachment isn't in the bundle — keeping plaintext", cf.path);
       unpurged.push(cf.path);
       continue;
     }
     const baseline = mtimes?.get(cf.path);
+    if (strict && mtimes && baseline == null) { unpurged.push(cf.path); continue; }   // round 32: see `strict`
     if (baseline != null) {
       try {
         const st = await app.vault.adapter.stat(cf.path);
         if (st && st.mtime !== baseline) {
-          console.warn("[Stashpad] attachment companion changed since it was bundled — keeping plaintext", cf.path);
+          warn("[Stashpad] attachment companion changed since it was bundled — keeping plaintext", cf.path);
           unpurged.push(cf.path);
           continue;
         }
-      } catch { /* stat failed — fall through and let delete try */ }
+        if (strict && !st) { unpurged.push(cf.path); continue; }
+      } catch { if (strict) { unpurged.push(cf.path); continue; } /* stat failed — fall through and let delete try */ }
     }
     try { await app.vault.delete(cf); }
     catch (e) {
-      if (await app.vault.adapter.exists(cf.path)) { console.warn("[Stashpad] couldn't delete attachment companion", cf.path, e); unpurged.push(cf.path); }
+      if (await app.vault.adapter.exists(cf.path)) { warn("[Stashpad] couldn't delete attachment companion", cf.path, e); unpurged.push(cf.path); }
     }
   }
   return { unpurged };
@@ -453,6 +506,9 @@ async function purgeSubtreePlaintext(
 export async function lockSubtree(
   app: App, folder: string, rootId: StashpadId, dek: Uint8Array, prevSibling: StashpadId | null = null,
   hideTitle = false, blobFolder?: string, companionExts: string[] = [],
+  /** 0.636.0: write a split locked subtree (one sealed file per note,
+   *  locked-group.ts) instead of one `.stashenc` bundle. */
+  lockOpts: { split?: boolean } = {},
 ): Promise<LockResult> {
   const sub = await collectSubtree(app, folder, rootId);
   if (!sub) throw new Error("Couldn't find that note to lock.");
@@ -477,15 +533,19 @@ export async function lockSubtree(
     attachmentCompanionsByPath,
     bundledAttachmentPaths,
   });
-  const blob = await encryptWithKey(zip, dek);
-
-  // Verify the blob round-trips BEFORE destroying any plaintext — full byte
-  // equality, not just length, since we PERMANENTLY delete the originals below
-  // (the blob is the only surviving copy, so it must be provably decryptable).
-  const back = await decryptWithKey(blob, dek);
-  if (back.length !== zip.length) throw new Error("Encryption self-check failed (size mismatch).");
-  for (let i = 0; i < zip.length; i++) {
-    if (back[i] !== zip[i]) throw new Error("Encryption self-check failed (content mismatch).");
+  // One-file bundle: sealed and checked in memory here. Split: sealed and
+  // checked part by part, from disk, inside writeGroup (below).
+  let blob: Uint8Array | null = null;
+  if (!lockOpts.split) {
+    blob = await encryptWithKey(zip, dek);
+    // Verify the blob round-trips BEFORE destroying any plaintext — full byte
+    // equality, not just length, since we PERMANENTLY delete the originals below
+    // (the blob is the only surviving copy, so it must be provably decryptable).
+    const back = await decryptWithKey(blob, dek);
+    if (back.length !== zip.length) throw new Error("Encryption self-check failed (size mismatch).");
+    for (let i = 0; i < zip.length; i++) {
+      if (back[i] !== zip[i]) throw new Error("Encryption self-check failed (content mismatch).");
+    }
   }
 
   // Write the blob next to the originals (unique name) — or into `blobFolder`
@@ -497,8 +557,12 @@ export async function lockSubtree(
   // leak the note title on disk / in sync. Otherwise use a readable title-based name.
   const base = hideTitle ? safeBlobBase(rootId) : safeBlobBase(titleFromFile(rootNote.file));
   let blobPath = `${cleaned}/${base}.${STASHENC_EXT}`;
-  for (let n = 1; await app.vault.adapter.exists(blobPath); n++) blobPath = `${cleaned}/${base} (${n}).${STASHENC_EXT}`;
-  await writeBlobVerified(app, blobPath, blob);
+  // 0.636.0 (blind review round 3): also never take the name of a split cut
+  // short (its `.stashsplit` is waiting to become this `.stashenc`).
+  const taken = async (p: string): Promise<boolean> => await app.vault.adapter.exists(p) || await app.vault.adapter.exists(splitTmpPath(p));
+  for (let n = 1; await taken(blobPath); n++) blobPath = `${cleaned}/${base} (${n}).${STASHENC_EXT}`;
+  if (blob) await writeBlobVerified(app, blobPath, blob);
+  else await writeGroup(app.vault.adapter, blobPath, await unzipFiles(zip), dek);
 
   // Write the plaintext sidecar (placeholder metadata) BEFORE trashing originals.
   const all = allNodes;
@@ -551,24 +615,319 @@ export async function unlockBundle(
   isStashpadFolder?: (folder: string) => boolean,
   /** 0.558.1: where the bundle's root lands when its parent isn't in the
    *  destination (a fold relocking into another folder). Default: unchanged. */
-  opts: { reparentRootsTo?: StashpadId | null } = {},
-): Promise<{ notesWritten: number; restoredTo: string; idRemap: Record<string, StashpadId> }> {
-  const blob = new Uint8Array(await app.vault.adapter.readBinary(blobPath));
-  if (!isEncryptedStash(blob)) throw new Error("Not an encrypted bundle.");
-  const zip = await decryptWithKey(blob, dek); // throws on wrong key / tampering
+  opts: { reparentRootsTo?: StashpadId | null; allowMissing?: boolean; noReuse?: (path: string) => boolean } = {},
+): Promise<UnlockBundleResult> {
+  // 0.636.0: a one-file bundle or a split subtree (locked-group.ts). Throws on
+  // a wrong key / tampered bundle / unreadable index, before anything changes.
+  const locked = await readLockedEntries(app.vault.adapter, blobPath, dek);
+  // Blind review rounds 1–3: a part that won't open here (not synced yet,
+  // still being written by the sync service, or damaged) refuses the unlock
+  // and changes nothing, unless the person chose "Unlock what's here". Then
+  // what's readable comes back and ONLY the rest is parked (it can be put
+  // back from Encryption settings once the missing files arrive).
+  if (locked.damaged.length && !opts.allowMissing) throw new UnreadablePartsError(locked.missing.length, locked.damaged.length - locked.missing.length);
   // Current callers pass trusted blob-derived paths, but reject traversal /
   // absolute destinations anyway in case a future caller plumbs sidecar data.
   const folder = safeVaultFolder(destFolder) ?? blobPath.replace(/\/[^/]*$/, "");
+  // 0.636.0, "Unlock what's here" (blind review round 4): hold back whatever
+  // can't be restored WHOLE (an unread note's companions, an unread
+  // companion's note; an attachment and its companions together), and write
+  // the remainder for it BEFORE importing anything, so a failure there changes
+  // nothing and nothing is ever imported twice.
+  let toImport = locked.entries;
+  let parked: ParkedRemainder | null = null;
+  // 0.642.0 (D, group 2a): one stamp for this import, known before it runs,
+  // so the remainder can name the notes restored without their parent.
+  const importDate = new Date().toISOString();
+  // Pairs an earlier partial unlock left in this (put back) index.
+  const carried = locked.index?.rejoin ?? [];
+  let heldParents: Set<string> | undefined;
+  let waiting = 0;
+  if (locked.damaged.length && locked.index) {
+    // Group 2b: an unread note's attachments held back with it, the first
+    // time only (not for a remainder).
+    const held = holdBackSet(Object.keys(locked.entries).concat(locked.damaged), locked.entries["manifest.json"], locked.damaged, locked.entries, !locked.index.remainder);
+    toImport = Object.fromEntries(Object.entries(locked.entries).filter(([n]) => n === "manifest.json" || !held.has(n)));
+    const restored = noteLinksIn(toImport);
+    // A remainder: notes an earlier unlock restored are in the folder now, so
+    // a child of one of them isn't waiting (blind review, 0.642.0).
+    const fresh = heldBackParents(restored, rootIdsIn(locked.entries["manifest.json"]), locked.index.remainder ? existingIds : undefined).map((p) => ({ ...p, at: importDate }));
+    heldParents = new Set(fresh.map((p) => p.parent));
+    waiting = fresh.length;
+    // Pairs whose parent is still held back wait in the new remainder too.
+    const later = splitRejoin(carried, new Set(restored.map((n) => n.id))).later;
+    parked = await writeRemainder(app, blobPath, locked.index, [...held], dek, [...later, ...fresh]); // throws: nothing changed
+  }
   // dedupeExisting: a SHARED attachment's original wasn't trashed on lock, so
   // reuse it instead of writing a duplicate copy into _attachments on unlock.
   // 0.523.8: only at its recorded origin path (older bundles: never another
   // Stashpad folder's _attachments), so a same-name twin elsewhere isn't linked.
-  const summary = await importStashZip(app, zip, folder, existingIds, { dedupeExisting: true, isStashpadFolder, ...(opts.reparentRootsTo ? { reparentRootsTo: opts.reparentRootsTo } : {}) });
+  let summary: Awaited<ReturnType<typeof importFromFileMap>>;
+  try {
+    summary = await importFromFileMap(app, toImport, folder, existingIds, {
+      dedupeExisting: true, isStashpadFolder, importDate,
+      ...(opts.reparentRootsTo ? { reparentRootsTo: opts.reparentRootsTo } : {}),
+      ...(opts.noReuse ? { noReuse: opts.noReuse } : {}),
+      ...(heldParents?.size ? { heldBackParents: heldParents } : {}),
+    });
+  } catch (e) {
+    if (parked) await parked.undo();
+    throw e;
+  }
+  // Group 2a: notes an earlier partial unlock restored without their parent
+  // go back under it now that it's here (only where nothing has moved them).
+  // Never fails the unlock: the notes are in; at worst they stay at the top.
+  let rejoined = 0;
+  if (carried.length) {
+    try { rejoined = await rejoinHeldBackChildren(app, folder, carried, summary.idRemap, summary.notePaths); }
+    catch (e) { console.warn("[Stashpad] couldn't move notes back under their parent", e); }
+  }
+  if (parked) {
+    await parked.finish();
+    return { notesWritten: summary.notesWritten, restoredTo: folder, idRemap: summary.idRemap, damaged: locked.damaged.length, keptWith: Math.max(0, parked.held - locked.damaged.length), parkedAt: parked.path, waiting, rejoined };
+  }
   await app.vault.adapter.remove(blobPath);
   try { await app.vault.adapter.remove(sidecarPath(blobPath)); } catch { /* sidecar may not exist */ }
-  return { notesWritten: summary.notesWritten, restoredTo: folder, idRemap: summary.idRemap };
+  await removeGroupDir(app.vault.adapter, locked.groupDir);
+  return { notesWritten: summary.notesWritten, restoredTo: folder, idRemap: summary.idRemap, damaged: 0, rejoined };
 }
 
+export interface UnlockBundleResult {
+  notesWritten: number;
+  restoredTo: string;
+  idRemap: Record<string, StashpadId>;
+  /** Files that couldn't be read ("Unlock what's here" only). */
+  damaged: number;
+  /** 0.642.0: files held back with them so nothing comes back in pieces. */
+  keptWith?: number;
+  parkedAt?: string;
+  /** 0.642.0: notes restored without their parent (at the top for now). */
+  waiting?: number;
+  /** 0.642.0: notes an earlier partial unlock restored, moved back under
+   *  their parent by this one. */
+  rejoined?: number;
+}
+
+/** 0.642.0: each note entry's id and parent (frontmatter), for heldBackParents. */
+function noteLinksIn(entries: Record<string, Uint8Array>): NoteLink[] {
+  const out: NoteLink[] = [];
+  const td = new TextDecoder();
+  for (const [name, bytes] of Object.entries(entries)) {
+    if (!name.startsWith("notes/") || !name.endsWith(".md")) continue;
+    try {
+      const fm = splitFrontmatter(td.decode(bytes)).fm;
+      const id = readId(fm.id);
+      if (id) out.push({ id, parent: readId(fm.parent) });
+    } catch { /* unreadable text: the importer skips it too */ }
+  }
+  return out;
+}
+
+/** 0.642.0: the package's root ids (manifest.json), or none. */
+function rootIdsIn(manifest: Uint8Array | undefined): unknown[] {
+  try {
+    const m = JSON.parse(new TextDecoder().decode(manifest)) as { rootIds?: unknown };
+    return Array.isArray(m.rootIds) ? m.rootIds : [];
+  } catch { return []; }
+}
+
+/** 0.642.0 (D, group 2a): move the notes `pairs` name back under their
+ *  parent, for each parent this import brought back (`idRemap`). A note moves
+ *  only if exactly one note directly in `folder` has its id (or the clash
+ *  rename) and the import date the first unlock gave it, it's still at the top
+ *  level, and the move closes no loop. Anything else is left as it is. The
+ *  frontmatter is read from disk for the notes this import wrote (`fresh`:
+ *  the metadata cache lags them) and for anything the cache doesn't have yet;
+ *  the target is re-read from disk right before it's changed. Returns how many
+ *  moved. */
+async function rejoinHeldBackChildren(app: App, folder: string, pairs: readonly RejoinPair[], idRemap: Record<string, StashpadId>, fresh: readonly string[]): Promise<number> {
+  const due = pairs.filter((p) => idRemap[p.parent] !== undefined);
+  if (!due.length) return 0;
+  const clean = folder.replace(/\/+$/, "");
+  const freshSet = new Set(fresh);
+  const notes: RejoinCandidate[] = [];
+  for (const f of app.vault.getMarkdownFiles()) {
+    if ((f.parent?.path?.replace(/\/+$/, "") ?? "") !== clean) continue;
+    let fm: Record<string, unknown> | undefined = freshSet.has(f.path) ? undefined : app.metadataCache.getFileCache(f)?.frontmatter;
+    if (!fm) { try { fm = splitFrontmatter(await app.vault.read(f)).fm; } catch { continue; } }
+    const id = readId(fm.id);
+    if (id) notes.push({ path: f.path, id, parent: readId(fm.parent), importDate: fm.import_date });
+  }
+  const parentOf = new Map<string, string | null>();
+  for (const n of notes) if (!parentOf.has(n.id)) parentOf.set(n.id, n.parent);
+  let moved = 0;
+  for (const p of due) {
+    const newParent = String(idRemap[p.parent]);
+    const target = pickRejoinTarget(notes, p);
+    if (!target || rejoinWouldCycle((id) => parentOf.get(id), target.id, newParent)) continue;
+    const file = app.vault.getAbstractFileByPath(target.path);
+    if (!(file instanceof TFile)) continue;
+    try {
+      const disk = splitFrontmatter(await app.vault.read(file)).fm;
+      const dp = readId(disk.parent);
+      if (readId(disk.id) !== target.id || (dp && dp !== ROOT_ID) || !sameInstant(disk.import_date, p.at)) continue;
+      await app.fileManager.processFrontMatter(file, (fm) => { fm.parent = newParent; });
+      target.parent = newParent;
+      parentOf.set(target.id, newParent);
+      moved++;
+    } catch (e) { console.warn("[Stashpad] couldn't move a note back under its parent", target.path, e); }
+  }
+  return moved;
+}
+
+/** 0.636.0: a split subtree with files that won't open on this device (not
+ *  there, or there but not opening). Unlock refuses with this (nothing changed)
+ *  unless the caller passes `allowMissing`, after asking the person. */
+export class UnreadablePartsError extends Error {
+  constructor(readonly missing: number, readonly damaged: number) {
+    const n = missing + damaged;
+    super(`${n === 1 ? "1 of its files can't" : `${n} of its files can't`} be read on this device (${missing && !damaged ? "not synced here yet" : "not synced here yet, still being written, or damaged"}). Nothing was changed.`);
+  }
+}
+
+interface ParkedRemainder { path: string; held: number; finish: () => Promise<void>; undo: () => Promise<void>; }
+
+/** 0.636.0: step one of parking what an "Unlock what's here" doesn't restore:
+ *  a remainder index (sealRemainderIndex: inline entries + the held-back ones,
+ *  same group id and part numbers) written and read back as
+ *  `<dir>/_old-bundles/<groupId>-unread.stashold`, or in place as
+ *  `<dir>/<groupId>-unread.stashold` if that fails. Its own name: the split's
+ *  parked old copy is `<groupId>.stashold` and must never be touched here
+ *  (blind review round 4). Throws if neither could be written: nothing changed.
+ *  `undo` removes only what this wrote; `finish` (after the import) removes the
+ *  restored entries' parts, moves the held parts beside the remainder, then
+ *  removes the live index and its sidecar, so it can't be unlocked twice. */
+async function writeRemainder(app: App, blobPath: string, index: GroupIndex, held: readonly string[], dek: Uint8Array, rejoin: readonly RejoinPair[] = []): Promise<ParkedRemainder> {
+  const a = app.vault.adapter;
+  const i = blobPath.lastIndexOf("/");
+  const dir = i < 0 ? "" : blobPath.slice(0, i);
+  const id = index.groupId;
+  const groupDir = await groupDirOf(a, blobPath);
+  // 0.642.0: with the notes waiting to rejoin a parent kept in it.
+  const remainder = await sealRemainderIndex(index, held, dek, rejoin);
+  const name = `${id}-unread.${STASHOLD_EXT}`;
+  const writeChecked = async (path: string): Promise<void> => {
+    if (await a.exists(path)) throw new Error("already parked");
+    await a.writeBinary(path, remainder.slice().buffer as ArrayBuffer);
+    const back = new Uint8Array(await a.readBinary(path));
+    if (!sameBytes(back, remainder)) { try { await a.remove(path); } catch { /* */ } throw new Error("the parked copy didn't read back"); }
+  };
+  const parkDir = `${dir ? `${dir}/` : ""}${OLD_BUNDLES_DIR}`;
+  let to = `${parkDir}/${name}`;
+  try {
+    if (!(await a.exists(parkDir))) await a.mkdir(parkDir);
+    await writeChecked(to);
+  } catch {
+    to = `${dir ? `${dir}/` : ""}${name}`;
+    await writeChecked(to);
+  }
+  const keep = new Set(held);
+  return {
+    path: to,
+    held: keep.size,
+    undo: async () => { try { await a.remove(to); } catch { /* leave it: it only duplicates sealed parts */ } },
+    finish: async () => {
+      // Blind review round 5: the live index goes FIRST (so the locked note
+      // can't be unlocked twice). If it can't be removed, stop here with the
+      // group whole: the notes are back, nothing else changed, and the caller
+      // says to delete the locked note rather than unlock it again.
+      try { await a.remove(blobPath); }
+      catch {
+        // The remainder would only duplicate the still-whole group (and lose
+        // its parts if that group is later deleted): drop what this wrote.
+        try { await a.remove(to); } catch { /* sealed, harmless */ }
+        throw new LockedFileStuckError();
+      }
+      try { if (await a.exists(sidecarPath(blobPath))) await a.remove(sidecarPath(blobPath)); } catch { /* optional */ }
+      if (groupDir && await a.exists(groupDir)) {
+        for (const e of index.entries) if (e.part !== undefined && !keep.has(e.name)) { try { await a.remove(partPath(groupDir, e.part)); } catch { /* not there */ } }
+        const parkedParts = groupDirFor(to, id);
+        if (parkedParts !== groupDir) {
+          try {
+            const partsParent = parkedParts.slice(0, parkedParts.lastIndexOf("/"));
+            if (!(await a.exists(partsParent))) await a.mkdir(partsParent);
+            // Round 7: never delete a parts folder here. Moved → only the
+            // emptied `_locked` around it is tidied; not moved (the place is
+            // taken) → the held parts stay put and the locator finds them.
+            if (!(await a.exists(parkedParts))) {
+              await a.rename(groupDir, parkedParts);
+              await removeGroupDir(a, groupDir); // groupDir is gone: tidies an emptied `_locked` only
+            }
+          } catch { /* the parts stay put; the locator still finds them */ }
+        }
+      }
+    },
+  };
+}
+
+/** 0.636.0 (blind review round 5): a partial unlock restored its notes but
+ *  couldn't remove the locked file. Nothing else changed; unlocking it again
+ *  would bring the same notes back twice. */
+export class LockedFileStuckError extends Error {
+  constructor() {
+    super("The readable notes are back, but the locked file couldn't be removed (in use by a sync app?). Delete that locked note instead of unlocking it again, or it brings the same notes back twice.");
+  }
+}
+
+/** 0.636.0: parked split groups (from "Unlock what's here") in `folder` and
+ *  its archive: each `.stashold` that is a split index, in `_old-bundles/` or
+ *  in place. */
+export async function parkedGroupsIn(app: App, inScope: (path: string) => boolean): Promise<string[]> {
+  const out: string[] = [];
+  for (const f of app.vault.getFiles()) {
+    if (f.extension !== STASHOLD_EXT || !inScope(f.path)) continue;
+    try { if (isGroupIndex(new Uint8Array(await app.vault.adapter.readBinary(f.path)))) out.push(f.path); } catch { /* unreadable */ }
+  }
+  return out.sort();
+}
+
+/** 0.636.0: put a parked split group back as a locked note: its parts go back
+ *  to `<dir>/_locked/<groupId>/` (merged with any that arrived there by sync
+ *  since; a file already there wins), then the index becomes
+ *  `<dir>/<groupId>.stashenc`. `<dir>` is the folder `_old-bundles` sits in (or
+ *  the parked file's own folder for one parked in place). Unlocking it then
+ *  imports only what didn't come back before. */
+export async function restoreParkedGroup(app: App, parkedPath: string): Promise<string> {
+  const a = app.vault.adapter;
+  const bytes = new Uint8Array(await a.readBinary(parkedPath));
+  const id = groupIdOf(bytes);
+  if (!isGroupIndex(bytes) || !id) throw new Error("Not a parked locked-note group.");
+  const pdir = parkedPath.slice(0, parkedPath.lastIndexOf("/"));
+  const dir = pdir.endsWith(`/${OLD_BUNDLES_DIR}`) ? pdir.slice(0, -OLD_BUNDLES_DIR.length - 1) : pdir === OLD_BUNDLES_DIR ? "" : pdir;
+  const target = `${dir ? `${dir}/` : ""}${id}.${STASHENC_EXT}`;
+  if (await a.exists(target)) throw new Error("A locked note with that id is already there.");
+  const from = groupDirFor(parkedPath, id);
+  const into = groupDirFor(target, id);
+  if (from !== into && await a.exists(from)) {
+    if (!(await a.exists(into))) {
+      const parent = into.slice(0, into.lastIndexOf("/"));
+      if (!(await a.exists(parent))) await a.mkdir(parent);
+      await a.rename(from, into);
+    } else {
+      // Blind review rounds 6–7: all or nothing. A file of the same name that
+      // arrived meanwhile must be byte-identical to the parked one; anything
+      // that differs (or anything unexpected in the parked folder) refuses the
+      // put-back BEFORE anything moves, so the group stays parked and listed.
+      const listing = await a.list(from);
+      if (listing.folders.length) throw new Error("Its kept files folder holds something unexpected; nothing was changed.");
+      const plan: { f: string; to: string; same: boolean }[] = [];
+      for (const f of listing.files) {
+        const to = `${into}/${f.slice(f.lastIndexOf("/") + 1)}`;
+        if (!(await a.exists(to))) { plan.push({ f, to, same: false }); continue; }
+        if (!sameBytes(new Uint8Array(await a.readBinary(f)), new Uint8Array(await a.readBinary(to)))) {
+          throw new Error("A file of this group arrived since and differs from the kept copy; nothing was changed. Sort it out by hand, then put it back.");
+        }
+        plan.push({ f, to, same: true });
+      }
+      for (const s of plan) { if (s.same) await a.remove(s.f); else await a.rename(s.f, s.to); }
+      // Round 8: non-recursive, so anything that appeared meanwhile stays.
+      try { await a.rmdir(from, false); } catch { /* not empty: leave it */ }
+      if (!(await a.exists(from))) await removeGroupDir(a, from); // only tidies an emptied `_locked`
+    }
+  }
+  await a.rename(parkedPath, target);
+  return target;
+}
 // ---------------- Phase 5: encrypted trash (`_deleted/`) ----------------
 
 /** Vault-level store for encrypted-deleted notes. Reserved + excluded from
@@ -746,6 +1105,9 @@ export async function deleteEncryptSubtree(
 export async function restoreDeleted(
   app: App, blobPath: string, dek: Uint8Array, existingIds: Set<StashpadId>,
   isStashpadFolder?: (folder: string) => boolean,
+  /** 0.637.1 (Convert to secure folder, blind review round 60): files never
+   *  reused (StashImportOptions.noReuse). */
+  noReuse?: (path: string) => boolean,
 ): Promise<{ notesWritten: number; restoredTo: string }> {
   const blob = new Uint8Array(await app.vault.adapter.readBinary(blobPath));
   if (!isEncryptedStash(blob)) throw new Error("Not an encrypted bundle.");
@@ -754,7 +1116,7 @@ export async function restoreDeleted(
   // can't redirect decrypted plaintext outside the vault.
   const dest = await deletedRestoreDest(app, blobPath, meta, dek);
   const zip = await decryptWithKey(blob, dek);
-  const summary = await importStashZip(app, zip, dest, existingIds, { dedupeExisting: true, isStashpadFolder });
+  const summary = await importStashZip(app, zip, dest, existingIds, { dedupeExisting: true, isStashpadFolder, ...(noReuse ? { noReuse } : {}) });
   await app.vault.adapter.remove(blobPath);
   try { await app.vault.adapter.remove(sidecarPath(blobPath)); } catch { /* may not exist */ }
   return { notesWritten: summary.notesWritten, restoredTo: dest };
@@ -841,13 +1203,15 @@ export async function restorePlaintextDeleted(
   /** 0.558.0: a folded folder's trash restores under its container note
    *  (instead of the destination's top level) — see src/folder-fold.ts. */
   reparentRootsTo?: StashpadId | null,
+  /** 0.637.1 (round 60): files never reused (StashImportOptions.noReuse). */
+  noReuse?: (path: string) => boolean,
 ): Promise<{ notesWritten: number; restoredTo: string; bundleKept: boolean; warnings: string[] }> {
   const zip = new Uint8Array(await app.vault.adapter.readBinary(blobPath));
   const meta = await readDeletedMeta(app, blobPath);
   // No dek: plaintext bundles never hide their origin, so `originalFolder` (or the
   // blob's own trash-parent fallback) is always the source of truth.
   const dest = await deletedRestoreDest(app, blobPath, meta);
-  const summary = await importStashZip(app, zip, dest, existingIds, { dedupeExisting: true, isStashpadFolder, ...(reparentRootsTo ? { reparentRootsTo } : {}) });
+  const summary = await importStashZip(app, zip, dest, existingIds, { dedupeExisting: true, isStashpadFolder, ...(reparentRootsTo ? { reparentRootsTo } : {}), ...(noReuse ? { noReuse } : {}) });
   // 0.211.6 (L3): the bundle is the ONLY copy of these notes — it was previously
   // removed unconditionally, so an import that wrote nothing, or skipped entries,
   // destroyed the notes it failed to restore. Since 0.211.4 a per-note write failure
@@ -882,7 +1246,10 @@ export async function listPlaintextTrashBundles(app: App, dirs: string[]): Promi
  *  `.stashmeta` sidecar. No decrypt, no restore — the content is GONE forever.
  *  Callers MUST confirm first (it's irreversible). 0.112.3. */
 export async function purgeDeletedBlob(app: App, blobPath: string): Promise<void> {
+  // 0.636.0: a split locked subtree's parts go too (found before the index goes).
+  const groupDir = await groupDirOf(app.vault.adapter, blobPath);
   await app.vault.adapter.remove(blobPath);
+  await removeGroupDir(app.vault.adapter, groupDir);
   try { await app.vault.adapter.remove(sidecarPath(blobPath)); } catch { /* sidecar may not exist */ }
 }
 
@@ -1145,6 +1512,33 @@ export async function unlockRawFolder(app: App, blobPath: string, dek: Uint8Arra
   const folder = safeVaultFolder(meta?.originalFolder) ?? blobPath.replace(/\/[^/]*$/, "");
   const zipBytes = await decryptWithKey(blob, dek);
   const zip = await unzipFiles(zipBytes);
+  return await writeRawFolderFiles(app, blobPath, zip, folder);
+}
+
+/** 0.637.0 (Convert to secure folder, blind review round 56): a kind
+ *  "rawfolder" / "rawtrash" bundle (a locked single file or folder) opened
+ *  with the first of `deks` that opens it, its files written into
+ *  `destFolder` instead of where they came from (a secure folder's "Locked
+ *  files from another device": its key is the only one that opens it, and
+ *  the secure folder can't hold its files). Null: no key opens it, or it
+ *  isn't a readable bundle (nothing written). "notes": it opens but holds
+ *  something besides plain files (a group of notes under a wrong sidecar):
+ *  nothing written, the caller unlocks it as notes (written as files, the
+ *  bundle would be removed with its notes in no file). Throws: it stopped
+ *  part-way. */
+export async function unlockRawFolderInto(app: App, blobPath: string, deks: readonly Uint8Array[], destFolder: string): Promise<{ filesWritten: number; folder: string } | "notes" | null> {
+  const blob = new Uint8Array(await app.vault.adapter.readBinary(blobPath));
+  if (!isEncryptedStash(blob)) return null;
+  for (const dek of deks) {
+    let zip: Awaited<ReturnType<typeof unzipFiles>>;
+    try { zip = await unzipFiles(await decryptWithKey(blob, dek)); } catch { continue; }
+    if (Object.keys(zip).some((k) => !k.startsWith("files/"))) return "notes";
+    return await writeRawFolderFiles(app, blobPath, zip, destFolder.replace(/^\/+|\/+$/g, ""));
+  }
+  return null;
+}
+
+async function writeRawFolderFiles(app: App, blobPath: string, zip: Awaited<ReturnType<typeof unzipFiles>>, folder: string): Promise<{ filesWritten: number; folder: string }> {
   let written = 0;
   for (const [name, entry] of Object.entries(zip)) {
     if (!name.startsWith("files/")) continue;

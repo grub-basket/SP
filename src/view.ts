@@ -1,4 +1,5 @@
 import { trashVaultFile } from "./trash";
+import { isConverting } from "./convert-busy";
 import { notify } from "./notify";
 import { FOCUS_DATE_KEY, FOCUS_DONE_KEY, dayKey, normFocusDate } from "./focus-time";
 import { applyCompleteFm, applyUncompleteFm, finishCompletion, type CompletionPlan } from "./task-complete";
@@ -102,7 +103,7 @@ import { nestBlockMessage, rootRedirectName, withReservedRule, type NestBlocked 
 import { keySavePending } from "./secure-folder-rules";
 import { openSaveRecoveryKey } from "./secure-key-reminder";
 import { inSecureFolder } from "./secure-write-guard";
-import { SecureListView } from "./secure-view";
+import { SecureListView, type SecureListRoute } from "./secure-view";
 import { setIconSafe, isAnyModalOpen, properCaseFolderPath, computeReorder, arraysEqual, splitIntoChunks, SPLIT_MODE_LABELS, settleNewTab, buildHomeFilename, type SplitMode, rankTags, TAG_FILTER_TAGGED, TAG_FILTER_UNTAGGED } from "./view-helpers";
 import { dedupeDrafts, draftHasContent, draftDedupKey } from "./drafts";
 import { normalizeForMatch, isLeftoverNormalized } from "./draft-match";
@@ -3018,6 +3019,14 @@ export class StashpadView extends ItemView {
     snap: { notes: { path: string; content: string }[]; attachments: { path: string; data: ArrayBuffer }[] },
     focusIds?: StashpadId[],
   ): Promise<void> {
+    // 0.637.0 (Convert to secure folder, blind review round 29): never plain
+    // notes into a secure folder, or one on its hold (its sealed notes synced
+    // in before its mark): a delete's undo recorded while it was lockable.
+    // Round 33: thrown, not returned: the undo it's part of stops there (its
+    // later steps would still write in the folder) and says why.
+    if ([...snap.notes, ...snap.attachments].some((x) => !!this.plugin.secureFolderOf(x.path))) {
+      throw new Error("Those notes would go back into a secure folder unencrypted, so nothing was changed.");
+    }
     // 0.605.4: don't resurrect an original a split has since retired. The note
     // is pointed at its folder's copy below instead.
     const retired = snap.attachments.length ? await retiredAttachments(this.plugin) : new Map<string, TFile>();
@@ -3908,7 +3917,7 @@ export class StashpadView extends ItemView {
     if (!(root instanceof TFolder)) return [];
     const includeAtts = this.currentIncludeAttachments();
     const embedded = includeAtts ? new Set<string>() : this.collectEmbeddedAttachmentPaths();
-    const RESERVED_SUBFOLDERS = new Set(["_authors", "_imports", "_exports", "_processed", "_attachments", "_archive", ".archive",
+    const RESERVED_SUBFOLDERS = new Set(["_authors", "_imports", "_exports", "_processed", "_attachments", "_archive", ".archive", "_locked", "_old-bundles",
       exportSubfolderName(this.plugin.settings.exportFolder)]); // 0.584.1: a renamed export folder too
     const out: TFile[] = [];
     const stack: TFolder[] = [root];
@@ -4171,11 +4180,16 @@ export class StashpadView extends ItemView {
       // lockedSubtreesFor), so the restore survives a lost in-memory registry.
       // Fall back to the registry entry only if the scan didn't carry them.
       const entry = (this.plugin.settings.lockedSubtrees ?? []).find((x) => x.blob === lk.blob);
-      const rootId = lk.rootId ?? entry?.rootId ?? null;
+      const rootBefore = lk.rootId ?? entry?.rootId ?? null;
       const parentId = (lk.parentId ?? entry?.parentId ?? ROOT_ID);
       const prevSibling = (lk.prevSibling ?? entry?.prevSibling ?? null);
-      const ok = await this.plugin.unlockBundleAt(lk.blob);
-      if (ok) {
+      const res = await this.plugin.unlockBundleAtResult(lk.blob);
+      // 0.642.0: the root under the id it came back with. An unlock into a
+      // folder where another note had its id renames it, and the slot, the
+      // cursor and the Undo below must follow the renamed note, never the
+      // other one.
+      const rootId = rootBefore ? ((res.idRemap[String(rootBefore)] ?? res.rootId ?? rootBefore) as StashpadId) : null;
+      if (res.ok) {
         this.selection.clear();
         this.lastSelected = null;
         if (rootId) {
@@ -4205,10 +4219,16 @@ export class StashpadView extends ItemView {
         if (rootId) {
           const undoFolder = this.noteFolder;
           let curBlob = lk.blob;
+          let curRoot: StashpadId = rootId;
           this.plugin.getUndoStack(undoFolder).push({
             label: "Unlock note",
-            undo: async () => { const rr = await this.plugin.lockNoteSubtree(undoFolder, rootId, prevSibling, { silent: true }); if (rr) curBlob = rr.blobPath; this.render(); },
-            redo: async () => { try { await this.plugin.unlockBundleAt(curBlob, { silent: true }); } catch { /* leave */ } this.render(); },
+            undo: async () => { const rr = await this.plugin.lockNoteSubtree(undoFolder, curRoot, prevSibling, { silent: true }); if (rr) curBlob = rr.blobPath; this.render(); },
+            // 0.642.0: a redo can rename the root again (another note took its
+            // id meanwhile): the next undo follows it.
+            redo: async () => {
+              try { const rr = await this.plugin.unlockBundleAtResult(curBlob, { silent: true }); if (rr.ok) curRoot = (rr.idRemap[curRoot] ?? curRoot) as StashpadId; } catch { /* leave */ }
+              this.render();
+            },
           });
         }
       }
@@ -16682,9 +16702,15 @@ export class StashpadView extends ItemView {
 
     // Undo: reverse every rename + restore root parent ids. Stored on
     // THIS view's folder undo stack (the originating Stashpad).
+    // 0.637.0 (Convert to secure folder, blind review round 20): never move
+    // plain notes into a folder that has become a secure folder since.
+    const intoSecure = (paths: string[]): void => {
+      if (paths.some((x) => this.plugin.secureFolderOf(x))) throw new Error("The folder these notes would go into is a secure folder now, and they would be plain notes in it, so nothing was changed.");
+    };
     this.plugin.getUndoStack(this.noteFolder).push({
       label: `Cross-Stashpad move (${plan.length})`,
       undo: async () => {
+        intoSecure(plan.map((p) => p.oldPath));
         for (const p of plan) {
           const f = this.app.vault.getAbstractFileByPath(p.newPath) as TFile | null;
           if (!f) continue;
@@ -16700,6 +16726,7 @@ export class StashpadView extends ItemView {
         repairMovedLinks();
       },
       redo: async () => {
+        intoSecure(plan.map((p) => p.newPath));
         for (const p of plan) {
           const f = this.app.vault.getAbstractFileByPath(p.oldPath) as TFile | null;
           if (!f) continue;
@@ -19409,8 +19436,9 @@ export class StashpadView extends ItemView {
   }
 
   /** 0.623.0 (step 4c): the open secure list's own Edit / Delete / Undo /
-   *  Redo, for the palette commands (main.ts SECURE_METHOD_ROUTES). */
-  secureListCommand(which: "edit" | "editZoomed" | "delete" | "undo" | "redo"): void {
+   *  Redo, for the palette commands (main.ts SECURE_METHOD_ROUTES).
+   *  0.625.0: and "trash", the folder's Deleted notes screen. */
+  secureListCommand(which: SecureListRoute, ...args: unknown[]): void {
     const at = this.secureOpenTarget();
     const sv = this.secureView;
     if (!at || !sv || !this.plugin.secureSessionFor(at)) { notify("This tab isn't showing an open secure folder."); return; }
@@ -19419,7 +19447,25 @@ export class StashpadView extends ItemView {
     if (which === "edit") sv.cmdEdit();
     else if (which === "editZoomed") sv.cmdEditZoomed();
     else if (which === "delete") sv.cmdDelete();
-    else void sv.undoRedo(which);
+    else if (which === "trash") void sv.showDeletedNotes();
+    else if (which === "undo" || which === "redo") void sv.undoRedo(which);
+    // 0.626.0 (step 4d): reorder, outdent, nest, move.
+    else if (which === "moveUp") void sv.reorder("up");
+    else if (which === "moveDown") void sv.reorder("down");
+    else if (which === "moveTop") void sv.reorder("top");
+    else if (which === "moveBottom") void sv.reorder("bottom");
+    else if (which === "outdent") void sv.outdent();
+    else if (which === "nest") void sv.nestIntoNeighbor(args[0] === "down" ? "down" : "up");
+    else if (which === "move") sv.openMovePicker();
+    // 0.627.0 (step 4d): colour, task, tick, list pin.
+    else if (which === "color") sv.cmdSetColor();
+    else if (which === "task") void sv.toggleTask();
+    else if (which === "complete") void sv.toggleComplete();
+    else if (which === "pin") void sv.toggleListPin(args[0] === "bottom" ? "bottom" : "top");
+    // 0.628.0 (step 4d): Find in this list; Search (a picker that goes to a note).
+    else if (which === "find") sv.toggleFind();
+    else if (which === "search") sv.openFindPicker("folder");
+    else if (which === "searchHere") sv.openFindPicker("here");
   }
 
   private secureView: SecureListView | null = null;
@@ -19453,7 +19499,10 @@ export class StashpadView extends ItemView {
       open: (f, prompt, onProgress) => this.plugin.openSecureSession(f, { prompt, onProgress }),
       lock: (f) => this.plugin.lockSecureFolder(f),
       isLockedHere: (f) => this.plugin.secureLockedHere.has(f),
+      noRecoveryKey: (f) => !!this.plugin.encryption?.secureNoRecoveryKey?.(f),
       setLockedHere: (f, v) => this.plugin.setSecureLockedHere(f, v),
+      // 0.631.0: why no secure folder can be opened right now, or null.
+      openBlockedReason: () => this.plugin.secureOpenBlockedReason(),
       // 0.623.17: the tree's Home only while it still reads the secure folder:
       // after a rebuild for another folder it is THAT folder's Home, and links
       // in a secure note would resolve against it (review).
@@ -19461,6 +19510,23 @@ export class StashpadView extends ItemView {
       mintId: () => this.plugin.mintNoteId(),
       focusRoot: () => this.viewRoot.focus({ preventScroll: true }),
       markUsed: (f) => this.plugin.markSecureUsed(f),
+      // 0.627.0: the colour picker's saved colours (hex values only; same
+      // settings and save as the plain list's cmdSetColor, minus its log line:
+      // a secure folder writes no log).
+      palette: () => this.plugin.settings.customPalette ?? [],
+      addPaletteColor: async (c) => {
+        const list = [...(this.plugin.settings.customPalette ?? [])];
+        if (list.some((x) => x.toLowerCase() === c.toLowerCase())) return;
+        list.push(c);
+        this.plugin.settings.customPalette = list;
+        await this.plugin.persistSettingsQuiet("custom-color");
+      },
+      removePaletteColor: async (c) => {
+        const list = (this.plugin.settings.customPalette ?? []).filter((x) => x.toLowerCase() !== c.toLowerCase());
+        this.plugin.settings.customPalette = list;
+        await this.plugin.persistSettingsQuiet("custom-color");
+        return list;
+      },
     });
     this.secureView.render(at);
   }
@@ -19510,7 +19576,9 @@ export class StashpadView extends ItemView {
       box.createDiv({ cls: "stashpad-zerostate-body", text: "It has encrypted notes in it, so it stays a secure folder. To use it as a normal folder, move those notes out first." });
     }
     const actions = box.createDiv({ cls: "stashpad-zerostate-actions" });
-    if (secureKeyHere && keySavePending(this.plugin.settings.folderEncPrefs?.[at]?.secure)) {
+    // 0.639.0: not for a folder with no recovery key (a cleared reminder can
+    // arrive before the key file that holds the new one).
+    if (secureKeyHere && !this.plugin.encryption?.secureNoRecoveryKey?.(at) && keySavePending(this.plugin.settings.folderEncPrefs?.[at]?.secure, this.plugin.encryption?.secureKeyLine?.(at))) {
       const save = actions.createEl("button", { text: "Save the recovery key…", cls: "mod-cta" });
       save.addEventListener("click", () => openSaveRecoveryKey(this.plugin, at, () => this.render()));
     }
@@ -25308,6 +25376,11 @@ export class StashpadView extends ItemView {
   }
 
   private async maybeRenameForSlug(file: TFile): Promise<void> {
+    // 0.637.0 (Convert to secure folder, blind review round 14): never while
+    // its folder is being converted (a rename mid-run stops the run, and one
+    // after the switch would leave its neighbours' links rewritten, so plain),
+    // nor in a secure folder.
+    if (isConverting(this.noteFolder) || isConverting(file.parent?.path ?? "") || this.plugin.secureFolderOf(file.path)) return;
     const fmIdRaw = this.app.metadataCache.getFileCache(file)?.frontmatter?.id;
     const fmId = typeof fmIdRaw === "string" ? fmIdRaw : null;
     // Filename id, else the frontmatter id when it's a real note id — so a note

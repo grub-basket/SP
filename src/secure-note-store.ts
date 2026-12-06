@@ -156,7 +156,14 @@ export class SecureNoteStore {
   /** Seal and save one note as `<folder>/<header.id>.stashsec`, following the
    *  rules at the top of this file. Throws if the note could not be saved intact;
    *  the error says whether the previous version is still in place. */
-  async write(folder: string, key: SecureKey, note: SecureNoteInput): Promise<{ path: string; prefix: SecurePrefix }> {
+  async write(
+    folder: string, key: SecureKey, note: SecureNoteInput,
+    /** 0.637.0 (Convert to secure folder, blind review rounds 9 and 12):
+     *  bytes already sealed (encodeSecureNote) for exactly this note, so a
+     *  caller can record their hash before the note is in place. Rule 1 still
+     *  proves they open back to this note; otherwise nothing is written. */
+    opts: { sealed?: Uint8Array } = {},
+  ): Promise<{ path: string; prefix: SecurePrefix }> {
     const noteId = note.header.id;
     if (!isSecureNoteId(noteId)) throw new Error("Can't save a secure note without a valid id.");
     const path = this.notePath(folder, noteId);
@@ -167,7 +174,7 @@ export class SecureNoteStore {
     // land after a newer short one and undo it.
     return withLock(this.a, path, async () => {
       // Rule 1: the sealed bytes must open back to exactly this note.
-      const bytes = await encodeSecureNote(note, key);
+      const bytes = opts.sealed ?? await encodeSecureNote(note, key);
       const check = await decodeSecureNote(bytes, key, { expectedNoteId: noteId });
       const enc = new TextEncoder();
       if (!check.ok

@@ -37,7 +37,8 @@ export function fillFolderMenu(plugin: StashpadPlugin, menu: Menu, folder: strin
   // 0.618.0: a secure folder whose recovery key wasn't saved yet leads with it.
   const secureAt = plugin.secureFolderOf(pendingKey);
   const isSecureRoot = !!secureAt && secureAt.replace(/\/+$/, "").toLowerCase() === pendingKey.toLowerCase();
-  if (isSecureRoot && keySavePending(plugin.settings.folderEncPrefs?.[secureAt]?.secure)) {
+  // 0.639.0: not for a folder with no recovery key (see settings' row).
+  if (isSecureRoot && !plugin.encryption?.secureNoRecoveryKey?.(secureAt) && keySavePending(plugin.settings.folderEncPrefs?.[secureAt]?.secure, plugin.encryption?.secureKeyLine?.(secureAt))) {
     menu.addItem((i) => i.setTitle("🔑 Save the recovery key…").setIcon("key-round")
       .onClick(() => openSaveRecoveryKey(plugin, secureAt, changed)));
     menu.addSeparator();
@@ -114,16 +115,28 @@ export function fillFolderMenu(plugin: StashpadPlugin, menu: Menu, folder: strin
     // notes should be encrypted — the Encrypt-all sweep locks any plaintext
     // in it. Setting it is non-destructive (it does not encrypt on its own);
     // the two actions below still lock/unlock immediately.
+    // 0.638.0 (secure folders step 10): lockable-folder wording ("lock"); the
+    // pref key (encryptContent) is unchanged.
     const encOn = (plugin.settings.folderEncPrefs?.[cleanFolder])?.encryptContent === true;
-    menu.addItem((i) => i.setTitle(encOn ? "Encryption: ON for this folder" : "Turn on encryption for this folder")
+    // Blind review: the flag only puts the folder on "Encrypt everything
+    // now"'s list (collectEncryptAllCandidates); nothing locks it by itself,
+    // so the label says exactly that.
+    menu.addItem((i) => i.setTitle(encOn ? "Lock when you encrypt everything: on" : "Lock when you encrypt everything")
       .setIcon(encOn ? "shield-check" : "shield")
       .onClick(async () => {
         const prefs = plugin.settings.folderEncPrefs ?? {};
         plugin.settings.folderEncPrefs = { ...prefs, [cleanFolder]: { ...(prefs[cleanFolder] ?? {}), encryptContent: !encOn } };
         await plugin.saveSettings();
+        // Review round 5: the item shows once ANY folder has a key; a folder
+        // with none of its own (or a parent's) can't be locked yet, so say so.
+        // Round 6: a key synced in fires no vault event, so check the disk
+        // before saying there's none (as ensureFolderUnlocked does).
+        const keyed = !encOn && (plugin.encryption.hasFolderKey(cleanFolder) || await plugin.encryption.recheckFolderKeyOnDisk(cleanFolder));
         notify(!encOn
-          ? "Encryption on for this folder. Run “Encrypt (lock) all notes” or Encrypt-all to lock its existing notes."
-          : "Encryption off for this folder.");
+          ? (keyed
+            ? "“Encrypt everything now” will also lock this folder's plain notes. To lock them right away, use “Encrypt (lock) all notes in folder”."
+            : "Marked, but no password was found for this folder, so nothing in it can be locked yet. Give it one in Settings → Encryption → Per-Folder Passwords first.")
+          : "“Encrypt everything now” won't lock this folder's plain notes any more. Notes you unlocked stay on its list until they're locked again (see the Previously encrypted view).");
         changed();
       }));
     menu.addItem((i) => i.setTitle("Encrypt (lock) all notes in folder").setIcon("lock")

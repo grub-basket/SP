@@ -38,6 +38,7 @@ import { bodyToSlug, buildFilename, datePrefixFor } from "./slug-service";
 import { serializeNote, splitFrontmatter } from "./stash-package";
 import { notify } from "./notify";
 import { secureFoldRefusal } from "./secure-folder-rules";
+import { isConverting } from "./convert-busy";
 
 /** Where folded folders are parked. `_archive` is a reserved name, so nothing
  *  under it is ever discovered as a Stashpad, nest-checked, or searched. */
@@ -93,7 +94,9 @@ const baseName = (p: string): string => clean(p).split("/").pop() || clean(p);
  *  folder it sits in): a `.stashenc`, its `.stashmeta` sidecar, a `.stashkey`.
  *  A `.stashmeta` next to a plaintext `.stashpack` (trash) is NOT encrypted. */
 export function isEncryptedFile(app: App, f: TFile): boolean {
-  if (f.extension === "stashenc" || f.extension === "stashkey") return true;
+  // 0.636.0: a split locked subtree's parts (and parked old bundles) are
+  // sealed with this folder's key too.
+  if (f.extension === "stashenc" || f.extension === "stashkey" || f.extension === "stashpart" || f.extension === "stashold" || f.extension === "stashsplit") return true;
   if (f.extension !== "stashmeta") return false;
   return !(app.vault.getAbstractFileByPath(f.path.replace(/\.stashmeta$/, ".stashpack")) instanceof TFile);
 }
@@ -516,6 +519,18 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
         undone = true;
         notify(`Nothing to undo: “${name}” was unmerged or changed since this merge.`);
         return;
+      }
+      // 0.637.0 (blind review round 49): the folder it was merged into was
+      // made a secure folder since (or is being converted): undoing would
+      // write this merge's plain snapshots back out as plain notes (the
+      // split-out and unmerge undos refuse the same way). The merge's notice
+      // stays on screen through a conversion, so its Undo button gets here.
+      // Also where the merge's record says it went now (a rename since
+      // repoints the record, not this closure).
+      const intoNow = clean(plugin.settings.foldedFolders?.[src]?.into ?? dest);
+      for (const [at, shown] of [[dest, baseName(dest)], [intoNow, baseName(intoNow)], [src, name]] as const) {
+        if (isConverting(at)) { notify(`Nothing to undo: “${shown}” is being converted to a secure folder.`); return; }
+        if (plugin.secureFolderOf(at)) { notify(`Nothing to undo: “${shown}” is a secure folder now.`); return; }
       }
       undone = true;
       const { failed, aborted } = await rollback();

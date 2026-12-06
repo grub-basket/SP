@@ -10,6 +10,16 @@ import { nestBlockMessage, rootRedirectName } from "./nest-guard";
 import { clearEncryptionPending, encryptPendingFolder } from "./folder-encryption-move";
 import { keySavePending, pendingKeyFolders, type SecureMarker } from "./secure-folder-rules";
 import { openSaveRecoveryKey, confirmSkipRecoveryKey } from "./secure-key-reminder";
+import { openMakeRecoveryKey, openSecureOwnPassword } from "./secure-own-password";
+import { openContinueSecureRekey, openRemoveSecureOldCopy, openReplaceSecureKey } from "./secure-replace-key";
+import { openSplitFolder, openPutBackParked, hasParkedFiles } from "./locked-split";
+import { openCleanUpLeftovers, hasLeftoverHints, leftoversForRemoval, removalLeftoverWords, trashLeftoversForRemoval } from "./locked-leftovers";
+import { changedCopiesIn, hasConvertJournal, openConvertFolder, openFinishConvert, openUnlockChanged } from "./secure-convert-run";
+import { CONVERT_OLD_DIR } from "./secure-convert";
+import { OLD_BUNDLES_DIR } from "./locked-group";
+import { SECURE_OLD_KEY_DIR } from "./secure-rekey";
+import { unlockSavedChoice } from "./unlock-saved-choice";
+import { secureRecolorSummary } from "./secure-note-state";
 import { StringSuggest, vaultTagEntries, vaultExtensionEntries, timezoneNames, CALLOUT_TYPES } from "./input-suggest";
 import { siftRank } from "./suggest-match";
 import { isValidConfigFolder } from "./config-layout";
@@ -36,6 +46,10 @@ import { type EncryptionConfig, defaultEncryptionConfig } from "./encryption-ser
 import { getActiveView } from "./active-view";
 import { DEFAULT_REBLUR_SECONDS, REBLUR_SECONDS_CHOICES, reblurChoiceLabel, reblurDelayMs } from "./obscure-reblur";
 import { IDLE_LOCK_CHOICES, idleLimitMin } from "./secure-idle";
+import {
+  activeChords, SECURE_HELP_HONEST, SECURE_HELP_INTRO, SECURE_HELP_NOT_YET, SECURE_HELP_START, SECURE_HELP_WORKS,
+  SECURE_KEY_COMMANDS, SECURE_TAB_KEY_COMMANDS,
+} from "./secure-help";
 
 export interface ShortcutMap {
   move: string;        // M  — move selection via picker
@@ -152,7 +166,7 @@ export const COMMAND_META: CommandMeta[] = [
   { id: "outdent",         label: "Outdent (move to grandparent)", desc: "Default: Mod+[ — re-parents the selection one level up.",                                defaultPrimary: "Mod+[" },
   { id: "setColor",        label: "Set note color",                desc: "Default: Shift+: or ; — open the color picker for the selection (both chords active).",   defaultPrimary: "Shift+:", defaultSecondary: ";", defaultUseBoth: true },
   { id: "focusList",       label: "Focus the list",                desc: "Default: Mod+Shift+L — move keyboard focus out of the composer and onto the list, landing on the last note you had selected.", defaultPrimary: "Mod+Shift+L" },
-  { id: "toggleObscured",  label: "Obscure / reveal note",          desc: "Blur the selected note(s) until tapped. VISUAL ONLY — the text stays in the file, in search and in the editor; this hides it from someone glancing at your screen, nothing more. For real privacy use per-folder encryption. No default chord.", defaultPrimary: "" },
+  { id: "toggleObscured",  label: "Obscure / reveal note",          desc: "Blur the selected note(s) until tapped. VISUAL ONLY — the text stays in the file, in search and in the editor; this hides it from someone glancing at your screen, nothing more. For real privacy use a lockable or secure folder. No default chord.", defaultPrimary: "" },
   { id: "clone",           label: "Clone (duplicate / copy) selection", desc: "Default: Mod+Shift+D — clone selected notes (with their subtrees) as siblings.",   defaultPrimary: "Mod+Shift+D" },
   { id: "forkNote",        label: "Fork into a separate note (under a chosen parent)", desc: "Duplicate the cursor row (with its subtree) as a separate note and pick which parent it nests under. Distinct from \"Fork as a version\" (a draft within a sheet group). No default chord.", defaultPrimary: "" },
   { id: "insertTemplate",  label: "Insert template (clone an existing note)", desc: "Pick any note in this Stashpad; clone it (with subtree + attachments) into the current view, retimestamped.", defaultPrimary: "" },
@@ -279,6 +293,12 @@ export interface FolderEncPrefs {
    *  saved (pasted back) or skipped on the §5 screen; while it's missing, the
    *  reminder runs (src/secure-key-reminder.ts). */
   secure?: SecureMarker;
+  /** 0.636.0 (secure folders step 8, §10a): "Split into separate files" ran on
+   *  this lockable folder, so new locks here write one sealed file per note
+   *  (src/locked-group.ts) instead of one `.stashenc` bundle. Losing it (the
+   *  settings merge, an older build) only means a new lock is written the old
+   *  way: both kinds open, so a mixed folder is fine. */
+  splitLocked?: boolean;
 }
 
 /** 0.558.0: one folded folder (see src/folder-fold.ts), keyed in
@@ -815,6 +835,13 @@ export interface StashpadSettings {
    *  removal never removes a marker with another key id. Folder paths and key
    *  ids only. */
   secureMarkerStamps: Record<string, { t: number; marker: SecureMarker | null; was?: string }>;
+  /** 0.637.0 (Convert to secure folder, blind review round 22): folders made
+   *  secure by converting them ("<folder>\u0000<key id>" → key id; round 47:
+   *  keyed by both, so a later conversion at the same path can't overwrite
+   *  an earlier one). Synced, merged by union, so
+   *  every device knows which secure folders may still have plain records of
+   *  theirs to clear (one created secure never had any). */
+  convertedSecureFolders: Record<string, string>;
   /** 0.118.3: when true, the folder switcher / creator modal also lists pinned
    *  notes (jump straight to one). Off by default to keep the picker focused on
    *  folders. */
@@ -1642,6 +1669,7 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   folderIcons: {},
   folderIconStamps: {},
   secureMarkerStamps: {},
+  convertedSecureFolders: {},
   folderSwitcherIncludePinned: false,
   foldersAlwaysNewTab: false,
   importExcludePrefixes: "_",
@@ -2442,12 +2470,51 @@ export class StashpadSettingTab extends PluginSettingTab {
         "Move, merge, clone, and reorder notes from the keyboard.",
         "Per-folder colors, filters, and saved sort orders.",
         "Import from and export to plain markdown, plus a portable .stash bundle.",
-        "Optional per-folder encryption for notes you'd rather not leave in plaintext.",
+        "Lockable folders (optional): give a folder a password and lock the notes you'd rather not leave in plaintext into encrypted files. Unlocking writes them back as normal notes.",
+        "Secure folders (opt-in): every note stays encrypted on disk and is opened in memory. See Secure folders below.",
         "Sidebar panels: folders, a detail pane, and aggregate archive/trash views.",
         "On a slow or network drive: a background maintenance window (Maintenance tab) that holds Stashpad's whole-vault sweeps outside your working hours.",
         "On a shared network drive: Live refresh (Notifications tab, desktop) shows teammates' new, edited and deleted notes without restarting. Command: Check for notes changed on other computers.",
       ]) ul.createEl("li", { text: line });
     }, ["features", "what can it do"]));
+
+    // 0.629.0 (secure folders step 5): the words live in src/secure-help.ts;
+    // the key list is checked against src/secure-view.ts by a unit test, and
+    // each key shows the user's own chord.
+    items.push(this.headingDef("🔐 Secure folders"));
+    items.push(this.sectionDef("", "", (host) => {
+      host.createEl("p", { text: SECURE_HELP_INTRO });
+      host.createEl("p", { text: SECURE_HELP_START });
+      const list = (title: string, lines: readonly string[]): void => {
+        new Setting(host).setName(title).setHeading();
+        const ul = host.createEl("ul");
+        for (const line of lines) ul.createEl("li", { text: line });
+      };
+      list("What works", SECURE_HELP_WORKS);
+      list("Not yet", SECURE_HELP_NOT_YET);
+      new Setting(host).setName("Keys").setHeading();
+      host.createEl("p", {
+        cls: "setting-item-description",
+        text: "In an open secure folder: Up and Down move the cursor, Right or Enter opens a note, Left or Backspace goes " +
+          "up a level, Space writes in the box, and Escape goes back to the list (or closes Find). These commands use " +
+          "your own keys from the Hotkeys tab:",
+      });
+      const ul = host.createEl("ul");
+      const bindings = this.plugin.settings.bindings;
+      for (const id of [...SECURE_KEY_COMMANDS, ...SECURE_TAB_KEY_COMMANDS]) {
+        const meta = COMMAND_META.find((m) => m.id === id);
+        if (!meta) continue;
+        const li = ul.createEl("li");
+        li.createSpan({ text: meta.label });
+        const chords = activeChords(bindings?.[id]);
+        chords.forEach((c, i) => {
+          li.appendText(i === 0 ? " " : " or ");
+          li.createEl("code", { text: prettifyChord(c) });
+        });
+        if (!chords.length) li.createSpan({ cls: "stashpad-help-cmd-desc", text: " (no key; command palette)" });
+      }
+      list("What it protects, honestly", SECURE_HELP_HONEST);
+    }, ["secure", "secure folder", "encrypted", "private", "recovery key", "keychain", "lock"]));
 
     items.push(this.headingDef("⌨️ Commands"));
     items.push(this.sectionDef("", "", (host) => {
@@ -2474,7 +2541,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         "Recurring tasks are EXPERIMENTAL. Repeat rules work, but they are not thoroughly tested across time zones, missed occurrences, or multi-device sync. Don't rely on them for anything with real consequences — keep a reminder you trust for deadlines that matter. A one-off due date and reminder is the well-trodden path.",
         "Very large folders (many thousands of notes in one Stashpad) can be slow to first paint; the render cache warms after the first visit.",
         "Encryption protects note contents at rest in your vault — it is not a substitute for full-disk encryption or a password manager.",
-        "Encryption locks a note's FILE on disk (into a .stashenc bundle); it is NOT a “decrypted-in-RAM-only” model. So while a note is plaintext — before you lock it, or after you unlock it — other software may keep plaintext copies that Stashpad can't reach: Obsidian's File Recovery snapshots and Sync version history, other plugins' sidecar files (e.g. the Edit History plugin's .edtz), and OS-level backups (Time Machine, etc.). Encrypting a note does not retroactively purge those. Treat encryption as protecting a locked note going forward, not as guaranteeing no plaintext trace ever existed.",
+        "Lockable folders (secure folders work differently: see Secure folders above) lock a note's FILE on disk (into encrypted .stashenc files); it is NOT a “decrypted-in-RAM-only” model. So while a note is plaintext — before you lock it, or after you unlock it — other software may keep plaintext copies that Stashpad can't reach: Obsidian's File Recovery snapshots and Sync version history, other plugins' sidecar files (e.g. the Edit History plugin's .edtz), and OS-level backups (Time Machine, etc.). Encrypting a note does not retroactively purge those. Treat encryption as protecting a locked note going forward, not as guaranteeing no plaintext trace ever existed.",
         "Mobile supports the core outliner, but some desktop-only affordances (drag-to-reorder, pop-out windows) differ or are unavailable.",
       ]) ul.createEl("li", { text: line });
     }, ["limitations", "known issues", "bugs", "caveats"]));
@@ -4276,11 +4343,44 @@ export class StashpadSettingTab extends PluginSettingTab {
       }).open();
   }
   private promptUnlockFolder(folder: string): void {
-    const secure = this.plugin.encryption.isSecureFolderKey(folder);   // 0.617.0
-    new EncryptionPasswordModal(this.app, { mode: "unlock", offerKeychain: true, title: `Unlock “${folder.split("/").pop()}”`,
-      intro: secure ? "Enter this folder's password or recovery key." : "Enter this folder's password.",
-      currentPlaceholder: secure ? "Password or recovery key" : undefined,
-      onSubmit: async ({ current, remember }) => { const ok = await this.plugin.encryption.unlockFolder(folder, current!, remember); if (!ok) return "Wrong password. Try again."; new Notice("Folder unlocked."); this.update?.(); this.pfeRerender?.(); return null; } }).open();
+    // 0.634.0: a secure folder uses the one unlock window every other way in
+    // uses (plugin.ensureFolderUnlocked), with its "Forgot your password? Use
+    // the recovery key" link. It hands back a COPY of the key: zeroed here.
+    if (this.plugin.encryption.isSecureFolderKey(folder)) {
+      void this.plugin.ensureFolderUnlocked(folder).then((dek) => {
+        if (!dek) return;
+        dek.fill(0);
+        new Notice("Folder unlocked."); this.update?.(); this.pfeRerender?.();
+      });
+      return;
+    }
+    // 0.634.1: this device already has the folder's password saved → ask
+    // Replace / Keep / Forget instead of the Remember box (unlockSavedChoice).
+    const enc = this.plugin.encryption;
+    const savedChoice = enc.keychainAvailable() && enc.hasSavedFolderSecret(folder)
+      ? unlockSavedChoice(false, enc.folderKeyEntry(folder)?.folderPath ?? folder, this.plugin.settings.folderEncPrefs ?? {})
+      : undefined;
+    const name = folder.split("/").pop() || folder;
+    new EncryptionPasswordModal(this.app, { mode: "unlock", offerKeychain: true, savedChoice, title: `Unlock “${name}”`,
+      intro: "Enter this folder's password.",
+      onSubmit: async ({ current, remember, saved }) => {
+        const ok = await enc.unlockFolder(folder, current!, remember, saved);
+        if (!ok) return "Wrong password. Try again.";
+        if (saved === "forget") {
+          try { await this.plugin.reportForgottenSecrets(folder, name, false); }
+          catch { new Notice(`“${name}” is unlocked, but its saved password couldn't be forgotten on this device.`); }
+        }
+        new Notice("Folder unlocked."); this.update?.(); this.pfeRerender?.(); return null;
+      } }).open();
+  }
+
+  /** 0.634.0: "Set your own password…" / "Change your password…" for a
+   *  secure folder (src/secure-own-password.ts). 0.639.0: "Change password…"
+   *  for a converted folder with no recovery key ("change-no-key"). */
+  private promptSecureOwnPassword(folder: string): void {
+    const enc = this.plugin.encryption;
+    const reason = enc.secureHasOwnPassword(folder) ? "change" : enc.secureNoRecoveryKey(folder) ? "change-no-key" : "set";
+    void openSecureOwnPassword(this.plugin, folder, reason, () => { this.update?.(); this.pfeRerender?.(); });
   }
 
   // (0.143.0: encryptionOrOnboard removed — there is no vault-wide encryption to
@@ -4348,11 +4448,24 @@ export class StashpadSettingTab extends PluginSettingTab {
     const inherited = !!owner && !hasOwn;                    // subfolder inheriting an ancestor's key
     const unlocked = enc.isFolderUnlocked(folder);
     const prefs = (this.plugin.settings.folderEncPrefs ?? {})[folder] ?? {};
-    const status = hasOwn
-      ? (unlocked ? "Has its own password · unlocked" : "Has its own password · locked")
+    // 0.634.0: a secure folder's line says what opens it.
+    const secureOwn = hasOwn && enc.isSecureFolderKey(folder);
+    // 0.639.0: a converted folder nobody has made a recovery key for yet
+    // opens with the person's own password alone.
+    const noRk = secureOwn && enc.secureNoRecoveryKey(folder);
+    const status = secureOwn
+      ? `${enc.secureHasOwnPassword(folder) ? "Opens with your password or the recovery key" : noRk ? "Opens with your password · no recovery key" : "Opens with the recovery key"} · ${unlocked ? "unlocked" : "locked"}`
+      // 0.638.0 (step 10): name the kind, as the secure folder rows do.
+      : hasOwn
+      ? (unlocked ? "Lockable folder with its own password · unlocked" : "Lockable folder with its own password · locked")
       : inherited
-        ? `Inherits “${(owner!.split("/").pop()) || owner}”'s password · ${unlocked ? "unlocked" : "locked"}`
-        : "Uses the vault password";
+        // Review round 3: the owner can be a secure folder (a Stashpad folder
+        // dragged into one in the file explorer).
+        ? `Inside the ${enc.isSecureFolderKey(owner!) ? "secure" : "lockable"} folder “${(owner!.split("/").pop()) || owner}”, uses its password · ${unlocked ? "unlocked" : "locked"}`
+        // Review round 4: there's no vault-wide key to fall back on any more
+        // (folderKeyEntry: own or a parent's key, else none). Round 5: "found",
+        // since the key index can still be filling.
+        : "No folder password found";
 
     // 0.618.0: a secure folder whose key file hasn't reached this device. Never
     // offer "Set folder password…" here: it would give the folder a second,
@@ -4381,10 +4494,11 @@ export class StashpadSettingTab extends PluginSettingTab {
     } else {
       // (0.135.0: the per-folder "Lock (forget password)" button is gone, same
       // reasoning as the vault-level "Lock now". Encrypting/decrypting the
-      // folder's content is the "Encrypt this folder's notes" toggle below.)
-      // 0.617.0: not for secure folders yet (their recovery key is the password;
-      // changing it needs step 7's "Set your own password").
+      // folder's content is the "Lock this folder's notes" toggle below.)
+      // 0.617.0: not for secure folders (their recovery key is the password).
+      // 0.634.0: they get "Set your own password" instead, which keeps it.
       if (!enc.isSecureFolderKey(folder)) head.addButton((b) => b.setButtonText("Change password…").onClick(() => this.promptChangeFolderPassword(folder)));
+      else head.addButton((b) => b.setButtonText(enc.secureHasOwnPassword(folder) ? "Change your password…" : noRk ? "Change password…" : "Set your own password…").onClick(() => this.promptSecureOwnPassword(folder)));
     }
 
     // 0.142.1: optional recovery password — a SECOND password that unlocks the same
@@ -4407,11 +4521,22 @@ export class StashpadSettingTab extends PluginSettingTab {
     // keychain; this shows it again (design §4, "Show it again later"). Offered
     // locked or unlocked: reading it needs no unlock, and it's how a user who
     // skipped saving it can still save it now.
-    if (hasOwn && enc.isSecureFolderKey(folder)) {
+    if (hasOwn && enc.isSecureFolderKey(folder) && noRk) {
+      // 0.639.0: a converted folder has no recovery key until one is made
+      // here (a new lock on the same key; nothing is encrypted again).
+      // Offered locked too: the window asks for the password first.
+      const rkRow = new Setting(host).setName("Recovery key")
+        .setDesc("This folder has no recovery key yet: your password is the only way in. A recovery key is a second, generated key that also opens it, in case you forget the password. Making one changes nothing else.");
+      if (!this.plugin.isSecureReplacing(folder) && !this.plugin.isSecureRekeyRunning(folder)) {
+        rkRow.addButton((b) => b.setButtonText("Make a recovery key…").onClick(() => {
+          void openMakeRecoveryKey(this.plugin, folder, () => { this.update?.(); this.pfeRerender?.(); });
+        }));
+      }
+    } else if (hasOwn && enc.isSecureFolderKey(folder)) {
       new Setting(host).setName("Recovery key")
         .setDesc("The generated key that opens this secure folder. Shown only on a device that has it saved.")
         .addButton((b) => b.setButtonText("Show recovery key…").onClick(() => {
-          new RecoveryKeyModal(this.app, folder.split("/").pop() || folder, () => enc.savedRecoveryKey(folder)).open();
+          new RecoveryKeyModal(this.app, folder.split("/").pop() || folder, () => enc.savedRecoveryKey(folder), undefined, { withPassword: enc.secureHasOwnPassword(folder) }).open();
         }));
     }
 
@@ -4428,16 +4553,108 @@ export class StashpadSettingTab extends PluginSettingTab {
 
     // 0.618.0: a secure folder is always encrypted, so none of the lockable
     // folder's options below (encrypt/unlock toggles, archive, trash, idle
-    // re-encrypt, subfolders) apply. Its notes can't be written until step 4.
+    // re-encrypt, subfolders) apply. 0.634.0: the old "nothing can be written
+    // yet" line was out of date since step 4.
     if (hasOwn && enc.isSecureFolderKey(folder)) {
       new Setting(host).setName("Secure folder")
-        .setDesc("Always encrypted. Editing notes in a secure folder comes in a later version, so nothing can be written in it yet.");
-      if (keySavePending(prefs.secure)) {
+        .setDesc("Always encrypted on disk. While the folder is open, its notes are decrypted in memory and only the encrypted version is saved. That's a design goal, not a guarantee: the help tab has the details.");
+      // 0.639.0: not while the folder has no recovery key (a reminder that
+      // arrived before the key file holding the new one).
+      if (!noRk && keySavePending(prefs.secure, enc.secureKeyLine(folder))) {
         new Setting(host).setName("Recovery key not saved yet")
           .setDesc("Save it in your password manager and paste it back to check it. Until then, you're reminded each time Obsidian starts.")
           .addButton((b) => b.setButtonText("Save it…").setCta().onClick(() => openSaveRecoveryKey(this.plugin, folder, () => { this.update?.(); this.pfeRerender?.(); })))
           .addButton((b) => b.setButtonText("Stop reminding…").onClick(() => confirmSkipRecoveryKey(this.plugin, folder, () => { this.update?.(); this.pfeRerender?.(); })));
       }
+      // 0.635.0: Replace key (src/secure-replace-key.ts).
+      const redraw = (): void => { this.update?.(); this.pfeRerender?.(); };
+      const replacing = this.plugin.isSecureReplacing(folder);
+      const stuck = this.plugin.secureCopyStuck(folder);
+      if (this.plugin.isSecureRekeyRunning(folder) || (replacing && !stuck)) {
+        new Setting(host).setName("Replacing the key").setDesc("Its files are being encrypted again with the new key. The folder opens again when that's done.");
+      } else if (stuck) {
+        // Review rounds 2–4: closed until the copy of the new key that other
+        // devices sync holds it (this device's record). Continue asks for the
+        // password if needed and tries again; "Open it here anyway" is the way
+        // out when the copy can't be fixed from here.
+        new Setting(host).setName("The new key isn't on your other devices yet")
+          .setDesc("Its synced copy couldn't be written, so the folder stays closed here and its files weren't encrypted again (they still open). Continue tries again; restarting Obsidian does too. If the copy holds a different key (for example another device replaced the key at the same time), Continue can't fix it: open the folder here anyway, and notes you save here won't open on your other devices until the copy is sorted out.")
+          .addButton((b) => b.setButtonText("Continue…").setCta().onClick(() => openContinueSecureRekey(this.plugin, folder, redraw)))
+          .addButton((b) => b.setButtonText("Open it here anyway…").onClick(() => {
+            new ConfirmModal(this.app, "Open it here anyway?",
+              `“${folder.split("/").pop() || folder}” opens on this device with its new key even though the copy your other devices sync doesn't hold that key. Notes you add or change here won't open on your other devices until that copy holds the new key. Its files stay as they are; Continue encrypts them again later.`,
+              "Open it here", (ok) => { if (ok) { this.plugin.clearSecureCopyStuck(folder); redraw(); } }, "Cancel", true).open();
+          }));
+      } else if (this.plugin.secureRekeyUnfinished(folder)) {
+        new Setting(host).setName("Replacing the key isn't finished")
+          .setDesc("Some files are still encrypted with the old key. They open as before; continue to encrypt them with the new key.")
+          .addButton((b) => b.setButtonText("Continue…").setCta().onClick(() => openContinueSecureRekey(this.plugin, folder, redraw)));
+      }
+      // Review round 4: a forget this device is waiting on ("Forget it on this
+      // device" chosen before the Replace key). Never automatic from a synced
+      // value: the person presses it once the new recovery key is safe.
+      // 0.639.0 (review round 10): not while the folder has no recovery key
+      // (a forget arranged for a key whose write didn't land).
+      if (!noRk && this.plugin.secureForgetPending(folder)) {
+        // Review round 5: offered only when the CURRENT key's recovery key is
+        // recorded as checked (not skipped, not a key this device doesn't
+        // know), and behind a confirm: a synced record could still be wrong.
+        const ks = prefs.secure?.keySaved;
+        const checked = !!ks && ks.how === "checked" && ks.keyId === enc.secureKeyLine(folder)?.[0];
+        // 0.639.0 (blind review round 3): a folder with a password of its own
+        // (Make a recovery key, or Replace key with a password) still opens
+        // with it, so the words don't say "nobody can open it".
+        const withPw = enc.secureHasOwnPassword(folder);
+        // Round 8: "what it saved here": after Replace key with a password
+        // that's the new password too, not only the recovery key.
+        const row = new Setting(host).setName(withPw ? "This device still keeps the folder's secrets" : "This device still keeps the new key")
+          .setDesc(withPw
+            ? (checked
+              ? "This device isn't meant to keep this folder's password. The recovery key was checked as saved; forget what this device kept (its password and recovery key) once you're sure you have it."
+              : "This device isn't meant to keep this folder's password. Stashpad keeps what it saved here (the recovery key, and a new password if the key was replaced) until the recovery key is saved elsewhere (paste it back with “Save it…”), then forgets it.")
+            : checked
+            ? "You'd chosen to forget this folder's password on this device. Its new recovery key was checked as saved; forget the new key here once you're sure you have it."
+            : "You'd chosen to forget this folder's password on this device. Stashpad keeps the new key here until its recovery key is saved (paste it back with “Save it…”), then forgets it.");
+        if (checked) row.addButton((b) => b.setButtonText("Forget it on this device…").onClick(() => {
+          const name = folder.split("/").pop() || folder;
+          new ConfirmModal(this.app, withPw ? "Forget the recovery key on this device?" : "Forget the new key on this device?",
+            withPw
+              ? `This removes “${name}”'s password and recovery key from this device's keychain. The folder still opens with your password wherever you type it, and with the recovery key if it's saved somewhere else.`
+              : `This removes “${name}”'s password and recovery key from this device's keychain. Only do it if the new recovery key is saved somewhere else: without it, and without this device's copy, nobody can open the folder.`,
+            "Forget it", (ok) => { if (ok) void this.plugin.forgetSecureKeyNow(folder).then(redraw); }, "Cancel", true).open();
+        }));
+      }
+      if (!replacing && !stuck && unlocked) {
+        new Setting(host).setName("Replace key")
+          .setDesc("If this folder's password or recovery key may have got out: a new key and a new recovery key, and every note and file encrypted again with it. It protects what's written from now on; copies that already exist elsewhere still open with the old password or recovery key.")
+          .addButton((b) => b.setButtonText("Replace key…").onClick(() => openReplaceSecureKey(this.plugin, folder, redraw)));
+      }
+      if (!replacing && this.app.vault.getAbstractFileByPath(`${folder}/${SECURE_OLD_KEY_DIR}`)) {
+        // 0.637.0: Convert to secure folder parks the old locked files in
+        // `_old-key/converted/`; the same button removes them.
+        const converted = !!this.app.vault.getAbstractFileByPath(`${folder}/${SECURE_OLD_KEY_DIR}/${CONVERT_OLD_DIR}`);
+        const rekeyed = (this.app.vault.getAbstractFileByPath(`${folder}/${SECURE_OLD_KEY_DIR}`) as { children?: { name: string }[] } | null)?.children?.some((c) => c.name !== CONVERT_OLD_DIR) ?? false;
+        new Setting(host).setName(converted && !rekeyed ? "Old encrypted files" : "Copy under the old key")
+          .setDesc(converted && !rekeyed
+            ? `The folder's locked files and its notes' earlier versions from before it became a secure folder, still encrypted, kept in its “${SECURE_OLD_KEY_DIR}” folder. Remove them once your notes open on all your devices.`
+            : `The folder's files from before its key was replaced${converted ? " (and its locked files and earlier versions from before it became a secure folder)" : ""}, kept in its “${SECURE_OLD_KEY_DIR}” folder. Until they're removed, the old password or recovery key opens them. Remove them once your notes open with the new key on all your devices.`)
+          .addButton((b) => b.setButtonText("Remove the old copy…").onClick(() => { void openRemoveSecureOldCopy(this.plugin, folder, redraw); }));
+      }
+      // 0.637.0 (blind review round 1): a conversion cut short after the
+      // switch left its sealed clean-up plan in the folder. Shown only then.
+      const finish = new Setting(host).setName("Finish converting")
+        .setDesc("Converting this folder stopped after it became a secure folder, before the old plain files were removed. Finish it here, on the device that converted it, with the folder open.")
+        .addButton((b) => b.setButtonText("Finish converting…").onClick(() => { void openFinishConvert(this.plugin, folder, redraw); }));
+      finish.settingEl.hide();
+      void hasConvertJournal(this.plugin, folder).then((has) => { if (has && finish.settingEl.isConnected) finish.settingEl.show(); });
+      // Round 24: locked files changed on another device after converting
+      // (`_changed-…`), and (round 25) ones locked there before the change
+      // reached it: sealed with this folder's key, so only from here.
+      const changed = new Setting(host).setName("Locked files from another device")
+        .setDesc("Locked notes from another device: changed there after this folder was converted (kept as “_changed-…” files), or locked there before it knew. They're still encrypted. A secure folder can't hold them as notes: unlock them into a normal folder, then move what you need back in. (If you cleared an unfinished conversion's record, an old locked file it couldn't move aside shows here too: its notes are already in the folder, so move that one out instead.) Replace key waits until they're gone.")
+        .addButton((b) => b.setButtonText("Unlock into a folder…").onClick(() => { void openUnlockChanged(this.plugin, folder, redraw); }));
+      changed.settingEl.hide();
+      void changedCopiesIn(this.plugin, folder).then((l) => { if (l.length && changed.settingEl.isConnected) changed.settingEl.show(); });
       return;
     }
 
@@ -4466,8 +4683,9 @@ export class StashpadSettingTab extends PluginSettingTab {
     // pfeRerender so the toggles + sub-toggles always show the REAL state
     // (a cancelled password prompt used to leave the switch flipped, and the
     // hide-filenames sub-toggles never enabled without a full reopen).
-    const pair = (label: string, cKey: keyof FolderEncPrefs, fKey: keyof FolderEncPrefs, onContent?: (v: boolean) => Promise<void>, requireKey = false) => {
-      new Setting(host).setName(label)
+    // 0.638.0: optional `desc` (only the lock switch has one).
+    const pair = (label: string, cKey: keyof FolderEncPrefs, fKey: keyof FolderEncPrefs, onContent?: (v: boolean) => Promise<void>, requireKey = false, desc?: string) => {
+      new Setting(host).setName(label).setDesc(desc ?? "")
         .addToggle((t) => t.setValue(!!prefs[cKey]).onChange(async (v) => {
           if (v && requireKey) {
             // 0.143.0: per-folder only — this option needs the folder's OWN key.
@@ -4489,14 +4707,21 @@ export class StashpadSettingTab extends PluginSettingTab {
       new Setting(host).setName(`↳ ${label} — hide filenames`).setClass("stashpad-subsetting")
         .addToggle((t) => { t.setValue(!!prefs[fKey]); t.setDisabled(!prefs[cKey]); t.onChange(async (v) => { const p: Partial<FolderEncPrefs> = {}; (p as Record<string, unknown>)[fKey] = v; await setPref(p); this.pfeRerender?.(); }); });
     };
-    pair("Encrypt this folder's notes", "encryptContent", "encryptFilenames", async (v) => {
+    // 0.638.0 (step 10): "Lock", the lockable folder's verb (was "Encrypt this
+    // folder's notes"); the pref keys are unchanged.
+    pair("Lock this folder's notes", "encryptContent", "encryptFilenames", async (v) => {
       if (v) await this.plugin.lockFolder(folder); else await this.plugin.unlockFolder(folder);
       // Lock/unlock may be cancelled (password prompt dismissed) or partial — set the
       // pref to the folder's ACTUAL locked state so the toggle never claims a state
       // the folder isn't in.
       const has = (this.plugin.settings.lockedSubtrees ?? []).some((e) => (e.folder || "").replace(/\/+$/, "") === folder);
       await setPref({ encryptContent: has, ...(has ? {} : { encryptFilenames: false }) });
-    });
+    }, false,
+    // Blind review round 2: the switch shows the folder's flag, which the
+    // folder menu and Edit folder can turn on without locking anything.
+    // Round 7: the switch shows the mark (encryptContent), not the lock state,
+    // and the two can differ; the text says only what's always true.
+    "On locks the folder's notes and, if the folder then has locked notes, marks it for encrypting everything at once (otherwise it switches back off); off unlocks them. The switch shows that mark, which the folder menu and Edit folder can set too, so it can differ from what's locked right now.");
     pair("Encrypt archived notes", "archiveEncryptContent", "archiveEncryptFilenames", async (v) => {
       // 0.137.2 (retro-apply): offer to lock what's ALREADY in the archive —
       // the pref alone only affects future arrivals.
@@ -4531,9 +4756,43 @@ export class StashpadSettingTab extends PluginSettingTab {
 
     // Subfolders: each shares this folder's key (inheritance), but you can encrypt
     // their notes / hide their filenames individually.
+    // 0.636.0 (secure folders step 8, §10a): store each locked note as its own
+    // encrypted file (src/locked-split.ts). Here only, never in a menu.
+    if (hasOwn) {
+      const redrawSplit = (): void => { this.update?.(); this.pfeRerender?.(); };
+      new Setting(host).setName("Split into separate files (preview)")
+        .setDesc(prefs.splitLocked
+          ? "Notes you lock here are stored one encrypted file per note. Run it again to split any locked notes still stored as one file (for example ones locked on a device with an older Stashpad)."
+          : "Store each locked note as its own encrypted file instead of one file per locked group: a damaged file then loses one note, not the group. Same password, same locking. Shows what it would do first.")
+        .addButton((b) => b.setButtonText("Split into separate files…").onClick(() => { void openSplitFolder(this.plugin, folder, redrawSplit); }));
+      // 0.644.0 (D, group 1): "Clean up leftovers…" (src/locked-leftovers.ts)
+      // replaces "Remove the old copies…": every kind of sealed leftover,
+      // judged group by group, moved to the trash with Undo. Locked notes an
+      // "Unlock what's here" couldn't read are never touched by it: they're
+      // put back (and unlocked later).
+      const parked = hasParkedFiles(this.plugin, folder);
+      if (parked || hasLeftoverHints(this.plugin, folder)) {
+        const row = new Setting(host).setName("Leftover encrypted copies (preview)")
+          .setDesc(`Encrypted copies a split left in “${OLD_BUNDLES_DIR}”, pieces of a lock or split that stopped part-way, and any locked notes an unlock couldn't read. “Clean up leftovers…” shows what isn't needed any more and moves it to the trash; locked notes waiting to be put back always stay (“Put back unread notes…”).`)
+          .addButton((b) => b.setButtonText("Clean up leftovers…").onClick(() => { void openCleanUpLeftovers(this.plugin, folder, redrawSplit); }));
+        if (parked) row.addButton((b) => b.setButtonText("Put back unread notes…").onClick(() => { void openPutBackParked(this.plugin, folder, redrawSplit); }));
+      }
+      // 0.637.0 (secure folders step 9, design §10): Settings only, never in a
+      // menu. The look says what it would do and what has to happen first.
+      new Setting(host).setName("Convert to secure folder (preview)")
+        .setDesc("Turn this lockable folder into a secure folder: every note kept encrypted on disk all the time, not only while it's locked, each note its own encrypted file, opened in memory. Same key and same password. Shows what it would do first.")
+        .addButton((b) => b.setButtonText("Convert to secure folder…").onClick(() => { void openConvertFolder(this.plugin, folder, redrawSplit); }));
+    } else if (!inherited && !prefs.secure) {
+      // 0.637.0: a normal folder converts once it has a password of its own
+      // (the conversion keeps the folder's key and password).
+      new Setting(host).setName("Convert to secure folder (preview)")
+        .setDesc("Keep every note encrypted on disk all the time. Give the folder a password first, with the button above; converting keeps that password.")
+        .addButton((b) => b.setButtonText("Convert to secure folder…").onClick(() => { void openConvertFolder(this.plugin, folder, () => { this.update?.(); this.pfeRerender?.(); }); }));
+    }
+
     const subs = this.plugin.discoverStashpadFolders().filter((sf) => sf !== folder && sf.startsWith(folder + "/")).sort();
     if (subs.length) {
-      new Setting(host).setName("Subfolders").setDesc(`${subs.length} subfolder${subs.length === 1 ? "" : "s"} — they use “${folder.split("/").pop()}”'s password. Encrypt each individually.`).setHeading();
+      new Setting(host).setName("Subfolders").setDesc(`${subs.length} subfolder${subs.length === 1 ? "" : "s"} — they use “${folder.split("/").pop()}”'s password. Lock each one on its own.`).setHeading();
       for (const sub of subs) {
         const sp = (this.plugin.settings.folderEncPrefs ?? {})[sub] ?? {};
         const setSubPref = async (patch: Partial<FolderEncPrefs>) => {
@@ -5327,7 +5586,7 @@ export class StashpadSettingTab extends PluginSettingTab {
     // 0.279.14: be explicit about the gaps, since obscure is glance-protection and
     // reads as more than it is otherwise.
     cats.privacy.push(this.sectionDef("What obscuring does NOT cover", "", (host) => {
-      host.createEl("p", { cls: "setting-item-description", text: "Obscuring is glance-protection only — VISUAL, on this screen. It does not encrypt anything (for that, use per-folder encryption), and the text stays readable in the file, in search, in the editor, and to other plugins." });
+      host.createEl("p", { cls: "setting-item-description", text: "Obscuring is glance-protection only — visual, on this screen. It does not encrypt anything (for that, use a lockable or secure folder), and the text stays readable in the file, in search, in the editor, and to other plugins." });
       host.createEl("p", { cls: "setting-item-description", text: "A few things stay readable on purpose or by limitation: the tab title (it can lead with the focused note's title — Obsidian's tab bar can't be blurred), the note timestamps, and the \"by …\" / \"edited …\" labels. The author/contributor NAME is blurred; the labels and times around it are not. If a tab title showing a note name is a concern, keep that note's Stashpad in a set-aside folder." });
     }, ["obscure", "blur", "privacy", "limitation", "tab", "title", "not", "covered", "encryption"]));
     cats.privacy.push(toggle("Spoiler markup", "Render ||text|| in a note as blurred until you tap it. Uses the Discord/Telegram convention. Off leaves the pipes as plain text. On by default. Like obscuring, this is VISUAL ONLY — the text is still in the file and still turns up in search.",
@@ -5685,14 +5944,17 @@ export class StashpadSettingTab extends PluginSettingTab {
     // 0.618.0: secure folders whose recovery key wasn't saved yet ("Remind me
     // later" on the §5 screen). First, like the 0.600.2 list below, and only
     // while there are any. "Stop reminding…" is the same typed-phrase Skip.
-    const keysPending = pendingKeyFolders(this.plugin.settings.folderEncPrefs).filter((f) => !!this.app.vault.getAbstractFileByPath(f));
+    // 0.639.0: a folder with no recovery key has nothing to save (a cleared
+    // reminder can arrive before the key file that holds the new one).
+    const keysPending = pendingKeyFolders(this.plugin.settings.folderEncPrefs, (x) => this.plugin.encryption?.secureKeyLine?.(x) ?? null)
+      .filter((f) => !!this.app.vault.getAbstractFileByPath(f) && !enc.secureNoRecoveryKey(f));
     if (keysPending.length) {
-      items.push(this.sectionDef("Recovery keys not saved yet", "These secure folders' recovery keys haven't been saved and checked. A recovery key is the only way to open a secure folder on another device or after a reset.", (host) => {
+      items.push(this.sectionDef("Recovery keys not saved yet", "These secure folders' recovery keys haven't been saved and checked. A recovery key opens its secure folder on any device, even after a reset; for a folder without a password of your own, it's the only way in.", (host) => {
         for (const folder of keysPending) {
           const here = enc.hasSavedRecoveryKey(folder);
           new Setting(host)
             .setName(`🔑 ${folder}`)
-            .setDesc(here ? "The key is in this device's keychain." : "The key isn't in this device's keychain. Save it from the device that created this folder.")
+            .setDesc(here ? "The key is in this device's keychain." : "The key isn't in this device's keychain. Save it from the device where it was made.")
             .addButton((b) => b.setButtonText("Save it…").setCta().setDisabled(!here)
               .onClick(() => openSaveRecoveryKey(this.plugin, folder, () => this.update())))
             .addButton((b) => b.setButtonText("Open")
@@ -5704,10 +5966,15 @@ export class StashpadSettingTab extends PluginSettingTab {
     }
 
     // 0.618.0: the folder picker's "Create “X” as a secure folder" row. Off by
-    // default until secure folders can hold notes (step-3 Q1-A).
-    items.push(this.sectionDef("Secure folders (preview)", "A secure folder is always encrypted: Stashpad makes its password for you, saves it in this device's keychain and shows it once as a recovery key. You can read and add notes in one; editing, moving and deleting them come in a later version.", (host) => {
+    // default (step-3 Q1-A). 0.629.0: "(preview)" dropped after the step-5 leak
+    // audit; the switch stays off by default, an opt-in (user, 2026-12-01).
+    // 0.646.0: "(preview)" back, with the split tools and Convert, because the
+    // 0.642–0.645 split fixes and two-device paths aren't tested live yet
+    // (user, 2026-12-05).
+    // The settings key keeps its old name (securePreview).
+    items.push(this.sectionDef("Secure folders (preview)", "A secure folder is always encrypted: Stashpad makes its password for you, saves it in this device's keychain and shows it once as a recovery key. You can set a password of your own later (Per-Folder Passwords below, with the folder selected); the recovery key keeps working. You can read, add, edit, move, find and delete notes in one, give them colours, make them tasks and pin them, and restore deleted ones from its Deleted notes screen. What you type into Find or Search there is never saved. Keeping a secure note's text off disk is a design goal, not a guarantee: the “Help & Getting started” tab says what it protects and what it doesn't.", (host) => {
       new Setting(host).setName("Offer secure folders when creating a folder")
-        .setDesc("Adds a secure folder choice next to the folder picker's create option.")
+        .setDesc("Adds a secure folder choice next to the folder picker's create option. Off by default.")
         .addToggle((t) => t.setValue(this.plugin.settings.securePreview === true).onChange(async (v) => {
           this.plugin.settings.securePreview = v;
           await this.plugin.saveSettings();
@@ -5754,7 +6021,9 @@ export class StashpadSettingTab extends PluginSettingTab {
       }));
     }
 
-    items.push(this.sectionDef("Vault Encryption", "Encrypt notes per folder with a password you choose. Keep that password in a password manager — there is no recovery if it is lost.", (host) => {
+    // 0.638.0 (secure folders step 10): today's encrypted folders are called
+    // "lockable folders" in every label (ids and setting keys unchanged).
+    items.push(this.sectionDef("Vault Encryption", "Lockable folders: encrypt a folder's notes with a password you choose. They're encrypted while locked, and unlocking writes them back as normal notes. Keep that password in a password manager: Stashpad can't recover it.", (host) => {
       host.addClass("stashpad-encryption-section");
       const betaRow = host.createDiv({ cls: "stashpad-beta-row" });
       betaRow.createEl("span", { cls: "stashpad-beta-badge", text: "BETA" });
@@ -5795,7 +6064,7 @@ export class StashpadSettingTab extends PluginSettingTab {
       // .stashmeta) and the key copy (_stashpad-key.stashkey) need "Sync all other
       // types"; .stashkey itself never syncs there, which is why the copy exists.
       warn.createEl("p").setText(
-        "Using Obsidian Sync? On every device, open its sync settings and turn on the option to sync all other types. Without it, Obsidian Sync leaves out your locked notes and the folder's key file, so other devices can't open your encrypted folders, and if this device is lost, so is your encrypted content. Each encrypted folder keeps its key in two files: a hidden .stashkey, which Obsidian Sync never copies, and a visible _stashpad-key.stashkey copy, which it does copy once that option is on. Don't delete either one.",
+        "Using Obsidian Sync? On every device, open its sync settings and turn on the option to sync all other types. Without it, Obsidian Sync leaves out your locked and secure notes and the folder's key file, so other devices can't open your lockable or secure folders, and if this device is lost, so is your encrypted content. Each of these folders keeps its key in two files: a hidden .stashkey, which Obsidian Sync never copies, and a visible _stashpad-key.stashkey copy, which it does copy once that option is on. Don't delete either one.",
       );
       warn.createEl("p").setText(
         "⚠️ AI-built, NOT human-audited. This encryption was written by an AI assistant — not reviewed or security-audited by a human. Treat it as best-effort protection against a casual snoop, not a guarantee — and always keep your own unencrypted backups of anything important.",
@@ -5820,10 +6089,10 @@ export class StashpadSettingTab extends PluginSettingTab {
         p.createEl("strong", { text: `${term} — ` });
         p.appendText(body);
       };
-      infoItem("Per-folder passwords",
-        "Encryption is per folder: give a folder its OWN password (a separate key) and its notes lock under that key. Subfolders inherit their nearest keyed ancestor's password. A folder with no password of its own (or inherited) is not encrypted. Share a folder by handing over its password out-of-band.");
-      infoItem("Encrypt notes vs Hide filenames",
-        "“Encrypt … notes” scrambles the note body into a locked .stashenc blob (the plaintext is removed). “Hide filenames” goes further: it replaces the on-disk name AND the placeholder title with a generic label, so a glance at the vault doesn't reveal WHAT is locked. Whether a title is hidden is decided when the note is locked.");
+      infoItem("Lockable folders",
+        "Encryption is per folder: give a folder its OWN password (a separate key) and it becomes a lockable folder, whose notes lock under that key. Unlocking writes them back as normal notes. Subfolders inherit their nearest keyed ancestor's password. A folder with no password of its own (or inherited) is not encrypted. Share a folder by handing over its password out-of-band. (Secure folders, above, keep every note encrypted all the time instead.)");
+      infoItem("Lock notes vs Hide filenames",
+        "“Lock this folder's notes” (and “Encrypt archived / trashed notes”) scrambles the note body into a locked .stashenc blob (the plaintext is removed). “Hide filenames” goes further: it replaces the on-disk name AND the placeholder title with a generic label, so a glance at the vault doesn't reveal WHAT is locked. Whether a title is hidden is decided when the note is locked.");
       infoItem("Archive: plaintext vs encrypted",
         "Every folder has its own “archive” subfolder. Archiving is a plain move by default — the notes drop out of cross-folder search but stay readable. Turn on “Encrypt archived notes” for a folder to lock notes as they're archived instead.");
       infoItem("Trash: Stashpad vs Obsidian",
@@ -5898,6 +6167,14 @@ export class StashpadSettingTab extends PluginSettingTab {
           .setDesc(`Not available while this vault has a secure folder (${secureHere.map((f) => `“${f.split("/").pop() || f}”`).join(", ")}). Removing every key would make its notes impossible to open.`);
       } else
       new Setting(host).setName("Remove all encryption").setDesc("Decrypts everything back to plaintext and deletes every folder's password/key. If anything is still locked, you'll be offered to decrypt it (needs each folder's password) or — if a password is lost — permanently delete it. Then type the confirmation phrase.").addButton((b) => {
+        // 0.641.0: parked "Unlock what's here" remainders are locked notes no
+        // other copy has. "Decrypt everything" can't open them (they wait to
+        // be put back) and "Delete locked content" destroys them: the window
+        // says so when there are any (review round 2: a notice with no way
+        // out instead of the window left a damaged copy blocking removal for
+        // good; the window keeps Delete as the explicit way out).
+        const parkedWords = (n: number): string => n <= 0 ? "" :
+          `\n\n${n === 1 ? "1 group" : `${n} groups`} of locked notes couldn't be read when ${n === 1 ? "it was" : "they were"} unlocked and ${n === 1 ? "is" : "are"} waiting to be put back: ${n === 1 ? "it exists" : "they exist"} nowhere else, and “Decrypt everything” unlocks the rest but can't open ${n === 1 ? "it" : "them"}. “Delete locked content” destroys ${n === 1 ? "it" : "them"} too. To keep ${n === 1 ? "it" : "them"}, press Esc here, then Cancel in the window that follows, and use “Put back unread notes…” first (Per-Folder Passwords, pick the folder).`;
         const runRemoval = async (): Promise<void> => {
           // 0.112.0: authoritative-but-cheap state check (in-memory index + two
           // folder listings of `_deleted/` and `.trash/`) instead of the old full
@@ -5924,14 +6201,37 @@ export class StashpadSettingTab extends PluginSettingTab {
             };
             const decryptAll = async (): Promise<void> => {
               await this.plugin.unlockAllInVault(); // prompts for the password if locked
-              if ((await this.plugin.encryptionStateStrict()).live) {
-                new Notice("Some notes are still locked (decryption was cancelled or failed) — removal cancelled.", 10000);
+              const after = await this.plugin.encryptionStateStrict();
+              if (after.live) {
+                // 0.644.0: name the sealed leftovers "Decrypt everything"
+                // can't clear (a split cut short) and say what to do.
+                const leftovers = this.plugin.lockedLeftoverWords();
+                new Notice(after.liveOther
+                  ? (leftovers ? `Removal cancelled. ${leftovers}` : "Some notes are still locked (decryption was cancelled or failed) — removal cancelled.")
+                  : `Removal cancelled: locked notes are waiting to be put back (${after.parked}). Use “Put back unread notes…” (Per-Folder Passwords, pick the folder), or, if you don't need them, press “Remove all encryption” again and choose “Delete locked content”.`, leftovers ? 20000 : 12000);
                 return;
               }
               void runRemoval();
             };
+            // Review round 5: when parked groups are ALL that's locked,
+            // "Decrypt everything" has nothing to do, so the main button is OK
+            // (close and go put them back); Delete stays the way out.
+            if (!state.liveOther) {
+              const n = state.parked;
+              new ConfirmModal(this.app, "Locked notes are waiting to be put back",
+                `${n === 1 ? "1 group" : `${n} groups`} of locked notes couldn't be read when ${n === 1 ? "it was" : "they were"} unlocked and ${n === 1 ? "is" : "are"} waiting to be put back. ${n === 1 ? "It exists" : "They exist"} nowhere else, so encryption can't be removed yet.\n\n• To keep ${n === 1 ? "it" : "them"}: OK, then “Put back unread notes…” (Per-Folder Passwords, pick the folder) and unlock ${n === 1 ? "it" : "them"}.\n• Delete locked content — permanently destroy ${n === 1 ? "it" : "them"} (only if you don't need ${n === 1 ? "it" : "them"}).`,
+                // Round 6: Delete is the deliberate button and OK the cancel
+                // one, so Esc or a click outside keeps them (focus on OK).
+                "Delete locked content",
+                (del) => { if (del) deleteAllLocked(); },
+                "OK",
+                /*dangerous*/ true).open();
+              return;
+            }
             new ConfirmModal(this.app, "Encrypted notes are still locked",
-              "Some notes or folders are still encrypted (locked) and have no plaintext copy. Before removing encryption:\n\n• Decrypt everything — unlock them back to normal notes (needs your password).\n• Delete locked content — permanently destroy them (only if you've lost the password).",
+              "Some notes or folders are still encrypted (locked) and have no plaintext copy. Before removing encryption:\n\n• Decrypt everything — unlock them back to normal notes (needs your password).\n• Delete locked content — permanently destroy them (only if you've lost the password)." + parkedWords(state.parked)
+                // 0.644.0: a split cut short isn't cleared by Decrypt everything.
+                + (this.plugin.lockedLeftoverWords() ? `\n\n${this.plugin.lockedLeftoverWords()}` : ""),
               "Decrypt everything",
               (decrypt) => { if (decrypt) void decryptAll(); else deleteAllLocked(); },
               "Delete locked content").open();
@@ -5946,10 +6246,16 @@ export class StashpadSettingTab extends PluginSettingTab {
           // trashConsented: the user already chose to decrypt or discard the
           // encrypted trash; the confirm-time re-check uses it to abort only if
           // NEW encrypted content appears mid-dialog.
-          const proceedToConfirm = (extraWarn: string, trashConsented: boolean): void => {
+          const proceedToConfirm = async (extraWarn: string, trashConsented: boolean): Promise<void> => {
+            // 0.645.0 (D, group 1, step 6): sealed leftovers nothing could
+            // open once the key is gone (old copies a split left, pieces no
+            // locked note uses, bookkeeping) are listed here and go to the
+            // trash with the removal. No password needed.
+            let leftoverWords = "";
+            try { leftoverWords = removalLeftoverWords(await leftoversForRemoval(this.plugin)); } catch { /* listed again at confirm */ }
             new TypeToConfirmModal(this.app, {
               title: "Remove encryption?",
-              body: `This erases the encryption key for this vault. No locked notes/folders exist, so your live content is safe.${extraWarn} You'll need to set a new password to encrypt again later, and anything previously exported with this key stays locked to its passphrase.`,
+              body: `This erases the encryption key for this vault. No locked notes/folders exist, so your live content is safe.${extraWarn}${leftoverWords} You'll need to set a new password to encrypt again later, and anything previously exported with this key stays locked to its passphrase.`,
               phrase: "REMOVE ENCRYPTION",
               confirmText: "Remove encryption",
               onConfirm: async () => {
@@ -5957,7 +6263,9 @@ export class StashpadSettingTab extends PluginSettingTab {
                 // delete could have synced in while the modal sat open.
                 const now = await this.plugin.encryptionStateStrict();
                 if (now.live) {
-                  new Notice("Locked notes appeared while this dialog was open — removal cancelled. Decrypt everything first.", 10000);
+                  new Notice(now.liveOther
+                    ? "Locked notes appeared while this dialog was open — removal cancelled. Decrypt everything first."
+                    : "Locked notes waiting to be put back appeared while this dialog was open — removal cancelled. Press “Remove all encryption” again to see what to do.", 10000);
                   return;
                 }
                 if (now.trash && !trashConsented) {
@@ -5975,7 +6283,14 @@ export class StashpadSettingTab extends PluginSettingTab {
                 // another device can keep the key while the cleared marker syncs
                 // to it, turning that folder into an unmarked key (fifth blind
                 // review). createSecureFolder asks before replacing a leftover.)
-                await enc.clear(); new Notice("Encryption removed."); this.update?.();
+                // 0.645.0: the sealed leftovers go to the trash BEFORE the key
+                // (listed again now: the trash purge above freed parts its
+                // groups named). Failures don't stop the removal: what stays
+                // can't be opened by anyone once the key is gone.
+                const lo = await trashLeftoversForRemoval(this.plugin);
+                await enc.clear();
+                new Notice(`Encryption removed.${lo.moved ? ` ${lo.moved} leftover encrypted file${lo.moved === 1 ? "" : "s"} went to the trash.` : ""}${lo.failed ? ` ${lo.failed} couldn't be moved and stay where they are (nothing can open them now).` : ""}`, lo.failed ? 12000 : undefined);
+                this.update?.();
               },
             }).open();
           };
@@ -5994,13 +6309,13 @@ export class StashpadSettingTab extends PluginSettingTab {
                 new Notice("Some encrypted-trash items couldn't be decrypted — removal cancelled. Check the trash tab and try again.", 10000);
                 return;
               }
-              proceedToConfirm(n > 0 ? ` (${n} trash item${n === 1 ? "" : "s"} were decrypted back to their folders.)` : "", true);
+              void proceedToConfirm(n > 0 ? ` (${n} trash item${n === 1 ? "" : "s"} were decrypted back to their folders.)` : "", true);
             };
             const confirmDiscard = (): void => {
               new ConfirmModal(this.app, "Discard encrypted trash?",
                 "The encrypted-trash items will be PERMANENTLY lost the moment the key is erased — there is no recovery. Continue?",
                 "Confirm",
-                (discard) => { if (discard) proceedToConfirm(" ⚠️ The encrypted trash is being permanently discarded.", true); },
+                (discard) => { if (discard) void proceedToConfirm(" ⚠️ The encrypted trash is being permanently discarded.", true); },
                 "Cancel",
                 // Esc on the fork above routes here — focus Cancel so a reflex
                 // Enter can't confirm the permanent discard. 0.140.11
@@ -6013,8 +6328,10 @@ export class StashpadSettingTab extends PluginSettingTab {
               "Discard trash").open();
             return;
           }
-          // Nothing encrypted at all → clean removal.
-          proceedToConfirm("", false);
+          // Nothing encrypted at all → clean removal. Awaited (blind review,
+          // 0.645.0): the confirm now scans for leftovers first, and the busy
+          // guard must hold until its window is open.
+          await proceedToConfirm("", false);
         };
         // 0.136.0: loading button — the state check can take a while on slow
         // (network) drives, and spam-clicks used to queue several removal runs
@@ -6081,9 +6398,9 @@ export class StashpadSettingTab extends PluginSettingTab {
       // (0.143.0: vault-wide setup/unlock/change-device/shared-password/collaborator
       // UI is gone — encryption is strictly per-folder. Share a folder by handing
       // over its folder password out-of-band.)
-    }, ["encryption", "encrypt", "password", "passphrase", "lock", "unlock", "key", "security", "private", "folder", "share", "keyfile", "retire"]));
+    }, ["encryption", "encrypt", "password", "passphrase", "lock", "unlock", "key", "security", "private", "folder", "share", "keyfile", "retire", "lockable", "lockable folder", "encrypted folder", "per-folder encryption"]));
 
-    items.push(this.headingDef("Encrypted-note defaults", "Global defaults for previously-encrypted notes. Per-folder encryption + trash options live under “Per-Folder Passwords” below."));
+    items.push(this.headingDef("Encrypted-note defaults", "Global defaults for previously-encrypted notes. Each lockable folder's lock, archive and trash options live under “Per-Folder Passwords” below."));
     // (0.143.0: the vault-wide "Encrypt items sent to trash" / "Encrypt trash
     // filenames" toggles are gone — encryption is per-folder, so trash encryption
     // is set per folder under "Per-Folder Passwords" (the "Encrypt trashed notes"
@@ -6113,9 +6430,9 @@ export class StashpadSettingTab extends PluginSettingTab {
     items.push(this.headingDef("Archive", "Every folder has its own “archive” subfolder: “Move selection to archive” tucks notes into it, archived notes drop out of search, and everything shows up in the aggregated Archived view. Whether a folder's archive is encrypted is set per folder under “Per-Folder Passwords” below (“Encrypt archived notes”)."));
 
     // ---- Per-folder passwords (per-folder overhaul) — below the global settings ----
-    items.push(this.sectionDef("Per-Folder Passwords", "Give a folder its own password (a separate key) so you can share just that folder with collaborators. Folders without their own password use the vault password.", (host) => {
+    items.push(this.sectionDef("Per-Folder Passwords", "Give a folder its own password (a separate key) to make it a lockable folder, so you can share just that folder with collaborators. A secure folder's password and key are managed here too (new ones are made from the folder picker). A folder without a password of its own, or a parent folder's, isn't encrypted.", (host) => {
       this.renderPerFolderEncryption(host);
-    }, ["folder", "per-folder", "password", "encrypt", "key", "share", "collaborator", "archive", "unlock", "lock"]));
+    }, ["folder", "per-folder", "password", "encrypt", "key", "share", "collaborator", "archive", "unlock", "lock", "lockable", "lockable folder", "encrypted folder", "secure folder"]));
 
     return items;
   }
@@ -6405,11 +6722,18 @@ export class StashpadSettingTab extends PluginSettingTab {
    *    list of [swatch | hex | alias text input] rows
    */
   private renderColorAliasesSection(parent: HTMLElement): void {
-    const stashpads = this.plugin.discoverStashpadFolders();
+    // 0.632.0: secure folders aren't listed. Their colours live in each note's
+    // sealed header, and an alias typed here would be saved in plain settings
+    // (synced), so nothing about a secure folder's colours is kept here.
+    // "Recolor across all Stashpads" still reaches the open ones.
+    const stashpads = this.plugin.plainStashpadFolders();
+    const secureCount = this.plugin.discoverStashpadFolders().length - stashpads.length;
     if (stashpads.length === 0) {
       new Setting(parent)
         .setName("Color aliases per Stashpad")
-        .setDesc("No Stashpads discovered yet — create one above first.");
+        .setDesc(secureCount > 0
+          ? "Secure folders don't have color aliases (they'd be saved unencrypted in settings). Create a normal Stashpad to use them."
+          : "No Stashpads discovered yet — create one above first.");
       return;
     }
 
@@ -6440,7 +6764,7 @@ export class StashpadSettingTab extends PluginSettingTab {
     // deliberate, not something you discover after doing it.
     new Setting(parent)
       .setName("Recolor across all Stashpads")
-      .setDesc("When you click a color swatch below to recolor, apply it to EVERY Stashpad instead of just the one selected above. Colors usually mean the same thing everywhere, so this is for \u201cchange every red note to orange\u201d. Off by default.")
+      .setDesc("When you click a color swatch below to recolor, apply it to EVERY Stashpad instead of just the one selected above. Colors usually mean the same thing everywhere, so this is for \u201cchange every red note to orange\u201d. Secure folders that are open are recolored too (undo it from that folder's tab); locked ones are left as they are. Off by default.")
       .addToggle((t) => t
         .setValue(this.plugin.settings.bulkRecolorAllFolders)
         .onChange(async (v) => {
@@ -7073,17 +7397,23 @@ export class StashpadSettingTab extends PluginSettingTab {
           let touched: number;
           if (vaultWide) {
             const res = await this.plugin.recolorEverywhere(hex, newColor ?? null);
-            touched = res.total;
+            touched = res.total + res.secure.notes;
             const folders = Object.keys(res.byFolder);
-            if (touched > 0) {
+            // 0.632.0: open secure folders are recoloured too; they're
+            // reported by counts only (never a folder or note name).
+            const secureText = secureRecolorSummary(res.secure);
+            const lines: string[] = [];
+            if (res.total > 0) {
               // Name the folders. A bare total hides that one folder may
               // account for all of it — and this write crossed folders the
               // user was not looking at, so it has to say where it landed.
               const where = folders.length <= 3
                 ? folders.join(", ")
                 : `${folders.slice(0, 3).join(", ")} +${folders.length - 3} more`;
-              new Notice(`Recolored ${touched} note${touched === 1 ? "" : "s"} across ${folders.length} Stashpad${folders.length === 1 ? "" : "s"}: ${where}`);
+              lines.push(`Recolored ${res.total} note${res.total === 1 ? "" : "s"} across ${folders.length} Stashpad${folders.length === 1 ? "" : "s"}: ${where}`);
             }
+            if (secureText) lines.push(`Secure folders: ${secureText}.`);
+            if (lines.length) new Notice(lines.join("\n"), res.secure.locked || res.secure.unavailable || res.secure.failed ? 8000 : undefined);
           } else {
             touched = await this.plugin.recolorAllInFolder(folder, hex, newColor ?? null);
             if (touched > 0) new Notice(`Recolored ${touched} note${touched === 1 ? "" : "s"}.`);

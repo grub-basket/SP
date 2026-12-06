@@ -1,3 +1,4 @@
+import { isConverting } from "./convert-busy";
 import { trashVaultFile } from "./trash";
 import { TFile, TFolder, type TAbstractFile } from "obsidian";
 import { notify } from "./notify";
@@ -8,6 +9,7 @@ import { formatDateOnly } from "./format";
 import { bodyToSlug, buildFilename, datePrefixFor, createdMsOf } from "./slug-service";
 import { splitFrontmatter, serializeNote, importStashZip, STASH_EXT } from "./stash-package";
 import { SECURE_NOTE_EXT } from "./secure-note-format";
+import { SECURE_FILE_EXT } from "./secure-file-format";
 import { resolveStashBytes, isEncryptedStash } from "./stash-crypto";
 import { secretIdForStashName } from "./passphrase";
 import { ConfirmModal, ImportDupChoiceModal } from "./modals";
@@ -18,6 +20,7 @@ const RESERVED_SUBFOLDERS = new Set([
   "_attachments", "_authors", "_exports", "_imports", "_processed", "_failed-imports", "_archive",
   ".archive", // legacy (pre-0.79.10) — keep ignoring any that exist
   "archive", "trash", // 0.136.0: per-folder archive/trash subfolders
+  "_locked", "_old-bundles", // 0.636.0: split locked notes' sealed parts; parked old bundles
 ]);
 
 /** 0.584.1: the export folder is a setting ("_exports" by default), and a renamed
@@ -41,7 +44,15 @@ export function exportSubfolderName(exportFolder: string | undefined): string {
 // folder's key into `_attachments/` and wrap it in a note.
 // 0.616.0: `stashsec` = one sealed note of a secure folder (secure-note-format.ts).
 // Auto-import would otherwise treat it as a dropped file and wrap it in a note.
-const NON_NOTE_EXTENSIONS = new Set([STASH_EXT, "edtz", "stashenc", "stashmeta", "stashkey", SECURE_NOTE_EXT]);
+// 0.630.0: `stashatt` = one sealed attached file of a secure folder
+// (secure-file-format.ts), the same way.
+// 0.636.0: `stashpart` = one sealed part of a split locked subtree
+// (locked-group.ts); `stashold` / `stasholdmeta` = a parked old bundle and its
+// sidecar in `_old-bundles/`; `stashsplit` = the temporary index of a split
+// cut short (blind review round 1: auto-import adopted it, hiding the notes).
+// 0.643.0: `stashclaim` = a device's "splitting this folder" claim
+// (split-claim.ts).
+const NON_NOTE_EXTENSIONS = new Set([STASH_EXT, "edtz", "stashenc", "stashmeta", "stashkey", SECURE_NOTE_EXT, SECURE_FILE_EXT, "stashpart", "stashold", "stasholdmeta", "stashsplit", "stashclaim"]);
 
 /** 0.604.1: how a sweep cooperates with Rebootstrap. `skip` names what it must
  *  leave alone; `made` collects the note paths it really created. */
@@ -148,6 +159,53 @@ export class ImportService {
     this.arm();
   }
 
+  /** 0.629.0 (secure folders step 5): true when `f` is a secure folder or has
+   *  one somewhere inside it. A folder import (a dropped folder, or the loose
+   *  folder sweep run by auto-import and Rebootstrap) must never take one: its
+   *  Home would become a note of the outer folder and its encrypted notes
+   *  would be moved to _archive. Secure folders don't nest in a Stashpad
+   *  folder (design §10b), but one moved in outside Obsidian or arriving by
+   *  sync can still land there. */
+  /** 0.629.0: holdsSecureFolder, and when it says yes, tell the user once per
+   *  folder per session (the 5-minute sweep would otherwise repeat it, and a
+   *  silent skip looks like import is broken). Names only. */
+  private refusesSecure(f: TFolder): boolean {
+    // 0.637.0 (Convert to secure folder, blind review round 33): a folder in
+    // one being converted (its new `_trash` or files folder, made before the
+    // folder is on hold) is the run's own: never imported. Silent.
+    if (isConverting(f.parent?.path ?? "")) return true;
+    if (!this.holdsSecureFolder(f)) return false;
+    if (!this.secureRefusalShown.has(f.path)) {
+      this.secureRefusalShown.add(f.path);
+      const name = f.name, into = f.parent?.name || "this folder";
+      notify(`“${name}” is or holds a secure folder, so it wasn't imported into “${into}”. Secure folders can't sit inside a Stashpad folder: move it out to open it.`);
+    }
+    return true;
+  }
+  private secureRefusalShown = new Set<string>();
+
+  /** 0.629.0: a file or folder arriving INSIDE a dropped folder that is still
+   *  waiting to be imported means the folder is still being copied: start the
+   *  wait again, so the queue decides once the copy has settled. Otherwise a
+   *  slow copy of a secure folder (its plain Home first, its encrypted notes
+   *  later) could be imported before it can be recognised. */
+  noteArrivalInside(path: string): void {
+    if (!this.pendingFolders.size) return;
+    for (const f of this.pendingFolders.keys()) {
+      if (path.startsWith(`${f}/`)) { this.pendingFolders.set(f, Date.now()); this.arm(); return; }
+    }
+  }
+
+  private holdsSecureFolder(f: TFolder): boolean {
+    if (this.plugin.secureFolderOf(f.path)) return true;
+    const p = f.path.replace(/\/+$/, "").toLowerCase();
+    // Only secure folders that are actually there below it: a marker can
+    // outlive its folder (deleted, renamed elsewhere), and a stale one must
+    // not quietly stop an ordinary import at one of its old parents.
+    return this.plugin.secureMarkerFolders().some((s) =>
+      s.toLowerCase().startsWith(`${p}/`) && this.app.vault.getAbstractFileByPath(s) instanceof TFolder);
+  }
+
   /** 0.79.2: a folder dropped directly into a Stashpad folder root. Its
    *  files are imported (flattened) and the whole original folder is then
    *  moved to `_archive`. Non-reserved direct children of a Stashpad root
@@ -161,6 +219,7 @@ export class ImportService {
     if (!this.plugin.discoverStashpadFolders().includes(parent)) return;
     if (this.plugin.secureFolderOf(parent)) return;   // 0.618.0: the secure hold
     if (this.isReservedSubfolder(folder.name)) return;
+    if (this.refusesSecure(folder)) return;   // 0.629.0: never take a secure folder apart
     this.pendingFolders.set(folder.path, Date.now());
     this.arm();
   }
@@ -301,7 +360,9 @@ export class ImportService {
       this.pendingFolders.clear();
       const folders = folderPaths
         .map((p) => this.app.vault.getAbstractFileByPath(p))
-        .filter((f): f is TFolder => f instanceof TFolder)
+        // 0.629.0: checked again here, not only when queued: a copied secure
+        // folder's encrypted notes can arrive after the folder itself.
+        .filter((f): f is TFolder => f instanceof TFolder && !this.refusesSecure(f))
         .map((f) => ({ folder: f, files: this.filesUnder(f.path) }))
         .filter((x) => x.files.length > 0);   // skip empty folders (e.g. manual mkdir)
 
@@ -387,6 +448,10 @@ export class ImportService {
         }
       }
       for (const { folder } of folders) {
+        // 0.629.0: checked once more right before the import: a confirm or a
+        // duplicate question above can wait on the user while a slow copy's
+        // .stashsec (or its Home's secure mark) arrives.
+        if (this.refusesSecure(folder)) continue;
         try {
           const rec = await this.importFolder(folder);
           if (rec && rec.kind === "folder") {
@@ -720,7 +785,26 @@ export class ImportService {
    *  the archived markdown / file / folder back), and recreate any notes
    *  that "Replace existing" removed. */
   private async undo(records: ImportRecord[], replaced: Array<{ path: string; content: string }> = []): Promise<void> {
+    // 0.637.0 (blind review round 50): nothing goes back into a folder that
+    // was made a secure folder since (or is being converted). The import's
+    // notice stays on screen, and another folder's undo history can hold an
+    // import whose "Replace existing" removed a note in it: undoing would
+    // write that note, or move the imported original, back in as plain
+    // text. Those parts are skipped and said; the rest is undone.
+    const sealedFolders = new Set<string>();
+    const intoSecure = (path: string): boolean => {
+      const at = this.plugin.secureFolderOf(path);
+      if (at) { sealedFolders.add(at); return true; }
+      const parts = path.replace(/^\/+|\/+$/g, "").split("/");
+      for (let i = parts.length; i > 0; i--) {
+        const dir = parts.slice(0, i).join("/");
+        if (isConverting(dir)) { sealedFolders.add(dir); return true; }
+      }
+      return false;
+    };
+    let skipped = 0;
     for (const r of records) {
+      if (intoSecure(r.folder)) { skipped++; continue; }
       try {
         if (r.kind === "md") {
           const note = this.app.vault.getAbstractFileByPath(r.notePath);
@@ -764,6 +848,7 @@ export class ImportService {
     }
     // Recreate any notes that "Replace existing" removed.
     for (const rep of replaced) {
+      if (intoSecure(rep.path)) { skipped++; continue; }
       try {
         if (!(await this.app.vault.adapter.exists(rep.path))) {
           await this.app.vault.create(rep.path, rep.content);
@@ -772,7 +857,11 @@ export class ImportService {
         console.warn("[Stashpad] import undo: couldn't restore replaced note", rep.path, e);
       }
     }
-    notify(`Undid import of ${records.length} file(s).`);
+    if (!skipped) { notify(`Undid import of ${records.length} file(s).`); return; }
+    const names = [...sealedFolders].map((x) => `“${x.split("/").pop() ?? x}”`).join(", ");
+    notify(skipped === records.length + replaced.length
+      ? `Nothing to undo: ${names} ${sealedFolders.size === 1 ? "is a secure folder now" : "are secure folders now"}.`
+      : `Undid the import, except ${skipped} part${skipped === 1 ? "" : "s"} in ${names}, which ${sealedFolders.size === 1 ? "is a secure folder now" : "are secure folders now"} (left as ${skipped === 1 ? "it is" : "they are"}).`, 10000);
   }
 
   /** 0.79.4 / 0.80.1: open the OS file picker, copy the chosen files into
@@ -887,7 +976,7 @@ export class ImportService {
     const stillArriving = (f: TFolder): boolean => !!skip && (skip(f)
       || f.children.some((c) => (c instanceof TFolder ? stillArriving(c) : skip(c))));
     const subs = rootFolder.children.filter(
-      (c): c is TFolder => c instanceof TFolder && !this.isReservedSubfolder(c.name) && !stillArriving(c),
+      (c): c is TFolder => c instanceof TFolder && !this.isReservedSubfolder(c.name) && !stillArriving(c) && !this.refusesSecure(c),
     );
     if (subs.length === 0) return 0;
     await this.plugin.importLog.load();
