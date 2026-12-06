@@ -778,6 +778,10 @@ async function rejoinHeldBackChildren(app: App, folder: string, pairs: readonly 
 /** 0.636.0: a split subtree with files that won't open on this device (not
  *  there, or there but not opening). Unlock refuses with this (nothing changed)
  *  unless the caller passes `allowMissing`, after asking the person. */
+/** 0.647.0: an unlock refused because the locked notes are stored twice
+ *  (main.ts splitCopyHasTwin), so bulk unlocks can say so. */
+export class StoredTwiceError extends Error {}
+
 export class UnreadablePartsError extends Error {
   constructor(readonly missing: number, readonly damaged: number) {
     const n = missing + damaged;

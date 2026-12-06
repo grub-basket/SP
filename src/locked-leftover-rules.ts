@@ -52,7 +52,10 @@ export interface LeftoverFacts {
   /** `_locked/<id>/` folders in scope; `newest` = newest part's mtime. */
   partDirs: { path: string; id: string; newest: number | null }[];
   /** `.stashsplit` files in scope. */
-  tmps: { path: string; id: string | null; blobThere: boolean; parkedThere: boolean; foreignFresh: boolean }[];
+  tmps: { path: string; id: string | null; blobThere: boolean; parkedThere: boolean; foreignFresh: boolean;
+    /** 0.647.0: the locked file at the temp's name is a split index of the
+     *  SAME group (the temp's own finished split; its removal didn't sync). */
+    blobSameGroup?: boolean }[];
   /** Sets of split indexes in scope holding the same notes (both open), each
    *  with whether it's the "real" one (has a sidecar or registry entry). */
   twice: { path: string; id: string; primary: boolean }[][];
@@ -107,7 +110,11 @@ export function classifyLeftovers(f: LeftoverFacts, now: number): LeftoverPlan {
     // Re-review: with the locked file back under the name too, Split can't
     // finish it (it reports "an unfinished split of other notes uses this
     // name"), so don't send the person there.
-    if (t.parkedThere && t.blobThere && !t.foreignFresh) { plan.keep.push({ kind: "split-name-taken", path: t.path }); continue; }
+    // 0.647.0 (review low): unless the locked file there is this temp's own
+    // finished split (same group): then the temp is a spare copy of that
+    // index (its parts are the index's, so they stay), handled below.
+    if (t.parkedThere && t.blobThere && !t.foreignFresh && !t.blobSameGroup) { plan.keep.push({ kind: "split-name-taken", path: t.path }); continue; }
+    if (t.parkedThere && t.blobThere && !t.foreignFresh && t.blobSameGroup) { plan.remove.push({ kind: "dropped-split", paths: [t.path] }); continue; }
     if (t.foreignFresh || t.parkedThere) { plan.keep.push({ kind: "unfinished-split", path: t.path }); continue; }
     if (!t.id && blind) { plan.keep.push({ kind: "blocked-unreadable", path: t.path }); continue; }
     const paths = [t.path];

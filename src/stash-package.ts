@@ -621,8 +621,12 @@ export async function importFromFileMap(
       // link so nesting is restored; otherwise it's a bundle root → reparent/ROOT.
       // 0.642.0: unless a partial unlock held that parent back: then a note
       // here with the same id is a different note.
-      const held = opts.heldBackParents?.has(readId(oldParent) ?? "") ?? false;
-      newParent = existingIds.has(oldParent) && !held ? oldParent : (opts.reparentRootsTo ?? ROOT_ID);
+      // 0.647.0 (review low): the destination's ids are strings, so read a
+      // `parent:` that YAML turned into a number the same way (readId), as
+      // heldBackParents does; it was compared raw and missed its parent.
+      const opId = readId(oldParent);
+      const held = opts.heldBackParents?.has(opId ?? "") ?? false;
+      newParent = opId !== null && existingIds.has(opId) && !held ? opId : (opts.reparentRootsTo ?? ROOT_ID);
     }
 
     // Rewrite body: ![[basename]] -> ![[<routed path>]] (the _attachments copy,

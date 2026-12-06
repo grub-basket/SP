@@ -6175,6 +6175,22 @@ export class StashpadSettingTab extends PluginSettingTab {
         // good; the window keeps Delete as the explicit way out).
         const parkedWords = (n: number): string => n <= 0 ? "" :
           `\n\n${n === 1 ? "1 group" : `${n} groups`} of locked notes couldn't be read when ${n === 1 ? "it was" : "they were"} unlocked and ${n === 1 ? "is" : "are"} waiting to be put back: ${n === 1 ? "it exists" : "they exist"} nowhere else, and “Decrypt everything” unlocks the rest but can't open ${n === 1 ? "it" : "them"}. “Delete locked content” destroys ${n === 1 ? "it" : "them"} too. To keep ${n === 1 ? "it" : "them"}, press Esc here, then Cancel in the window that follows, and use “Put back unread notes…” first (Per-Folder Passwords, pick the folder).`;
+        // 0.647.0 (review lows): the steps that run after the click's busy
+        // guard has let go (a window's answer: Decrypt everything, Delete
+        // locked content, Decrypt trash, Discard trash) hold it themselves
+        // until the next window is open, so the button can't start a second run.
+        const whileBusy = async (f: () => Promise<void>): Promise<void> => {
+          if (removalBusy) return;
+          removalBusy = true;
+          b.setDisabled(true);
+          b.buttonEl.addClass("stashpad-btn-loading");
+          try { await f(); }
+          finally {
+            removalBusy = false;
+            b.setDisabled(false);
+            b.buttonEl.removeClass("stashpad-btn-loading");
+          }
+        };
         const runRemoval = async (): Promise<void> => {
           // 0.112.0: authoritative-but-cheap state check (in-memory index + two
           // folder listings of `_deleted/` and `.trash/`) instead of the old full
@@ -6190,9 +6206,11 @@ export class StashpadSettingTab extends PluginSettingTab {
                 "Delete locked content forever",
                 async (del) => {
                   if (!del) return;
-                  const n = await this.plugin.purgeAllLockedContent();
-                  new Notice(`Deleted ${n} locked item${n === 1 ? "" : "s"}.`);
-                  void runRemoval();
+                  await whileBusy(async () => {
+                    const n = await this.plugin.purgeAllLockedContent();
+                    new Notice(`Deleted ${n} locked item${n === 1 ? "" : "s"}.`);
+                    await runRemoval();
+                  });
                 },
                 "Cancel",
                 // Irreversible — focus Cancel so a stray Enter (e.g. after an Esc
@@ -6207,11 +6225,13 @@ export class StashpadSettingTab extends PluginSettingTab {
                 // can't clear (a split cut short) and say what to do.
                 const leftovers = this.plugin.lockedLeftoverWords();
                 new Notice(after.liveOther
-                  ? (leftovers ? `Removal cancelled. ${leftovers}` : "Some notes are still locked (decryption was cancelled or failed) — removal cancelled.")
+                  // 0.647.0 (review low): with a split cut short, still say that
+                  // anything else still locked couldn't be decrypted.
+                  ? (leftovers ? `Removal cancelled: some notes are still locked. ${leftovers} Anything else still locked couldn't be decrypted (cancelled or failed): run “Decrypt everything” again.` : "Some notes are still locked (decryption was cancelled or failed) — removal cancelled.")
                   : `Removal cancelled: locked notes are waiting to be put back (${after.parked}). Use “Put back unread notes…” (Per-Folder Passwords, pick the folder), or, if you don't need them, press “Remove all encryption” again and choose “Delete locked content”.`, leftovers ? 20000 : 12000);
                 return;
               }
-              void runRemoval();
+              await runRemoval();
             };
             // Review round 5: when parked groups are ALL that's locked,
             // "Decrypt everything" has nothing to do, so the main button is OK
@@ -6233,7 +6253,7 @@ export class StashpadSettingTab extends PluginSettingTab {
                 // 0.644.0: a split cut short isn't cleared by Decrypt everything.
                 + (this.plugin.lockedLeftoverWords() ? `\n\n${this.plugin.lockedLeftoverWords()}` : ""),
               "Decrypt everything",
-              (decrypt) => { if (decrypt) void decryptAll(); else deleteAllLocked(); },
+              (decrypt) => { if (decrypt) void whileBusy(decryptAll); else deleteAllLocked(); },
               "Delete locked content").open();
             return;
           }
@@ -6289,7 +6309,7 @@ export class StashpadSettingTab extends PluginSettingTab {
                 // can't be opened by anyone once the key is gone.
                 const lo = await trashLeftoversForRemoval(this.plugin);
                 await enc.clear();
-                new Notice(`Encryption removed.${lo.moved ? ` ${lo.moved} leftover encrypted file${lo.moved === 1 ? "" : "s"} went to the trash.` : ""}${lo.failed ? ` ${lo.failed} couldn't be moved and stay where they are (nothing can open them now).` : ""}`, lo.failed ? 12000 : undefined);
+                new Notice(`Encryption removed.${lo.moved ? ` ${lo.moved} leftover encrypted item${lo.moved === 1 ? "" : "s"} (files and folders of pieces) went to the trash.` : ""}${lo.failed ? ` ${lo.failed} couldn't be moved and stay where they are (nothing can open them now).` : ""}`, lo.failed ? 12000 : undefined);
                 this.update?.();
               },
             }).open();
@@ -6301,7 +6321,7 @@ export class StashpadSettingTab extends PluginSettingTab {
             // recommended — restores them to their folders) vs Discard trash
             // (→ a second Cancel/Confirm step before anything is lost). Esc on
             // this modal routes to the Discard confirm, which is cancelable.
-            const decryptThenRemove = async (): Promise<void> => {
+            const decryptThenRemove = (): Promise<void> => whileBusy(async () => {
               const n = await this.plugin.restoreAllTrash();
               // Authoritative re-check — restore removes blobs via raw adapter
               // (no vault event), so confirm `_deleted/` is actually empty.
@@ -6309,13 +6329,13 @@ export class StashpadSettingTab extends PluginSettingTab {
                 new Notice("Some encrypted-trash items couldn't be decrypted — removal cancelled. Check the trash tab and try again.", 10000);
                 return;
               }
-              void proceedToConfirm(n > 0 ? ` (${n} trash item${n === 1 ? "" : "s"} were decrypted back to their folders.)` : "", true);
-            };
+              await proceedToConfirm(n > 0 ? ` (${n} trash item${n === 1 ? "" : "s"} were decrypted back to their folders.)` : "", true);
+            });
             const confirmDiscard = (): void => {
               new ConfirmModal(this.app, "Discard encrypted trash?",
                 "The encrypted-trash items will be PERMANENTLY lost the moment the key is erased — there is no recovery. Continue?",
                 "Confirm",
-                (discard) => { if (discard) void proceedToConfirm(" ⚠️ The encrypted trash is being permanently discarded.", true); },
+                (discard) => { if (discard) void whileBusy(() => proceedToConfirm(" ⚠️ The encrypted trash is being permanently discarded.", true)); },
                 "Cancel",
                 // Esc on the fork above routes here — focus Cancel so a reflex
                 // Enter can't confirm the permanent discard. 0.140.11

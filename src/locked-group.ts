@@ -301,8 +301,13 @@ async function writeVerified(a: GroupAdapter, path: string, bytes: Uint8Array): 
   const back = await readOrNull(a, path);
   if (!back || !sameBytes(back, bytes)) {
     // Never leave a half-written file behind (an index that won't open would
-    // show as a locked note that can't be unlocked).
-    try { await a.remove(path); } catch { /* the plaintext is still intact */ }
+    // show as a locked note that can't be unlocked). 0.647.0 (review low):
+    // unless what's there now is another group's file (another device's,
+    // synced in over ours): that one isn't this write's to remove.
+    // (Review low: a one-file locked bundle there is someone else's too.)
+    const backId = back ? groupIdOf(back) : null;
+    const theirs = !!back && (backId !== null ? backId !== groupIdOf(bytes) : isEncryptedStash(back) && !isEncryptedStash(bytes));
+    if (!theirs) { try { await a.remove(path); } catch { /* the plaintext is still intact */ } }
     throw new Error("A locked file on disk doesn't match what was written (bad write?). Nothing was deleted.");
   }
 }

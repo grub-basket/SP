@@ -49,7 +49,7 @@ import {
 } from "./secure-convert";
 import {
   STASHENC_EXT, STASHMETA_EXT, STASHPACK_EXT, companionFilesFor, gatherSubtreeCompanions,
-  purgeBundledPlaintext, readDeletedMeta, readFolderSubtreeNodes, unlockRawFolderInto, type SubtreeNode,
+  purgeBundledPlaintext, readDeletedMeta, readFolderSubtreeNodes, unlockRawFolderInto, StoredTwiceError, type SubtreeNode,
 } from "./encryption-ops";
 import {
   LOCKED_PARTS_DIR, OLD_BUNDLES_DIR, SPLIT_TMP_EXT, groupDirOf, isGroupIndex, readLockedEntries,
@@ -406,7 +406,7 @@ export async function scanConvert(plugin: StashpadPlugin, folder: string): Promi
         continue;
       }
       if (ext === STASHMETA_EXT || isStashpadSidecar(p)) { bookkeeping.push(p); continue; }
-      if (ext === SPLIT_TMP_EXT) { block("A split into separate files was cut short here. Finish it first (Split into separate files).") ; continue; }
+      if (ext === SPLIT_TMP_EXT) { block("A split into separate files was cut short here. Finish it first (Split into separate files; “Clean up leftovers…” shows if it can simply go or can't be finished from here).") ; continue; }
       if (ext === SECURE_NOTE_EXT || isSecureNoteStagingFile(p)) { leftovers.push(p); continue; }
       block("Some files in it aren't notes or attached files. Move them out first.", r);
       continue;
@@ -426,7 +426,7 @@ export async function scanConvert(plugin: StashpadPlugin, folder: string): Promi
     // against the groups found, blind review round 3).
     if (top === LOCKED_PARTS_DIR) { partFiles.push(p); continue; }
     if (top === OLD_BUNDLES_DIR) {
-      if (ext === SPLIT_TMP_EXT) block("A split into separate files was cut short here. Finish it first (Split into separate files).");
+      if (ext === SPLIT_TMP_EXT) block("A split into separate files was cut short here. Finish it first (Split into separate files; “Clean up leftovers…” shows if it can simply go or can't be finished from here).");
       else if (ext === CLAIM_EXT) {
         // 0.643.0: a device's "splitting this folder" claim. Another device's,
         // still in force: wait for its split. Otherwise (this device's left
@@ -456,7 +456,7 @@ export async function scanConvert(plugin: StashpadPlugin, folder: string): Promi
       // Sidecars: plain titles of deleted groups. Removed after the switch
       // (a sealed group's goes when it's parked, a plain one's with it).
       if (ext === STASHMETA_EXT) { bookkeeping.push(p); continue; }
-      if (ext === SPLIT_TMP_EXT) { block("A split into separate files was cut short here. Finish it first (Split into separate files)."); continue; }
+      if (ext === SPLIT_TMP_EXT) { block("A split into separate files was cut short here. Finish it first (Split into separate files; “Clean up leftovers…” shows if it can simply go or can't be finished from here)."); continue; }
       if (ext === STASHENC_EXT || ext === STASHPACK_EXT) {
         const meta = await readDeletedMeta(app, p);
         if (meta && meta.kind !== "deleted") { block("Its trash holds a deleted folder or Obsidian trash, not deleted notes. Restore or delete it first (Deleted notes).", r); continue; }
@@ -2490,7 +2490,7 @@ export async function openUnlockChanged(plugin: StashpadPlugin, folder: string, 
       const key = plugin.encryption.getSecureKey(f);
       if (!key) { notify(`Open “${baseName(f)}” first (unlock it), then try again.`); return; }
       const deks = [key.dek, ...(key.previous ?? []).map((k) => k.dek)];
-      let ok = 0, bad = 0, partial = 0, alsoHere = 0, rawOk = 0, fromTrash = 0;
+      let ok = 0, bad = 0, partial = 0, alsoHere = 0, rawOk = 0, fromTrash = 0, twice = 0;
       try {
         for (const p of files) {
           // Round 54: a locked single file or folder (its sidecar says so)
@@ -2521,7 +2521,9 @@ export async function openUnlockChanged(plugin: StashpadPlugin, folder: string, 
           // Round 47: false = nothing changed (no key opens it, or a part
           // won't read); thrown = it stopped part-way.
           try { if (await plugin.unlockLockedFileWith(p, dest, deks)) { ok++; alsoHere += shared; if (wasDeleted) fromTrash++; } else bad++; }
-          catch (e) { partial++; console.warn("[Stashpad] unlock into a folder stopped part-way", errKind(e)); }
+          // 0.647.0 (review low): a copy stored twice was refused before
+          // anything changed: not "stopped part-way".
+          catch (e) { if (e instanceof StoredTwiceError) twice++; else partial++; console.warn("[Stashpad] unlock into a folder stopped part-way", errKind(e)); }
         }
       } finally { for (const d of deks) d.fill(0); }
       const where = `“${baseName(dest)}”`;
@@ -2532,6 +2534,7 @@ export async function openUnlockChanged(plugin: StashpadPlugin, folder: string, 
       if (alsoHere) parts.push(`${alsoHere} of ${alsoHere === 1 ? "those notes is" : "those notes are"} also in the secure folder (an earlier or later version): compare the two before moving ${alsoHere === 1 ? "it" : "them"} back.`);
       if (bad) parts.push(`${n(bad)} couldn't be unlocked and stay${bad === 1 ? "s" : ""} where ${bad === 1 ? "it was" : "they were"}, still encrypted.`);
       if (rawOk) parts.push(`${rawOk === 1 ? "A locked single file or folder" : `${rawOk} locked single files or folders`} (not notes) ${rawOk === 1 ? "was" : "were"} unlocked into ${where} as plain files.`);
+      if (twice) parts.push(`${n(twice)} stayed as ${twice === 1 ? "it is" : "they are"}: ${twice === 1 ? "its notes are" : "their notes are"} stored twice (two devices split the folder at the same time), and unlocking both copies would bring every note back twice. Nothing changed for ${twice === 1 ? "it" : "them"}.`);
       if (partial) parts.push(`${n(partial)} stopped part-way: some of ${partial === 1 ? "its" : "their"} notes may already be in ${where} while the locked file is still here. Check ${where} before trying again.`);
       notify(parts.join(" ") || "Nothing was unlocked.", 12000);
       // Round 25: their names (titles) in Obsidian's recent files list go too.

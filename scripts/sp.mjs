@@ -52,13 +52,13 @@ import { dirname, resolve, join, basename } from "node:path";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "..");
 const ROOT_ID = "__root__";
-// Mirror of RESERVED_SUBFOLDER_NAMES / SUBFOLDER_ONLY_RESERVED_NAMES in src/types.ts,
-// plus a secure folder's own subfolders (SECURE_TRASH_DIR "_trash",
-// SECURE_OLD_KEY_DIR "_old-key"; its attachments share "_attachments").
+// Mirror of RESERVED_SUBFOLDER_NAMES / SUBFOLDER_ONLY_RESERVED_NAMES in src/types.ts.
+// 0.647.0 (review low): no longer "_trash" / "_old-key" too: in a plain folder
+// the plugin shows a subfolder of that name, and a secure folder (where they
+// are its own) is refused before any listing.
 const RESERVED = new Set([
   "_attachments", "_authors", "_exports", "_imports", "_processed", "_failed-imports",
   "_archive", ".archive", "_locked", "_old-bundles", "archive", "trash",
-  "_trash", "_old-key",
 ]);
 const SECURE_NOTE_EXT = ".stashsec";   // src/secure-note-format.ts
 const SECURE_FILE_EXT = ".stashatt";   // src/secure-file-format.ts
@@ -96,13 +96,16 @@ function countExt(dir, ext, recurse) {
 function secureFacts() {
   if (!existsSync(FOLDER_ABS)) return null;
   let marked = false;
-  try {
-    for (const e of readdirSync(FOLDER_ABS)) {
-      if (!e.endsWith(".md")) continue;
+  let names = [];
+  try { names = readdirSync(FOLDER_ABS); } catch { /* unreadable: decided by the files below */ }
+  for (const e of names) {
+    if (!e.endsWith(".md")) continue;
+    // 0.647.0 (review low): one unreadable .md no longer ends the look.
+    try {
       const [fm] = parseFrontmatter(readFileSync(join(FOLDER_ABS, e), "utf8"));
       if (fm.id === ROOT_ID && fm.stashpadSecure) { marked = true; break; }
-    }
-  } catch { /* unreadable: decided by the files below */ }
+    } catch { /* skip it */ }
+  }
   const notes = countExt(FOLDER_ABS, SECURE_NOTE_EXT, false);
   if (!marked && !notes) return null;
   return {
@@ -118,6 +121,9 @@ function secureLine(s) {
 
 // ---- tiny YAML frontmatter parser (Stashpad's schema is simple) -----------
 function parseFrontmatter(text) {
+  // 0.647.0 (review low): a byte-order mark or Windows line endings (CRLF)
+  // hid the frontmatter, so a secure Home note's mark was missed.
+  text = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   if (!text.startsWith("---")) return [{}, text];
   const end = text.indexOf("\n---", 3);
   if (end < 0) return [{}, text];

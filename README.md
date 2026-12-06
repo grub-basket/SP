@@ -5,8 +5,8 @@ You type at the bottom and press Enter. Your notes stack newest-first, nest unde
 other, and turn into an outline you can drill through. You never have to invent a
 filename or pick a folder first, so you can jot something down and keep moving.
 
-It works like a running conversation with yourself that sorts itself into a tree: a
-scratchpad, an outliner and a task list in one panel.
+It works like a running conversation with yourself that sorts itself into a tree. One
+panel serves as your scratchpad, outliner and task list.
 
 > **Alpha software.** Stashpad does a lot and works for daily use, but it's young. Keep
 > backups of anything important.
@@ -46,16 +46,17 @@ helps when you want to downgrade or get a fix before it reaches the store.
 
 The composer pinned to the bottom of the panel is the core of Stashpad. You type, press
 Enter, and the note lands in the list. There's no dialog, filename or folder to choose.
-It's how a messaging app works, applied to notes. Writing something down costs almost
-nothing, so you actually do it.
+It works like a messaging app, but for notes. Writing something down takes almost no
+effort, so you actually do it.
 
 Shift+Enter adds a new line for a longer thought. An optional split-on-newlines mode
 turns one burst of typing into several separate notes. Pasting formatted text from a web
 page, a document or a chat keeps its formatting as Markdown, and pasting cells from a
 spreadsheet gives you a Markdown table instead of a picture.
 
-Everything you capture is an ordinary Markdown file with frontmatter. Nothing is in a
-proprietary format, so the rest of Obsidian can read it, and so can you in ten years.
+Everything you capture is an ordinary Markdown file with frontmatter. None of it is in a
+proprietary format, so the rest of Obsidian can read it, and you'll still be able to
+read it in ten years.
 
 ## An outliner that nests as deep as you like
 
@@ -65,8 +66,8 @@ back out. Any note can become a temporary root, so you can work inside one branc
 the rest of the tree in the way. If you'd rather see everything in one stream, there's a
 flat view mode too.
 
-Structure grows out of fast capture instead of being planned up front. Put thoughts in as
-they come, then promote, demote and rearrange them into an outline later. Or never, if the
+You don't have to plan the structure up front. Put thoughts in as they come, then
+promote, demote and rearrange them into an outline later, or never do it if the
 newest-first stack is all you need.
 
 ## Tasks and reminders
@@ -74,8 +75,8 @@ newest-first stack is all you need.
 One keystroke turns any note into a to-do with a checkbox you can tick right in the list.
 Give it a due date and Stashpad reminds you when it's due. Clicking the reminder takes you
 to the task, or you can snooze it. You can type the due date in words, like "tomorrow
-3pm". Tasks can have assignees, and a tasks panel gathers everything that's still open,
-so your notes and your to-dos live in the same place.
+3pm". Tasks can have assignees, and a tasks panel lists everything that's still open.
+Your notes and your to-dos live in the same place.
 
 > **Recurring tasks are experimental.** Repeat rules (daily, chosen days of the week or
 > month, repeat on completion) work, but they haven't been tested much across time zones,
@@ -108,7 +109,7 @@ folders you come back to. You can cut, copy and paste whole subtrees, attachment
 included, between folders. Every structural change can be undone, so reorganizing is
 never risky.
 
-Folders are easy to reshape too. If you made a small Stashpad folder in a hurry, **"Fold
+You can reshape folders too. If you made a small Stashpad folder in a hurry, **"Fold
 (merge) this folder into another folder…"** moves all of it into a bigger one, and you can
 unfold it again later. Going the other way, **"Split out into its own folder…"** turns one
 note and everything under it into a Stashpad folder of its own.
@@ -142,8 +143,8 @@ out of Stashpad, you can copy them three ways:
 
 ## Other features
 
-These extras aren't the main point of Stashpad. They're there when you need them and out
-of the way when you don't.
+These extras aren't the main point of Stashpad, and they stay out of the way until you
+need them.
 
 - **Import and export.** `.stash` bundles, optionally encrypted, carry notes and their
   attachments between vaults.
@@ -226,7 +227,7 @@ Obsidian Sync never copies files whose names start with a dot. Keep both, and do
 them. If you change the password on another device, Stashpad uses whichever of the two is
 newer.
 
-There's one catch. Because the key stays the same, someone who has your old password and
+There's one catch: because the key stays the same, someone who has your old password and
 an old copy of either key file, for example from sync history or a backup, can still
 open the folder. If you think someone learned your password, changing it isn't enough.
 Decrypt the folder, remove its encryption, then encrypt it again: that gives the folder a

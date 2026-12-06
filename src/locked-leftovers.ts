@@ -10,7 +10,7 @@ import { FuzzySuggestModal, Modal, TFolder, type App } from "obsidian";
 import type StashpadPlugin from "./main";
 import { notify } from "./notify";
 import {
-  isGroupIndex, groupIdOf, isGroupId, openGroupIndex, lockedSubtreeOpensFully, groupSignature, findStoredTwice,
+  isGroupIndex, groupIdOf, isGroupId, openGroupIndex, lockedSubtreeOpensFully, groupSignature, findStoredTwice, sameBytes,
   LOCKED_PARTS_DIR, OLD_BUNDLES_DIR, STASHOLD_EXT, SPLIT_TMP_EXT, FOREIGN_TMP_STALE_MS,
 } from "./locked-group";
 import { isEncryptedStash } from "./stash-crypto";
@@ -37,8 +37,12 @@ function ownsDir(plugin: StashpadPlugin, folder: string, dir: string): boolean {
   const f = clean(folder);
   const base = dir.endsWith(`/${OLD_BUNDLES_DIR}`) ? dir.slice(0, -OLD_BUNDLES_DIR.length - 1) : dir;
   if (base === f) return true;
-  if (!base.startsWith(`${f}/archive`) && !base.startsWith(`${f}/trash`)) return false;
-  return !plugin.encryption.ownKeyFolders().some((k) => k !== f && (base === k || base.startsWith(`${k}/`)));
+  // 0.647.0 (review low): the archive / trash folders themselves or inside
+  // them (not `archive2`, `trashcan`), and a nested own-key folder only when
+  // it's INSIDE this folder (a parent folder's key doesn't exclude anything).
+  const under = (x: string): boolean => base === x || base.startsWith(`${x}/`);
+  if (!under(`${f}/archive`) && !under(`${f}/trash`)) return false;
+  return !plugin.encryption.ownKeyFolders().some((k) => k !== f && k.startsWith(`${f}/`) && under(k));
 }
 
 async function head(plugin: StashpadPlugin, p: string): Promise<Uint8Array | null> {
@@ -133,9 +137,20 @@ export async function scanLeftovers(plugin: StashpadPlugin, folder: string, key:
       if (mine && splitScopeHas(f, p)) {
         const blob = p.replace(new RegExp(`\\.${SPLIT_TMP_EXT}$`), ".stashenc");
         const m = await mtimeOf(plugin, p);
+        const blobThere = await a.exists(blob);
+        // Review low: the WHOLE files equal, not only the group id (a damaged
+        // index with an intact header must not make the temp look spare).
+        let same = false;
+        if (blobThere && id) {
+          const bh = await head(plugin, blob);
+          if (bh && isGroupIndex(bh) && groupIdOf(bh) === id) {
+            try { same = sameBytes(new Uint8Array(await a.readBinary(blob)), new Uint8Array(await a.readBinary(p))); } catch { same = false; }
+          }
+        }
         facts.tmps.push({
           path: p, id,
-          blobThere: await a.exists(blob),
+          blobThere,
+          blobSameGroup: same,
           parkedThere: !!id && await a.exists(`${dir ? `${dir}/` : ""}${OLD_BUNDLES_DIR}/${id}.${STASHOLD_EXT}`),
           foreignFresh: !(id && ctx.ours(id)) && (m === null || now - m < FOREIGN_TMP_STALE_MS),
         });
@@ -252,9 +267,16 @@ async function trashItems(plugin: StashpadPlugin, folder: string, items: Leftove
   let moved = 0, failed = 0;
   const run = async (): Promise<void> => {
     moved = 0; failed = 0;
+    const gone = new Set<string>();
     for (const it of items) {
+      // 0.647.0 (review low): in order, and the rest of an item stays when
+      // one of its files won't move (a stored-twice index that stays keeps
+      // its parts, sidecar and registry line, so it isn't left broken).
       let ok = true;
-      for (const p of it.paths) if (!(await trashPath(app, p))) ok = false;
+      for (const p of it.paths) {
+        if (!(await trashPath(app, p))) { ok = false; break; }
+        gone.add(p);
+      }
       if (ok) moved++; else failed++;
     }
     // Tidy emptied holders, innermost first, never recursively.
@@ -268,19 +290,23 @@ async function trashItems(plugin: StashpadPlugin, folder: string, items: Leftove
     for (const d of [...holders].sort((x, y) => y.length - x.length)) {
       try { const l = await a.list(d); if (!l.files.length && !l.folders.length) await a.rmdir(d, false); } catch { /* not empty, or gone */ }
     }
-    if (prevReg.length) {
-      plugin.settings.lockedSubtrees = (plugin.settings.lockedSubtrees ?? []).filter((e) => !paths.includes(e.blob));
+    if (prevReg.some((e) => gone.has(e.blob))) {
+      plugin.settings.lockedSubtrees = (plugin.settings.lockedSubtrees ?? []).filter((e) => !gone.has(e.blob));
       await plugin.saveSettings();
     }
     redraw();
   };
   await run();
-  if (snaps && moved) {
+  // Review low: Undo whenever anything moved (an item can move only part-way).
+  if (snaps && (moved || failed)) {
     const taken = snaps;
     plugin.getUndoStack(folder).push({
       label: "Clean up leftover encrypted copies",
       undo: async () => {
-        for (const s of taken) {
+        // 0.647.0 (review low): parts and sidecars first, locked files last,
+        // so an Undo cut short never leaves an index pointing at missing parts.
+        const lockedLast = (q: string): number => (/\.(stashenc|stashsplit|stashold)$/.test(q) ? 1 : 0);
+        for (const s of [...taken].sort((x, y) => lockedLast(x.path) - lockedLast(y.path))) {
           if (await a.exists(s.path)) continue;
           // Every missing folder on the way (the tidy may have removed
           // `_old-bundles` itself, then `_locked` inside it).

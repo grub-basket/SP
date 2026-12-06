@@ -68,7 +68,7 @@ import { markRecoveryKeySaved, remindUnsavedRecoveryKeys } from "./secure-key-re
 import { openSecureOwnPassword } from "./secure-own-password";
 import { snapshotLockedSubtree, restoreLockedSnapshot, setGroupDirLocator, LOCKED_PARTS_DIR, STASHPART_EXT, readLockedEntries, isGroupIndex, isGroupId, STASHOLD_EXT, openGroupIndex, groupSignature, lockedSubtreeOpensFully } from "./locked-group";
 import { isConflictCopy } from "./conflict-copy";
-import { UnreadablePartsError, type UnlockBundleResult } from "./encryption-ops";
+import { UnreadablePartsError, StoredTwiceError, type UnlockBundleResult } from "./encryption-ops";
 import { CleanUpFolderPicker } from "./locked-leftovers";
 import { SECURE_OLD_KEY_DIR, OLD_KEY_FILE_NAME, inOldKeyDir, rekeyLeft, runRekey, secureOldKeyOwner, type RekeyReport } from "./secure-rekey";
 import { changedCopiesIn, forgetPlainRecordsOf } from "./secure-convert-run";
@@ -11816,7 +11816,7 @@ export default class StashpadPlugin extends Plugin {
     const s = this.lockedLeftoverSummary();
     if (!s.splits) return "";
     const where = s.folders.map((n) => `“${n}”`).join(", ");
-    return `${s.splits === 1 ? "A split into separate files was" : `${s.splits} splits into separate files were`} cut short in ${where} and still ${s.splits === 1 ? "holds" : "hold"} locked notes. Finish ${s.splits === 1 ? "it" : "them"} with “Split into separate files…” (Per-Folder Passwords, pick the folder); “Clean up leftovers…” there shows any that can simply go.`;
+    return `${s.splits === 1 ? "A split into separate files was" : `${s.splits} splits into separate files were`} cut short in ${where} and still ${s.splits === 1 ? "holds" : "hold"} locked notes. Finish ${s.splits === 1 ? "it" : "them"} with “Split into separate files…” (Per-Folder Passwords, pick the folder). “Clean up leftovers…” there shows any that can simply go, and any that can't be finished from here.`;
   }
 
   /** 0.641.0: is this `.stashold` a parked "Unlock what's here" remainder
@@ -12342,6 +12342,9 @@ export default class StashpadPlugin extends Plugin {
         // A one-file bundle is never a twin: check the header before reading it whole.
         const head = await this.readFirstBytes(p, 16);
         if (head && !isGroupIndex(head)) return null;
+        // 0.647.0 (review low): no partial reads (mobile): a split index is
+        // small, so a big file isn't read whole just to look at its header.
+        if (!head) { const st = await a.stat(p).catch(() => null); if ((st?.size ?? 0) > 16 * 1024 * 1024) return null; }
         const bytes = new Uint8Array(await a.readBinary(p));
         return isGroupIndex(bytes) ? groupSignature(await openGroupIndex(bytes, dek)) : null;
       } catch { return null; }
@@ -12372,7 +12375,7 @@ export default class StashpadPlugin extends Plugin {
     // name). Unlocking both would bring every note back twice, so a copy
     // with a twin is refused; Clean up keeps the one that opens completely.
     if (await this.splitCopyHasTwin(blobPath, dek)) {
-      throw new Error("these locked notes are stored twice (two devices split this folder at the same time). Run “Clean up leftovers…” in this folder's Encryption settings first: it keeps the copy that opens completely and moves the other to the trash. Then unlock");
+      throw new StoredTwiceError("these locked notes are stored twice (two devices split this folder at the same time). Run “Clean up leftovers…” in this folder's Encryption settings first: it keeps the copy that opens completely and moves the other to the trash. Then unlock");
     }
     // Round 58: an attached file is never reused from inside a secure folder
     // (a plain leftover there): the unlocked note gets its own copy.
@@ -12733,13 +12736,16 @@ export default class StashpadPlugin extends Plugin {
     let notes = 0;
     const unlockedBlobs: string[] = [];
     const skippedFolders = new Set<string>();
+    // 0.647.0 (review low): say what didn't unlock instead of only warning in
+    // the console (a copy stored twice says to run Clean up first).
+    let storedTwice = 0, failedBlobs = 0;
     for (let i = 0; i < blobs.length; i++) {
       prog?.setMessage(`🔓 Decrypting ${i + 1}/${blobs.length}…`);
       const resident = blobs[i].replace(/\/[^/]*$/, "").replace(/\/+$/, "");
       const dek = await keyFor(resident);
       if (!dek) { skippedFolders.add(resident || "(vault root)"); continue; }
       try { const r = await this.unlockBundleCore(blobs[i], dek); notes += r.notesWritten; unlockedBlobs.push(blobs[i]); }
-      catch (e) { console.warn("[Stashpad] vault unlock skipped", blobs[i], e); }
+      catch (e) { console.warn("[Stashpad] vault unlock skipped", blobs[i], e); if (e instanceof StoredTwiceError) storedTwice++; else failedBlobs++; }
     }
     if (unlockedBlobs.length > 0) {
       const done = new Set(unlockedBlobs);
@@ -12752,6 +12758,8 @@ export default class StashpadPlugin extends Plugin {
     const folder = blobs[0].replace(/\/[^/]*$/, "");
     if (notes > 0) this.notifications.show({ message: `Unlocked ${notes} note${notes === 1 ? "" : "s"} across the vault.`, kind: "success", category: "system", folder });
     if (leftNote) notify(leftNote.trim());
+    if (storedTwice) notify(`${storedTwice} locked file${storedTwice === 1 ? " holds" : "s hold"} notes stored twice (two devices split a folder at the same time) and stayed locked. Run “Clean up leftovers…” in that folder's Encryption settings first (it keeps the copy that opens completely), then unlock again.`, 0);
+    if (failedBlobs) notify(`${failedBlobs} locked file${failedBlobs === 1 ? "" : "s"} couldn't be unlocked completely (files still syncing, or damaged). Some notes may already be back in their folder: check it before unlocking ${failedBlobs === 1 ? "that file" : "those files"} again, one at a time.`, 0);
     if (skippedFolders.size > 0) {
       notify(`Skipped ${skippedFolders.size} locked folder${skippedFolders.size === 1 ? "" : "s"} (no key unlocked): ${[...skippedFolders].map((f) => f.split("/").pop() || f).join(", ")}. Open each to unlock it, then run this again.`, 0);
     }
@@ -13832,7 +13840,8 @@ export default class StashpadPlugin extends Plugin {
       for (;;) {
         const i = cursor++;
         if (i >= files.length) return;
-        try { const id = splitFrontmatter(await this.app.vault.read(files[i])).fm.id; if (typeof id === "string") out.add(id); } catch { /* skip unreadable */ }
+        // 0.647.0 (review low): an id YAML turned into a number counts too (readId).
+        try { const id = readId(splitFrontmatter(await this.app.vault.read(files[i])).fm.id); if (id) out.add(id as StashpadId); } catch { /* skip unreadable */ }
       }
     };
     await Promise.all(Array.from({ length: Math.min(8, files.length) }, worker));

@@ -100,6 +100,15 @@ const kinds = (p: ReturnType<typeof classifyLeftovers>) => ({
   f.tmps = [{ path: "F/a.stashsplit", id: A, blobThere: true, parkedThere: true, foreignFresh: false }];
   eq(kinds(classifyLeftovers(f, NOW)), { remove: [], keep: [["split-name-taken", "F/a.stashsplit"]] }, "a temp with a parked copy stays even when a locked file has its name again");
   assert(!leftoverWords("F", classifyLeftovers(f, NOW)).keep.join(" ").includes("Split into separate files"), "and isn't sent to Split, which can't finish it");
+  // 0.647.0: the locked file there is the temp's OWN finished split (same
+  // group): the temp is a spare copy; it goes, the shared parts stay.
+  f.tmps = [{ path: "F/a.stashsplit", id: A, blobThere: true, parkedThere: true, foreignFresh: false, blobSameGroup: true }];
+  f.refs = { [A]: [{ path: "F/a.stashsplit", kind: "tmp" }, { path: "F/a.stashenc", kind: "live" }] };
+  f.partDirs = [{ path: `F/_locked/${A}`, id: A, newest: NOW }];
+  eq(kinds(classifyLeftovers(f, NOW)).remove, [["dropped-split", "F/a.stashsplit"]], "a temp whose own split finished goes without the shared parts");
+  f.tmps[0].foreignFresh = true;
+  eq(kinds(classifyLeftovers(f, NOW)).remove, [], "unless it's another device's fresh one");
+  f.refs = {}; f.partDirs = [];
 }
 
 // ---- blind review: something couldn't be read ----
