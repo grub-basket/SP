@@ -42,6 +42,22 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
   padding-left: env(safe-area-inset-left, 0px);
 }
+/* 0.649.0: resolves the SCREEN's side insets (the --sp-safe-* tokens, as every
+   rule sees them) to pixels for StashpadView.applySideSafeArea, which re-sets
+   the tokens on the view to the part of each side inset the view really
+   overlaps. Lives on <body>, outside the view, so it always reads the screen
+   value rather than the view's corrected one. */
+.stashpad-side-safe-probe {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  visibility: hidden;
+  pointer-events: none;
+  padding-left: var(--sp-safe-left);
+  padding-right: var(--sp-safe-right);
+}
 
 /* ───────────────────────────────────────────────────────────────────────
    Deliberate CSS-lint exceptions (Obsidian community-plugin review)
@@ -4018,7 +4034,11 @@ body.stashpad-has-navbar .stashpad-view.is-mobile .stashpad-composer {
      2px, so this bottom offset sits Send exactly on the rail's baseline.
      Longhands only, and the side inset carries `--sp-safe-right` so that in
      LANDSCAPE the button moves in off the rounded corner / sensor housing
-     instead of under it (0 in portrait and on desktop, so it costs nothing). */
+     instead of under it (0 in portrait and on desktop, so it costs nothing).
+     0.649.0: inside the view the token is the part of the inset the view
+     really overlaps (StashpadView.applySideSafeArea), so where Obsidian already
+     ends the view short of a reserved strip (iPhone Duo outer screen) Send no
+     longer moves a second strip-width in. */
   right: calc(4px + var(--sp-safe-right));
   bottom: 2px;
   z-index: 10;

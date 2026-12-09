@@ -709,9 +709,9 @@ export class StashpadPanelsView extends ItemView {
    *  any open Stashpad leaf, then to activating the default view. */
   private async openSearchFromPanel(): Promise<void> {
     const target = await this.resolveTargetStashpad();
-    if (target && typeof (target).openSearchModal === "function") {
-      (target).openSearchModal();
-    }
+    // 0.650.1: through the command guards, so a secure or refused folder gets
+    // its own search route (or a refusal) rather than the plain search.
+    if (target) this.plugin.callOnView(target, "openSearchModal");
   }
 
   /** 0.71.25: Log button → open the plugin-wide log.

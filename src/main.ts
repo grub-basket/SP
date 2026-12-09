@@ -82,6 +82,7 @@ import { openFolderSetup } from "./folder-setup-modal";
 import { runUnfoldFlow } from "./folder-split";
 import { DEFAULT_CONTEXT_SUBMENUS, CONTEXT_DEFAULT_ORDER, LEGACY_ROW_BUTTONS, DEFAULT_ROW_BUTTONS, defaultContextOrder, insertMissingDefaults, missingContextBuiltins, reconcileZapDefaults, seedRowOnlyButtons, cleanMenuPlatforms } from "./note-actions";
 import { getActiveView, onActiveViewChange } from "./active-view";
+import { installOtherViewSearchKeys } from "./other-view-search-keys";
 import { importStashZip, buildStashZip, resolveNoteAttachmentFiles, STASH_EXT, splitFrontmatter } from "./stash-package";
 import { frontmatterParts } from "./frontmatter-patch";
 import { writeXvClipboard, readXvAck, writeXvAck, XV_MAX_BYTES } from "./cross-vault-clipboard";
@@ -3572,6 +3573,27 @@ export default class StashpadPlugin extends Plugin {
     return v;
   }
 
+  /** Run a view method from a command or hotkey, with the folder guards every
+   *  such entry point needs. 0.650.1: pulled out of `onload`'s `call()` so the
+   *  search hotkeys from other tabs (src/other-view-search-keys.ts) go through
+   *  the same guards on the list tab they target, not just the active one. */
+  callOnView(v: any, method: string, ...args: unknown[]): void {
+    // 0.522.0: a tab on a folder that can't be a Stashpad runs no view
+    // commands (paste, import, …) — they would write notes into it.
+    const blocked = v?.nestBlockHere?.() as NestVerdict | null | undefined;
+    if (blocked) { this.explainNestBlock(blocked); return; }
+    // 0.618.0: nor on a secure folder (open, locked or on the hold), apart
+    // from the few commands that touch no plain note or file (0.620.6).
+    const hold = v?.secureHoldHere?.() as string | null | undefined;
+    const route = hold ? SECURE_METHOD_ROUTES.get(method) : undefined;
+    if (hold && route && v && typeof v.secureListCommand === "function") { v.secureListCommand(route, ...args); return; }
+    if (hold && !SECURE_ALLOWED_METHODS.has(method)) {
+      notify(`“${hold.split("/").pop() || hold}” is a secure folder. That command isn't available in it yet.`);
+      return;
+    }
+    if (v && typeof v[method] === "function") v[method](...args);
+  }
+
   /** 0.522.0: tell the user why a folder can't be a Stashpad, with a way to the
    *  Stashpad that's in the way. `modal` for flows the user is actively driving
    *  (switcher, settings), a notification everywhere else. */
@@ -5847,6 +5869,11 @@ export default class StashpadPlugin extends Plugin {
       const live = new Set(this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE));
       for (const [key, leaf] of this.deepLinkTabs) if (!live.has(leaf)) this.deepLinkTabs.delete(key);
     }));
+    // 0.650.0: Search / Search in parent / Find in list hotkeys from the
+    // non-list Stashpad tabs (Focus, Kanban, aggregate tabs, trash, log, …).
+    // StashpadView only handles them while its own leaf is active. 0.650.1:
+    // claimed through a keymap Scope (see the module header for why).
+    installOtherViewSearchKeys(this, (cb) => this.register(cb), (ref) => this.registerEvent(ref));
     // 0.68.1: track the most-recently-active Stashpad leaf so the
     // sidebar panel's Search / Home buttons target the leaf the user
     // last worked in — not "leaves[0]" (= leftmost tab) which has
@@ -6376,23 +6403,7 @@ export default class StashpadPlugin extends Plugin {
     // with the settings "Lock now" buttons and the idle auto-lock — the session
     // key now simply lives until Obsidian closes.)
 
-    const call = (method: string, ...args: unknown[]) => {
-      const v = getActiveView();
-      // 0.522.0: a tab on a folder that can't be a Stashpad runs no view
-      // commands (paste, import, …) — they would write notes into it.
-      const blocked = v?.nestBlockHere?.() as NestVerdict | null | undefined;
-      if (blocked) { this.explainNestBlock(blocked); return; }
-      // 0.618.0: nor on a secure folder (open, locked or on the hold), apart
-      // from the few commands that touch no plain note or file (0.620.6).
-      const hold = v?.secureHoldHere?.() as string | null | undefined;
-      const route = hold ? SECURE_METHOD_ROUTES.get(method) : undefined;
-      if (hold && route && v && typeof v.secureListCommand === "function") { v.secureListCommand(route, ...args); return; }
-      if (hold && !SECURE_ALLOWED_METHODS.has(method)) {
-        notify(`“${hold.split("/").pop() || hold}” is a secure folder. That command isn't available in it yet.`);
-        return;
-      }
-      if (v && typeof v[method] === "function") v[method](...args);
-    };
+    const call = (method: string, ...args: unknown[]): void => this.callOnView(getActiveView(), method, ...args);
 
     this.addCommand({
       id: "stashpad-toggle-split",

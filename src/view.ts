@@ -1352,6 +1352,16 @@ export class StashpadView extends ItemView {
     });
     // Pop on view teardown.
     this.register(() => popViewScope());
+    // 0.650.1: also pop when another tab becomes active. focusout doesn't
+    // always fire (a programmatic setActiveLeaf with focus:false, or the
+    // focused element simply hidden), and a stale scope here would sit on top
+    // of the window's stack and starve the new active tab's own keys.
+    this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => {
+      if (leaf !== this.leaf) popViewScope();
+      // Coming back while focus never left this view: no focusin will fire,
+      // so put the scope back here.
+      else if (this.viewRoot?.contains(this.viewRoot.ownerDocument.activeElement)) pushViewScope();
+    }));
 
     this.detachTreeHook = this.tree.hookMetadataCache((structural) => {
       // 0.218.0: a frontmatter-only change (color, completed, due, assignees)
@@ -10840,8 +10850,64 @@ export class StashpadView extends ItemView {
     this.squeezeRaf = window.requestAnimationFrame(() => {
       this.squeezeRaf = 0;
       this.applySqueeze();
+      this.applySideSafeArea();
     });
   };
+
+  /** 0.649.0: hidden element whose padding resolves the screen's side
+   *  safe-area insets to pixels (styles.css `.stashpad-side-safe-probe`). */
+  private sideSafeProbe: HTMLElement | null = null;
+
+  /** 0.649.0 (mobile): count the screen's side safe areas only where this view
+   *  actually reaches into them. The `--sp-safe-left/right` tokens are the
+   *  SCREEN's insets, and the rules that use them assume the view runs to the
+   *  screen edge. On the iPhone Duo's outer screen iOS 27 reserves a strip down
+   *  the right edge and Obsidian's newer builds put their navigation there and
+   *  end the view short of it, so adding the inset again pushed Send a whole
+   *  strip-width away from the text box (the "gap" the user saw). Obsidian also
+   *  pads its root by the LEFT inset, the same double count on that side.
+   *  Re-setting the tokens on this view to the overlap that is really there
+   *  keeps every rule inside it (composer Send + rail, the secure screens)
+   *  correct without touching them: a view that reaches the edge (a regular
+   *  iPhone on its side) still gets the full inset, one that stops short gets
+   *  0. Modals live outside the view, so they keep the screen's values. */
+  private applySideSafeArea(): void {
+    if (!Platform.isMobile || this.squeezeDisposed) return;
+    const el = this.contentEl;
+    const doc = el.ownerDocument;
+    const win = doc.defaultView ?? window;
+    if (!this.sideSafeProbe) {
+      const probe = doc.body.createDiv({ cls: "stashpad-side-safe-probe", attr: { "aria-hidden": "true" } });
+      this.sideSafeProbe = probe;
+      this.register(() => { probe.remove(); this.sideSafeProbe = null; });
+    }
+    const cs = win.getComputedStyle(this.sideSafeProbe);
+    const safeL = parseFloat(cs.paddingLeft) || 0;
+    const safeR = parseFloat(cs.paddingRight) || 0;
+    const width = el.offsetWidth;
+    if (width === 0) return; // hidden tab: measure when it shows
+    // The view's RESTING position: offsetLeft up the offsetParent chain ignores
+    // CSS transforms, so a sidebar slide or tab swipe in progress (which moves
+    // the view without resizing it, so nothing would re-measure afterwards)
+    // can't leave a wrong value behind. getBoundingClientRect would include it.
+    let x = 0;
+    for (let n: HTMLElement | null = el; n; n = n.offsetParent as HTMLElement | null) {
+      x += n.offsetLeft;
+      const parent = n.offsetParent as HTMLElement | null;
+      // offsetLeft against <body> is already measured from the page origin.
+      if (parent && parent !== doc.body) x += parent.clientLeft - parent.scrollLeft;
+    }
+    const vw = doc.documentElement.clientWidth || win.innerWidth;
+    // offset* values are whole pixels, so on a fractional-scale screen an edge
+    // can land 1px off: snap a 1px overlap to none and a 1px shortfall to full.
+    const snap = (v: number, max: number): number => {
+      const r = Math.round(Math.max(0, Math.min(max, v)));
+      return r <= 1 ? 0 : r >= max - 1 ? Math.round(max) : r;
+    };
+    const left = snap(safeL - x, safeL);
+    const right = snap(x + width - (vw - safeR), safeR);
+    el.setCssProps({ "--sp-safe-left": `${left}px`, "--sp-safe-right": `${right}px` });
+  }
 
   private toggleSqueezeOverride(): void {
     const mode: "full" | "squeezed" = this.squeezeLevel > 0 ? "full" : "squeezed";
@@ -10904,7 +10970,12 @@ export class StashpadView extends ItemView {
     };
     this.contentEl.addEventListener("focusin", settle);
     this.contentEl.addEventListener("focusout", settle);
+    // 0.649.1: a rotation can update the safe-area insets after the resize
+    // event's first frame; the settle re-runs let applySideSafeArea read the
+    // final ones even when the view's own size doesn't change.
+    window.addEventListener("resize", settle);
     this.register(() => {
+      window.removeEventListener("resize", settle);
       if (vv) {
         vv.removeEventListener("resize", this.scheduleSqueeze);
         vv.removeEventListener("scroll", this.scheduleSqueeze);
