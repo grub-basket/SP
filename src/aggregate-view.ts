@@ -548,7 +548,8 @@ export class StashpadAggregateView extends ItemView {
         setIcon(relock.createSpan({ cls: "stashpad-btn-icon" }), "lock");
         relock.onclick = async () => {
           relock.disabled = true;
-          const ok = await this.plugin.lockNoteSubtree(w.folder, w.rootId, null, {});
+          // 0.648.0 (review round 1): a hidden name stays hidden.
+          const ok = await this.plugin.lockNoteSubtree(w.folder, w.rootId, null, w.title === "" ? { hideTitle: true } : {});
           // Success clears the entry via the lock hook; either way, repaint truth.
           if (!ok) relock.disabled = false;
           void this.render();

@@ -12,7 +12,7 @@ import type StashpadPlugin from "./main";
 import { ConfirmModal, EncryptionPasswordModal, RecoveryKeyModal } from "./modals";
 import { SECURE_PASSWORD_MIN, securePasswordProblem } from "./recovery-key";
 import { markRecoveryKeySaved } from "./secure-key-reminder";
-import { SECURE_OLD_KEY_DIR, rekeyLeft, type RekeyReport } from "./secure-rekey";
+import { SECURE_OLD_KEY_DIR, isKeptDamagedPath, rekeyLeft, type RekeyReport } from "./secure-rekey";
 import { deletedFilesGoTo } from "./trash";
 import { notify } from "./notify";
 import { ownPasswordBusy, replaceKeyBusy } from "./secure-busy";
@@ -35,6 +35,11 @@ export function replaceKeyWords(name: string, hasOwn: boolean): { title: string;
       `Use this if this folder's password or recovery key may have got out. Stashpad gives the folder a new key, locked with a new recovery key${hasOwn ? " and a new password you choose" : " (and a password of your own, if you choose one)"}, then encrypts every note and attached file again with it, one at a time. Before each file is changed, a copy of it as it was is kept in the folder's “${SECURE_OLD_KEY_DIR}” folder, so nothing is lost if something goes wrong. When it's done, you can remove that copy.`,
       "What this protects: everything written from now on, and the files themselves once the old copy is removed. Copies that already exist elsewhere, in backups or in your sync service's history, still open with the old password or recovery key.",
       "Update Stashpad on all your devices first: a device on an older version keeps using the old key. Do this on one device only (two devices replacing the key at the same time would each make a different one). Each of your other devices then asks once for the new password or recovery key.",
+      // 0.648.0 (review round 1): every note is written again, so an edit made
+      // meanwhile on a device that hasn't synced yet can lose out to the
+      // re-encrypted copy when sync settles (the kept copy is of THIS device's
+      // version).
+      "Before you start, let every device finish syncing this folder, and don't edit it on another device until this is done: a change that hasn't reached this device yet can be replaced by the re-encrypted copy when sync catches up.",
       "The folder closes while this runs and opens again when it's done. You can stop part-way and continue later from Encryption settings.",
     ],
   };
@@ -93,7 +98,7 @@ class RekeyProgressModal extends Modal {
   }
   show(r: RekeyReport): void {
     if (!this.line?.isConnected || this.stop) return;
-    this.line.setText(`${r.seen} of ${r.total} files looked at · ${r.counts.done} encrypted again`);
+    this.line.setText(`${r.seen} of ${r.total} files looked at · ${r.counts.done + r.counts.restored} encrypted again`);
   }
   finish(): void { this.running = false; this.close(); }
   onClose(): void {
@@ -119,19 +124,37 @@ async function rekeyWithProgress(plugin: StashpadPlugin, f: string): Promise<voi
   win.finish();
   if (!report) return;
   const left = rekeyLeft(report);
+  const encrypted = report.counts.done + report.counts.restored;
   const odd = report.counts.damaged + report.counts["other-key"];
   const oddLine = odd ? ` ${odd === 1 ? "1 file that" : `${odd} files that`} couldn't be opened here ${odd === 1 ? "was" : "were"} left as ${odd === 1 ? "it was" : "they were"}.` : "";
+  // Fix review 7: damaged files put back to an earlier version, this run or
+  // an earlier one (a "restored" file opens on the next run and counts as
+  // current): their damaged bytes are kept in the old copy as `.damaged`.
+  let keptDamaged = 0;
+  try { keptDamaged = await plugin.secureRekeyIO.oldCopyCount(f, isKeptDamagedPath); } catch { keptDamaged = 0; }
+  const restored = Math.max(report.counts.restored, keptDamaged);
+  // Fix review 8: a kept damaged version doesn't mean its file was put back
+  // (the re-seal can still stop after keeping it: changed meanwhile, a write
+  // failed, another device's version landed), so the two are said apart.
+  const back = report.counts.restored;
+  const restoredLine = (back ? ` ${back === 1 ? "1 file was" : `${back} files were`} damaged and ${back === 1 ? "was" : "were"} put back to ${back === 1 ? "its" : "their"} earlier saved version.` : "")
+    + (keptDamaged ? ` The old copy keeps ${keptDamaged === 1 ? "1 damaged version" : `${keptDamaged} damaged versions`} of files (named “.damaged”) that ${keptDamaged === 1 ? "isn't" : "aren't"} anywhere else, so don't remove it until you've checked ${keptDamaged === 1 ? "it" : "them"}.` : "");
   if (report.stopped || left > 0) {
-    notify(`${report.stopped ? "Stopped." : `${left === 1 ? "1 file" : `${left} files`} couldn't be done this time (changed meanwhile, or a write failed).`} ${report.counts.done} of ${report.total} files are encrypted with the new key now; the rest still open with the old key. Continue in Encryption settings.${oddLine}`, 15000);
+    if (restored > 0 || report.counts.damaged > 0) plugin.keepSecureOldCopyForNow(f);
+    notify(`${report.stopped ? "Stopped." : `${left === 1 ? "1 file" : `${left} files`} couldn't be done this time (changed meanwhile, or a write failed).`} ${encrypted} of ${report.total} files are encrypted with the new key now; the rest still open with the old key. Continue in Encryption settings.${oddLine}${restoredLine}`, restored ? 0 : 15000);
     return;
   }
   const n = await plugin.secureOldCopyCount(f);
   // Review round 1: a file that couldn't be opened may have its only good
   // version in the old copy (a write cut short, or damage from before). Then
   // nothing claims "every file is done" and Remove isn't offered here.
-  if (report.counts.damaged > 0) {
+  // Confirming round (g): a damaged file put back from its backup holds an
+  // earlier version now; the damaged (possibly newer) bytes are only in that
+  // copy, so it's kept the same way.
+  if (report.counts.damaged > 0 || restored > 0) {
     plugin.keepSecureOldCopyForNow(f);
-    notify(`${report.counts.done} of ${report.total} files in “${name}” are encrypted with its new key now.${oddLine} The copy in its “${SECURE_OLD_KEY_DIR}” folder may hold the only good version of ${report.counts.damaged === 1 ? "that file" : "those files"}, so it's kept; don't remove it until you've checked them.`, 0);
+    const which = report.counts.damaged > 0 && restored > 0 ? "those files" : (report.counts.damaged || restored) === 1 ? "that file" : "those files";
+    notify(`${encrypted} of ${report.total} files in “${name}” are encrypted with its new key now.${oddLine}${restoredLine} The copy in its “${SECURE_OLD_KEY_DIR}” folder may hold the only good version of ${which}, so it's kept.`, 0);
     return;
   }
   if (!n) { notify(`Every file in “${name}” is encrypted with its new key now.${oddLine}`, 8000); return; }
@@ -278,8 +301,13 @@ export async function openRemoveSecureOldCopy(plugin: StashpadPlugin, folder: st
   // Review round 1: notes that won't open in the folder may have their only
   // good version in the copy.
   const broken = (plugin.secureSessionFor(f)?.problems() ?? []).filter((x) => x.reason !== "conflict-copy" && x.reason !== "other-key").length;
+  // Fix review 7: damaged files that Replace key put back to an earlier
+  // version open fine now, so problems() doesn't list them; their damaged
+  // bytes are only in the copy (named “.damaged”).
+  let keptDamaged = 0;
+  try { keptDamaged = await plugin.secureRekeyIO.oldCopyCount(f, isKeptDamagedPath); } catch { keptDamaged = 0; }
   new ConfirmModal(plugin.app, "Remove the copy under the old key?",
-    `“${name}” keeps ${n === 1 ? "1 file" : `${n} files`} from before its key was replaced, in its “${SECURE_OLD_KEY_DIR}” folder. Until they're removed, the old password or recovery key opens them.${unfinished ? " Replacing the key isn't finished: the files still on the old key stay in the folder and keep opening (only the copy goes)." : ""}${broken ? ` ${broken === 1 ? "1 note" : `${broken} notes`} in the folder can't be opened: the copy may hold ${broken === 1 ? "its" : "their"} only good version, so check before removing it.` : ""} ${oldCopyDestination(plugin.app)}`,
+    `“${name}” keeps ${n === 1 ? "1 file" : `${n} files`} from before its key was replaced, in its “${SECURE_OLD_KEY_DIR}” folder. Until they're removed, the old password or recovery key opens them.${unfinished ? " Replacing the key isn't finished: the files still on the old key stay in the folder and keep opening (only the copy goes)." : ""}${broken ? ` ${broken === 1 ? "1 note" : `${broken} notes`} in the folder can't be opened: the copy may hold ${broken === 1 ? "its" : "their"} only good version, so check before removing it.` : ""}${keptDamaged ? ` It also keeps ${keptDamaged === 1 ? "1 damaged version" : `${keptDamaged} damaged versions`} of files found when the key was replaced (named “.damaged”) that ${keptDamaged === 1 ? "isn't" : "aren't"} anywhere else, so check before removing it.` : ""} ${oldCopyDestination(plugin.app)}`,
     "Remove the old copy",
     (ok) => {
       if (!ok) { busyFor.delete(f); return; }

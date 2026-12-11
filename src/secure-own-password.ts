@@ -190,7 +190,14 @@ export async function openSecureOwnPassword(plugin: StashpadPlugin, folder: stri
       else if (r.keychain === "failed") lines.push("It couldn't be saved in this device's keychain, so you'll type it here each time.");
       else if (r.keychain === "not-kept") lines.push("This device doesn't keep this folder's password, so you'll type it here each time.");
       if (!r.recoveryKeyHere && !r.noRecoveryKey) lines.push("This device doesn't have the recovery key saved, so “Show recovery key” won't work here. Keep your own copy of it safe.");
-      notify(lines.join(" "), lines.length > 1 ? 15000 : 6000);
+      // Confirming round (g): the new password didn't reach the folder's
+      // synced key file, so other devices still use the old one. Stays up.
+      // Fix review 7: when the copy holds another device's change, setting it
+      // again here doesn't help until sync settles; say that instead.
+      if (!r.copyCurrent) lines.push(r.copyElsewhere
+        ? `But the folder's synced key file holds a change made on another device, so your other devices don't get this password, and this device may switch to that change after a restart${r.noRecoveryKey ? " (keep the old password until this is settled)" : ""}. Once sync has finished on all of them, check which password opens the folder on each before changing it again.`
+        : `But the folder's synced key file couldn't be updated, so your other devices still open it with the old password${r.noRecoveryKey ? " (keep it until this is fixed)" : ""}. Set the new password again once this device can save to the folder.`);
+      notify(lines.join(" "), !r.copyCurrent ? 0 : lines.length > 1 ? 15000 : 6000);
       openFor.delete(f);
       onDone?.();
       return null;

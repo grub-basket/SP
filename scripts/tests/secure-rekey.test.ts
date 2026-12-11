@@ -6,6 +6,7 @@
 // running again (continue), stopping, and the path helpers.
 import {
   SECURE_OLD_KEY_DIR, oldKeyDir, oldKeyDirName, secureOldKeyOwner, inOldKeyDir, rekeyItems, rekeyOne, runRekey, rekeyLeft, rekeyBackupPath,
+  keptDamagedName, isKeptDamagedPath,
   type RekeyDeps,
 } from "../../src/secure-rekey";
 import { encodeSecureNote, decodeSecureNote, parseSecureFile, type SecureKey, type SecureNoteHeader } from "../../src/secure-note-format";
@@ -52,6 +53,12 @@ function fakeVault() {
       if (!same(files.get(path), prev)) throw new Error("not what was read");
       files.set(path, next.slice());
       log.push(`replace ${path}${opts?.fromBackup ? " fromBackup" : ""}`);
+    },
+    async place(path, bytes, prev) {
+      if (!same(files.get(path), prev)) return "changed";
+      files.set(path, bytes.slice());
+      log.push(`place ${path}`);
+      return "placed";
     },
   };
   return { files, log, hooks, deps };
@@ -102,7 +109,7 @@ function fakeVault() {
   });
   const ticks: number[] = [];
   const r = await runRekey(F, items, K2, deps, { onProgress: (x) => ticks.push(x.seen) });
-  eq(r.counts, { done: 5, current: 1, gone: 0, changed: 0, "other-key": 1, damaged: 1, failed: 0 }, "outcomes: 5 re-sealed, 1 already current, 1 strange key and 1 damaged left");
+  eq(r.counts, { done: 5, restored: 0, current: 1, gone: 0, changed: 0, "other-key": 1, damaged: 1, failed: 0 }, "outcomes: 5 re-sealed, 1 already current, 1 strange key and 1 damaged left");
   eq([r.seen, r.total, r.stopped, rekeyLeft(r)], [8, 8, false, 0], "every file seen, nothing left for later");
   eq(ticks, [1, 2, 3, 4, 5, 6, 7, 8], "progress after each file");
   // Every re-sealed file: the old bytes kept first, then replaced.
@@ -172,12 +179,18 @@ function fakeVault() {
     files.set(rekeyBackupPath(path), good);
     const before = [...files.keys()].filter((p) => p.includes("/_old-key/")).length;
     const h = await rekeyOne(F, item, K2, deps);
-    eq(h.outcome, "done", "a cut-short note is re-sealed from its backup");
+    // Confirming round (g): "restored", not "done": the file now holds the
+    // EARLIER version, and the damaged bytes are only in the old copy.
+    eq(h.outcome, "restored", "a cut-short note is re-sealed from its backup, reported as restored");
     assert(log[log.length - 1] === `replace ${path} fromBackup`, "and the write is told so (its good backup is never written over: review round 2)");
     const back = await decodeSecureNote(files.get(path)!, { keyId: "k2", dek: K2.dek }, { expectedNoteId: "n1" });
     assert(back.ok && back.value.body === "body of n1", "with the backup's content, under the current key");
     const kept = [...files.entries()].filter(([p]) => p.includes("/_old-key/")).slice(before).map(([, b]) => b);
     assert(kept.some((b) => same(b, good)), "the backup's bytes are kept as the old copy");
+    // Round 2 (g): the damaged file itself is kept too, under its own name.
+    const keptD = [...files.entries()].filter(([p]) => p.includes("/_old-key/") && p.includes(".damaged"));
+    assert(keptD.length === 1 && same(keptD[0][1], good.slice(0, 40)), "and the damaged file's own bytes, as <name>.damaged<ext>");
+    assert(keptD.length === 1 && keptD[0][0].endsWith(".damaged.stashsec"), "named so it keeps its extension");
     files.delete(rekeyBackupPath(path));
     files.set(path, new Uint8Array([9, 9, 9]));
     eq((await rekeyOne(F, item, K2, deps)).outcome, "damaged", "damaged with no usable backup → left, damaged");
@@ -208,3 +221,21 @@ function fakeVault() {
   const p3 = parseSecureFile(files.get(`${F}/s3.stashsec`)!);
   assert(p3.ok && p3.value.prefix.keyId === "k1", "files not reached keep their old key (and still open through the ring)");
 }
+
+// Fix review 7: the kept damaged file's name, and recognising it in the old
+// copy (what tells Replace key and "Remove the old copy" it holds the only
+// copy of a damaged version, on any later run).
+eq(keptDamagedName("abc.stashsec"), "abc.damaged.stashsec", "a damaged file keeps its extension");
+eq(keptDamagedName("noext"), "noext.damaged", "a name with no extension");
+for (const p of ["Sec/_old-key/k1/abc.damaged.stashsec", "Sec/_old-key/k1/sub/report.pdf.damaged.stashatt", "Sec/_old-key/k1/noext.damaged"]) {
+  assert(isKeptDamagedPath(p), `kept damaged file recognised: ${p}`);
+}
+for (const p of ["Sec/_old-key/k1/abc.stashsec", "Sec/_old-key/k1.damaged/abc.stashsec", "Sec/_old-key/k1/damaged.stashsec", "Sec/_old-key/k1/abc.damagedx.stashsec"]) {
+  assert(!isKeptDamagedPath(p), `not a kept damaged file: ${p}`);
+}
+assert(isKeptDamagedPath(`Sec/_old-key/k1/${keptDamagedName("x.y.stashsec")}`), "every name keptDamagedName makes is recognised");
+// Fix review 8: the numbered names keepOldCopy picks when the name is taken.
+for (const p of ["Sec/_old-key/k1/abc.damaged~2.stashsec", "Sec/_old-key/k1/noext~3.damaged", "Sec/_old-key/k1/abc.damaged~12"]) {
+  assert(isKeptDamagedPath(p), `numbered kept damaged file recognised: ${p}`);
+}
+assert(!isKeptDamagedPath("Sec/_old-key/k1/abc~2.stashsec"), "a numbered ordinary file isn't");

@@ -27,7 +27,7 @@ import { FuzzySuggestModal, Modal, Platform, TFile, type App, type TAbstractFile
 import type StashpadPlugin from "./main";
 import { ConfirmModal, TypeToConfirmModal } from "./modals";
 import { notify } from "./notify";
-import { RESERVED_FRONTMATTER, ROOT_ID, STASHPAD_VIEW_TYPE, isStashpadSidecar, type StashpadId } from "./types";
+import { RESERVED_FRONTMATTER, ROOT_ID, STASHPAD_SIDECAR_FILES, STASHPAD_VIEW_TYPE, isStashpadSidecar, type StashpadId } from "./types";
 import { newId } from "./id-service";
 import { readId } from "./id-service";
 import { SecureNoteStore, isSecureNoteStagingFile } from "./secure-note-store";
@@ -45,6 +45,7 @@ import { SECURE_HOME_EXPLAINER, homeBodyIsDefault, homeMarkOf, replaceHomeBody, 
 import {
   CONVERT_JOURNAL, CONVERT_OLD_DIR, convertAnalysisWords, convertIntroWords, convertOutcomeWords, embedIsOwnNote, newIdSpace, parentFor,
   CONVERT_CHANGED_PREFIX, isConvertedChangedCopy, rawFrontmatterOf, yamlHasComment, jsonWithoutFolderRecords, jsonlWithoutFolder, textLogWithoutFolder, textNamesFolder, parentsFirst, plainListTitle, splitLogWithoutFolder, parseBundle, secureHeaderFor, secureIdFor, secureTypeForName, settingsWithoutFolder, SiblingPlanner,
+  parseOrderSidecar, parseSortSidecar,
   type ConvertAnalysis, type ConvertReport, type IdSpace, type LockedRootPlace, type SiblingKeys,
 } from "./secure-convert";
 import {
@@ -56,10 +57,9 @@ import {
 } from "./locked-group";
 import { decryptWithKey, encryptWithKey, isEncryptedStash } from "./stash-crypto";
 import { buildStashEntries, resolveNoteAttachmentFiles, splitFrontmatter } from "./stash-package";
-import { unzipFiles, zipFiles } from "./zip";
+import { OWN_BUNDLE_CAPS, unzipFiles, zipFiles } from "./zip";
 import { isKeystoreFile } from "./folder-keystore";
-import { OrderStore } from "./order-store";
-import { SortStore } from "./sort-store";
+import { SORT_MODES_ORDER } from "./sort-store";
 import { SettingsBackupStore } from "./settings-backup";
 import { deletedFilesGoTo, trashVaultFile, trashPath } from "./trash";
 import { isConverting, startConverting, stopConverting } from "./convert-busy";
@@ -134,6 +134,11 @@ async function removeEmptyTree(a: Adapter, dir: string): Promise<boolean> {
 const extOf = (p: string): string => { const n = p.slice(p.lastIndexOf("/") + 1); const i = n.lastIndexOf("."); return i <= 0 ? "" : n.slice(i + 1).toLowerCase(); };
 async function statOf(a: Adapter, p: string): Promise<string> {
   try { const s = await a.stat(p); return s ? `${s.mtime}:${s.size}` : "gone"; } catch { return "gone"; }
+}
+/** 0.648.0 (blind review C2-2): a sidecar's text, null when there's no file,
+ *  false when one is there but couldn't be read. */
+async function sidecarTextOf(a: Adapter, p: string): Promise<string | null | false> {
+  try { return (await a.exists(p)) ? await a.read(p) : null; } catch { return false; }
 }
 async function removeQuiet(a: Adapter, p: string): Promise<boolean> {
   try { if (await a.exists(p)) await a.remove(p); return !(await a.exists(p)); } catch { return false; }
@@ -767,13 +772,23 @@ async function convertWithKey(
   const titles = new Set<string>();
   const live: IdSpace = newIdSpace();
   const trash: IdSpace = newIdSpace();
-  const order = new OrderStore(app);
-  try { await order.load(f); } catch { /* no order: notes sort by created time */ }
   // Blind review round 9: the order the plain list shows (saved order, sort
   // modes, locked notes' places), kept as positions.
-  let sorts: Record<string, string> = {};
-  try { sorts = await new SortStore(app).load(f); } catch { /* none: manual everywhere */ }
-  const modeOf = (parent: string): string => sorts[parent] ?? "manual";
+  // 0.648.0 (blind review C2-2): the two sidecars read strictly. One that's
+  // there but won't read stops the run (below, where a stop takes back what
+  // was written): converted in created-time order instead and removed after
+  // the switch, the person's order would be lost for good. Their text is
+  // kept for the change check right before the switch.
+  const orderPath = `${f}/${STASHPAD_SIDECAR_FILES[0]}`, sortPath = `${f}/${STASHPAD_SIDECAR_FILES[1]}`;
+  const sidecarText = new Map<string, string | null | false>();
+  for (const p of [orderPath, sortPath]) sidecarText.set(p, await sidecarTextOf(a, p));
+  const orderText = sidecarText.get(orderPath) ?? null, sortText = sidecarText.get(sortPath) ?? null;
+  const orderMap = typeof orderText === "string" ? parseOrderSidecar(orderText) : orderText === null ? {} : null;
+  const sortsRead = typeof sortText === "string" ? parseSortSidecar(sortText, SORT_MODES_ORDER) : sortText === null ? {} : null;
+  const sidecarsUnreadable = orderMap === null || sortsRead === null;
+  const sorts: Record<string, string> = sortsRead ?? {};
+  const own = (m: object, k: string): boolean => Object.prototype.hasOwnProperty.call(m, k);
+  const modeOf = (parent: string): string => (own(sorts, parent) ? sorts[parent] : "manual");
   const keyOf = (p: unknown): string => { const r = readId(p); return r && r !== "null" ? r : ROOT_ID; };
   const asText = (v: unknown): string => (v instanceof Date ? v.toISOString() : typeof v === "string" || typeof v === "number" ? String(v) : "");
   const plainKids = new Map<string, SiblingKeys[]>();
@@ -813,7 +828,7 @@ async function convertWithKey(
     }
   } catch { /* no places known: locked notes sort after the others */ }
   const siblings = new SiblingPlanner({
-    order: (parent) => order.getOrder(f, parent),
+    order: (parent) => (orderMap && own(orderMap, parent) ? orderMap[parent].slice() : []),
     mode: modeOf,
     plainKids: (parent) => plainKids.get(parent) ?? [],
     lockedRoots,
@@ -1143,6 +1158,8 @@ async function convertWithKey(
   // Blind review round 4: the journal is already down, so a failure here
   // (a note removed or unreadable right now) takes it back too.
   try {
+    // 0.648.0 (C2-2): see sidecarText above.
+    if (sidecarsUnreadable) throw new ConvertRefusal(`Stashpad couldn't read the folder's saved note order (its “${STASHPAD_SIDECAR_FILES[0]}” or “${STASHPAD_SIDECAR_FILES[1]}” file), so the notes' order couldn't be kept. Nothing was changed; try again, or if it keeps happening, fix or remove that file first.`);
     for (const n of nodes) if (isTop(n) && !covered.has(n.file.path)) await addGroup(n);
     // Notes in a parent cycle (no top note above them): each such loop as its own group.
     for (const n of nodes) if (!covered.has(n.file.path)) await addGroup(n);
@@ -1238,7 +1255,7 @@ async function convertWithKey(
     }
     for (const p of scan.trashPlain) {
       if (opts.shouldStop?.()) return await stopNow();
-      await convertEntries(await unzipFiles(new Uint8Array(await a.readBinary(p))), "trash", "sealed").catch((e: unknown) => { throw inGroup(e, true); });
+      await convertEntries(await unzipFiles(new Uint8Array(await a.readBinary(p)), OWN_BUNDLE_CAPS), "trash", "sealed").catch((e: unknown) => { throw inGroup(e, true); });
       step();
     }
 
@@ -1253,6 +1270,8 @@ async function convertWithKey(
         try { const s = await a.stat(p); if (!s || s.mtime !== m) return true; } catch { return true; }
       }
       for (const [p, s] of blobStats) if (await statOf(a, p) !== s) return true;
+      // 0.648.0 (C2-2): the saved order and sort modes the positions came from.
+      for (const [p, t] of sidecarText) if (await sidecarTextOf(a, p) !== t) return true;
       const again = await scanConvert(plugin, f);
       if (!again) return true;
       // Blind review round 2: anything the look would refuse now (a stray file
@@ -1313,6 +1332,7 @@ async function convertWithKey(
       if (!same) throw new ConvertChangedError(changedMsg);
     }
     for (const [p, st] of blobStats) if (await statOf(a, p) !== st) throw new ConvertChangedError(changedMsg);
+    for (const [p, t] of sidecarText) if (await sidecarTextOf(a, p) !== t) throw new ConvertChangedError(changedMsg);   // C2-2
     if (await listingOf() !== lastListing) throw new ConvertChangedError(changedMsg);
     // Round 16: the key is still the one the run sealed with (another device
     // may have replaced the folder's password and key meanwhile: a marker
@@ -1487,7 +1507,18 @@ async function convertWithKey(
     // Round 47: the failed save may have reached the disk anyway (its read-
     // back failed after the rename): the rolled-back settings are saved
     // again, so the switch doesn't stay on disk (or sync) without its notes.
-    try { await plugin.saveSettings(); } catch { /* the next save writes it */ }
+    let rolledBack = false;
+    try { await plugin.saveSettings(); rolledBack = true; } catch { /* the next save writes it */ }
+    // 0.648.0 (blind review C2-3): that save failed too, so the settings on
+    // disk may still be the switched ones (the folder secure after a
+    // restart). Taking the sealed notes away now could leave a secure folder
+    // with none: they stay, with the journal listing them (its plan is in
+    // place for "Finish converting" if the folder turns out secure; a new
+    // Convert clears them if it doesn't).
+    if (!rolledBack) {
+      try { await flushWritten(); } catch { /* the journal's list from before the switch stays */ }
+      throw new ConvertLeftRefusal(`Couldn't save Stashpad's settings (${(e as Error).message}), and putting them back couldn't be saved either, so the folder may or may not have been switched. The encrypted copies of its notes are kept in it, and its plain notes are untouched. Restart Obsidian: if “${baseName(f)}” opens as a secure folder, finish it in Encryption settings → the folder → Finish converting; if not, run Convert again.`);
+    }
     await failWith(new ConvertRefusal(`Couldn't save Stashpad's settings, so the folder wasn't switched (${(e as Error).message}). Nothing was changed.`));
   }
 
@@ -1520,14 +1551,39 @@ async function convertWithKey(
     // Round 37: this device's records are marked cleared at the switch: clear them now.
     await scrubAfterCutShort(plugin, f, plan);
     plugin.refreshOpenViewsForFolder(f);
-    return { ...counts, unpurged: 0, parked: 0, unparked: 0, unfinished: true };
+    // 0.648.0 (C2-1): stopped waiting for Obsidian's index: said so.
+    return { ...counts, unpurged: 0, parked: 0, unparked: 0, unfinished: true, ...(e instanceof IndexNotReadyError ? { indexBusy: true } : {}) };
   }
+}
+
+/** 0.648.0 (blind review C2-1): Obsidian's link index wasn't in yet, so the
+ *  tidy-up stopped before removing anything (which plain files a note outside
+ *  the folder still uses comes from that index). The journal stays: "Finish
+ *  converting" does it later. */
+class IndexNotReadyError extends Error {}
+/** How long the tidy-up waits for Obsidian's link index before stopping. */
+const INDEX_WAIT_MS = 60_000;
+/** True once Obsidian's link index is in (at once when it already is), false
+ *  when it still isn't after `ms`. whenVaultIndexed's own cap would run the
+ *  tidy-up anyway at that point, on a partial index (its doc: pass null for
+ *  anything that writes), so it's asked without one and timed here. */
+function vaultIndexedWithin(plugin: StashpadPlugin, ms: number): Promise<boolean> {
+  return new Promise<boolean>((res) => {
+    let settled = false;
+    const timer = window.setTimeout(() => { if (!settled) { settled = true; res(false); } }, ms);
+    plugin.whenVaultIndexed(() => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      res(true);
+    }, null);
+  });
 }
 
 /** Everything after the switch (best effort, counted), from the plan: the
  *  run's own last part, and "Finish converting" after a run cut short there.
  *  Removes the journal at the end. */
-async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPlan, dek: Uint8Array, finishing?: { switchedAt?: number }): Promise<{ unpurged: number; parked: number; unparked: number; unpurgedOutside: number; changedAfter: number }> {
+async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPlan, dek: Uint8Array, finishing?: { switchedAt?: number }): Promise<{ unpurged: number; parked: number; unparked: number; unpurgedOutside: number; changedAfter: number; trashedOutside: number }> {
   const app = plugin.app;
   const a = app.vault.adapter;
   // The plain list's undo history holds snapshots of the plain notes; an undo
@@ -1549,7 +1605,11 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
   // offered right away), and a file another note uses would look unused.
   // Round 42: after the notices are cleared (a quit during the wait would
   // leave them, with this device already marked done).
-  await new Promise<void>((res) => plugin.whenVaultIndexed(res, 60_000));
+  // 0.648.0 (blind review C2-1): an index still filling after the wait stops
+  // the tidy-up here, before anything is removed (it used to go ahead after a
+  // minute anyway, and a file only a not-yet-indexed note outside the folder
+  // embeds would look unused: removed for good). The journal stays.
+  if (!(await vaultIndexedWithin(plugin, INDEX_WAIT_MS))) throw new IndexNotReadyError("Obsidian is still indexing the vault");
   const A = (r: string): string => absOf(f, r);
   if (plan.home) {
     try {
@@ -1593,6 +1653,13 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
   // Round 14: a set, not a list scan per plan entry (one history file per note).
   const histSet = new Set(hist);
   for (const r of plan.history ?? []) { const p = A(r); if (!histSet.has(p) && await a.exists(p)) { hist.push(p); histSet.add(p); } }
+  // 0.648.0 (blind review C2-2): the plain list's saved order and sort modes
+  // go into the same old copy (sealed) before they're removed with the rest
+  // of the bookkeeping below: the true order stays recoverable.
+  for (const nm of [STASHPAD_SIDECAR_FILES[0], STASHPAD_SIDECAR_FILES[1]]) {
+    const p = `${f}/${nm}`;
+    if (!histSet.has(p) && await a.exists(p)) { hist.push(p); histSet.add(p); }
+  }
   // Round 17: in batches of at most 16 MB (a big folder's whole history in
   // one zip, sealed and read back, could run a phone out of memory, and a
   // retry would meet the same wall).
@@ -1672,6 +1739,10 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
     // (notes are always removed): an unchanged note still here is a failure.
     try { const st = await a.stat(p); if (st && baseline.get(p) === st.mtime && (noteSet.has(p) || !usedOutside(p))) fail(p); } catch { /* unreadable: counted above */ }
   }
+  /** 0.648.0 (blind review C2-4): plain files outside the folder the sweep
+   *  moved to the trash (still readable there): counted for the notice. */
+  let trashedOutside = 0;
+  const trashKeepsThem = deletedFilesGoTo(app) !== "none";
   const sweep = async (p: string): Promise<void> => {
     if (stillThere.has(p) || !(await a.exists(p))) return;
     let ok = false;
@@ -1681,6 +1752,7 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
     // link to it may not be known yet), one inside it is removed.
     const inside = p.startsWith(`${f}/`);
     if (!(inside ? await removeQuiet(a, p) : await trashOwn(app, p))) { stillThere.add(p); fail(p); }
+    else if (!inside && trashKeepsThem) trashedOutside++;
   };
   const companionsOfAtt = new Map<string, string[]>();
   for (const [c, att] of plan.attachmentCompanions) { const l = companionsOfAtt.get(att) ?? []; l.push(c); companionsOfAtt.set(att, l); }
@@ -1765,6 +1837,9 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
   // pages, old `.stasholdmeta`) BEFORE the sealed folders below move.
   for (const r of plan.bookkeeping) {
     const p = A(r);
+    // 0.648.0 (C2-2): an order or sort file whose sealing into the old copy
+    // failed above stays (said, and the journal stays for a retry).
+    if (stillThere.has(p)) continue;
     // Blind review round 6: an author page is checked again right before it
     // goes (text added since the look, or before a later Finish, is theirs).
     // (Round 7: only `.md` pages; an OS file in `_authors` is just removed.)
@@ -1847,7 +1922,7 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
   // Done: the journal (and the plan in it) goes, unless a removal or a move
   // FAILED: then it stays, so "Finish converting" can try again.
   if (!failed && !unparked) await dropJournal(a, f);
-  return { unpurged: unpurgedCount, parked, unparked, unpurgedOutside: outsideLeft.size, changedAfter };
+  return { unpurged: unpurgedCount, parked, unparked, unpurgedOutside: outsideLeft.size, changedAfter, trashedOutside };
 }
 
 /** Round 10: Stashpad's own records outside the folder that name its notes
@@ -2075,6 +2150,13 @@ export async function openFinishConvert(plugin: StashpadPlugin, folder: string, 
       offerClear = `Tidying up “${name}” still couldn't finish: some files in it couldn't be removed or moved aside (see the message above). You can try again later, or clear the record of what's left to tidy (the files stay as they are: plain ones stay readable until you move or delete them). An old locked file it couldn't move aside then shows under “Locked files from another device”, and Replace key waits for it: its notes are already in the secure folder, so move it out of the folder (or delete it) rather than unlocking it.`;
     }
   } catch (e) {
+    // 0.648.0 (blind review C2-1): Obsidian's index isn't in yet (nothing was
+    // removed): a wait, not a failure, so no offer to clear the record.
+    if (e instanceof IndexNotReadyError) {
+      notify(`Didn't finish converting “${name}” yet: Obsidian is still indexing the vault. Try again in a minute (Encryption settings → the folder → Finish converting).`, 10000);
+      if (finishPlan) await scrubAfterCutShort(plugin, f, finishPlan);
+      return;
+    }
     console.warn("[Stashpad] convert: finishing stopped", errKind(e));
     notify(`Didn't finish converting “${name}”: something unexpected went wrong (the developer console has the details).`, 10000);
     // Round 37: if it fails the same way each time, its record must not stay

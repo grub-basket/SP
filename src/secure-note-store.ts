@@ -19,7 +19,8 @@ import {
  *  3. Keep the current file as a hidden `.bak` (read back too) before replacing
  *     it. If the current file can't be read or backed up, refuse: never replace
  *     what couldn't be kept. A current file that won't decrypt never replaces a
- *     `.bak` that does.
+ *     `.bak` that does. A save that names the version it replaces
+ *     (`expectSaveId`) is refused when the file there is another one.
  *  4. Rename the temp over the note, or (where rename onto an existing file
  *     isn't allowed) write straight over it. Never remove the note first.
  *  5. Read the note back. If it isn't exactly the new bytes, put the old bytes
@@ -56,6 +57,46 @@ const BACKUP_REASONS: ReadonlySet<SecureFailure> = new Set<SecureFailure>([
 
 type Adapter = App["vault"]["adapter"];
 
+/** A note to save (SecureNoteStore.write). 0.648.0 (blind review G1):
+ *  `expectSaveId` is the version the caller read and means to replace. A
+ *  string: the file there must still carry that save id (a save another device
+ *  made since, its vault event not handled yet, is never written over);
+ *  `null`: no file may be there (a new note); left out: no check (an
+ *  overwrite the person chose, "Keep mine"). A refusal throws an error whose
+ *  `code` is "conflict" (a different version is there) or "gone" (nothing is
+ *  there any more), with nothing changed. It travels on the note itself, not
+ *  as a write option, so every wrapper that hands the note on keeps it. */
+export interface SecureNoteSave extends SecureNoteInput {
+  expectSaveId?: string | null;
+  /** Confirming round 4 (e), 0.648.13: the caller first knew `expectSaveId`
+   *  from a stand-in (a read answered from the staged copy or the backup while
+   *  the file named no version), not from the file itself. Only then may a
+   *  file that names no version be taken for that version from a copy left
+   *  next to it (or when this device's own save of it broke off in this run):
+   *  otherwise the empty file may be another device's newer version arriving,
+   *  and a copy left behind by an earlier save says nothing about it. */
+  expectStandIn?: boolean;
+}
+
+/** The save id in `bytes`' plain prefix, or null when it can't be read. A file
+ *  damaged after its prefix still has one. */
+function saveIdIn(bytes: Uint8Array): string | null {
+  const p = parseSecureFile(bytes);
+  return p.ok ? p.value.prefix.saveId : p.prefix?.saveId ?? null;
+}
+
+/** A save refused because the file isn't the version expected (see
+ *  SecureNoteSave). */
+function refusal(code: "conflict" | "gone", message: string): Error {
+  return Object.assign(new Error(message), { code });
+}
+/** True for an error a refused save throws: "conflict" or "gone" (see
+ *  SecureNoteSave). */
+export function isSecureSaveRefusal(e: unknown): e is Error & { code: "conflict" | "gone" } {
+  const c = (e as { code?: unknown } | null)?.code;
+  return e instanceof Error && (c === "conflict" || c === "gone");
+}
+
 /** One write per note path at a time, shared by every store on the same vault
  *  adapter (two writes to one note would otherwise stage over each other). */
 const LOCKS = new WeakMap<object, Map<string, Promise<void>>>();
@@ -75,6 +116,46 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
+}
+
+/** Fix reviews 2 and 5 of 0.648.8: save ids of this device's own saves, in
+ *  this run, that broke off partway (written over the file in place, the old
+ *  bytes not put back). A retry expecting the backup's version repairs those;
+ *  a cut-short file naming any OTHER version came after the backup and is a
+ *  conflict. In memory on purpose: a staged copy on disk can't say whose it
+ *  is (hidden files sync too, so it may be another device's). After a
+ *  restart the read answers that version from its staged copy instead (see
+ *  readWith), so a save expects it. Save ids are random: one set serves every
+ *  store; capped. */
+const brokenOffSaves = new Set<string>();
+/** Confirming round 4 (e), 0.648.13: for each note path where a save of this
+ *  run broke off, the version its backup holds (the one the edit's retry
+ *  expects). A file there naming no version is then this device's own write
+ *  cut short, and the retry may repair it from the backup. Capped. */
+const brokenOffAt = new Map<string, string>();
+/** brokenOffAt for a write of ours that cut `path` short, its version still
+ *  whole elsewhere (`saveId`). */
+function rememberCutAt(path: string, saveId: string): void {
+  brokenOffAt.delete(path);
+  brokenOffAt.set(path, saveId);
+  while (brokenOffAt.size > 200) {
+    const first = brokenOffAt.keys().next().value;
+    if (first === undefined) break;
+    brokenOffAt.delete(first);
+  }
+}
+function rememberBrokenOff(saveId: string, path?: string, before?: string | null): void {
+  brokenOffSaves.delete(saveId);
+  brokenOffSaves.add(saveId);
+  while (brokenOffSaves.size > 200) {
+    const first = brokenOffSaves.values().next().value;
+    if (first === undefined) break;
+    brokenOffSaves.delete(first);
+  }
+  if (path !== undefined) {
+    if (before) rememberCutAt(path, before);
+    else brokenOffAt.delete(path);
+  }
 }
 
 /** An ArrayBuffer holding exactly `u`'s bytes (writeBinary takes a buffer). */
@@ -120,6 +201,56 @@ export class SecureNoteStore {
     const first = primary.ok ? await decode(primary.value, expected) : primary;
     if (first.ok) return { ok: true, value: { ...first.value, fromBackup: false } };
     if (!BACKUP_REASONS.has(first.reason)) return first;
+    // Fix review 5 of 0.648.8: a file CUT SHORT whose staged copy names the
+    // same version: that copy is the version itself, whole (a save written
+    // over the file in place that broke off, on this device or on another
+    // whose hidden files sync). It answers as that version, not as a backup:
+    // the newest text, which a save then expects.
+    // Fix review 6: not for a save of THIS run that broke off
+    // (brokenOffSaves): the edit still holds the version before it and its
+    // retry expects that one (Rule 3 lets it repair), so the read answers
+    // that version from the backup as before. Answering the broken-off
+    // version made the session index it, and the edit's retry was refused
+    // as "changed somewhere else" before the store was ever asked.
+    // Fix review 7: also a file cut short BEFORE it names any version (an
+    // in-place write, the read's own repair included, that broke off within
+    // the first bytes) when a staged copy of this note is there: that copy is
+    // at least as new as the backup (every save stages before it keeps a
+    // backup), and is the only whole copy of a version the backup lacks.
+    if (first.reason === "truncated" && primary.ok) {
+      const named = saveIdIn(primary.value);
+      const tmp = secureNoteStagingPaths(path).tmp;
+      const staged = named === null || !brokenOffSaves.has(named) ? await this.bytesOf(tmp) : null;
+      const id = staged?.ok ? saveIdIn(staged.value) : null;
+      if (staged?.ok && id !== null && !brokenOffSaves.has(id) && (named === null || id === named)) {
+        const whole = await decode(staged.value, expected);
+        // Confirming round 3 (e), 0.648.11: with the file naming NO version,
+        // the staged copy isn't known to be that version: a save whose staged
+        // copy couldn't be removed afterwards (the removal is best effort, and
+        // an app killed after the write in place skips it) leaves it there, an
+        // older version, while another device's newer one is written over the
+        // file (empty for a moment). So it answers as a stand-in, like the
+        // backup (fromBackup): the session doesn't show it over a version it
+        // already has, and nothing is written over the file from a read. A
+        // save from it (Rule 3, stagedRead) puts it in place, but only from a
+        // session that first knew the note through this stand-in (confirming
+        // round 4: SecureNoteSave.expectStandIn); a header change likewise.
+        if (whole.ok && named === null) {
+          console.warn(`[Stashpad] ${path} is cut short before naming any version; showing the whole copy staged by its last save.`);
+          return { ok: true, value: { ...whole.value, fromBackup: true } };
+        }
+        if (whole.ok) {
+          console.warn(`[Stashpad] ${path} is cut short; showing the whole copy of that version staged by its save, and putting it in place.`);
+          // Fix review 6: the cut-short file is repaired from it (queued
+          // behind any save of this note, never awaited): left as it was,
+          // the only whole copy was a hidden file, other devices couldn't
+          // open the note, and a later save's staging wrote over it.
+          const bytes = staged.value;
+          void withLock(this.a, path, () => this.placeStaged(path, tmp, id, bytes, false)).catch(() => undefined);
+          return { ok: true, value: { ...whole.value, fromBackup: false } };
+        }
+      }
+    }
     const { bak } = secureNoteStagingPaths(path);
     const backup = await this.bytesOf(bak);
     if (!backup.ok) return first;
@@ -150,14 +281,124 @@ export class SecureNoteStore {
 
   /** Open a whole note. */
   async read(path: string, key: SecureKey): Promise<SecureResult<{ prefix: SecurePrefix; header: SecureNoteHeader; body: string; fromBackup: boolean }>> {
-    return this.readWith(path, (bytes, expected) => decodeSecureNote(bytes, key, { expectedNoteId: expected }));
+    const r = await this.readWith(path, (bytes, expected) => decodeSecureNote(bytes, key, { expectedNoteId: expected }));
+    // Fix review 5: not awaited, so a read never waits behind a save queued
+    // on this note (one stuck on a dead share, say). It never throws.
+    if (r.ok && !r.value.fromBackup) void this.dropSupersededBackup(path, r.value.prefix.saveId);
+    return r;
+  }
+
+  /** Confirming round 2 (e): a `.bak` older than a note that opens is never
+   *  needed again (a backup only stands in for a DAMAGED file), and left in
+   *  place it would answer for a later damaged version: a newer version
+   *  arriving cut short by sync would show this old one, and a save from it
+   *  would replace the newer file. Removed when the note (re-checked inside
+   *  its queue, so never under a save in progress) still holds the version
+   *  just read and the backup is another version. Body reads only (opening a
+   *  note), so listing a folder costs nothing extra. Never throws. */
+  private async dropSupersededBackup(path: string, saveId: string): Promise<void> {
+    const { bak } = secureNoteStagingPaths(path);
+    try {
+      if (!(await this.a.exists(bak))) return;
+      await withLock(this.a, path, async () => {
+        const b = await this.bytesOf(bak);
+        if (!b.ok || saveIdIn(b.value) === saveId) return;      // gone, or this very version
+        const cur = await this.bytesOf(path);
+        if (!cur.ok) return;
+        const p = parseSecureFile(cur.value);                    // whole (exact lengths) and still the version read
+        if (!p.ok || p.value.prefix.saveId !== saveId) return;
+        // Only a backup under the note's own key: one under another key (a
+        // re-key's copy of the old-key version, kept until its new bytes are
+        // proven in place) can't stand in for this note's reads, and is the
+        // re-key's to remove.
+        const q = parseSecureFile(b.value);
+        const bakKey = q.ok ? q.value.prefix.keyId : q.prefix?.keyId ?? null;
+        if (bakKey !== p.value.prefix.keyId) return;
+        await this.a.remove(bak);
+      });
+    } catch { /* a leftover backup; tried again on the next open */ }
+  }
+
+  /** Confirming round 2 (e): on a refused save, the backup stays only as the
+   *  fallback for a version there now that's DAMAGED (still arriving, say).
+   *  When what's there is whole (it opens, or it's another device's complete
+   *  version this device can't open), the backup is superseded: it goes. */
+  private async dropBackupIfSuperseded(bak: string, now: Uint8Array | null, key: SecureKey, noteId: string): Promise<void> {
+    if (!now) return;
+    const f = await this.failureWith(now, key, noteId);
+    // Fix review 3: a file holding ANOTHER note isn't this note's newer
+    // version; the backup may be this note's only copy.
+    if (f === "id-mismatch") return;
+    if (f === null || !BACKUP_REASONS.has(f)) await this.removeQuietly(bak);
+  }
+
+  /** Fix review 7 of 0.648.8: whether `file` is cut short in a way the staged
+   *  copy of version `saveId` stands in for: it names that version, or it ends
+   *  before naming any (an in-place write that broke off in its first bytes).
+   *  A file naming another version is someone else's (still arriving). */
+  private static stagedStandsIn(file: Uint8Array, saveId: string): boolean {
+    const p = parseSecureFile(file);
+    if (p.ok || p.reason !== "truncated") return false;
+    const named = saveIdIn(file);
+    return named === null || named === saveId;
+  }
+
+  /** Fix review 4 of 0.648.8: put back the staged copy of an earlier save of
+   *  ours that broke off, while the file is still cut short as that version or
+   *  before naming any (fix review 7: keyed on "still damaged", not on "names
+   *  the id", which a write breaking off in its first bytes erases). Best
+   *  effort. */
+  private async keepLeftover(tmp: string, path: string, saveId: string, bytes: Uint8Array): Promise<void> {
+    try {
+      const now = await this.bytesOf(path);
+      if (!now.ok || !SecureNoteStore.stagedStandsIn(now.value, saveId)) return;
+      const t = await this.bytesOf(tmp);
+      if (t.ok && sameBytes(t.value, bytes)) return;
+      await this.a.writeBinary(tmp, bufferOf(bytes));
+    } catch { /* the next save asks instead */ }
+  }
+
+  /** Fix review 6 of 0.648.8: put the staged copy of a version in place over
+   *  the file it was staged for, while that file is still cut short as that
+   *  version or before naming any (stagedStandsIn), and the staged copy is
+   *  still exactly `bytes`. The staged copy goes only once the whole bytes are
+   *  proven in place. A write that breaks off may leave a file naming no
+   *  version at all (fix review 7), and the staged copy stays: reads, saves
+   *  and keepLeftover all still treat it as the version. The caller holds the
+   *  note's queue. Never throws.
+   *  Confirming round 3 (e), 0.648.11: over a file naming no version only
+   *  with `blankOk` (a save from this very version): the staged copy may be
+   *  an older one left behind, and the empty file another device's version
+   *  being written. */
+  private async placeStaged(path: string, tmp: string, saveId: string, bytes: Uint8Array, blankOk: boolean): Promise<boolean> {
+    try {
+      const now = await this.bytesOf(path);
+      if (!now.ok || !SecureNoteStore.stagedStandsIn(now.value, saveId)) return false;
+      if (!blankOk && saveIdIn(now.value) === null) return false;
+      const t = await this.bytesOf(tmp);
+      if (!t.ok || !sameBytes(t.value, bytes)) return false;
+      // Confirming round 4 (e), 0.648.13: from here a failure may leave the
+      // file cut short by this very write: a save expecting `saveId` may then
+      // still repair it (brokenOffAt), as after one of its own saves.
+      let wrote = false;
+      try {
+        await this.a.writeBinary(path, bufferOf(bytes));
+        wrote = sameBytes(new Uint8Array(await this.a.readBinary(path)), bytes);
+      } catch { wrote = false; }
+      if (!wrote) { rememberCutAt(path, saveId); return false; }
+      await this.removeQuietly(tmp);
+      return true;
+    } catch { return false; }
   }
 
   /** Seal and save one note as `<folder>/<header.id>.stashsec`, following the
    *  rules at the top of this file. Throws if the note could not be saved intact;
-   *  the error says whether the previous version is still in place. */
+   *  the error says whether the previous version is still in place. With
+   *  `note.expectSaveId` (SecureNoteSave), a file that isn't that version is
+   *  refused (an error with `code` "conflict" / "gone"; isSecureSaveRefusal),
+   *  nothing changed. */
   async write(
-    folder: string, key: SecureKey, note: SecureNoteInput,
+    folder: string, key: SecureKey, note: SecureNoteSave,
     /** 0.637.0 (Convert to secure folder, blind review rounds 9 and 12):
      *  bytes already sealed (encodeSecureNote) for exactly this note, so a
      *  caller can record their hash before the note is in place. Rule 1 still
@@ -184,77 +425,253 @@ export class SecureNoteStore {
       }
       const prefix = check.value.prefix;
       const { tmp, bak } = secureNoteStagingPaths(path);
+      const expect = note.expectSaveId;
+      // Confirming round 4 (e), 0.648.13: whether a file naming no version may
+      // be taken for `expect` from a copy left next to it (SecureNoteSave).
+      const standInOk = typeof expect === "string" && (note.expectStandIn === true || brokenOffAt.get(path) === expect);
 
-      // Rule 2: stage and prove it landed intact.
+      // Fix reviews 3-5 of 0.648.8: a staged copy left by an earlier save of
+      // this note that broke off (the app killed while it wrote over the
+      // file, or the old bytes couldn't be put back) is the whole version the
+      // cut-short file names, and reads answer from it. This save's own
+      // staging replaces it, so it's kept in memory and put back on any way
+      // out of this save that didn't save, while the file still names it.
+      let leftover: string | null = null;
+      let leftoverBytes: Uint8Array | null = null;
       try {
-        await this.a.writeBinary(tmp, bufferOf(bytes));
-        if (!sameBytes(new Uint8Array(await this.a.readBinary(tmp)), bytes)) throw new Error("read-back didn't match");
-      } catch (e) {
-        await this.removeQuietly(tmp);
-        throw new Error(`Couldn't stage ${path}: ${(e as Error).message}. Nothing was changed.`);
+        const t = await this.bytesOf(tmp);
+        if (t.ok) { const tp = parseSecureFile(t.value); if (tp.ok && tp.value.prefix.noteId === noteId) { leftover = tp.value.prefix.saveId; leftoverBytes = t.value; } }
+      } catch { leftover = null; }
+      // Fix review 6: before this save stages over it, a leftover that the
+      // cut-short file names (and that reads answer from: not a save of this
+      // run) goes into place. Otherwise, from the staging until the new bytes
+      // are proven, that version was only in memory: an app killed then left
+      // the cut-short file, this save's staged copy (another version, which
+      // doesn't answer) and an older backup, which then showed with no sign.
+      // Fix review 7: `answers` = reads answer from this leftover while the
+      // file is cut short as its version or before naming any (readWith's
+      // rule exactly), so Rule 3 takes it, not the backup, as the version read.
+      const answers = leftover !== null && leftoverBytes !== null && !brokenOffSaves.has(leftover)
+        && await this.opensWith(leftoverBytes, key, noteId);
+      // Confirming round 3 (e): over a file naming no version, only for a save
+      // from that very version (a save expecting another is refused below,
+      // and used to leave the staged copy, maybe an older one, as the file).
+      // Confirming round 4 (e): and only for a caller that knew that version
+      // from the stand-in itself (standInOk): one that read it from the whole
+      // file, before it emptied, may be meeting another device's version.
+      if (answers && leftover && leftoverBytes && expect !== null
+        && await this.placeStaged(path, tmp, leftover, leftoverBytes, expect === leftover && standInOk)) {
+        leftover = null; leftoverBytes = null;
       }
-
-      // Rule 3: keep what's there now.
-      let prev: Uint8Array | null = null;
-      let wroteBak = false;
+      let saved = false;
       try {
-        if (await this.a.exists(path)) {
-          // Whatever is there must fit in memory to be kept; a file over the
-          // cap isn't one of ours, and it isn't ours to replace either.
-          const st = await this.a.stat(path);
-          if (st && st.size > SECURE_MAX_FILE_BYTES) throw new Error("the file there is too big to be a secure note");
-          prev = new Uint8Array(await this.a.readBinary(path));
-          // A current file that won't OPEN doesn't replace a backup that does:
-          // that backup (left by an earlier interrupted save) may be the last
-          // good copy. "Opens" means decrypts with this key, not just parses: a
-          // file with damaged ciphertext still has the right shape.
-          if (await this.opensWith(prev, key, noteId) || !(await this.backupOpens(bak, key, noteId))) {
+
+        // Rule 2: stage and prove it landed intact.
+        try {
+          await this.a.writeBinary(tmp, bufferOf(bytes));
+          if (!sameBytes(new Uint8Array(await this.a.readBinary(tmp)), bytes)) throw new Error("read-back didn't match");
+        } catch (e) {
+          await this.removeQuietly(tmp);
+          throw new Error(`Couldn't stage ${path}: ${(e as Error).message}. Nothing was changed.`);
+        }
+
+        // Rule 3: keep what's there now. 0.648.0 (blind review G1): with
+        // `expectSaveId`, first make sure it IS the version the caller read,
+        // here inside the note's queue, on the very bytes that would be kept.
+        // (The session's own check uses its index, which hears of another
+        // device's save only once that file's vault event is handled.)
+        let prev: Uint8Array | null = null;
+        let wroteBak = false;
+        try {
+          const there = await this.a.exists(path);
+          if (expect === null && there) throw refusal("conflict", `Couldn't save ${path}: a note with that id is already there. Nothing was changed.`);
+          if (there) {
+            // Whatever is there must fit in memory to be kept; a file over the
+            // cap isn't one of ours, and it isn't ours to replace either.
+            const st = await this.a.stat(path);
+            if (st && st.size > SECURE_MAX_FILE_BYTES) throw new Error("the file there is too big to be a secure note");
+            prev = new Uint8Array(await this.a.readBinary(path));
+          }
+          // "Opens" means decrypts with this key, not just parses: a file with
+          // damaged ciphertext still has the right shape.
+          const fail = prev !== null ? await this.failureWith(prev, key, noteId) : null;
+          const opens = prev !== null && fail === null;
+          // Confirming round (e): "damaged" exactly as reads decide it
+          // (BACKUP_REASONS). A file sealed with a key this device doesn't have
+          // yet, or in a newer format, isn't damaged: it's another device's
+          // version, never answered from the backup, and must not be replaced as
+          // if it were the version read (a leftover backup used to let it be).
+          const damaged = fail !== null && BACKUP_REASONS.has(fail);
+          if (typeof expect === "string") {
+            if (!prev) throw refusal("gone", `Couldn't save ${path}: it isn't there any more. Nothing was changed.`);
+            // A damaged file was read from its backup (readWith): the backup is
+            // the version the caller read. Fix review 1 of 0.648.8: not when
+            // the file is CUT SHORT and names another version. A file cut short
+            // keeps its prefix, and one naming a different save id is a version
+            // that came after the backup: another device's, most likely still
+            // arriving by sync (or a save of ours that broke off). Replacing it
+            // from the backup's version is a conflict for the person to decide
+            // (Overwrite still can). A whole file that doesn't decrypt (bit rot)
+            // is repaired from the backup as before, and so (fix reviews 2-5)
+            // is a save of this device's own that broke off in this run
+            // (brokenOffSaves). After a restart the read answers that version
+            // from its staged copy, so a save expects it (the first test).
+            const there = saveIdIn(prev);
+            const arriving = fail === "truncated" && there !== null && !brokenOffSaves.has(there);
+            // Fix review 7: cut short before naming any version, with a
+            // staged copy reads answer from: that staged version is the one
+            // read (not the backup's, which a save would otherwise accept and
+            // then remove the only whole copy of the newer version).
+            const stagedRead = fail === "truncated" && there === null && answers && leftover !== null;
+            // Confirming round 4 (e), 0.648.13: a file naming NO version is
+            // taken for the staged copy's or the backup's version only with
+            // standInOk. A copy left behind (a clean-up removal that failed,
+            // an app killed after the write, a put-back whose backup stayed)
+            // can hold the very version read from the whole file; the file
+            // emptying afterwards is then another device's version arriving,
+            // which this save would have written over.
+            const same = there === expect
+              || (stagedRead ? expect === leftover && standInOk
+                : damaged && !arriving && (there !== null || standInOk) && await this.backupIs(bak, expect, key, noteId));
+            if (!same) {
+              // Fix review 4: as the later refusals, a backup a WHOLE other
+              // version supersedes goes (damaged, or another note: it stays).
+              await this.dropBackupIfSuperseded(bak, prev, key, noteId);
+              throw refusal("conflict", `Couldn't save ${path}: it was changed somewhere else since it was read. Nothing was changed.`);
+            }
+          }
+          // A DAMAGED current file doesn't replace a backup that opens: that
+          // backup (left by an earlier interrupted save) may be the last good
+          // copy. One that's only not ours to open (another key, a newer format:
+          // an Overwrite the person chose) does become the backup, so an
+          // Overwrite that fails halfway leaves THAT version to fall back on;
+          // once the Overwrite is proven in place (Rule 6) the backup goes, as
+          // with any save.
+          if (prev && (opens || !damaged || !(await this.backupOpens(bak, key, noteId)))) {
             wroteBak = true;      // before the write: a write that fails halfway leaves a partial file
             await this.a.writeBinary(bak, bufferOf(prev));
             if (!sameBytes(new Uint8Array(await this.a.readBinary(bak)), prev)) throw new Error("backup read-back didn't match");
           }
+        } catch (e) {
+          await this.removeQuietly(tmp);
+          // A half-written backup is no use to a later read.
+          if (wroteBak) await this.removeQuietly(bak);
+          if (isSecureSaveRefusal(e)) throw e;
+          throw new Error(`Couldn't keep a copy of ${path} before saving: ${(e as Error).message}. Nothing was changed.`);
         }
-      } catch (e) {
-        await this.removeQuietly(tmp);
-        // A half-written backup is no use to a later read.
-        if (wroteBak) await this.removeQuietly(bak);
-        throw new Error(`Couldn't keep a copy of ${path} before saving: ${(e as Error).message}. Nothing was changed.`);
-      }
 
-      // Rule 4: put the new bytes in place without ever removing the note.
-      let placed = false;
-      try { await this.a.rename(tmp, path); placed = true; }
-      catch {
-        try { await this.a.writeBinary(path, bufferOf(bytes)); placed = true; } catch { /* checked below */ }
-        await this.removeQuietly(tmp);
-      }
-
-      // Rule 5: prove it, or put the old bytes back.
-      let ok = false;
-      try { ok = placed && sameBytes(new Uint8Array(await this.a.readBinary(path)), bytes); } catch { ok = false; }
-      if (!ok) {
-        let restored = false;
-        if (prev) {
+        // Round 2 (e): look again right before the replace. Rule 3 checked the
+        // version, then decrypted it and wrote and read back its backup (long
+        // for a big note on a slow share); a save from another device landing
+        // meanwhile was replaced, and the backup held the older version, so
+        // theirs was gone. Now the window is the replace itself.
+        if (expect !== undefined) {
+          // Fix review: a file over the cap isn't read (as Rule 3), and one gone
+          // meanwhile is refused as gone, not as changed. Fix review 2: the
+          // backup Rule 3 wrote and read back is kept on a refusal: it holds
+          // the version read, complete, and may have replaced an older backup
+          // (the fallback if the other version turns out damaged).
+          let changed: boolean;
+          let gone = false;
+          let nowBytes: Uint8Array | null = null;
           try {
-            await this.a.writeBinary(path, bufferOf(prev));
-            restored = sameBytes(new Uint8Array(await this.a.readBinary(path)), prev);
-          } catch { restored = false; }
-          // The backup this save made is now a duplicate of the restored file.
-          // One left by an EARLIER save stays: it may be the last good copy.
-          if (restored && wroteBak) await this.removeQuietly(bak);
-        } else {
-          // A new note that didn't land intact: don't leave a broken file
-          // behind for the list to trip over. The caller still has the text.
-          await this.removeQuietly(path);
+            const nowThere = await this.a.exists(path);
+            if (expect === null) changed = nowThere;
+            else if (!nowThere || !prev) { changed = true; gone = !nowThere; }
+            else {
+              const st = await this.a.stat(path);
+              if (!st) { changed = true; gone = true; }
+              else if (st.size !== prev.length) changed = true;
+              else {
+                let now: Uint8Array | null = null;
+                try { now = new Uint8Array(await this.a.readBinary(path)); }
+                catch (e) { if (await this.a.exists(path)) throw e; }   // deleted since exists(): gone
+                changed = !now || !sameBytes(now, prev);
+                gone = !now;
+                nowBytes = now;
+              }
+            }
+          } catch (e) {
+            await this.removeQuietly(tmp);
+            throw new Error(`Couldn't save ${path}: it couldn't be checked again before saving (${(e as Error).message}). Nothing was changed.`);
+          }
+          if (changed) {
+            await this.removeQuietly(tmp);
+            if (gone) throw refusal("gone", `Couldn't save ${path}: it isn't there any more. Nothing was changed.`);
+            // Confirming round 2 (e): the backup stays only while the version
+            // there now is damaged (see dropBackupIfSuperseded).
+            if (!nowBytes) { const b = await this.bytesOf(path); nowBytes = b.ok ? b.value : null; }   // fix review 1: the size cap
+            await this.dropBackupIfSuperseded(bak, nowBytes, key, noteId);
+            throw refusal("conflict", `Couldn't save ${path}: it was changed somewhere else since it was read. Nothing was changed.`);
+          }
         }
-        throw new Error(`Couldn't save ${path}. ${prev
-          ? (restored ? "The previous version was put back." : "The previous version is kept in the hidden backup next to it.")
-          : "It was a new note, so nothing else changed."}`);
-      }
 
-      // Rule 6.
-      await this.removeQuietly(bak);
-      return { path, prefix };
+        // Rule 4: put the new bytes in place without ever removing the note.
+        // Fix review 3: written over in place, the staged copy stays until the
+        // new bytes are proven (Rule 5): if the app is killed meanwhile, it
+        // tells the next save that the cut-short file is this device's own.
+        let placed = false;
+        try { await this.a.rename(tmp, path); placed = true; }
+        catch {
+          try { await this.a.writeBinary(path, bufferOf(bytes)); placed = true; } catch { /* checked below */ }
+        }
+
+        // Rule 5: prove it, or put the old bytes back.
+        let ok = false;
+        let after: Uint8Array | null = null;
+        try { after = new Uint8Array(await this.a.readBinary(path)); ok = placed && sameBytes(after, bytes); } catch { ok = false; }
+        // Confirming round (e): what's there may be another device's whole
+        // version that landed right after ours (complete, this note, a save id
+        // that's neither ours nor the one replaced). Putting the old bytes back,
+        // or removing a new note, would throw theirs away: it stays, and the
+        // save is refused as changed elsewhere (the caller keeps its text).
+        if (!ok && after && !sameBytes(after, prev ?? new Uint8Array(0))) {
+          const theirs = parseSecureFile(after);
+          if (theirs.ok && theirs.value.prefix.noteId === noteId
+            && theirs.value.prefix.saveId !== prefix.saveId
+            && (!prev || theirs.value.prefix.saveId !== saveIdIn(prev))) {
+            // The backup stays only if theirs is damaged (as for the refusal
+            // above): the fallback for it. Theirs whole: superseded, it goes.
+            await this.removeQuietly(tmp);
+            await this.dropBackupIfSuperseded(bak, after, key, noteId);
+            throw refusal("conflict", `Couldn't save ${path}: another version was saved there at the same moment, so it was kept and this one wasn't.`);
+          }
+        }
+        if (!ok) {
+          let restored = false;
+          if (prev) {
+            try {
+              await this.a.writeBinary(path, bufferOf(prev));
+              restored = sameBytes(new Uint8Array(await this.a.readBinary(path)), prev);
+            } catch { restored = false; }
+            // The backup this save made is now a duplicate of the restored file.
+            // One left by an EARLIER save stays: it may be the last good copy.
+            if (restored && wroteBak) await this.removeQuietly(bak);
+            // Not put back: the file may be this save cut short. Its staged
+            // copy stays (fix reviews 3 and 5: the whole version, which reads
+            // answer from); put back, it goes.
+            if (restored) await this.removeQuietly(tmp);
+            else rememberBrokenOff(prefix.saveId, path, saveIdIn(prev));
+          } else {
+            await this.removeQuietly(tmp);
+            // A new note that didn't land intact: don't leave a broken file
+            // behind for the list to trip over. The caller still has the text.
+            await this.removeQuietly(path);
+          }
+          throw new Error(`Couldn't save ${path}. ${prev
+            ? (restored ? "The previous version was put back." : "The previous version is kept in the hidden backup next to it.")
+            : "It was a new note, so nothing else changed."}`);
+        }
+
+        // Rule 6.
+        await this.removeQuietly(tmp);
+        await this.removeQuietly(bak);
+        brokenOffAt.delete(path);
+        saved = true;
+        return { path, prefix };
+      } finally {
+        if (!saved && leftover && leftoverBytes) await this.keepLeftover(tmp, path, leftover, leftoverBytes);
+      }
     });
   }
 
@@ -290,18 +707,41 @@ export class SecureNoteStore {
           await this.a.rename(fb, tb);
         }
       } catch { /* the note itself moved; a backup left behind is only a leftover */ }
+      // Fix review 4: a staged copy kept by a save that broke off goes with
+      // the note (it says the cut-short file is this device's own).
+      const ft = secureNoteStagingPaths(from).tmp;
+      const tt = secureNoteStagingPaths(to).tmp;
+      try {
+        if (await this.a.exists(ft)) {
+          if (await this.a.exists(tt)) await this.a.remove(tt);
+          await this.a.rename(ft, tt);
+        }
+      } catch { /* a leftover; still sealed */ }
     }));
   }
 
   /** True if `bytes` open completely (header and body) as note `noteId` with `key`. */
   private async opensWith(bytes: Uint8Array, key: SecureKey, noteId: string): Promise<boolean> {
-    return (await decodeSecureNote(bytes, key, { expectedNoteId: noteId })).ok;
+    return (await this.failureWith(bytes, key, noteId)) === null;
+  }
+
+  /** Why `bytes` don't open with `key` as note `noteId`, or null when they do. */
+  private async failureWith(bytes: Uint8Array, key: SecureKey, noteId: string): Promise<SecureFailure | null> {
+    const r = await decodeSecureNote(bytes, key, { expectedNoteId: noteId });
+    return r.ok ? null : r.reason;
   }
 
   /** True if the backup at `bak` is there and opens with `key`. Never throws. */
   private async backupOpens(bak: string, key: SecureKey, noteId: string): Promise<boolean> {
     const b = await this.bytesOf(bak);
     return b.ok && await this.opensWith(b.value, key, noteId);
+  }
+
+  /** G1: true if the backup at `bak` is the version with save id `saveId` and
+   *  opens with `key` (what a read answered from it). Never throws. */
+  private async backupIs(bak: string, saveId: string, key: SecureKey, noteId: string): Promise<boolean> {
+    const b = await this.bytesOf(bak);
+    return b.ok && saveIdIn(b.value) === saveId && await this.opensWith(b.value, key, noteId);
   }
 
   private async removeQuietly(path: string): Promise<void> {

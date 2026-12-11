@@ -16,7 +16,7 @@
  *    and rendered with Obsidian's MarkdownRenderer. Nothing here writes a
  *    file, a cache or a setting. Clicking a row zooms into it.
  *  The composer (adding notes) and the keyboard come in later 4b commits. */
-import { Component, MarkdownRenderer, Menu, Modal, Platform, SuggestModal, getLinkpath, moment, setIcon, type App } from "obsidian";
+import { Component, MarkdownRenderer, Menu, Modal, Platform, SuggestModal, getLinkpath, moment, resolveSubpath, setIcon, type App } from "obsidian";
 import { secureReorderAmong, secureReorderPositions, type SecureHeaderPatch } from "./secure-header-patch";
 import {
   hoistSecurePinned, isSecureColor, secureColorPatch, secureCompletePatch, secureIsCompleted, secureIsTaskTagged, secureListPinPatch,
@@ -768,9 +768,16 @@ export class SecureListView {
         notify("Obsidian links can't be opened from a secure folder.");
         return;
       }
+      // 0.648.0 (blind review V2): a link to a part of the note itself
+      // (`[[#Heading]]`, `[[#^block]]`, `![[#…]]`) has no file name, and
+      // Obsidian resolves that against the Home note: opening it would show
+      // the plain Home note with this note's heading as its subpath, kept in
+      // the workspace's recent history. It stays within the note instead.
+      const withinNote = (t: string): boolean => /^\s*[#^]/.test(t) || getLinkpath(t).trim() === "";
       const embed = el.closest<HTMLElement>(".internal-embed");
       if (embed) {
         const src = embed.getAttribute("src") ?? "";
+        if (src && withinNote(src)) { block(); return; }
         if (!src || !exists(src)) { block(); missing(); }
         return;                                         // an existing embed keeps its own behaviour
       }
@@ -779,8 +786,13 @@ export class SecureListView {
       block();
       const target = a.dataset.href ?? a.getAttribute("href") ?? "";
       if (!target) return;
+      if (withinNote(target)) { this.scrollWithinNote(a, target); return; }
       if (!exists(target)) { missing(); return; }
-      void h.app.workspace.openLinkText(target, h.homePath(folder), true);
+      // Fix review (V2): `[[Plain note#words]]` passes "words" on as the
+      // subpath, kept in the workspace's recent history: words written only
+      // in this secure note unless the plain note really has that heading or
+      // block. Kept only then; otherwise just the note opens.
+      void h.app.workspace.openLinkText(this.plainLinkTarget(target, h.homePath(folder)), h.homePath(folder), true);
     }, { capture: true });
     // A middle-click fires auxclick, not click, and its default opens the
     // link in a new window, which hands an obsidian:// link to Obsidian's URI
@@ -901,6 +913,10 @@ export class SecureListView {
     // 0.627.0: as shown (pinned notes at the ends), the same order the keys use.
     const kids = this.shownKids(focus.id);
     if (!kids.length) {
+      // 0.648.0 (blind review V1): no row is shown (Find matched none), so a
+      // cursor on a row Find hid goes too: Delete / Edit / Move must never act
+      // on a note that isn't on screen.
+      this.cursorId = null;
       list.createDiv({
         cls: "stashpad-secure-empty",
         text: this.findQuery() ? "No notes in this list match."
@@ -995,6 +1011,38 @@ export class SecureListView {
       .map((id) => byId.get(id)!);
     const q = this.findQuery();
     return q ? shown.filter((n) => this.findMatches(session, n.id, q)) : shown;
+  }
+
+  /** Fix review (V2): the link text to open for a link from a secure note to
+   *  a PLAIN note: its subpath (`#Heading`, `#^block`) only when that note
+   *  really has that heading or block (then it's the plain note's own text,
+   *  not this secure note's); otherwise just the note. */
+  private plainLinkTarget(target: string, sourcePath: string): string {
+    const hash = target.indexOf("#");
+    if (hash < 0) return target;
+    const linkpath = getLinkpath(target);
+    const dest = this.host.app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath);
+    const cache = dest ? this.host.app.metadataCache.getFileCache(dest) : null;
+    // Fix review: Obsidian's own matching (case, spacing, nested headings),
+    // so a heading or block it would open is kept.
+    let real = false;
+    try { real = !!cache && !!resolveSubpath(cache, target.slice(hash)); } catch { real = false; }
+    return real ? target : linkpath;
+  }
+
+  /** 0.648.0 (blind review V2): a link to a heading of the note it's in
+   *  (`[[#Heading]]`; nested `#A#B` names the last one): scroll to that
+   *  heading in the note's rendered text, when it's there. A block link, or a
+   *  heading that isn't shown, does nothing. Never opens anything. */
+  private scrollWithinNote(from: HTMLElement, target: string): void {
+    const sub = target.slice(target.indexOf("#") + 1).trim();
+    if (!sub || sub.startsWith("^")) return;
+    const want = (sub.split("#").pop() ?? "").trim().toLowerCase();
+    const body = from.closest<HTMLElement>(".stashpad-note-text, .stashpad-secure-heading-body");
+    if (!want || !body) return;
+    for (const hEl of Array.from(body.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6"))) {
+      if ((hEl.dataset.heading ?? hEl.textContent ?? "").trim().toLowerCase() === want) { hEl.scrollIntoView({ block: "nearest" }); return; }
+    }
   }
 
   /** 0.627.0: a note's colour on `el` (its row, or the heading of the note
@@ -1518,6 +1566,12 @@ export class SecureListView {
     const plain = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
     const box = this.composerTa;
     if (t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" || t.isContentEditable)) {
+      // 0.648.0 (blind review V4): a key that's part of an IME composition
+      // (Escape cancels the composition) belongs to the box, in every box:
+      // the new-note and edit boxes too, not just Find. Otherwise focus went
+      // to the list and the next keystrokes ran as list shortcuts.
+      // ("Process": the key Chromium reports for one, keyCode 229.)
+      if (e.isComposing || e.key === "Process") return false;
       // 0.628.0: the Find box: Escape closes Find; Down or Enter goes to the
       // list (the cursor on the first match). The find / search chords work
       // from any box here, as they do from the plain composer.
@@ -2091,7 +2145,7 @@ export class SecureListView {
    *  note when it is a row here. */
   private backToList(id: StashpadId): void {
     const h = this.host;
-    if (h.tree.getChildren(this.focusNode().id).some((n) => n.id === id)) this.cursorId = id;
+    if (this.shownKids(this.focusNode().id).some((n) => n.id === id)) this.cursorId = id;   // V1: a row shown
     h.focusRoot();
     this.paintCursor(true);
   }
@@ -2127,8 +2181,15 @@ export class SecureListView {
   /** 0.623.0: what Edit / Delete act on: the cursor row, else the note this
    *  tab is zoomed into (null at the folder's top level). */
   private targetId(): StashpadId | null {
-    const kids = this.host.tree.getChildren(this.focusNode().id);
+    // 0.648.0 (blind review V1): the rows SHOWN (Find's matches), not every
+    // child: a cursor left on a row Find hides acts on nothing.
+    const kids = this.shownKids(this.focusNode().id);
     if (this.cursorId && kids.some((n) => n.id === this.cursorId)) return this.cursorId;
+    // Fix review: while Find is filtering the list, only a row on screen is a
+    // target. A redraw can drop the cursor when Find re-sorts its matches (a
+    // changed note's verdict goes stale for a moment), and falling back to the
+    // zoomed-in note then sent THAT note (and everything under it) to the trash.
+    if (this.findQuery()) return null;
     const f = this.focusNode().id;
     return f === ROOT_ID ? null : f;
   }
@@ -2180,8 +2241,21 @@ export class SecureListView {
   /** What reorder / nest act on: the cursor row only (they move a row of the
    *  list on screen). */
   private cursorRow(): StashpadId | null {
-    const kids = this.host.tree.getChildren(this.focusNode().id);
+    const kids = this.shownKids(this.focusNode().id);     // V1: as shown
     return this.cursorId && kids.some((n) => n.id === this.cursorId) ? this.cursorId : null;
+  }
+
+  /** 0.648.0 (blind review V5): the cursor row and the list it's in, as they
+   *  are when a structural command is asked for (its change may wait its turn
+   *  in structChain). */
+  private askedRow(): { id: StashpadId | null; focus: StashpadId } {
+    this.ensureTree();
+    return { id: this.cursorRow(), focus: this.focusNode().id };
+  }
+  /** V5: `id` is still a row of list `focus`, and the tab still shows that
+   *  list: else a queued change asked for there is dropped. */
+  private stillShown(focus: StashpadId, id: StashpadId): boolean {
+    return this.focusNode().id === focus && this.shownKids(focus).some((n) => n.id === id);
   }
 
   private entryOf(session: SecureSession, id: StashpadId, parent: StashpadId): SecureTreeEntry {
@@ -2195,11 +2269,15 @@ export class SecureListView {
    *  task, tick and pin changes share the queue, so they run in order with
    *  moves). */
   private structural(run: (session: SecureSession) => Promise<void>, failed = "Couldn't move the note"): Promise<void> {
+    // 0.648.0 (blind review V5): the session it was asked for, taken NOW: a
+    // change queued behind a slow one never runs on another folder the tab
+    // moved to meanwhile (the callers take their note the same way).
+    const asked = this.bound;
     const next = this.structChain.then(async () => {
       if (this.refusedInTrash()) return;
       this.ensureTree();
       const session = this.bound;
-      if (!session || !this.listShown || !session.isOpen || session.isLocking) return;
+      if (!session || session !== asked || !this.listShown || !session.isOpen || session.isLocking) return;
       if (session.editing?.stuck) { notify("First choose what to do with the edit that was changed or deleted somewhere else."); return; }
       try {
         await run(session);
@@ -2230,11 +2308,16 @@ export class SecureListView {
    *  the ends in the order they were pinned, so a position wouldn't move
    *  them; a pinned row says so instead). */
   reorder(dir: "up" | "down" | "top" | "bottom"): Promise<void> {
+    // 0.648.0 (blind review V5): the row and the list it's in are the ones
+    // when the key was pressed, not when the queued change gets its turn (a
+    // cursor moved meanwhile, or another list opened, mustn't redirect it).
+    const asked = this.askedRow();
     return this.structural(async (session) => {
-      const id = this.cursorRow();
-      if (!id) { notify("Put the cursor on a note first (arrow keys)."); return; }
+      if (!asked.id) { notify("Put the cursor on a note first (arrow keys)."); return; }
+      const id = asked.id;
+      if (!this.stillShown(asked.focus, id)) return;
       if (securePinEdge(session.header(id))) { notify("A pinned note stays where it's pinned. Unpin it to move it."); return; }
-      const parent = this.focusNode().id;
+      const parent = asked.focus;
       // In the tree's order (positions): the shown order minus the pinned rows
       // (0.628.0: and minus what Find hides; the note lands next to the row
       // it moved past, hidden notes keep their order: secureReorderAmong).
@@ -2256,17 +2339,22 @@ export class SecureListView {
   /** Outdent: the cursor row (else the note zoomed into) moves up a level,
    *  just after the note it was in. */
   outdent(): Promise<void> {
+    // 0.648.0 (blind review V5): the note (and the list shown) as they are
+    // when it's asked for.
+    const asked = this.askedRow();
+    const target = this.targetId();
     return this.structural(async (session) => {
       const h = this.host;
-      const id = this.targetId();
+      const id = target;
       if (!id) { notify("Put the cursor on a note first (arrow keys)."); return; }
+      if (this.focusNode().id !== asked.focus || !session.header(id)) return;
       const parent = h.tree.get(id)?.parent ?? ROOT_ID;
       if (parent === ROOT_ID) { notify("That note is already at the top level."); return; }
       const grand = h.tree.get(parent)?.parent ?? ROOT_ID;
       const gk = h.tree.getChildren(grand).filter((n) => n.id !== id);
       const at = gk.findIndex((n) => n.id === parent);
       const kids = this.shownKids(this.focusNode().id).map((n) => n.id);
-      const wasRow = this.cursorRow() === id;
+      const wasRow = asked.id === id;
       const ci = kids.indexOf(id);
       if (!(await this.moveNote(session, id, grand, at < 0 ? undefined : at + 1))) return;
       // A row that left this list: the cursor goes to its neighbour.
@@ -2280,11 +2368,13 @@ export class SecureListView {
   /** Nest: the cursor row moves into the note just above / below it (last
    *  inside it). */
   nestIntoNeighbor(dir: "up" | "down"): Promise<void> {
+    const asked = this.askedRow();                       // 0.648.0 (V5): as it was asked
     return this.structural(async (session) => {
       const h = this.host;
-      const id = this.cursorRow();
+      const id = asked.id;
       if (!id) { notify("Put the cursor on a note first (arrow keys)."); return; }
-      const kids = this.shownKids(this.focusNode().id);
+      if (!this.stillShown(asked.focus, id)) return;
+      const kids = this.shownKids(asked.focus);
       const i = kids.findIndex((n) => n.id === id);
       const into = kids[dir === "up" ? i - 1 : i + 1];
       if (!into) { notify(dir === "up" ? "No note above to move it into." : "No note below to move it into."); return; }

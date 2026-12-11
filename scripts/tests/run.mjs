@@ -4,8 +4,21 @@
 import esbuild from "esbuild";
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
+
+// 0.648.0: a stand-in for the `obsidian` package (it ships types only), so the
+// vault-bound modules (stash-package, encryption-ops) can run against the
+// in-memory vault in scripts/tests/fake-app.ts. Its YAML functions use the
+// `yaml` package already in the pnpm store (a dependency of the toolchain).
+const yamlDir = (() => {
+  try {
+    const hit = readdirSync("node_modules/.pnpm").filter((n) => n.startsWith("yaml@")).sort().pop();
+    // The ESM build ("default" export): the CJS one requires `process`
+    // dynamically, which an ESM bundle can't do.
+    return hit ? resolve("node_modules/.pnpm", hit, "node_modules/yaml/browser/index.js") : null;
+  } catch { return null; }
+})();
 
 // 0.615.0: src/folder-keystore.ts imports src/stash-crypto.ts, which pulls in
 // `obsidian` (its password modal). Swap in a stub for that one import so the
@@ -24,6 +37,12 @@ const stubs = {
       args.importer.replace(/\\/g, "/").endsWith("src/stash-crypto.ts")
         ? { path: resolve("scripts/tests/stubs/modals.ts") }
         : undefined);
+    // 0.648.0: see yamlDir above.
+    b.onResolve({ filter: /^obsidian$/ }, () => ({ path: resolve("scripts/tests/stubs/obsidian.ts") }));
+    b.onResolve({ filter: /^yaml$/ }, () => {
+      if (!yamlDir) throw new Error("the `yaml` package isn't in node_modules/.pnpm (needed by scripts/tests/stubs/obsidian.ts)");
+      return { path: yamlDir };
+    });
   },
 };
 
@@ -51,9 +70,16 @@ const ENTRIES = [
   "scripts/tests/secure-note.test.ts",
   "scripts/tests/recovery-key.test.ts",
   "scripts/tests/secure-folder-rules.test.ts",
+  "scripts/tests/encryption-rename-path.test.ts",
   "scripts/tests/secure-marker-merge.test.ts",
   "scripts/tests/secure-home-mark.test.ts",
   "scripts/tests/secure-session.test.ts",
+  "scripts/tests/secure-lock-save.test.ts",
+  "scripts/tests/secure-load-order.test.ts",
+  "scripts/tests/secure-rekey-io.test.ts",
+  "scripts/tests/secure-stale-backup.test.ts",
+  "scripts/tests/secure-key-copy-revert.test.ts",
+  "scripts/tests/secure-rekey-staged.test.ts",
   "scripts/tests/secure-tree.test.ts",
   "scripts/tests/secure-idle.test.ts",
   "scripts/tests/secure-history.test.ts",
@@ -74,6 +100,12 @@ const ENTRIES = [
   "scripts/tests/locked-leftovers.test.ts",
   "scripts/tests/secure-convert.test.ts",
   "scripts/tests/frontmatter-patch.test.ts",
+  "scripts/tests/import-unlock.test.ts",
+  "scripts/tests/sp-cli.test.ts",
+  "scripts/tests/undo-stack.test.ts",
+  "scripts/tests/secure-removal.test.ts",
+  "scripts/tests/unlock-races.test.ts",
+  "scripts/tests/raw-error-words.test.ts",
 ];
 
 let passed = 0;
@@ -87,8 +119,10 @@ export function eq(a, b, msg) {
   passed++;
 }
 
+// 0.648.0: `node scripts/tests/run.mjs <file.test.ts> …` runs just those.
+const only = process.argv.slice(2);
 const dir = mkdtempSync(join(tmpdir(), "sp-tests-"));
-for (const entry of ENTRIES) {
+for (const entry of only.length ? only : ENTRIES) {
   const out = join(dir, entry.replace(/[\/.]/g, "_") + ".mjs");
   // 0.615.0: async build (buildSync can't take plugins; the stub needs one).
   await esbuild.build({

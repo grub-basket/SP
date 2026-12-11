@@ -1,5 +1,6 @@
 import { Notice } from "obsidian";
 import type { NotificationService, NotifyOptions } from "./notifications";
+import { stripFsDetail } from "./fs-error-words";
 
 /** 0.416.0: the one-word notification shorthand.
  *
@@ -26,9 +27,15 @@ export function setNotifySink(service: NotificationService | null): void {
 }
 
 export function notify(
-  message: string,
+  rawMessage: string,
   optsOrDuration: Omit<NotifyOptions, "message"> | number = {},
 ): Notice | null {
+  // Fifth fix review of round 2: a raw file-system error a caller passed on
+  // whole ("Couldn't restore: EBUSY: …, unlink '/Users/…/title.stashpack'")
+  // is cut down to its code: a notice (and the notification log) never shows
+  // a file's full path.
+  // (The notification service strips it too, for its direct callers.)
+  const message = typeof rawMessage === "string" ? stripFsDetail(rawMessage) : rawMessage;
   const opts: Omit<NotifyOptions, "message"> =
     typeof optsOrDuration === "number" ? { duration: optsOrDuration } : optsOrDuration;
   if (sink) return sink.show({ message, ...opts });

@@ -1,5 +1,5 @@
 import { encryptWithKey, decryptWithKey, isEncryptedStash } from "./stash-crypto";
-import { unzipFiles, zipFiles } from "./zip";
+import { OWN_BUNDLE_CAPS, unzipFiles, zipFiles } from "./zip";
 import { cleanRejoin, type RejoinPair } from "./locked-rejoin";
 
 /** 0.636.0 — secure folders step 8 (design §10a): a lockable folder's locked
@@ -187,6 +187,10 @@ export async function sealGroup(entries: Record<string, Uint8Array>, dek: Uint8A
   return { groupId, index: await sealIndex(index, dek), parts };
 }
 
+/** 0.648.0: entries every remainder keeps whatever was restored (the package
+ *  files the importer needs, not notes). */
+export const REMAINDER_ALWAYS: readonly string[] = ["manifest.json", "warnings.txt"];
+
 async function sealIndex(index: GroupIndex, dek: Uint8Array): Promise<Uint8Array> {
   const prefix = indexPrefix(index.groupId);
   return concat(prefix, await encryptWithKey(enc.encode(JSON.stringify(index)), dek, prefix));
@@ -198,7 +202,10 @@ async function sealIndex(index: GroupIndex, dek: Uint8Array): Promise<Uint8Array
  *  same part numbers. Put back and unlocked later, it imports just those, never
  *  the notes already restored. */
 export async function sealRemainderIndex(index: GroupIndex, unreadNames: readonly string[], dek: Uint8Array, rejoin: readonly RejoinPair[] = []): Promise<Uint8Array> {
-  const keep = new Set(unreadNames);
+  // 0.648.0 (review round 1): the package's own files always stay, inline OR
+  // stored as a part (a manifest over 1 MB is a part): without manifest.json
+  // the remainder could never be imported.
+  const keep = new Set([...unreadNames, ...REMAINDER_ALWAYS]);
   // 0.642.0: marked as a remainder, carrying the notes waiting to rejoin a
   // parent that's still in here.
   const pairs = cleanRejoin(rejoin);
@@ -372,16 +379,20 @@ export async function readGroupEntries(a: GroupAdapter, indexPath: string, dek: 
 /** Either kind of locked subtree → its `.stash` entry map. A one-file bundle
  *  must open whole (as before); a split one reports damaged entries instead of
  *  failing. Throws on a wrong key / unreadable index / not a locked file. */
-export async function readLockedEntries(a: GroupAdapter, blobPath: string, dek: Uint8Array): Promise<{ entries: Record<string, Uint8Array>; damaged: string[]; missing: string[]; split: boolean; groupDir?: string; index?: GroupIndex }> {
+export async function readLockedEntries(a: GroupAdapter, blobPath: string, dek: Uint8Array): Promise<{ entries: Record<string, Uint8Array>; damaged: string[]; missing: string[]; split: boolean; groupDir?: string; index?: GroupIndex; raw: Uint8Array }> {
   const bytes = await readOrNull(a, blobPath);
   if (!bytes) throw new Error("Couldn't read the locked file.");
+  // `raw`: the locked file as read here (the bundle, or a split's index), so
+  // an unlock can tell before removing it that it's still this one (phase 1
+  // round 2, slice c: another device can lock the note again at this path).
   if (isGroupIndex(bytes)) {
     const r = await readGroupEntries(a, blobPath, dek, bytes);
-    return { entries: r.entries, damaged: r.damaged, missing: r.missing, split: true, groupDir: r.groupDir, index: r.index };
+    return { entries: r.entries, damaged: r.damaged, missing: r.missing, split: true, groupDir: r.groupDir, index: r.index, raw: bytes };
   }
   if (!isEncryptedStash(bytes)) throw new Error("Not an encrypted bundle.");
   const zip = await decryptWithKey(bytes, dek);
-  return { entries: await unzipFiles(zip), damaged: [], missing: [], split: false };
+  // 0.648.0 (fix review): Stashpad's own bundle, its own (higher) caps.
+  return { entries: await unzipFiles(zip, OWN_BUNDLE_CAPS), damaged: [], missing: [], split: false, raw: bytes };
 }
 
 /** Does a split subtree open completely (every part there and opening)? A
@@ -402,10 +413,113 @@ export async function readLockedZip(a: GroupAdapter, blobPath: string, dek: Uint
 
 /** The group folder of a split subtree (from the index's plain group id), or
  *  null for a one-file bundle / unreadable file. Needs no key. */
-export async function groupDirOf(a: GroupAdapter, blobPath: string): Promise<string | null> {
-  const bytes = await readOrNull(a, blobPath);
+export async function groupDirOf(
+  a: GroupAdapter, blobPath: string,
+  readHead?: (p: string, n: number) => Promise<Uint8Array | null>,
+): Promise<string | null> {
+  // Fix review 6: only the header where the platform can (a purge of every
+  // locked file used to read each one-file bundle whole just for this).
+  let bytes: Uint8Array | null = null;
+  if (readHead) { try { bytes = await readHead(blobPath, GROUP_HEADER_BYTES); } catch { bytes = null; } }
+  if (!bytes) bytes = await readOrNull(a, blobPath);
   const id = bytes ? (isGroupIndex(bytes) ? groupIdOf(bytes) : null) : null;
   return id ? resolveGroupDir(a, blobPath, id) : null;
+}
+
+/** Fix review 2 (round 1 follow-ups): another locked file whose parts folder
+ *  is `groupDir` (a put-back remainder next to the whole index of the same
+ *  group, or a copy that finds the folder through the locator), or null.
+ *  Needs no key: the group id is in each index's plain header. Looks at the
+ *  `.stashenc` files next to `blobPath`, next to the parts folder's
+ *  `_locked`, and in `more` (e.g. the locked-notes registry). A file over
+ *  `maxRead` bytes isn't read (an index is small; a one-file bundle can be
+ *  huge) when the adapter can say its size. The keyless removals (purge from
+ *  the encrypted trash, Delete on a locked note) used to remove the whole
+ *  folder, parts the other index still needed included; with a key, unlock
+ *  removes just its own (removeIndexParts). */
+// Gap-check: purges run in a loop ("Discard trash", the trash tab's purge
+// all), and each call looks at every locked file beside it, so without this
+// each sibling was read once per purge (quadratic). Keyed by path, size and
+// modified time, so a changed file is read again.
+const groupIdCache = new Map<string, { size: number; mtime: number; gid: string | null }>();
+/** The group id of an index, null for any other file, undefined when it
+ *  couldn't be read. Fix review 4: a failed read is never cached (a cloud
+ *  placeholder or a passing I/O error kept a real sharer "not a sharer" until
+ *  its size or time changed, which a download often doesn't). */
+/** Enough of a file's start for groupIdOf: magic (8), version, id length
+ *  (one byte, so ≤ 255) and the id. */
+const GROUP_HEADER_BYTES = 10 + 255;
+async function cachedGroupIdOf(
+  a: GroupAdapter, p: string, st: { size: number; mtime?: number } | null, maxRead: number,
+  readHead?: (p: string, n: number) => Promise<Uint8Array | null>,
+): Promise<string | null | undefined> {
+  const hit = groupIdCache.get(p);
+  if (st && typeof st.mtime === "number" && hit && hit.size === st.size && hit.mtime === st.mtime) return hit.gid;
+  // Fix review 5: only the header where the platform can read part of a file
+  // (desktop): a whole read of each one-file bundle beside the note (up to
+  // 64 MB each) made one Delete read gigabytes. Elsewhere the whole file,
+  // and a file over `maxRead` isn't read (taken as a one-file bundle).
+  let bytes: Uint8Array | null = null;
+  if (readHead) {
+    try { bytes = await readHead(p, GROUP_HEADER_BYTES); } catch { return undefined; }
+  }
+  if (!bytes) {
+    if (st && st.size > maxRead) return null;
+    bytes = await readOrNull(a, p);
+  }
+  if (!bytes) return undefined;
+  const gid = isGroupIndex(bytes) ? groupIdOf(bytes) : null;
+  if (st && typeof st.mtime === "number") {
+    if (groupIdCache.size > 5000) groupIdCache.clear();
+    groupIdCache.set(p, { size: st.size, mtime: st.mtime, gid });
+  }
+  return gid;
+}
+
+export async function groupDirSharedWith(
+  a: GroupAdapter & { stat?(p: string): Promise<{ size: number; mtime?: number } | null> },
+  blobPath: string, groupDir: string, more: readonly string[] = [], maxRead = 64 * 1024 * 1024,
+  readHead?: (p: string, n: number) => Promise<Uint8Array | null>,
+): Promise<string | null> {
+  const parentOf = (p: string): string => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+  const dirs = new Set<string>([parentOf(blobPath)]);
+  const tail = `${LOCKED_PARTS_DIR}/`;
+  const at = groupDir.lastIndexOf(`/${tail}`);
+  if (at >= 0) dirs.add(groupDir.slice(0, at)); else if (groupDir.startsWith(tail)) dirs.add("");
+  const cands = new Set<string>(more);
+  // Fix review 4: and a parked remainder (`<groupId>-unread.stashold`, in
+  // `_old-bundles` or in place): an "Unlock what's here" cut short leaves it
+  // beside the whole index, both using one parts folder through the locator.
+  const locked = (f: string): boolean => f.endsWith(".stashenc") || f.endsWith(`.${STASHOLD_EXT}`);
+  for (const d of dirs) {
+    for (const sub of [d, d ? `${d}/${OLD_BUNDLES_DIR}` : OLD_BUNDLES_DIR]) {
+      try { for (const f of (await a.list(sub)).files) if (locked(f)) cands.add(f); }
+      catch {
+        // Fix review 5: a folder that's there but can't be listed (a network
+        // share's I/O error) can't be ruled out; a missing one (no
+        // `_old-bundles`) holds nothing.
+        // Fix review 6: never "" (the vault root), which callers read as "no".
+        try { if (await a.exists(sub)) return sub || "/"; } catch { return sub || "/"; }
+      }
+    }
+  }
+  cands.delete(blobPath);
+  for (const c of cands) {
+    // Fix review 4: anything that can't be ruled out (an unreadable file, an
+    // error while checking) counts as a sharer: the folder stays, and its
+    // parts are sealed leftovers at worst. A file that's gone isn't one.
+    let st: { size: number; mtime?: number } | null = null;
+    try {
+      if (typeof a.stat === "function") {
+        st = await a.stat(c);
+        if (!st) continue;
+      } else if (!(await a.exists(c))) continue;
+    } catch { return c; }
+    const gid = await cachedGroupIdOf(a, c, st, maxRead, readHead);
+    if (gid === undefined) return c;
+    try { if (gid && await resolveGroupDir(a, c, gid) === groupDir) return c; } catch { return c; }
+  }
+  return null;
 }
 
 /** Every file of a locked subtree on disk except the sidecar: the `.stashenc`
@@ -434,6 +548,29 @@ export async function removeGroupDir(a: GroupAdapter, groupDir: string | null | 
   } catch { /* leave it */ }
 }
 
+/** 0.648.0 (review round 1): remove the parts `index` lists from `groupDir`,
+ *  then the folder (and an emptied `_locked`) only if nothing else is left in
+ *  it: another index of the same group (a put-back remainder next to the whole
+ *  group) may still need the rest. */
+export async function removeIndexParts(a: GroupAdapter, groupDir: string | null | undefined, index: GroupIndex): Promise<void> {
+  if (!groupDir) return;
+  // The package files (a manifest over 1 MB is a part) are SHARED with any
+  // other index of the group (a remainder keeps them always): they go only
+  // once nothing else is left in the folder (fix review).
+  const pkg = new Set(index.entries.filter((e) => e.part !== undefined && REMAINDER_ALWAYS.includes(e.name)).map((e) => partPath(groupDir, e.part!)));
+  for (const e of index.entries) {
+    if (e.part === undefined || REMAINDER_ALWAYS.includes(e.name)) continue;
+    try { await a.remove(partPath(groupDir, e.part)); } catch { /* not there */ }
+  }
+  try {
+    if (!(await a.exists(groupDir))) return;
+    const l = await a.list(groupDir);
+    if (l.folders.length || l.files.some((f) => !pkg.has(f))) return;   // someone else's parts are still here
+    for (const f of l.files) { try { await a.remove(f); } catch { /* not there */ } }
+  } catch { return; }
+  await removeGroupDir(a, groupDir);
+}
+
 /** Snapshot of every byte of a locked subtree (index or bundle, sidecar, parts)
  *  for an undo that must put it back exactly. */
 export interface LockedSnapshot { files: { path: string; data: ArrayBuffer }[]; }
@@ -458,6 +595,18 @@ export async function restoreLockedSnapshot(a: GroupAdapter, snap: LockedSnapsho
     await a.writeBinary(f.path, f.data);
   }
   if (!(await a.exists(blobPath))) throw new Error(`couldn't write ${blobPath} back`);
+}
+
+/** 0.648.0 (review round 1): does `blobPath` hold exactly the locked file this
+ *  snapshot took? restoreLockedSnapshot skips a path that exists, so "the path
+ *  exists" doesn't prove it's back: another locked note may have taken the
+ *  name since (it was free once the move unlocked it). False when it can't be
+ *  read or the snapshot has no such file. */
+export async function lockedSnapshotInPlace(a: GroupAdapter, snap: LockedSnapshot, blobPath: string): Promise<boolean> {
+  const want = snap.files.find((f) => f.path === blobPath);
+  if (!want) return false;
+  try { return sameBytes(new Uint8Array(await a.readBinary(blobPath)), new Uint8Array(want.data)); }
+  catch { return false; }
 }
 
 // ---------------------------------------------- "Split into separate files" ----
@@ -493,6 +642,33 @@ export interface SplitDeviceCtx {
   now(): number;
   /** A file's last-modified time (ms), or null when it can't be told. */
   mtime(path: string): Promise<number | null>;
+  /** 0.648.0 (review round 1): does a locked file or parked index OTHER than
+   *  `except` name this group id anywhere in the vault (its parts are then
+   *  that file's, and must stay)? Omitted: nothing else is known to. */
+  groupInUse?(groupId: string, except: string): Promise<boolean>;
+}
+
+/** 0.648.0 (fix review): what a write killed before the index's first bytes
+ *  landed leaves at a temporary index's path: an empty file, or a cut-short
+ *  start of the index header ("STASHGRP"). Nothing else counts (not an
+ *  unreadable file, not one-file bytes, not anything with the whole header):
+ *  those may be another copy of notes. `size` is the file's size on disk, so a
+ *  short READ of a longer file never counts. Pure. */
+export function isKilledWriteTemp(bytes: Uint8Array | null, size: number | null): boolean {
+  if (!bytes || size === null || size !== bytes.length || bytes.length >= GRP_MAGIC.length) return false;
+  return bytes.every((b, i) => b === GRP_MAGIC[i]);
+}
+/** A temp index that's a killed write's leftover (isKilledWriteTemp: its
+ *  size on disk equals the bytes read) and hasn't changed for a day. Any
+ *  doubt (stat fails, a time missing) says no. */
+export async function killedWriteTempOld(a: { stat(p: string): Promise<{ size: number; mtime: number; ctime: number } | null> }, p: string, h: Uint8Array | null, now: number): Promise<boolean> {
+  if (!h || h.length >= 8) return false;
+  try {
+    const s = await a.stat(p);
+    if (!s || !isKilledWriteTemp(h, s.size)) return false;
+    if (!Number.isFinite(s.mtime) || !Number.isFinite(s.ctime)) return false;
+    return now - Math.max(s.mtime, s.ctime) >= FOREIGN_TMP_STALE_MS;
+  } catch { return false; }
 }
 /** Without a context (older callers, tests of the single-device flow) every
  *  file counts as this device's, which is how 0.636.0 behaved. */
@@ -551,7 +727,7 @@ export async function splitOneBundle(a: GroupAdapter, blobPath: string, dek: Uin
       const old = await readOrNull(a, parkedOld);
       let same = !!old && isEncryptedStash(old) && r.damaged.length === 0;
       if (same) {
-        const oldEntries = await unzipFiles(await decryptWithKey(old!, dek));
+        const oldEntries = await unzipFiles(await decryptWithKey(old!, dek), OWN_BUNDLE_CAPS);
         const names = Object.keys(oldEntries);
         same = names.length === Object.keys(r.entries).length && names.every((n) => r.entries[n] && sameBytes(r.entries[n], oldEntries[n]));
       }
@@ -560,7 +736,9 @@ export async function splitOneBundle(a: GroupAdapter, blobPath: string, dek: Uin
         if (old) return { outcome: "failed", detail: "the unfinished split and its old copy don't match" };
         // 0.643.0: another device's stale leftover loses only its index here;
         // its parts stay for "Clean up leftovers" (never removed on a guess).
-        if (tgid && own.ours(tgid)) await discardTmp(a, tmp, tgid);
+        // 0.648.0 (review round 1): so do this device's, while any other
+        // locked file names that group (its finished split, moved elsewhere).
+        if (tgid && own.ours(tgid) && !(await own.groupInUse?.(tgid, tmp))) await discardTmp(a, tmp, tgid);
         else { try { await a.remove(tmp); } catch { /* leave it */ } }
         return { outcome: "missing" };
       }
@@ -577,18 +755,32 @@ export async function splitOneBundle(a: GroupAdapter, blobPath: string, dek: Uin
     // parked copy. Keep both and say so.
     const tb = await readOrNull(a, tmp);
     const tid = tb ? groupIdOf(tb) : null;
-    // 0.643.0: another device is splitting this one right now.
-    if (await foreignFresh(tid)) return { outcome: "elsewhere" };
-    if (tid && await a.exists(`${oldBundlesDirFor(blobPath)}/${tid}.${STASHOLD_EXT}`)) {
-      return { outcome: "failed", detail: "an unfinished split of other notes uses this name" };
+    // 0.648.0 (review round 1): a temporary index that can't be read (an I/O
+    // hiccup, a cloud placeholder not downloaded yet) is kept: without its id
+    // there's no telling whether an old copy of it is parked, so it may be the
+    // only finishable copy of other notes. Split never removes one (fix
+    // review); a killed write's empty leftover is Clean up's to move to the
+    // trash (isKilledWriteTemp), with Undo.
+    if (!tid) return { outcome: "failed", detail: "an unfinished split here couldn't be read (if it stays that way, “Clean up leftovers…” removes an empty one after a day)" };
+    {
+      // 0.643.0: another device is splitting this one right now.
+      if (await foreignFresh(tid)) return { outcome: "elsewhere" };
+      if (await a.exists(`${oldBundlesDirFor(blobPath)}/${tid}.${STASHOLD_EXT}`)) {
+        return { outcome: "failed", detail: "an unfinished split of other notes uses this name" };
+      }
+      // 0.648.0 (review round 1): the locked file here may be this temp's OWN
+      // finished split (same group id: the temp's removal didn't sync, or it
+      // came back). Its parts are that index's: only the temp file goes. Same
+      // for a group another locked file elsewhere still names.
+      const ownFinished = isGroupIndex(bytes) && groupIdOf(bytes) === tid;
+      if (own.ours(tid) && !ownFinished && !(await own.groupInUse?.(tid, tmp))) await discardTmp(a, tmp, tid);
+      else { try { await a.remove(tmp); } catch { /* leave it */ } }
     }
-    if (tid && own.ours(tid)) await discardTmp(a, tmp, tid);
-    else { try { await a.remove(tmp); } catch { /* leave it */ } }
   }
   if (isGroupIndex(bytes)) return { outcome: "already" };
   if (!isEncryptedStash(bytes)) return { outcome: "wont-open" };
   let entries: Record<string, Uint8Array>;
-  try { entries = await unzipFiles(await decryptWithKey(bytes, dek)); }
+  try { entries = await unzipFiles(await decryptWithKey(bytes, dek), OWN_BUNDLE_CAPS); }
   catch { return { outcome: "wont-open" }; }
   if (!entries["manifest.json"]) return { outcome: "not-notes" };
 
@@ -618,7 +810,19 @@ export async function splitOneBundle(a: GroupAdapter, blobPath: string, dek: Uin
     if (await a.exists(parked)) throw new Error("an old copy with that id is already parked");
     await a.rename(blobPath, parked);
   } catch (e) {
-    await discardTmp(a, tmp, groupId);
+    // Phase 1 round 2 (slice c): the rename may have happened anyway (an
+    // adapter that copies then deletes, or throws after renaming). The old
+    // bundle goes back to its path before the new copy is dropped; if it
+    // can't, the new copy stays (as the temporary index) so the notes never
+    // exist only as a parked copy, and the next run finishes the split.
+    try {
+      const atPath = await readOrNull(a, blobPath);
+      const atPark = await readOrNull(a, parked);
+      if (!atPath && atPark && sameBytes(atPark, bytes)) await a.rename(parked, blobPath);
+      else if (atPath && sameBytes(atPath, bytes) && atPark && sameBytes(atPark, bytes)) await a.remove(parked);   // copied, not moved: drop the duplicate
+    } catch (e2) { console.warn("[Stashpad] split: couldn't tidy after a failed park", e2); }
+    const back = await readOrNull(a, blobPath);
+    if (back && sameBytes(back, bytes)) await discardTmp(a, tmp, groupId);
     return { outcome: "failed", detail: (e as Error).message };
   }
   // Put the old bundle back at its path. The new copy is dropped ONLY once the
@@ -679,6 +883,21 @@ export function isParkedOneFileBundle(bytes: Uint8Array): boolean { return isEnc
  *  passes it only for a group as locked, not for a remainder (`GroupIndex.
  *  remainder`): held back once, they're released by the next partial unlock
  *  rather than kept waiting for a note that may never open. */
+/** Fix review of slice (c): does a note's text name attachment `att`, as a
+ *  whole file name (start of the text or after `/ [ ( | :` or a space or
+ *  quote, and followed by the end or `] ) | #` or a space, quote or line
+ *  break)? A bare substring test held a note naming `image1.png` back with
+ *  `1.png`. Pure. */
+export function namesAttachment(text: string, att: string): boolean {
+  if (!att) return false;
+  const before = /[\s/[(|:"'<]/, after = /[\s\])|#"'>?]/;
+  for (let i = text.indexOf(att); i >= 0; i = text.indexOf(att, i + 1)) {
+    const b = i === 0 ? "" : text[i - 1], a = text[i + att.length] ?? "";
+    if ((b === "" || before.test(b)) && (a === "" || after.test(a))) return true;
+  }
+  return false;
+}
+
 export function holdBackSet(names: readonly string[], manifestBytes: Uint8Array | undefined, unread: readonly string[], readEntries?: Record<string, Uint8Array>, holdUnclaimed = false): Set<string> {
   const held = new Set(unread);
   // Round 5: a held-back attachment also holds back every READ note that
@@ -695,7 +914,7 @@ export function holdBackSet(names: readonly string[], manifestBytes: Uint8Array 
     for (const h of [...held]) {
       if (!h.startsWith("attachments/")) continue;
       const att = h.slice("attachments/".length);
-      for (const [n, text] of noteTexts) if (!held.has(n) && text.includes(att)) { held.add(n); added = true; }
+      for (const [n, text] of noteTexts) if (!held.has(n) && namesAttachment(text, att)) { held.add(n); added = true; }
     }
     return added;
   };
@@ -719,9 +938,26 @@ export function holdBackSet(names: readonly string[], manifestBytes: Uint8Array 
     }
     return added;
   };
+  // Phase 1 round 2 (slice c): and the other way for a note that IS read but
+  // held back anyway (its companion is unread, or it names a held-back
+  // attachment): the attachments it names wait with it. Imported now, one
+  // renamed on a name clash left the note, restored later from the
+  // remainder, linking to the other file of that name.
+  const holdAttachmentsOfHeldNotes = (): boolean => {
+    let added = false;
+    for (const [n, text] of noteTexts) {
+      if (!held.has(n)) continue;
+      for (const x of names) {
+        if (!x.startsWith("attachments/") || held.has(x)) continue;
+        if (namesAttachment(text, x.slice("attachments/".length))) { held.add(x); added = true; }
+      }
+    }
+    return added;
+  };
   for (let changed = true; changed;) {
     changed = holdNotesNaming();
     if (holdUnclaimedAttachments()) changed = true;
+    if (holdAttachmentsOfHeldNotes()) changed = true;
     for (const [x, y] of pairs) {
       if (!known.has(x) || !known.has(y)) continue;
       if (held.has(x) !== held.has(y)) { held.add(x); held.add(y); changed = true; }

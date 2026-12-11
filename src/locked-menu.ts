@@ -1,5 +1,5 @@
 import { trashVaultFile } from "./trash";
-import { snapshotLockedSubtree, restoreLockedSnapshot, groupDirOf, removeGroupDir } from "./locked-group";
+import { snapshotLockedSubtree, restoreLockedSnapshot, groupDirOf, removeGroupDir, groupDirSharedWith } from "./locked-group";
 import { App, Menu, Notice, Platform } from "obsidian";
 import { notify } from "./notify";
 import type StashpadPlugin from "./main";
@@ -53,14 +53,23 @@ export async function deleteLockedBundleWithUndo(
     // the parts left (if a trash below fails) are sealed and harmless.
     await trashByPath(blobPath);
     await trashByPath(metaPath);
-    // Blind review round 3: the parts folder goes to the trash WHOLE (as
-    // `<groupId>/` with `0.stashpart`, `1.stashpart`, …) so a split note can
-    // still be put back from the trash by hand after the undo is gone.
-    const gdf = groupDir ? app.vault.getAbstractFileByPath(groupDir) : null;
-    let trashedWhole = false;
-    if (gdf) { try { await trashVaultFile(app, gdf); trashedWhole = !(await adapter.exists(groupDir!)); } catch { /* per file below */ } }
-    if (!trashedWhole) for (const p of partPaths) await trashByPath(p);
-    await removeGroupDir(adapter, groupDir);
+    // Fix review 2: another locked file using the same parts folder (a
+    // put-back remainder next to the whole copy) still needs those parts:
+    // they stay (this note's own are sealed leftovers for "Clean up
+    // leftovers"; without the key, which are its own can't be told).
+    const sharedWith = groupDir
+      ? await groupDirSharedWith(adapter, blobPath, groupDir, (plugin.settings.lockedSubtrees ?? []).map((x) => x.blob), undefined, (p, n) => plugin.readFirstBytes(p, n))
+      : null;
+    if (!sharedWith) {
+      // Blind review round 3: the parts folder goes to the trash WHOLE (as
+      // `<groupId>/` with `0.stashpart`, `1.stashpart`, …) so a split note can
+      // still be put back from the trash by hand after the undo is gone.
+      const gdf = groupDir ? app.vault.getAbstractFileByPath(groupDir) : null;
+      let trashedWhole = false;
+      if (gdf) { try { await trashVaultFile(app, gdf); trashedWhole = !(await adapter.exists(groupDir!)); } catch { /* per file below */ } }
+      if (!trashedWhole) for (const p of partPaths) await trashByPath(p);
+      await removeGroupDir(adapter, groupDir);
+    }
     plugin.settings.lockedSubtrees = (plugin.settings.lockedSubtrees ?? []).filter((x) => x.blob !== blobPath);
     await plugin.saveSettings();
     onChange();

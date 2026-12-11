@@ -1,9 +1,11 @@
 import { trashVaultFile } from "../trash";
+import { notify } from "../notify";
 import { FuzzySuggestModal, Notice, TFile, moment } from "obsidian";
 import { ROOT_ID, type StashpadId, type TreeNode } from "../types";
 import { buildStashZip, buildFilteredZip, importStashZip, STASH_EXT, type ExportContent } from "../stash-package";
 import { argon2Available, encryptStash, resolveStashBytes, STASH_KDF_INFO } from "../stash-crypto";
 import { readLockedZip } from "../locked-group";
+import { UNTRUSTED_CAPS, unzipCapsProblem } from "../zip";
 import { secretIdForStashName } from "../passphrase";
 import { ExportStashModal } from "../modals";
 import { readLockedMeta } from "../encryption-ops";
@@ -55,8 +57,14 @@ export async function cmdExportLockedBlob(plugin: StashpadPlugin, blobPath: stri
     // 0.636.0: a one-file bundle or a split subtree; a split one with a part
     // that won't open is refused rather than exported short.
     zip = await readLockedZip(plugin.app.vault.adapter, blobPath, dek);
-  } catch (e) { new Notice(`Couldn't decrypt this note to export it: ${(e as Error).message}`); return; }
+  } catch (e) { notify(`Couldn't decrypt this note to export it: ${(e as Error).message}`); return; }
   finally { dek.fill(0); }
+  // 0.648.0 (review round 2): a locked note may hold more than a `.stash`
+  // import accepts (an import from a file is untrusted: tighter limits), so
+  // this export couldn't be imported back. Said up front, not discovered
+  // when it's needed as a backup.
+  const tooBig = unzipCapsProblem(zip, UNTRUSTED_CAPS);
+  if (tooBig) new Notice(`Heads up: this locked note is too big for Stashpad to import back from a .stash file (${tooBig}). Keep the locked note itself as the copy to restore from.`, 15000);
   const meta = await readLockedMeta(plugin.app, blobPath);
   const entry = (plugin.settings.lockedSubtrees ?? []).find((x) => x.blob === blobPath);
   const base = entry?.title || meta?.title || "locked-note";
@@ -89,7 +97,7 @@ async function deliverLockedExport(plugin: StashpadPlugin, folder: string, baseN
       catch (e) { console.warn("[Stashpad] couldn't save export passphrase", e); }
     }
     new Notice(`Exported encrypted note${encNote} → ${outPath}`, 0);
-  } catch (e) { new Notice(`Export failed: ${(e as Error).message}`); console.error(e); }
+  } catch (e) { notify(`Export failed: ${(e as Error).message}`); console.error(e); }
   finally { try { zip.fill(0); } catch { /* */ } } // wipe the decrypted plaintext copy
 }
 
@@ -105,7 +113,7 @@ async function runOkfExport(view: StashpadView, roots: TreeNode[], all: TreeNode
       actions: written[0] ? view.actionsForFile(written[0]) : undefined, duration: 0,
     });
     await view.log.append({ type: "stash_export", id: roots[0].id, payload: { okf: true, paths: written, noteCount: all.length, rootIds: roots.map((r) => r.id) } });
-  } catch (e) { new Notice(`OKF export failed: ${(e as Error).message}`); console.error(e); }
+  } catch (e) { notify(`OKF export failed: ${(e as Error).message}`); console.error(e); }
 }
 
 /** Build + write the .stash with the chosen base name, optionally encrypted,

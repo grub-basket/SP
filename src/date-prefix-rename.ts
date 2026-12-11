@@ -27,6 +27,7 @@ import {
   parseIdFromFilename, parseLegacyAttachmentPrefix, prefixFitsCreated, splitDatePrefix,
 } from "./slug-service";
 import { readId } from "./id-service";
+import { stripFsDetail } from "./fs-error-words";
 
 export type DatePrefixMode = "add" | "remove";
 
@@ -431,7 +432,9 @@ export function datePrefixProgressNotice(title: string): {
       el.removeClass("stashpad-progress-notice");
       el.addClass(ok ? "stashpad-progress-done" : "stashpad-progress-error");
       el.createDiv({ cls: "stashpad-progress-title", text: heading });
-      el.createDiv({ cls: "stashpad-progress-sub", text: detail });
+      // Confirming review 2 of round 2: callers pass an error's message here
+      // (an attachment write's EACCES with its full path): cut to its code.
+      el.createDiv({ cls: "stashpad-progress-sub", text: stripFsDetail(detail) });
     },
     hide: () => notice.hide(),
   };

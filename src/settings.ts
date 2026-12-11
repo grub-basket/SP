@@ -1,4 +1,5 @@
 import { App, Menu, Modal, Notice, Platform, PluginSettingTab, Setting, SettingPage, setIcon, type SettingDefinitionItem } from "obsidian";
+import { notify } from "./notify";
 
 /** Platform-correct OS file-manager name for button/notice labels. */
 function osFileManagerName(): string {
@@ -8,12 +9,14 @@ import { buildJdIndexPreview, buildJdIndexNotes, scanForJdNotes, JdBuildConfirmM
 import { FolderSuggest } from "./folder-suggest";
 import { nestBlockMessage, rootRedirectName } from "./nest-guard";
 import { clearEncryptionPending, encryptPendingFolder } from "./folder-encryption-move";
-import { keySavePending, pendingKeyFolders, type SecureMarker } from "./secure-folder-rules";
+import { keySavePending, pendingKeyFolders, secureKeyFoldersForRemoval, type SecureMarker } from "./secure-folder-rules";
 import { openSaveRecoveryKey, confirmSkipRecoveryKey } from "./secure-key-reminder";
 import { openMakeRecoveryKey, openSecureOwnPassword } from "./secure-own-password";
 import { openContinueSecureRekey, openRemoveSecureOldCopy, openReplaceSecureKey } from "./secure-replace-key";
 import { openSplitFolder, openPutBackParked, hasParkedFiles } from "./locked-split";
 import { openCleanUpLeftovers, hasLeftoverHints, leftoversForRemoval, removalLeftoverWords, trashLeftoversForRemoval } from "./locked-leftovers";
+import { freshPartsWords } from "./locked-leftover-rules";
+import { SECURE_NOTE_EXT } from "./secure-note-format";
 import { changedCopiesIn, hasConvertJournal, openConvertFolder, openFinishConvert, openUnlockChanged } from "./secure-convert-run";
 import { CONVERT_OLD_DIR } from "./secure-convert";
 import { OLD_BUNDLES_DIR } from "./locked-group";
@@ -248,6 +251,11 @@ export interface ReEncryptWatchEntry {
   /** Dismissed by the user — lives in the "Removed from watchlist" section
    *  (recoverable) and is excluded from sweeps/nudges. */
   removed?: boolean;
+  /** 0.648.0 (fix review 8): epoch ms until which the prune keeps this entry
+   *  even if its notes aren't found in its folder yet: set when an unmerge's
+   *  rollback or Undo moved the notes by a raw rename Obsidian may not have
+   *  noticed (its file list still shows the old place). */
+  holdUntil?: number;
   removedAt?: string;
   /** 0.139.0 (peek): per-note override of the auto-re-encrypt idle delay
    *  (minutes). Wins over the per-folder + global settings. 0 = off for this
@@ -4318,18 +4326,18 @@ export class StashpadSettingTab extends PluginSettingTab {
   private promptSetFolderPassword(folder: string): void {
     new EncryptionPasswordModal(this.app, { mode: "setup", offerKeychain: true, title: `Set password for “${folder.split("/").pop()}”`,
       intro: "A separate password just for this folder. Save it in a password manager BEFORE you continue — the device keychain is a convenience that can be wiped at any time, not a backup. There is NO recovery if it's lost: Stashpad cannot recover it, and everything encrypted under it becomes permanently unreadable. If you plan to SHARE this folder, add a Recovery password afterwards and keep it somewhere separate — anyone you share the main password with can change it, and only a recovery password gets you back in.",
-      onSubmit: async ({ next, remember }) => { if (!next) return "Enter a password."; try { await this.plugin.encryption.setupFolderKey(folder, next, this.folderKeyLabel(folder), remember); } catch (e) { return (e as Error).message; } new Notice("Folder password set — share it securely."); this.update?.(); this.pfeRerender?.(); return null; } }).open();
+      onSubmit: async ({ next, remember }) => { if (!next) return "Enter a password."; try { await this.plugin.encryption.setupFolderKey(folder, next, this.folderKeyLabel(folder), remember); } catch (e) { return (e as Error).message; } notify("Folder password set — share it securely."); this.update?.(); this.pfeRerender?.(); return null; } }).open();
   }
   private promptChangeFolderPassword(folder: string): void {
     new EncryptionPasswordModal(this.app, { mode: "setup", offerKeychain: true, title: `Change password for “${folder.split("/").pop()}”`,
       intro: "Re-wraps this folder's key under a new password. The OLD password stops working on THIS device right away (un-synced copies elsewhere keep working until they sync). To truly cut off someone who left, remove encryption and re-encrypt the folder under a fresh password.",
-      onSubmit: async ({ next, remember }) => { if (!next) return "Enter a password."; try { await this.plugin.encryption.changeFolderPassword(folder, next, remember); } catch (e) { return (e as Error).message; } new Notice("Folder password changed."); this.update?.(); this.pfeRerender?.(); return null; } }).open();
+      onSubmit: async ({ next, remember }) => { if (!next) return "Enter a password."; let copyCurrent = true, copyElsewhere = false; try { ({ copyCurrent, copyElsewhere } = await this.plugin.encryption.changeFolderPassword(folder, next, remember)); } catch (e) { return (e as Error).message; } notify(copyCurrent ? "Folder password changed." : copyElsewhere ? "Folder password changed on this device, but the folder's synced key file holds a change made on another device, so your other devices don't get this password, and this device may switch to that change after a restart. Once sync has finished on all of them, check which password opens the folder on each before changing it again." : "Folder password changed on this device, but the folder's synced key file couldn't be updated, so your other devices still use the old password. Change it again once this device can save to the folder.", copyCurrent ? undefined : 0); this.update?.(); this.pfeRerender?.(); return null; } }).open();
   }
   private promptSetFolderRecovery(folder: string): void {
     const name = folder.split("/").pop() || folder;
     new EncryptionPasswordModal(this.app, { mode: "setup", offerKeychain: false, title: `Recovery password for “${name}”`,
       intro: "A SECOND password that also unlocks this folder. Either one works, so it is exactly as sensitive as the main password. It only buys you anything if you store it SOMEWHERE ELSE — a different password manager, printed and filed, or with someone you trust; two entries in the same manager both vanish with that manager. Its other job: it survives a change of the main password, so on a SHARED folder it's your way back in if a collaborator rotates the password, and it can't go stale the way a saved copy of a rotated password does. Setting it again replaces any existing recovery password.",
-      onSubmit: async ({ next }) => { if (!next) return "Enter a password."; try { await this.plugin.encryption.setFolderRecoveryPassword(folder, next); } catch (e) { return (e as Error).message; } new Notice("Recovery password set — keep it somewhere safe."); this.update?.(); this.pfeRerender?.(); return null; } }).open();
+      onSubmit: async ({ next }) => { if (!next) return "Enter a password."; try { await this.plugin.encryption.setFolderRecoveryPassword(folder, next); } catch (e) { return (e as Error).message; } notify("Recovery password set — keep it somewhere safe."); this.update?.(); this.pfeRerender?.(); return null; } }).open();
   }
   private promptRemoveFolderRecovery(folder: string): void {
     const name = folder.split("/").pop() || folder;
@@ -4338,7 +4346,7 @@ export class StashpadSettingTab extends PluginSettingTab {
       "Remove recovery",
       async (ok) => {
         if (!ok) return;
-        try { await this.plugin.encryption.removeFolderRecoveryPassword(folder); } catch (e) { new Notice((e as Error).message); return; }
+        try { await this.plugin.encryption.removeFolderRecoveryPassword(folder); } catch (e) { notify((e as Error).message); return; }
         new Notice("Recovery password removed."); this.update?.(); this.pfeRerender?.();
       }).open();
   }
@@ -4935,7 +4943,7 @@ export class StashpadSettingTab extends PluginSettingTab {
                 if (!confirmed) return;
                 const r = await this.plugin.enableConfigFolder(clean);
                 if (r.ok) { new Notice(`Config folder enabled → ${clean}`); this.display(); }
-                else new Notice(`Couldn't enable the config folder: ${r.error}`);
+                else notify(`Couldn't enable the config folder: ${r.error}`);
               },
             ).open();
           }));
@@ -4962,7 +4970,7 @@ export class StashpadSettingTab extends PluginSettingTab {
                 if (!confirmed) return;
                 const r = await this.plugin.relocateConfigFolder(clean);
                 if (r.ok) { new Notice(`Config folder moved → ${clean}`); this.display(); }
-                else new Notice(`Couldn't move the config folder: ${r.error}`);
+                else notify(`Couldn't move the config folder: ${r.error}`);
               },
             ).open();
           }));
@@ -4973,7 +4981,7 @@ export class StashpadSettingTab extends PluginSettingTab {
             if (!v.ok) { new Notice(`Can't use “${clean}” (${v.reason}).`); return; }
             const r = await this.plugin.addConfigMirror(clean);
             if (r.ok) { new Notice(`Now mirroring config to ${clean}`); this.display(); }
-            else new Notice(`Couldn't add the mirror: ${r.error}`);
+            else notify(`Couldn't add the mirror: ${r.error}`);
           }));
           s.addExtraButton((b) => b.setIcon("panel-left").setTooltip("Show in Obsidian's file explorer").onClick(() => {
             const file = this.app.vault.getAbstractFileByPath(`${cur}/DO NOT DELETE — Stashpad config.md`);
@@ -5006,7 +5014,7 @@ export class StashpadSettingTab extends PluginSettingTab {
                 if (!confirmed) return;
                 const r = await this.plugin.disableConfigFolder();
                 if (r.ok) { new Notice("Settings moved back into data.json."); this.display(); }
-                else new Notice(`Couldn't turn off the config folder: ${r.error}`);
+                else notify(`Couldn't turn off the config folder: ${r.error}`);
               },
             ).open();
           }));
@@ -6156,15 +6164,24 @@ export class StashpadSettingTab extends PluginSettingTab {
       // deliberately left alone either way (0.617.1).
       // Real secure folders only: a marker whose key file is here and names it
       // (a leftover marker has no key to lose, so it mustn't block this).
-      const secureHere = Object.entries(this.plugin.settings.folderEncPrefs ?? {})
-        .filter(([f, v]) => !!v?.secure && !!f && enc.hasOwnFolderKey(f) && enc.isSecureFolderKey(f))
-        .map(([f]) => f);
+      // Review round 2 (pair d): asked of the keys themselves, not the synced
+      // settings: isSecureFolderKey also reads this device's remembered Home
+      // marks and matches the key's own folder (a settings entry spelled
+      // differently, or settings that don't sync, let the removal erase a
+      // secure folder's key). And, mark or not, any secure note on disk whose
+      // folder has a key here. Asked again when the removal starts and right
+      // before the key is erased (one can sync in while this tab is open).
+      const secureKeyFolders = (): string[] => secureKeyFoldersForRemoval(enc,
+        this.app.vault.getFiles().filter((x) => x.extension === SECURE_NOTE_EXT || x.extension === "stashatt" || x.extension === "stashkey").map((x) => x.path));
+      const secureWords = (fs: readonly string[]): string =>
+        `${fs.map((f) => `“${f.split("/").pop() || f}”`).join(", ")} ${fs.length === 1 ? "is a secure folder" : "are secure folders"}, and removing every key would make ${fs.length === 1 ? "its" : "their"} notes impossible to open`;
+      const secureHere = secureKeyFolders();
       if (!enc.hasAnyFolderKey()) {
         new Setting(host).setName("Remove all encryption")
           .setDesc("Nothing is encrypted in this vault yet. Give a folder a password under “Per-Folder Passwords” below to start.");
       } else if (secureHere.length) {
         new Setting(host).setName("Remove all encryption")
-          .setDesc(`Not available while this vault has a secure folder (${secureHere.map((f) => `“${f.split("/").pop() || f}”`).join(", ")}). Removing every key would make its notes impossible to open.`);
+          .setDesc(`Not available: ${secureWords(secureHere)}.`);
       } else
       new Setting(host).setName("Remove all encryption").setDesc("Decrypts everything back to plaintext and deletes every folder's password/key. If anything is still locked, you'll be offered to decrypt it (needs each folder's password) or — if a password is lost — permanently delete it. Then type the confirmation phrase.").addButton((b) => {
         // 0.641.0: parked "Unlock what's here" remainders are locked notes no
@@ -6192,6 +6209,16 @@ export class StashpadSettingTab extends PluginSettingTab {
           }
         };
         const runRemoval = async (): Promise<void> => {
+          // Review round 2 (pair d): a secure folder that arrived since the
+          // tab was drawn (see secureKeyFolders).
+          const secureNow = secureKeyFolders();
+          if (secureNow.length) { new Notice(`Encryption can't be removed: ${secureWords(secureNow)}.`, 12000); this.update?.(); return; }
+          // Fix review of round 2 (pair d): young pieces with no locked file
+          // yet refuse the removal HERE, before anything is purged (asked
+          // only at the end, "Discard trash" had already erased the trash for
+          // good when it refused). Asked again before the key goes.
+          const early = await leftoversForRemoval(this.plugin);
+          if (early.fresh) { new Notice(freshPartsWords(early.fresh), 15000); return; }
           // 0.112.0: authoritative-but-cheap state check (in-memory index + two
           // folder listings of `_deleted/` and `.trash/`) instead of the old full
           // recursive adapter walk that took minutes.
@@ -6200,14 +6227,19 @@ export class StashpadSettingTab extends PluginSettingTab {
             // 0.112.7: live locked content has no plaintext copy. Offer to either
             // DECRYPT everything (needs the password) or DELETE it forever (for a
             // lost password), then re-enter the removal flow. Mirrors the trash.
-            const deleteAllLocked = (): void => {
+            const deleteAllLocked = (): void => void (async () => {
+              // Review round 2 (pair d): what's there now, shown and agreed
+              // to; a lock that syncs in while this is open is kept (fix
+              // review: matched by path and modified time + size, since the
+              // same note locked again elsewhere lands at the same path).
+              const shown = await this.plugin.lockedContentStamps();
               new ConfirmModal(this.app, "Delete all locked content forever?",
-                "This PERMANENTLY destroys every locked note and folder — there is NO decrypted copy and NO recovery. Only do this if you've lost the password and want to start fresh.",
+                `This PERMANENTLY destroys every locked note and folder here now (${shown.size === 1 ? "1 locked file" : `${shown.size} locked files`}) — there is NO decrypted copy and NO recovery. Only do this if you've lost the password and want to start fresh.`,
                 "Delete locked content forever",
                 async (del) => {
                   if (!del) return;
                   await whileBusy(async () => {
-                    const n = await this.plugin.purgeAllLockedContent();
+                    const n = await this.plugin.purgeAllLockedContent(shown);
                     new Notice(`Deleted ${n} locked item${n === 1 ? "" : "s"}.`);
                     await runRemoval();
                   });
@@ -6216,14 +6248,20 @@ export class StashpadSettingTab extends PluginSettingTab {
                 // Irreversible — focus Cancel so a stray Enter (e.g. after an Esc
                 // that opened this from the fork above) can't purge everything. 0.140.11
                 /*dangerous*/ true).open();
-            };
+            })();
             const decryptAll = async (): Promise<void> => {
               await this.plugin.unlockAllInVault(); // prompts for the password if locked
               const after = await this.plugin.encryptionStateStrict();
               if (after.live) {
                 // 0.644.0: name the sealed leftovers "Decrypt everything"
                 // can't clear (a split cut short) and say what to do.
-                const leftovers = this.plugin.lockedLeftoverWords();
+                // Fourth fix review of round 2: and locked files in a folder
+                // named "trash" that can't be told apart from trash (their
+                // sidecar can't be read), which no decrypt clears (fifth fix
+                // review: "Delete locked content" lists them now).
+                const leftovers = this.plugin.lockedLeftoverWords() + (after.unsure
+                  ? `${this.plugin.lockedLeftoverWords() ? " " : ""}${after.unsure === 1 ? "A locked file" : `${after.unsure} locked files`} in a folder named “trash” can't be told apart from trash (${after.unsure === 1 ? "its" : "their"} bookkeeping file is missing or unreadable; it may still be syncing), so ${after.unsure === 1 ? "it counts" : "they count"} as locked: wait for sync, move ${after.unsure === 1 ? "it" : "them"} out of that folder (listed in the developer console), or, if you don't need ${after.unsure === 1 ? "it" : "them"}, press “Remove all encryption” again and choose “Delete locked content”.`
+                  : "");
                 new Notice(after.liveOther
                   // 0.647.0 (review low): with a split cut short, still say that
                   // anything else still locked couldn't be decrypted.
@@ -6263,10 +6301,13 @@ export class StashpadSettingTab extends PluginSettingTab {
           // been explicitly decrypted or discarded. So the "REMOVE ENCRYPTION"
           // phrase is the only gate — critically, this lets a user who has LOST
           // the password (keychain empty/zeroed) still start fresh.
-          // trashConsented: the user already chose to decrypt or discard the
-          // encrypted trash; the confirm-time re-check uses it to abort only if
-          // NEW encrypted content appears mid-dialog.
-          const proceedToConfirm = async (extraWarn: string, trashConsented: boolean): Promise<void> => {
+          // consented: the encrypted-trash items the person chose to discard
+          // (null: no choice about trash was made). 0.648.0 (review round 1):
+          // the confirm-time re-check aborts if any OTHER trash item is there
+          // by then (another device deleted into the trash while the dialog
+          // was open): it was purged for good under a boolean "consented",
+          // even after "Decrypt Trash", where the person chose to keep theirs.
+          const proceedToConfirm = async (extraWarn: string, consented: ReadonlySet<string> | null): Promise<void> => {
             // 0.645.0 (D, group 1, step 6): sealed leftovers nothing could
             // open once the key is gone (old copies a split left, pieces no
             // locked note uses, bookkeeping) are listed here and go to the
@@ -6288,15 +6329,36 @@ export class StashpadSettingTab extends PluginSettingTab {
                     : "Locked notes waiting to be put back appeared while this dialog was open — removal cancelled. Press “Remove all encryption” again to see what to do.", 10000);
                   return;
                 }
-                if (now.trash && !trashConsented) {
+                const trashNow = now.trash ? await this.plugin.listDeletedTrash() : [];
+                // No choice about trash was made (null): ANY encrypted trash
+                // cancels, also one only in Obsidian's `.trash` (counted by
+                // the state check, not listed by listDeletedTrash).
+                if ((now.trash && !consented) || trashNow.some((it) => !consented?.has(it.blob))) {
                   new Notice("Encrypted trash appeared while this dialog was open — removal cancelled. Re-open Remove encryption to handle it.", 10000);
                   return;
                 }
+                // 0.648.0 (review round 1): nor while another device is splitting
+                // a folder (its split writes with a key this would erase).
+                const lr = await leftoversForRemoval(this.plugin);
+                if (lr.busy) {
+                  new Notice("Another device is splitting a folder's locked notes right now — removal cancelled. Try again once it has finished.", 10000);
+                  return;
+                }
+                // Review round 2 (pair d): nor while pieces wait for the
+                // locked file that opens them.
+                if (lr.fresh) { new Notice(freshPartsWords(lr.fresh), 15000); return; }
                 // Discard path: actually DELETE the encrypted-trash blobs now, so
                 // removal doesn't leave orphaned, forever-unreadable files behind.
-                // (Decrypt path already emptied `_deleted/`, so this is a no-op there.)
-                const leftover = await this.plugin.listDeletedTrash();
-                for (const it of leftover) await this.plugin.purgeDeletedAt(it.blob);
+                // Only the ones the person chose to discard (checked just above).
+                let purgeFailed = 0;
+                for (const it of trashNow) if (!(await this.plugin.purgeDeletedAt(it.blob))) purgeFailed++;
+                // Fix review: a trash item that couldn't be deleted stops the
+                // removal here, with the real reason (the last check below
+                // would otherwise call it "arrived just now", every time).
+                if (purgeFailed) {
+                  new Notice(`${purgeFailed} encrypted trash item${purgeFailed === 1 ? "" : "s"} couldn't be deleted, so encryption wasn't removed (the key is kept). Try again, or delete ${purgeFailed === 1 ? "it" : "them"} from the encrypted trash first.`, 12000);
+                  return;
+                }
                 // (0.617.1: secure-folder markers are deliberately NOT cleared
                 // here. They are inert without their key, and clearing them is
                 // unsafe: Obsidian Sync never copies the hidden `.stashkey`, so
@@ -6308,8 +6370,47 @@ export class StashpadSettingTab extends PluginSettingTab {
                 // groups named). Failures don't stop the removal: what stays
                 // can't be opened by anyone once the key is gone.
                 const lo = await trashLeftoversForRemoval(this.plugin);
-                await enc.clear();
-                new Notice(`Encryption removed.${lo.moved ? ` ${lo.moved} leftover encrypted item${lo.moved === 1 ? "" : "s"} (files and folders of pieces) went to the trash.` : ""}${lo.failed ? ` ${lo.failed} couldn't be moved and stay where they are (nothing can open them now).` : ""}`, lo.failed ? 12000 : undefined);
+                if (lo.busy) {
+                  new Notice("Another device started splitting a folder's locked notes just now — removal cancelled before the key was erased. Try again once it has finished.", 12000);
+                  return;
+                }
+                if (lo.fresh) { new Notice(freshPartsWords(lo.fresh), 15000); return; }
+                // 0.648.0 (review round 1): one last look right before the key
+                // goes: the purge and the leftovers step read every locked file
+                // (whole, on a phone), long enough for a lock or an encrypted
+                // delete to arrive by sync, and erasing the key would make it
+                // unreadable for good.
+                const last = await this.plugin.encryptionStateStrict();
+                // Fix review: trash counts here only if it's NEW since the
+                // check at the top of this confirm (anything listed now, or
+                // any trash at all when there was none then). An encrypted
+                // file at the top of Obsidian's `.trash` that was already
+                // there (counted by the state check, never listed or purged
+                // by the discard) blocked "Discard trash" on every try.
+                const trashArrived = (last.trash && !now.trash) || (last.trash && (await this.plugin.listDeletedTrash()).length > 0);
+                if (last.live || trashArrived) {
+                  new Notice("Locked notes or encrypted trash arrived just now — removal cancelled before the key was erased. Start the removal again to see what to do.", 12000);
+                  return;
+                }
+                // Review round 2 (pair d): and no secure folder (a key that
+                // opens secure notes) arrived while the window was open.
+                // Fix review of round 2 (pair d): asked INSIDE clear(), once
+                // its key walk is done and against the folders it then erases
+                // (asked out here, a walk finishing in clear() published a
+                // secure folder's key after the check and it was erased).
+                const cleared = await enc.clear(() => {
+                  const s = secureKeyFolders();
+                  return s.length ? `Removal cancelled before the key was erased: ${secureWords(s)}.` : null;
+                });
+                if ("refused" in cleared) { new Notice(cleared.refused, 12000); this.update?.(); return; }
+                // Confirming review of round 2: a key that replaced the checked
+                // one meanwhile is kept, and said.
+                const k = cleared.kept;
+                // Confirming review 4: the cause isn't always another device.
+                const keptWords = k.length ? ` ${k.length} folder key${k.length === 1 ? " was" : "s were"} kept: ${k.map((f) => `“${f}”`).join(", ")} (changed while removing, still syncing, or in use by another app). Check Settings → Encryption.` : "";
+                // Confirming review 10: not "removed" when every key was kept.
+                const head = k.length && !cleared.removed ? "No folder key was removed." : "Encryption removed.";
+                new Notice(`${head}${keptWords}${lo.moved ? ` ${lo.moved} leftover encrypted item${lo.moved === 1 ? "" : "s"} (files and folders of pieces) went to the trash.` : ""}${lo.failed ? ` ${lo.failed} couldn't be moved and stay where they are${k.length ? "" : " (nothing can open them now)"}.` : ""}`, lo.failed || k.length ? 12000 : undefined);
                 this.update?.();
               },
             }).open();
@@ -6329,13 +6430,20 @@ export class StashpadSettingTab extends PluginSettingTab {
                 new Notice("Some encrypted-trash items couldn't be decrypted — removal cancelled. Check the trash tab and try again.", 10000);
                 return;
               }
-              await proceedToConfirm(n > 0 ? ` (${n} trash item${n === 1 ? "" : "s"} were decrypted back to their folders.)` : "", true);
+              // 0.648.0: nothing consented: any trash at confirm cancels.
+              // Fix review 2: null, not an empty Set (an empty Set is truthy,
+              // so `now.trash && !consented` never fired and an encrypted file
+              // arriving at the top of Obsidian's `.trash`, counted by the state
+              // check but never listed, was lost with the key). The check above
+              // already refused leftover trash, so any trash at confirm is new.
+              await proceedToConfirm(n > 0 ? ` (${n} trash item${n === 1 ? "" : "s"} were decrypted back to their folders.)` : "", null);
             });
             const confirmDiscard = (): void => {
               new ConfirmModal(this.app, "Discard encrypted trash?",
                 "The encrypted-trash items will be PERMANENTLY lost the moment the key is erased — there is no recovery. Continue?",
                 "Confirm",
-                (discard) => { if (discard) void whileBusy(() => proceedToConfirm(" ⚠️ The encrypted trash is being permanently discarded.", true)); },
+                // 0.648.0: the items there now are the ones being discarded.
+                (discard) => { if (discard) void whileBusy(async () => proceedToConfirm(" ⚠️ The encrypted trash is being permanently discarded.", new Set((await this.plugin.listDeletedTrash()).map((it) => it.blob)))); },
                 "Cancel",
                 // Esc on the fork above routes here — focus Cancel so a reflex
                 // Enter can't confirm the permanent discard. 0.140.11
@@ -6351,7 +6459,7 @@ export class StashpadSettingTab extends PluginSettingTab {
           // Nothing encrypted at all → clean removal. Awaited (blind review,
           // 0.645.0): the confirm now scans for leftovers first, and the busy
           // guard must hold until its window is open.
-          await proceedToConfirm("", false);
+          await proceedToConfirm("", null);
         };
         // 0.136.0: loading button — the state check can take a while on slow
         // (network) drives, and spam-clicks used to queue several removal runs
@@ -6392,7 +6500,7 @@ export class StashpadSettingTab extends PluginSettingTab {
               const n = await enc.wipeLegacyKeyMaterial();
               new Notice(n > 0 ? `Permanently deleted the old key material (${n} item${n === 1 ? "" : "s"}). Not recoverable.` : "No old key material found to delete.", 9000);
               this.update?.();
-            } catch (e) { new Notice((e as Error).message, 12000); }
+            } catch (e) { notify((e as Error).message, 12000); }
           },
         }).open();
       };
@@ -6404,7 +6512,7 @@ export class StashpadSettingTab extends PluginSettingTab {
               const n = await enc.retireLegacyKeyfile();
               new Notice(`Retired the old keyfile — ${n} file${n === 1 ? "" : "s"} moved into .stashpad/retired-keyfile-… Reversible; a copy is kept.`, 9000);
               this.update?.();
-            } catch (e) { new Notice((e as Error).message, 12000); }
+            } catch (e) { notify((e as Error).message, 12000); }
           }))
           .addButton((b) => { b.setButtonText("Permanently delete…").onClick(hardWipe); b.buttonEl.addClass("mod-warning"); });
       } else if (enc.hasRecoverableKeyMaterial()) {
@@ -6656,7 +6764,7 @@ export class StashpadSettingTab extends PluginSettingTab {
             this.display();
           } catch (err) {
             console.error("[stashpad] preview failed", err);
-            new Notice(`Preview failed: ${(err as Error)?.message ?? err}`, 8000);
+            notify(`Preview failed: ${String((err as Error)?.message ?? err)}`, 8000);
           }
         });
       })
@@ -6701,7 +6809,7 @@ export class StashpadSettingTab extends PluginSettingTab {
                 this.display();
               } catch (err) {
                 console.error("[stashpad] build failed", err);
-                new Notice(`Build failed: ${(err as Error)?.message ?? err}`, 8000);
+                notify(`Build failed: ${String((err as Error)?.message ?? err)}`, 8000);
               }
             },
           );
@@ -6729,7 +6837,7 @@ export class StashpadSettingTab extends PluginSettingTab {
               new Notice("Reveal in file system not supported on this platform.", 4000);
             }
           } catch (err) {
-            new Notice(`Couldn't open folder: ${(err as Error)?.message ?? err}`, 5000);
+            notify(`Couldn't open folder: ${String((err as Error)?.message ?? err)}`, 5000);
           }
         });
       });
@@ -7021,7 +7129,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         .addButton((b) => { b.setButtonText("Create template + open Templates").setCta(); b.onClick(async () => {
           let path: string;
           try { path = await this.plugin.ensureOkfTemplate(); }
-          catch (e) { new Notice(`Couldn't create the OKF template: ${(e as Error).message}`); return; }
+          catch (e) { notify(`Couldn't create the OKF template: ${(e as Error).message}`); return; }
           new Notice(`OKF template ready at "${path}" — set a folder's template to that path.`);
           this.update?.();
           this.openSettingsPage("Templates");
@@ -7196,7 +7304,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         try {
           const r = await this.plugin.rebuildAuthorRegistry();
           new Notice(`Author registry rebuilt: ${r.total} author(s).`);
-        } catch (e) { new Notice(`Rebuild failed: ${(e as Error).message}`); }
+        } catch (e) { notify(`Rebuild failed: ${(e as Error).message}`); }
         b.setDisabled(false).setButtonText("Rebuild");
         this.display();
       }))
@@ -7205,7 +7313,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         try {
           const r = await this.plugin.restoreMissingAuthorStubs();
           new Notice(r.created > 0 ? `Restored ${r.created} author page(s).` : "No missing author pages.");
-        } catch (e) { new Notice(`Restore failed: ${(e as Error).message}`); }
+        } catch (e) { notify(`Restore failed: ${(e as Error).message}`); }
         b.setDisabled(false).setButtonText("Restore missing pages");
       }));
 
@@ -7583,7 +7691,7 @@ export class StashpadSettingTab extends PluginSettingTab {
               await this.plugin.waitForStashpadFolder(made, 2000);
               this.update?.();
             } catch (e) {
-              new Notice(`Couldn't create: ${(e as Error).message}`);
+              notify(`Couldn't create: ${(e as Error).message}`);
             }
           }));
       },

@@ -25,6 +25,7 @@ import { RelinkFolderModal, type MovedFolderGuess } from "./folder-identity";
 import { runSplitOutFlow } from "./folder-split";
 import { fillFolderMenu, moveFolderFlow } from "./folder-menu";
 import { runFoldFlow } from "./folder-fold";
+import { UndoRefused, UNDO_BUSY_MESSAGE } from "./undo-stack";
 import { perf } from "./perf";
 import { formatDateTime, formatDateOnly, formatTimeOnly } from "./format";
 import { parseDue, parseDueString, dueTier, dueLabel, dueRelative, nextDueValue, isBareDateDue, type DueInfo } from "./due-warmth";
@@ -2873,6 +2874,9 @@ export class StashpadView extends ItemView {
 
   cmdUndo(): void {
     const stack = this.plugin.getUndoStack(this.noteFolder);
+    // Third fix review of round 2: the running entry is off the list, so with
+    // nothing else on it the press said "Nothing to undo".
+    if (stack.isBusy()) { notify(UNDO_BUSY_MESSAGE); return; }
     if (!stack.canUndo()) { notify("Nothing to undo."); return; } // info — keep raw
     const label = stack.peekUndoLabel();
     // Lazy category propagation: read the most-recent notification's
@@ -2889,7 +2893,14 @@ export class StashpadView extends ItemView {
         category: recentCat,
         folder: this.noteFolder,
       }))
-      .catch((e: any) => this.plugin.notifications.show({
+      .catch((e: any) => e instanceof UndoRefused   // 0.648.1: it already said why
+        ? (e.setAside ? this.plugin.notifications.show({
+            message: `Taken off the undo list: ${label}. Its Undo was refused twice for the same reason (above), so Undo now goes to the step before it.`,
+            kind: "warning",
+            category: "system",
+            folder: this.noteFolder,
+          }) : e.unsaid ? notify(e.message) : undefined)
+        : this.plugin.notifications.show({
         message: `Undo failed: ${(e as Error).message}`,
         kind: "error",
         category: "system",
@@ -2899,6 +2910,7 @@ export class StashpadView extends ItemView {
 
   cmdRedo(): void {
     const stack = this.plugin.getUndoStack(this.noteFolder);
+    if (stack.isBusy()) { notify(UNDO_BUSY_MESSAGE); return; }
     if (!stack.canRedo()) { notify("Nothing to redo."); return; }
     const label = stack.peekRedoLabel();
     const recentCat = this.plugin.notifications.recent()[0]?.category ?? "system";
@@ -2909,7 +2921,7 @@ export class StashpadView extends ItemView {
         category: recentCat,
         folder: this.noteFolder,
       }))
-      .catch((e: any) => this.plugin.notifications.show({
+      .catch((e: any) => e instanceof UndoRefused ? (e.unsaid ? notify(e.message) : undefined) : this.plugin.notifications.show({   // it already said why (unless unsaid)
         message: `Redo failed: ${(e as Error).message}`,
         kind: "error",
         category: "system",
@@ -11143,7 +11155,7 @@ export class StashpadView extends ItemView {
     host.toggleClass("sp-split-swapped", this.splitPane.swapped);
     host.style.setProperty("--sp-split-frac", String(this.splitPane.frac));
     if (!this.splitDividerEl) {
-      this.splitDividerEl = host.createDiv({ cls: "stashpad-split-divider", attr: { role: "separator", "aria-label": "Drag to resize the panes" } });
+      this.splitDividerEl = host.createDiv({ cls: "stashpad-pane-divider", attr: { role: "separator", "aria-label": "Drag to resize the panes" } });
       this.installSplitDrag(this.splitDividerEl);
     }
     if (!this.splitPaneEl) {
@@ -19633,7 +19645,8 @@ export class StashpadView extends ItemView {
     // 0.620.0 (Q14-A): this device has the folder's secure key, so it may put
     // the secure mark (and the explainer line) back into the Home note.
     if (secureKeyHere) void this.plugin.repairSecureHome(at);
-    // 0.620.1 (Q15-A): encrypted notes in the folder hold it by themselves.
+    // 0.620.1 (Q15-A): encrypted notes (round 2 (h): and attachments) in the
+    // folder hold it by themselves.
     // The "move them out" advice only when they are its ONLY mark: a real
     // secure folder whose key file hasn't synced here mustn't be emptied.
     const sealed = !secureKeyHere && this.plugin.hasSealedNotes(at);
@@ -19644,7 +19657,7 @@ export class StashpadView extends ItemView {
       box.createDiv({ cls: "stashpad-zerostate-body", text: "This folder has an ordinary password, so the secure-folder mark on it is probably left over from an older folder with the same name." });
     }
     if (sealedOnly) {
-      box.createDiv({ cls: "stashpad-zerostate-body", text: "It has encrypted notes in it, so it stays a secure folder. To use it as a normal folder, move those notes out first." });
+      box.createDiv({ cls: "stashpad-zerostate-body", text: "It has encrypted notes or files in it, so it stays a secure folder. To use it as a normal folder, move them out first." });
     }
     const actions = box.createDiv({ cls: "stashpad-zerostate-actions" });
     // 0.639.0: not for a folder with no recovery key (a cleared reminder can

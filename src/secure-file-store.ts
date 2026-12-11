@@ -122,12 +122,22 @@ export class SecureFileStore {
       // (a file appeared there meanwhile) is not "rename isn't allowed": the
       // fallback would write over that file. Refuse instead.
       if (await this.a.exists(path)) {
+        // Confirming round 2 (e): unless what's there is exactly ours (a
+        // rename that threw after it moved the file, on a share that timed
+        // out): then it's in place, and refusing left it on no note.
+        let ours = false;
+        try {
+          const st = await this.a.stat(path);   // fix review 2: size first, then the bytes
+          ours = !!st && st.size === bytes.length && sameBytes(new Uint8Array(await this.a.readBinary(path)), bytes);
+        } catch { ours = false; }
         await this.removeQuietly(tmp);
-        throw new Error("A file with that id is already there.");
+        if (!ours) throw new Error("A file with that id is already there.");
+        placed = true;
+      } else {
+        wroteFinal = true;
+        try { await this.a.writeBinary(path, bufferOf(bytes)); placed = true; } catch { /* checked below */ }
+        await this.removeQuietly(tmp);
       }
-      wroteFinal = true;
-      try { await this.a.writeBinary(path, bufferOf(bytes)); placed = true; } catch { /* checked below */ }
-      await this.removeQuietly(tmp);
     }
     let ok = false;
     try {

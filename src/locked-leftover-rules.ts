@@ -55,7 +55,11 @@ export interface LeftoverFacts {
   tmps: { path: string; id: string | null; blobThere: boolean; parkedThere: boolean; foreignFresh: boolean;
     /** 0.647.0: the locked file at the temp's name is a split index of the
      *  SAME group (the temp's own finished split; its removal didn't sync). */
-    blobSameGroup?: boolean }[];
+    blobSameGroup?: boolean;
+    /** 0.648.0 (fix review): its bytes were read and are no index at all,
+     *  and this device has seen it for over a day: garbage (the file goes,
+     *  never any parts). */
+    garbageOld?: boolean }[];
   /** Sets of split indexes in scope holding the same notes (both open), each
    *  with whether it's the "real" one (has a sidecar or registry entry). */
   twice: { path: string; id: string; primary: boolean }[][];
@@ -89,8 +93,18 @@ export function classifyLeftovers(f: LeftoverFacts, now: number): LeftoverPlan {
     if (o.isIndex === null || !o.id) { plan.keep.push({ kind: "old-copy-kept", path: o.path }); continue; }
     const refs = refsOf(o.id);
     if (!refs.length) {
-      if (blind) plan.keep.push({ kind: "blocked-unreadable", path: o.path });
-      else plan.remove.push({ kind: "old-copy", paths: [o.path] });
+      if (blind) { plan.keep.push({ kind: "blocked-unreadable", path: o.path }); continue; }
+      // 0.648.0 (review round 1): a parts folder of this group that may still
+      // be arriving (newer than a week, or of unknown age) means its index may
+      // be too: another device's "Unlock what's here" remainder or a Put back
+      // whose index hasn't synced yet. This old copy may then be the only
+      // readable copy of the notes that couldn't be read: keep it as long as
+      // those parts are kept.
+      if (f.partDirs.some((d) => d.id === o.id && (d.newest === null || now - d.newest < ORPHAN_PARTS_MIN_AGE_MS))) {
+        plan.keep.push({ kind: "recent-parts", path: o.path });
+        continue;
+      }
+      plan.remove.push({ kind: "old-copy", paths: [o.path] });
       continue;
     }
     if (refs.some((r) => r.kind === "remainder" || r.kind === "tmp")) { plan.keep.push({ kind: "old-copy-kept", path: o.path }); continue; }
@@ -103,6 +117,9 @@ export function classifyLeftovers(f: LeftoverFacts, now: number): LeftoverPlan {
 
   // Split temporary indexes.
   for (const t of f.tmps) {
+    // 0.648.0 (fix review): known garbage (see LeftoverFacts.tmps.garbageOld):
+    // the file alone goes.
+    if (t.garbageOld) { plan.remove.push({ kind: "dropped-split", paths: [t.path] }); continue; }
     // Blind review (0.644.0): ANY parked copy for it means the split got as
     // far as parking, so the temp may hold the only readable copy of some
     // notes (the parked one-file copy can't be put back by any restore flow),
@@ -132,11 +149,15 @@ export function classifyLeftovers(f: LeftoverFacts, now: number): LeftoverPlan {
   // conflict suffix, else the first by path); its parts are never removed.
   // The one kept must open COMPLETELY (opens === true), or nothing in the set
   // goes: the other copy may be the intact one.
+  // 0.648.0 (review round 1): the keeper is chosen from ALL copies, the same
+  // way on every device, never from the ones that happen to open completely
+  // HERE. Each device usually opens its own split before the other device's
+  // parts arrive, so two devices each kept their own copy and trashed the
+  // other's, and once that synced no copy was left in the vault.
   for (const set of f.twice) {
     if (set.length < 2) continue;
-    const whole = set.filter((d) => f.opens[d.path] === true);
-    if (!whole.length) continue;
-    const keeper = [...whole].sort((x, y) => Number(y.primary) - Number(x.primary) || Number(hasCopySuffix(x.path)) - Number(hasCopySuffix(y.path)) || x.path.localeCompare(y.path))[0];
+    const keeper = storedTwiceKeeper(set)!;
+    if (f.opens[keeper.path] !== true) continue;
     for (const d of set) {
       if (d === keeper) continue;
       const paths = [d.path];
@@ -161,6 +182,17 @@ export function classifyLeftovers(f: LeftoverFacts, now: number): LeftoverPlan {
   // Claims: stale or own ones go (a claim in force makes the plan busy).
   for (const c of f.claims) if (!c.inForce) plan.remove.push({ kind: "stale-claim", paths: [c.path] });
   return plan;
+}
+
+/** 0.648.0 (review round 1): of copies of notes stored twice, the one that
+ *  stays: the primary (it has the sidecar or the registry entry), else the
+ *  name without a sync-conflict suffix, else the first by path. The same on
+ *  every device (nothing about what opens HERE), and shared by Clean up and
+ *  the unlock's stored-twice refusal (main.ts splitCopyHasTwin), so the two
+ *  never disagree about which copy is the real one. Pure. */
+export function storedTwiceKeeper<T extends { path: string; primary: boolean }>(set: readonly T[]): T | null {
+  if (!set.length) return null;
+  return [...set].sort((x, y) => Number(y.primary) - Number(x.primary) || Number(hasCopySuffix(x.path)) - Number(hasCopySuffix(y.path)) || x.path.localeCompare(y.path))[0];
 }
 
 /** A sync app's conflict copy: "name (1).ext", "name (conflicted copy …).ext". */
@@ -200,7 +232,24 @@ export function leftoverWords(name: string, plan: LeftoverPlan): { remove: strin
 /** 0.645.0 (D, group 1, step 6): the sealed leftovers "Remove all
  *  encryption" moves to the trash before the key goes (src/locked-leftovers.ts
  *  leftoversForRemoval). */
-export interface RemovalLeftovers { oldCopies: string[]; sidecars: string[]; claims: string[]; partDirs: string[]; }
+export interface RemovalLeftovers {
+  oldCopies: string[]; sidecars: string[]; claims: string[]; partDirs: string[];
+  /** 0.648.0 (review round 1): another device's split claim is in force
+   *  somewhere in the vault: the removal must wait (it would erase the key
+   *  that device's split is writing with). */
+  busy?: boolean;
+  /** Review round 2 (pair d): folders of locked pieces no locked file names
+   *  that are younger than ORPHAN_PARTS_MIN_AGE_MS: most likely another
+   *  device's lock or split whose locked file hasn't arrived yet. The removal
+   *  must wait (once the key is gone, that file could never be opened). */
+  fresh?: number;
+}
+
+/** Review round 2 (pair d): the removal's refusal while `fresh` pieces wait
+ *  for their locked file. Pure. */
+export function freshPartsWords(n: number): string {
+  return `${n === 1 ? "A folder" : `${n} folders`} of locked pieces changed in the last week and ${n === 1 ? "has" : "have"} no locked file that opens ${n === 1 ? "it" : "them"} yet (another device may still be sending it, or a lock here didn't finish), and erasing the key now would make ${n === 1 ? "it" : "them"} impossible to open. Removal cancelled: try again once that file has arrived, or a week after the pieces last changed (they're then treated as leftovers that Clean up can remove).`;
+}
 
 /** The words for the removal's confirm: kinds and counts, or "". Pure. */
 export function removalLeftoverWords(r: RemovalLeftovers): string {
@@ -211,4 +260,17 @@ export function removalLeftoverWords(r: RemovalLeftovers): string {
   if (small) bits.push(small === 1 ? "1 small bookkeeping file" : `${small} small bookkeeping files`);
   if (!bits.length) return "";
   return ` Also moved to the trash first: ${bits.join(", ")}. Nothing can open them once the key is gone.`;
+}
+
+/** Fifth fix review of round 2: what a locked file at a trash path is, from
+ *  its sidecar (`meta`: the parsed JSON, or null when it's missing or can't
+ *  be read). Trash only when the sidecar says it's a deleted bundle (`kind`
+ *  "deleted" / "rawtrash", written since the encrypted trash began). A
+ *  locked note's sidecar has no kind and a locked folder's says "rawfolder":
+ *  both are still locked. No sidecar: trash in a discovered folder's own
+ *  trash (`unclaimed` false; the sidecar may be late), "unsure" elsewhere. */
+export function trashKindFromSidecar(meta: unknown, unclaimed: boolean): "trash" | "live" | "unsure" {
+  if (!meta || typeof meta !== "object") return unclaimed ? "unsure" : "trash";
+  const kind = (meta as { kind?: unknown }).kind;
+  return kind === "deleted" || kind === "rawtrash" ? "trash" : "live";
 }

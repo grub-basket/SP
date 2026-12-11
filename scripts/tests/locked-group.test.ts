@@ -8,10 +8,10 @@
 import {
   sealGroup, openGroupIndex, writeGroup, readGroupEntries, readLockedEntries, readLockedZip, groupIdOf, groupDirFor, partPath, sealRemainderIndex,
   isGroupIndex, isLockedSubtreeFile, lockedSubtreeFiles, snapshotLockedSubtree, restoreLockedSnapshot, removeGroupDir,
-  splitOneBundle, splitTmpPath, isParkedOneFileBundle, setGroupDirLocator, lockedSubtreeOpensFully, LOCKED_PARTS_DIR, OLD_BUNDLES_DIR,
+  splitOneBundle, splitTmpPath, isParkedOneFileBundle, isKilledWriteTemp, setGroupDirLocator, lockedSubtreeOpensFully, LOCKED_PARTS_DIR, OLD_BUNDLES_DIR,
   type GroupAdapter,
 } from "../../src/locked-group";
-import { encryptWithKey } from "../../src/stash-crypto";
+import { encryptWithKey, isEncryptedStash } from "../../src/stash-crypto";
 import { zipFiles, unzipFiles } from "../../src/zip";
 
 const assert = (globalThis as any).__assert as (c: boolean, m: string) => void;
@@ -315,4 +315,288 @@ async function classic(a: GroupAdapter, path: string, ents: Record<string, Uint8
   const names = [...Object.keys(read), "attachments/pic.png"];
   eq([...holdBackSet(names, man, ["attachments/pic.png"], read)].sort(), ["attachments/pic.png", "notes/a.md"], "the note naming the held attachment is held too");
   eq([...holdBackSet(names, man, ["notes/b.md"], read)], ["notes/b.md"], "a held note doesn't pull attachments it can't be seen to name");
+  // Phase 1 round 2 (slice c): a READ note held back for its unread companion
+  // keeps the attachments it names with it (and only those).
+  const man2 = enc.encode(JSON.stringify({ stashSchema: 1, companions: [{ i: 0, noteStem: "a" }] }));
+  const read2 = { ...read, "manifest.json": man2 };
+  const names2 = [...names, "attachments/other.png", "companions/0"];
+  eq([...holdBackSet(names2, man2, ["companions/0"], read2)].sort(), ["attachments/pic.png", "companions/0", "notes/a.md"], "a read note held for its companion holds the attachment it names");
+}
+
+// ---- 0.648.0 (continuous review, round 1): split / remainder fixes ----
+{
+  const { removeIndexParts, REMAINDER_ALWAYS } = await import("../../src/locked-group");
+  // A split's own finished index at the name and its temporary index back
+  // (its removal didn't sync), old copy already cleaned up: re-running Split
+  // removes only the temporary file, never the finished split's parts.
+  {
+    const { a, files } = fakeAdapter();
+    await a.mkdir("F");
+    await classic(a, "F/n.stashenc", entries());
+    const r = await splitOneBundle(a, "F/n.stashenc", K);
+    eq(r.outcome, "done", "split");
+    await a.remove(r.parkedAt!);
+    await a.writeBinary(splitTmpPath("F/n.stashenc"), files.get("F/n.stashenc")!.slice().buffer as ArrayBuffer);
+    eq((await splitOneBundle(a, "F/n.stashenc", K)).outcome, "already", "re-run with its own temp back: already");
+    assert(!files.has(splitTmpPath("F/n.stashenc")), "the leftover temp file is gone");
+    const back = await readLockedEntries(a, "F/n.stashenc", K);
+    assert(back.damaged.length === 0 && sameEntries(back.entries, entries()), "the finished split still opens completely (parts kept)");
+  }
+  // groupInUse: another locked file names the group → a dropped temp keeps its parts.
+  {
+    const { a } = fakeAdapter();
+    await a.mkdir("F");
+    const t = await writeGroup(a, splitTmpPath("F/s.stashenc"), entries(), K);
+    const ctx = { ours: () => true, markOurs: () => undefined, now: () => Date.now(), mtime: async () => null, groupInUse: async () => true };
+    eq((await splitOneBundle(a, "F/s.stashenc", K, ctx)).outcome, "missing", "stale temp with no old copy: dropped");
+    assert(await a.exists(t.groupDir), "but its parts stay while another file names the group");
+  }
+  // An unreadable temporary index next to a one-file bundle is kept.
+  {
+    const { a, files } = fakeAdapter();
+    await a.mkdir("F");
+    await classic(a, "F/u.stashenc", entries());
+    await a.writeBinary(splitTmpPath("F/u.stashenc"), enc.encode("garbage, not an index").buffer as ArrayBuffer);
+    const r = await splitOneBundle(a, "F/u.stashenc", K);
+    eq(r.outcome, "failed", "unreadable temp: failed, nothing changed");
+    assert(files.has(splitTmpPath("F/u.stashenc")) && isEncryptedStash(files.get("F/u.stashenc")!), "temp kept, bundle untouched");
+  }
+  // A manifest over 1 MB is stored as a part: a remainder still keeps it.
+  {
+    const big = enc.encode(JSON.stringify({ stashSchema: 1, pad: "x".repeat(1024 * 1024 + 10) }));
+    const g = await sealGroup({ ...entries(), "manifest.json": big }, K);
+    const idx = await openGroupIndex(g.index, K);
+    assert(idx.entries.find((e) => e.name === "manifest.json")?.part !== undefined, "big manifest is a part");
+    const rem = await openGroupIndex(await sealRemainderIndex(idx, ["notes/b.md"], K), K);
+    eq(rem.entries.map((e) => e.name).sort(), ["manifest.json", "notes/b.md"], "the remainder keeps the manifest part and the unread note");
+    assert(REMAINDER_ALWAYS.includes("manifest.json"), "manifest always kept");
+  }
+  // removeIndexParts: a parts folder shared by two indexes of one group keeps the other's parts.
+  {
+    const { a, files } = fakeAdapter();
+    await a.mkdir("F");
+    const w = await writeGroup(a, "F/w.stashenc", entries(), K);
+    const idx = await openGroupIndex(files.get("F/w.stashenc")!, K);
+    const rem = await openGroupIndex(await sealRemainderIndex(idx, ["notes/b.md"], K), K);
+    await removeIndexParts(a, w.groupDir, rem);
+    assert(await a.exists(w.groupDir), "the folder stays: the whole index's other parts are still in it");
+    const whole = await readLockedEntries(a, "F/w.stashenc", K);
+    eq(whole.damaged, ["notes/b.md"], "only the remainder's own part went");
+    await removeIndexParts(a, w.groupDir, idx);
+    assert(!(await a.exists(w.groupDir)), "once empty, the folder goes too");
+  }
+  // Fix review 2: groupDirSharedWith (keyless purge / Delete keep a parts
+  // folder another locked file still uses).
+  {
+    const { groupDirSharedWith } = await import("../../src/locked-group");
+    const { a, files } = fakeAdapter();
+    await a.mkdir("F");
+    const w = await writeGroup(a, "F/w.stashenc", entries(), K);
+    eq(await groupDirSharedWith(a, "F/w.stashenc", w.groupDir), null, "a group alone: nobody shares its folder");
+    const idx = await openGroupIndex(files.get("F/w.stashenc")!, K);
+    await a.writeBinary("F/r.stashenc", (await sealRemainderIndex(idx, ["notes/b.md"], K)).slice().buffer as ArrayBuffer);
+    eq(await groupDirSharedWith(a, "F/r.stashenc", w.groupDir), "F/w.stashenc", "a remainder next to the whole index shares it");
+    eq(await groupDirSharedWith(a, "F/w.stashenc", w.groupDir), "F/r.stashenc", "…and the other way round");
+    // Another group and a one-file bundle in the same folder don't count.
+    await writeGroup(a, "F/other.stashenc", entries(), K);
+    await a.writeBinary("F/one.stashenc", (await encryptWithKey(enc.encode("one-file bundle"), K)).slice().buffer as ArrayBuffer);
+    await a.remove("F/r.stashenc");
+    eq(await groupDirSharedWith(a, "F/w.stashenc", w.groupDir), null, "another group's index or a one-file bundle isn't a sharer");
+    // A sharer in another folder, found only through `more` (the registry).
+    await a.mkdir("G");
+    await a.writeBinary("G/far.stashenc", (await sealRemainderIndex(idx, ["notes/b.md"], K)).slice().buffer as ArrayBuffer);
+    eq(await groupDirSharedWith(a, "F/w.stashenc", w.groupDir), null, "not seen unless listed");
+    setGroupDirLocator(() => w.groupDir);
+    try {
+      eq(await groupDirSharedWith(a, "F/w.stashenc", w.groupDir, ["G/far.stashenc"]), "G/far.stashenc", "listed in `more` and resolving to the same folder: a sharer");
+    } finally { setGroupDirLocator(null); }
+    // A file too big to be an index isn't read when the adapter gives sizes.
+    await a.writeBinary("F/r2.stashenc", (await sealRemainderIndex(idx, ["notes/b.md"], K)).slice().buffer as ArrayBuffer);
+    const sized = Object.assign(Object.create(null), a, { async stat(p: string) { const b = files.get(p); return b ? { size: b.length } : null; } });
+    eq(await groupDirSharedWith(sized, "F/w.stashenc", w.groupDir, [], 1_000_000), "F/r2.stashenc", "a small sharer is read");
+    eq(await groupDirSharedWith(sized, "F/w.stashenc", w.groupDir, [], 10), null, "over maxRead: skipped");
+    // Gap-check: with sizes AND modified times, a second look (a purge loop)
+    // reads no sibling again; a changed file is read again.
+    let reads = 0;
+    const mt = new Map<string, number>();
+    const timed = Object.assign(Object.create(null), a, {
+      async readBinary(p: string) { reads++; return a.readBinary(p); },
+      async stat(p: string) { const b = files.get(p); return b ? { size: b.length, mtime: mt.get(p) ?? 1 } : null; },
+    });
+    eq(await groupDirSharedWith(timed, "F/w.stashenc", w.groupDir), "F/r2.stashenc", "found (first look reads the siblings)");
+    const first = reads;
+    assert(first > 0, "the first look read something");
+    reads = 0;
+    eq(await groupDirSharedWith(timed, "F/w.stashenc", w.groupDir), "F/r2.stashenc", "found again");
+    eq(reads, 0, "the second look reads nothing (cached by size + modified time)");
+    await a.writeBinary("F/r2.stashenc", files.get("F/other.stashenc")!.slice().buffer as ArrayBuffer);
+    mt.set("F/r2.stashenc", 2);
+    eq(await groupDirSharedWith(timed, "F/w.stashenc", w.groupDir), null, "a changed file is read again (now another group's index)");
+  }
+  // Fix review 4: a parked remainder (.stashold) counts; an unreadable file
+  // counts (and isn't cached); a file that's gone doesn't.
+  {
+    const { groupDirSharedWith } = await import("../../src/locked-group");
+    const { a, files } = fakeAdapter();
+    await a.mkdir("H");
+    const w = await writeGroup(a, "H/w.stashenc", entries(), K);
+    const idx = await openGroupIndex(files.get("H/w.stashenc")!, K);
+    const gid = idx.groupId;
+    await a.mkdir(`H/${OLD_BUNDLES_DIR}`);
+    const parked = `H/${OLD_BUNDLES_DIR}/${gid}-unread.stashold`;
+    await a.writeBinary(parked, (await sealRemainderIndex(idx, ["notes/b.md"], K)).slice().buffer as ArrayBuffer);
+    setGroupDirLocator((g) => (g === gid ? w.groupDir : null));
+    try {
+      eq(await groupDirSharedWith(a, "H/w.stashenc", w.groupDir), parked, "a parked remainder (found through the locator) shares the folder");
+    } finally { setGroupDirLocator(null); }
+    await a.remove(parked);
+    // An unreadable neighbour can't be ruled out: it counts, every time.
+    await writeGroup(a, "H/other.stashenc", entries(), K);   // another group: not a sharer once readable
+    let failReads = true;
+    const flaky = Object.assign(Object.create(null), a, {
+      async readBinary(p: string) { if (failReads && p === "H/other.stashenc") throw new Error("EIO"); return a.readBinary(p); },
+      async stat(p: string) { const b = files.get(p); return b ? { size: b.length, mtime: 7 } : null; },
+    });
+    eq(await groupDirSharedWith(flaky, "H/w.stashenc", w.groupDir), "H/other.stashenc", "unreadable: counted as a sharer (the folder stays)");
+    failReads = false;
+    eq(await groupDirSharedWith(flaky, "H/w.stashenc", w.groupDir), null, "readable now (same size and time): read again, not taken from a cache");
+    // A registry entry whose file is gone isn't a sharer (with or without sizes).
+    eq(await groupDirSharedWith(a, "H/w.stashenc", w.groupDir, ["Z/gone.stashenc"]), null, "a missing file listed in `more` (no stat): not a sharer");
+    eq(await groupDirSharedWith(flaky, "H/w.stashenc", w.groupDir, ["Z/gone.stashenc"]), null, "a missing file listed in `more` (stat): not a sharer");
+  }
+  // Fix review 5: only the header is read where the platform can; a folder
+  // that exists but can't be listed can't be ruled out.
+  {
+    const { groupDirSharedWith } = await import("../../src/locked-group");
+    const { a, files } = fakeAdapter();
+    await a.mkdir("J");
+    const w = await writeGroup(a, "J/w.stashenc", entries(), K);
+    const idx = await openGroupIndex(files.get("J/w.stashenc")!, K);
+    await a.writeBinary("J/r.stashenc", (await sealRemainderIndex(idx, ["notes/b.md"], K)).slice().buffer as ArrayBuffer);
+    const bigBundle = await encryptWithKey(new Uint8Array(2 * 1024 * 1024), K);
+    await a.writeBinary("J/big.stashenc", bigBundle.slice().buffer as ArrayBuffer);
+    let fullReads = 0, headBytes = 0;
+    const counted = Object.assign(Object.create(null), a, {
+      async readBinary(p: string) { fullReads++; return a.readBinary(p); },
+      async stat(p: string) { const b = files.get(p); return b ? { size: b.length } : null; },
+    });
+    const head = async (p: string, n: number): Promise<Uint8Array | null> => { const b = files.get(p); if (!b) throw new Error("ENOENT"); headBytes += Math.min(n, b.length); return b.slice(0, n); };
+    eq(await groupDirSharedWith(counted, "J/w.stashenc", w.groupDir, [], undefined, head), "J/r.stashenc", "found from the header alone");
+    eq(fullReads, 0, "no neighbour read whole when a header reader is given");
+    assert(headBytes < 2 * 300, `only headers were read (${headBytes} bytes)`);
+    // No header reader on this platform (null): whole files, within maxRead.
+    fullReads = 0;
+    eq(await groupDirSharedWith(counted, "J/w.stashenc", w.groupDir, [], 1024 * 1024, async () => null), "J/r.stashenc", "falls back to whole reads");
+    assert(fullReads >= 1, "…and read whole");
+    // A header read that fails: can't be ruled out.
+    await a.remove("J/r.stashenc");
+    eq(await groupDirSharedWith(counted, "J/w.stashenc", w.groupDir, [], undefined, async (p) => { if (p === "J/big.stashenc") throw new Error("EIO"); return files.get(p)!.slice(0, 300); }), "J/big.stashenc", "a failed header read counts as a sharer");
+    eq(await groupDirSharedWith(counted, "J/w.stashenc", w.groupDir, [], undefined, head), null, "with every header readable: nobody shares it");
+    // An existing folder that can't be listed.
+    const noList = Object.assign(Object.create(null), a, { async list(p: string) { if (p === "J") throw new Error("EIO"); return a.list(p); } });
+    eq(await groupDirSharedWith(noList, "J/w.stashenc", w.groupDir), "J", "an existing folder that can't be listed counts (the folder stays)");
+    const missingSub = Object.assign(Object.create(null), a, { async list(p: string) { if (p.endsWith("_old-bundles")) throw new Error("ENOENT"); return a.list(p); } });
+    eq(await groupDirSharedWith(missingSub, "J/w.stashenc", w.groupDir), null, "a missing _old-bundles that can't be listed doesn't count");
+  }
+  // Fix review 6: the vault root that can't be listed is a truthy answer;
+  // groupDirOf reads only the header when it can.
+  {
+    const { groupDirSharedWith, groupDirOf } = await import("../../src/locked-group");
+    const { a, files } = fakeAdapter();
+    const w = await writeGroup(a, "w.stashenc", entries(), K);
+    const rootNoList = Object.assign(Object.create(null), a, {
+      async list(p: string) { if (p === "") throw new Error("EIO"); return a.list(p); },
+      async exists(p: string) { return p === "" ? true : a.exists(p); },
+    });
+    const ans = await groupDirSharedWith(rootNoList, "w.stashenc", w.groupDir);
+    assert(!!ans, `an unlistable vault root counts, as a truthy answer (got ${JSON.stringify(ans)})`);
+    let full = 0;
+    const counted = Object.assign(Object.create(null), a, { async readBinary(p: string) { full++; return a.readBinary(p); } });
+    eq(await groupDirOf(counted, "w.stashenc", async (p, n) => files.get(p)!.slice(0, n)), w.groupDir, "groupDirOf from the header alone");
+    eq(full, 0, "…without reading the file whole");
+    eq(await groupDirOf(counted, "w.stashenc", async () => null), w.groupDir, "no header reader on this platform: whole read");
+    eq(full, 1, "…read whole once");
+    eq(await groupDirOf(counted, "w.stashenc", async () => { throw new Error("EIO"); }), w.groupDir, "a failing header read falls back to a whole read");
+  }
+  // Fix review: a manifest stored as a part is shared: a remainder's unlock
+  // leaves it while the whole copy's other parts are still there.
+  {
+    const { a, files } = fakeAdapter();
+    await a.mkdir("F");
+    const big = enc.encode(JSON.stringify({ stashSchema: 1, pad: "x".repeat(1024 * 1024 + 10) }));
+    const w = await writeGroup(a, "F/w.stashenc", { ...entries(), "manifest.json": big }, K);
+    const idx = await openGroupIndex(files.get("F/w.stashenc")!, K);
+    const rem = await openGroupIndex(await sealRemainderIndex(idx, ["notes/b.md"], K), K);
+    await removeIndexParts(a, w.groupDir, rem);
+    const whole = await readLockedEntries(a, "F/w.stashenc", K);
+    assert(!!whole.entries["manifest.json"], "the whole copy keeps its manifest part");
+    eq(whole.damaged, ["notes/b.md"], "only the remainder's note part went");
+    await removeIndexParts(a, w.groupDir, idx);
+    assert(!(await a.exists(w.groupDir)), "the last index takes the package part and the folder");
+  }
+  // Fix review: Split never removes a temp it can't read as an index, however
+  // old (it may be the only finishable copy of other notes); a killed write's
+  // empty leftover is Clean up's (isKilledWriteTemp), not Split's.
+  {
+    const now = Date.now();
+    const DAY = 25 * 3600 * 1000;
+    const ctx = { ours: () => false, markOurs: () => undefined, now: () => now, mtime: async () => now - 10 * DAY };
+    {
+      const { a, files } = fakeAdapter();
+      await a.mkdir("F");
+      await classic(a, "F/z.stashenc", entries());
+      await a.writeBinary(splitTmpPath("F/z.stashenc"), new Uint8Array(0).buffer as ArrayBuffer);
+      const r = await splitOneBundle(a, "F/z.stashenc", K, ctx);
+      eq(r.outcome, "failed", "an empty temp ten days old next to a bundle: kept, nothing changed");
+      assert(/Clean up leftovers/.test(r.detail ?? ""), "the message points at Clean up");
+      assert(files.has(splitTmpPath("F/z.stashenc")) && isEncryptedStash(files.get("F/z.stashenc")!), "temp kept, bundle untouched");
+    }
+    {
+      // A read that fails (a cloud placeholder): kept too.
+      const { a, files } = fakeAdapter();
+      await a.mkdir("F");
+      await classic(a, "F/y.stashenc", entries());
+      const t = await writeGroup(a, splitTmpPath("F/y.stashenc"), entries(), K);
+      const real = a.readBinary;
+      a.readBinary = async (p) => { if (p === splitTmpPath("F/y.stashenc")) throw new Error("EIO placeholder"); return real(p); };
+      eq((await splitOneBundle(a, "F/y.stashenc", K, ctx)).outcome, "failed", "an unreadable (failing) temp: kept however long");
+      a.readBinary = real;
+      assert(files.has(splitTmpPath("F/y.stashenc")) && await a.exists(t.groupDir), "temp and parts still there");
+    }
+    {
+      // No locked file at the name: an empty temp stays too.
+      const { a, files } = fakeAdapter();
+      await a.mkdir("F");
+      await a.writeBinary(splitTmpPath("F/w.stashenc"), new Uint8Array(0).buffer as ArrayBuffer);
+      eq((await splitOneBundle(a, "F/w.stashenc", K, ctx)).outcome, "failed", "no locked file, empty temp ten days old: kept");
+      assert(files.has(splitTmpPath("F/w.stashenc")), "still there");
+    }
+  }
+  // isKilledWriteTemp: only an empty file or a cut-short start of the header,
+  // and only when the bytes read are the whole file.
+  {
+    const magic = enc.encode("STASHGRP");
+    assert(isKilledWriteTemp(new Uint8Array(0), 0), "empty file");
+    assert(isKilledWriteTemp(magic.slice(0, 5), 5), "cut-short header");
+    assert(!isKilledWriteTemp(magic, 8), "the whole header is not (it may be a cut-short index)");
+    assert(!isKilledWriteTemp(magic.slice(0, 5), 4096), "a short read of a longer file is not");
+    assert(!isKilledWriteTemp(new Uint8Array(0), null), "size unknown: not");
+    assert(!isKilledWriteTemp(null, 0), "nothing read: not");
+    assert(!isKilledWriteTemp(enc.encode("STAX"), 4), "other bytes: not");
+    assert(!isKilledWriteTemp(enc.encode("STASHE"), 6), "one-file bundle magic: not");
+    const full = (async () => (await sealGroup(entries(), K)).index)();
+    assert(!isKilledWriteTemp((await full).slice(0, 9), 9), "a cut-short index past the header: not");
+  }
+}
+
+{
+  // Fix review of slice (c): attachment names match as whole file names.
+  const { namesAttachment, holdBackSet } = await import("../../src/locked-group");
+  assert(namesAttachment("![[1.png]]", "1.png") && namesAttachment("see _attachments/1.png here", "1.png") && namesAttachment("![x](1.png)", "1.png"), "names: embed, path, markdown link");
+  assert(!namesAttachment("![[image1.png]]", "1.png") && !namesAttachment("![[1.png.bak]]", "1.png"), "names: not inside another file name");
+  assert(namesAttachment("![[pic.png|200]]", "pic.png") && namesAttachment("pic.png", "pic.png"), "names: with a size, and the whole text");
+  const te = new TextEncoder();
+  const names = ["notes/n2.md", "notes/n4.md", "attachments/1.png", "attachments/image1.png"];
+  const read = { "notes/n2.md": te.encode("![[1.png]]"), "notes/n4.md": te.encode("![[image1.png]]") };
+  eq([...holdBackSet(names, undefined, ["attachments/1.png"], read)].sort(), ["attachments/1.png", "notes/n2.md"], "a held 1.png holds back only the note naming it, not one naming image1.png");
 }

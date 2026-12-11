@@ -109,7 +109,13 @@ export const SECURE_OLD_KEY_NAME = "_old-key";
  *  trash (its notes counted for the parent: `secureTrashOwner` goes by the
  *  name). Case-insensitive, like the file systems that matter here. */
 export function secureTrashNameRefusal(path: string): string | null {
-  const name = clean(path).split("/").pop() ?? "";
+  const parts = clean(path).split("/");
+  const name = parts[parts.length - 1] ?? "";
+  // Round 2 (h): nor anywhere inside an `_old-key` folder: its notes would be
+  // counted as old copies for the folder above it (secureOldKeyOwner goes by
+  // the shape), so the "something secure left" checks wouldn't see them.
+  const inside = parts.slice(0, -1).find((p) => p.toLowerCase() === SECURE_OLD_KEY_NAME);
+  if (inside) return `A secure folder can't be inside a folder called “${inside}”: secure folders keep the copy made when their key is replaced in a folder with that name.`;
   // 0.635.0: nor `_old-key`, where Replace key keeps the old copies (its
   // files count for the folder above it: secureOldKeyOwner goes by the name).
   if (name.toLowerCase() === SECURE_OLD_KEY_NAME) {
@@ -117,6 +123,29 @@ export function secureTrashNameRefusal(path: string): string | null {
   }
   if (name.toLowerCase() !== SECURE_TRASH_NAME) return null;
   return `A secure folder can't be called “${name}”: secure folders keep their deleted notes in a folder with that name.`;
+}
+
+/** Confirming round 2 (h), 0.648.17: a folder rename (main.ts
+ *  remapFolderPathInSettings) that lands two `folderEncPrefs` entries on one
+ *  path: the renamed folder's own and one already there (a folder deleted
+ *  earlier keeps its entry; or another device's settings, already moved).
+ *  `earlier` / `later` are in the record's order (`later` used to win
+ *  always, so an old entry made after the renamed folder replaced its secure
+ *  marker and its notes no longer opened anywhere). `line`: the key file in
+ *  the folder on disk here (its key id, then the ids it replaced; read from
+ *  the disk, 0.648.18), or null when none reads. The entry whose secure marker names that key wins.
+ *  With a key on disk, an entry without a marker beats one whose marker names
+ *  another key (that marker is wrong for this folder). With none, an entry
+ *  with a marker beats one without (a mark too many only holds the folder; a
+ *  mark dropped lets plain notes be written into a secure folder). Otherwise
+ *  `later`, as before. */
+export function settleRenamedEncPrefs<T extends { secure?: { keyId?: unknown } } | undefined>(earlier: T, later: T, line: readonly string[] | null): T {
+  const score = (e: T): number => {
+    const id = e?.secure ? e.secure.keyId : undefined;
+    if (line) return e?.secure ? (typeof id === "string" && line.includes(id) ? 2 : 0) : 1;
+    return e?.secure ? 1 : 0;
+  };
+  return score(earlier) > score(later) ? earlier : later;
 }
 
 /** §10b for Move folder…: why `from` can't move to `target` (its new path),
@@ -131,6 +160,10 @@ export function secureMoveRefusal(from: string, target: string, prefs: PrefsMap,
   if (intoSecure) return `Nothing can be moved into the secure folder “${baseName(intoSecure)}”.`;
   const moving = secureFolderOf(src, prefs);
   if (moving && clean(moving).toLowerCase() === src.toLowerCase()) {
+    // Fix review 5: nor into a place a secure folder can't be made (inside
+    // an `_old-key` folder: its notes would count for the folder above).
+    const placeRefusal = secureTrashNameRefusal(dst);
+    if (placeRefusal) return placeRefusal;
     for (let p = parentOf(dst); p !== ""; p = parentOf(p)) {
       if (keyedAt(p)) return `A secure folder can't go inside “${baseName(p)}”, which has its own password.`;
     }
@@ -155,3 +188,32 @@ function baseName(p: string): string {
   const c = clean(p);
   return c.split("/").pop() || c;
 }
+
+/** Review round 2 (pair d): every folder whose key "Remove all encryption"
+ *  would erase while that key still opens secure notes. Asked of the keys
+ *  themselves, never the synced settings: `isSecureFolderKey` also reads this
+ *  device's remembered Home marks and matches the key's own folder (settings
+ *  that don't sync, or a marker spelled differently, let the removal erase a
+ *  secure folder's key). And, mark or not, every secure note or secure
+ *  attachment on disk (`.stashsec` / `.stashatt`, by path) whose folder has a
+ *  key here: one in the key index, or (fix review of round 2) a key copy on
+ *  disk (`_stashpad-key.stashkey`, the copy Obsidian lists) that the index
+ *  hasn't loaded yet. Sorted. */
+export function secureKeyFoldersForRemoval(
+  enc: { ownKeyFolders(): string[]; isSecureFolderKey(f: string): boolean; hasOwnFolderKey(f: string): boolean },
+  filePaths: Iterable<string>,
+): string[] {
+  const out = new Set<string>();
+  for (const f of enc.ownKeyFolders()) if (clean(f) && enc.isSecureFolderKey(f)) out.add(clean(f));
+  const paths = [...filePaths].map(clean);
+  const keyCopyIn = new Set(paths.filter((p) => p.endsWith(`/${KEY_COPY}`)).map(parentOf));
+  for (const p of paths) {
+    if (!p.endsWith(".stashsec") && !p.endsWith(".stashatt")) continue;
+    for (let cur = parentOf(p); cur; cur = parentOf(cur)) {
+      if (enc.hasOwnFolderKey(cur) || keyCopyIn.has(cur)) { out.add(cur); break; }
+    }
+  }
+  return [...out].sort();
+}
+/** FolderKeystore's KEY_COPY_NAME (not imported: this module stays pure). */
+const KEY_COPY = "_stashpad-key.stashkey";

@@ -2,6 +2,7 @@ import type StashpadPlugin from "./main";
 import { parseDueString, isBareDateDue } from "./due-warmth";
 import { App, Modal, ItemView, WorkspaceLeaf, Platform, TFile, Menu, moment, setIcon, Setting, type SecretStorage } from "obsidian";
 import { notify } from "./notify";
+import { stripFsDetail } from "./fs-error-words";
 import { normalisePastedPath } from "./paste-path";
 import { collectDropEntries, readDroppedTree, type DroppedTree } from "./dropped-folders";
 import { splitIntoChunks, splitByDelimiter, SPLIT_MODE_LABELS, setIconSafe, type SplitMode } from "./view-helpers";
@@ -2925,7 +2926,9 @@ export class EncryptionPasswordModal extends Modal {
     const errEl = this.contentEl.createEl("div", { cls: "stashpad-export-error" });
     errEl.setCssStyles({ display: "none" });
     errRef.el = errEl;
-    const showErr = (m: string) => { errEl.setText(m); errEl.setCssStyles({ display: "" }); };
+    // Confirming review 8: a key write's raw system error ("…: EACCES: …,
+    // open '/Users/…/F/.stashkey.tmp'") showed its path here; cut to its code.
+    const showErr = (m: string) => { errEl.setText(stripFsDetail(m)); errEl.setCssStyles({ display: "" }); };
 
     const footer = this.contentEl.createDiv({ cls: "stashpad-export-footer" });
     footer.createEl("button", { text: "Cancel" }).onclick = () => this.close();

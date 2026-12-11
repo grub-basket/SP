@@ -13,7 +13,7 @@ import { ConfirmModal, TypeToConfirmModal } from "./modals";
 import { notify } from "./notify";
 import {
   splitOneBundle, isGroupIndex, isParkedOneFileBundle, removeGroupDir, lockedSubtreeOpensFully,
-  openGroupIndex, groupSignature, findStoredTwice,
+  openGroupIndex, groupSignature, findStoredTwice, groupIdOf,
   OLD_BUNDLES_DIR, SPLIT_TMP_EXT, STASHOLD_EXT, type SplitOutcome, type SplitDeviceCtx,
 } from "./locked-group";
 import { isEncryptedStash } from "./stash-crypto";
@@ -154,7 +154,29 @@ export function splitDeviceCtx(plugin: StashpadPlugin): SplitDeviceCtx {
     },
     now: () => Date.now(),
     mtime: (p) => fileMtime(plugin, p),
+    groupInUse: (g, except) => groupNamedElsewhere(plugin, g, except),
   };
+}
+
+/** 0.648.0 (review round 1): does any locked file, unfinished split or parked
+ *  index other than `except` name group `g` (by its plain header)? A file that
+ *  can't be read, or (no partial reads, on mobile) is too big to read whole
+ *  just for this, counts as "yes": its parts then stay (Clean up's rules
+ *  decide about them later), never removed on a guess. */
+async function groupNamedElsewhere(plugin: StashpadPlugin, g: string, except: string): Promise<boolean> {
+  const a = plugin.app.vault.adapter;
+  for (const f of plugin.app.vault.getFiles()) {
+    if (f.path === except || (f.extension !== "stashenc" && f.extension !== SPLIT_TMP_EXT && f.extension !== STASHOLD_EXT)) continue;
+    try {
+      let head = await plugin.readFirstBytes(f.path, 64);
+      if (!head) {
+        if ((f.stat?.size ?? 0) > 16 * 1024 * 1024) return true;
+        head = new Uint8Array(await a.readBinary(f.path));
+      }
+      if (isGroupIndex(head) && groupIdOf(head) === g) return true;
+    } catch { return true; }
+  }
+  return false;
 }
 async function fileMtime(plugin: StashpadPlugin, p: string): Promise<number | null> {
   try { const s = await plugin.app.vault.adapter.stat(p); return typeof s?.mtime === "number" ? s.mtime : null; } catch { return null; }

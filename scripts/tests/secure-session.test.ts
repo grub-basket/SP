@@ -3,7 +3,8 @@
  * failure, so the session's index / problems / events / lock logic is tested
  * without crypto (the store itself is covered by secure-note.test.ts). */
 import { BodyCache, SecureEditError, SecureSession, bodyCacheCap, type SecureSessionDeps } from "../../src/secure-session";
-import type { SecureFailure, SecureKey, SecureNoteHeader, SecureNoteInput } from "../../src/secure-note-format";
+import type { SecureExtension, SecureFailure, SecureKey, SecureNoteHeader } from "../../src/secure-note-format";
+import type { SecureNoteSave } from "../../src/secure-note-store";
 import type { SecureFileInfo } from "../../src/secure-file-format";
 import { secureKeyFor, secureTrashOwner, secureTrashPath } from "../../src/secure-note-format";
 
@@ -15,7 +16,7 @@ const K = "key11111";
 const hdr = (id: string, title: string, parent = "__root__"): SecureNoteHeader =>
   ({ v: 1, id, parent, created: "2026-11-28T10:00:00.000Z", title, tags: [], links: [], attachments: [], fm: {} });
 
-type FakeFile = { saveId: string; keyId: string; header: SecureNoteHeader; body: string } | { fail: SecureFailure };
+type FakeFile = { saveId: string; keyId: string; header: SecureNoteHeader; body: string; exts?: SecureExtension[] } | { fail: SecureFailure };
 
 function fakeDeps() {
   const files = new Map<string, FakeFile>();
@@ -28,6 +29,8 @@ function fakeDeps() {
   const inspectFail = new Map<string, SecureFailure>();
   /** Every key a write was asked to seal with (copied). */
   const writeKeys: Uint8Array[] = [];
+  /** 0.648.0 (G1): each write's expectSaveId, in order. */
+  const expects: (string | null | undefined)[] = [];
   const deps: SecureSessionDeps = {
     listNotes: (folder) => [...files.keys()].filter((p) => p.endsWith(".stashsec") && p.slice(0, p.lastIndexOf("/")) === folder),
     notePath: (folder, id) => `${folder}/${id}.stashsec`,
@@ -40,7 +43,7 @@ function fakeDeps() {
       if ("fail" in f) return { ok: false, reason: f.fail, detail: f.fail };
       const name = path.slice(path.lastIndexOf("/") + 1, -".stashsec".length);
       if (name !== f.header.id) return { ok: false, reason: "id-mismatch", detail: "name" };
-      return { ok: true, value: { version: 1, noteId: f.header.id, keyId: f.keyId, saveId: f.saveId, extensions: [] } };
+      return { ok: true, value: { version: 1, noteId: f.header.id, keyId: f.keyId, saveId: f.saveId, extensions: f.exts ?? [] } };
     },
     async readHeader(path, key) {
       calls.readHeader++;
@@ -49,7 +52,7 @@ function fakeDeps() {
       if (!f) return { ok: false, reason: "missing", detail: "no file" };
       if ("fail" in f) return { ok: false, reason: f.fail, detail: f.fail };
       if (!secureKeyFor(key, f.keyId)) return { ok: false, reason: "other-key", detail: "k" };   // 0.635.0: ring-aware
-      return { ok: true, value: { prefix: { version: 1, noteId: f.header.id, keyId: f.keyId, saveId: f.saveId, extensions: [] }, header: f.header, fromBackup: false } };
+      return { ok: true, value: { prefix: { version: 1, noteId: f.header.id, keyId: f.keyId, saveId: f.saveId, extensions: f.exts ?? [] }, header: f.header, fromBackup: false } };
     },
     async read(path, key) {
       calls.read++;
@@ -59,19 +62,28 @@ function fakeDeps() {
       if (!f) return { ok: false, reason: "missing", detail: "no file" };
       if ("fail" in f) return { ok: false, reason: f.fail, detail: f.fail };
       if (!secureKeyFor(key, f.keyId)) return { ok: false, reason: "other-key", detail: "k" };   // 0.635.0: ring-aware
-      return { ok: true, value: { prefix: { version: 1, noteId: f.header.id, keyId: f.keyId, saveId: f.saveId, extensions: [] }, header: f.header, body: f.body, fromBackup: false } };
+      return { ok: true, value: { prefix: { version: 1, noteId: f.header.id, keyId: f.keyId, saveId: f.saveId, extensions: f.exts ?? [] }, header: f.header, body: f.body, fromBackup: false } };
     },
-    async write(folder, key, note: SecureNoteInput) {
+    async write(folder, key, note: SecureNoteSave) {
       calls.write++;
       if (writeGate) await writeGate;
       writeKeys.push(key.dek.slice());
-      const saveId = `s${++saveSeq}`;
       const path = `${folder}/${note.header.id}.stashsec`;
-      files.set(path, { saveId, keyId: key.keyId, header: note.header, body: note.body });
-      return { path, prefix: { version: 1, noteId: note.header.id, keyId: key.keyId, saveId, extensions: [] } };
+      // 0.648.0 (G1): like the store, a save naming the version it replaces
+      // is refused when the file there isn't that one (nothing written).
+      expects.push(note.expectSaveId);
+      const cur = files.get(path);
+      if (note.expectSaveId === null && cur) throw Object.assign(new Error("taken"), { code: "conflict" });
+      if (typeof note.expectSaveId === "string") {
+        if (!cur) throw Object.assign(new Error("gone"), { code: "gone" });
+        if ("fail" in cur || cur.saveId !== note.expectSaveId) throw Object.assign(new Error("changed"), { code: "conflict" });
+      }
+      const saveId = `s${++saveSeq}`;
+      files.set(path, { saveId, keyId: key.keyId, header: note.header, body: note.body, ...(note.extensions?.length ? { exts: note.extensions } : {}) });
+      return { path, prefix: { version: 1, noteId: note.header.id, keyId: key.keyId, saveId, extensions: note.extensions ?? [] } };
     },
   };
-  return { deps, files, calls, gates, inspectFail, writeKeys, gate: (p: Promise<void> | null) => { writeGate = p; } };
+  return { deps, files, calls, gates, inspectFail, writeKeys, expects, gate: (p: Promise<void> | null) => { writeGate = p; } };
 }
 const opened = () => { let release!: () => void; const p = new Promise<void>((r) => { release = r; }); return { p, release }; };
 
@@ -279,6 +291,9 @@ const run = async () => {
   }
 
   // ---- blind review 2b: an event's header read overtaken by our save is dropped ----
+  // 0.648.0 (G1): a save over a version the index hasn't seen yet (another
+  // device's, its read still under way) is now refused by the store instead
+  // of landing on it; the outside version is what ends up listed.
   {
     const { deps, files, gates } = fakeDeps();
     files.set(`${F}/a1.stashsec`, { saveId: "x1", keyId: K, header: hdr("a1", "Old"), body: "o" });
@@ -290,10 +305,12 @@ const run = async () => {
     const ev = s.fileEvent("modify", `${F}/a1.stashsec`);
     await new Promise((r) => setTimeout(r, 0));
     gates.readHeader = null;
-    await s.saveNote({ header: hdr("a1", "Ours"), body: "ours" });
+    let refused = "";
+    try { await s.saveNote({ header: hdr("a1", "Ours"), body: "ours" }); } catch (e) { refused = e instanceof SecureEditError ? e.kind : "other"; }
     g.release();
     await ev;
-    __eq(s.header("a1")?.title, "Ours", "our later save wins over the older outside read");
+    __eq(refused, "conflict", "our save over the unseen outside version is refused");
+    __eq([s.header("a1")?.title, (files.get(`${F}/a1.stashsec`) as { body: string }).body], ["Outside", "x"], "the outside version is kept and listed");
   }
 
   // ---- blind review 4: a damaged main file that opens from its backup stays listed ----
@@ -1696,3 +1713,171 @@ const runFiles = async () => {
   }
 };
 await runFiles();
+
+// ---- 0.648.0: continuous-review fixes (G1 conflict on disk, G3 typing during
+// a lock, V3 the lock is told at once, G4 prefix extensions kept) ----
+const runReview = async () => {
+  const kindOf = async (p: Promise<unknown>): Promise<string> => {
+    try { await p; return "ok"; } catch (e) { return e instanceof SecureEditError ? e.kind : `other: ${(e as Error).message}`; }
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const setup = async (exts?: { type: number; data: Uint8Array }[]) => {
+    const t = fakeDeps();
+    t.files.set(`${F}/a1.stashsec`, { saveId: "x1", keyId: K, header: { ...hdr("a1", "Alpha"), position: 1024 }, body: "alpha", ...(exts ? { exts } : {}) });
+    const s = new SecureSession(F, key(), t.deps, 10_000);
+    await s.open();
+    /** Another device's save lands on disk; its vault event hasn't been handled. */
+    const silentOther = (body: string) => {
+      t.files.set(`${F}/a1.stashsec`, { saveId: "other", keyId: K, header: { ...hdr("a1", "Theirs"), position: 1024 }, body });
+    };
+    const bodyOf = (id: string): string | undefined => {
+      const f = t.files.get(`${F}/${id}.stashsec`);
+      return f && !("fail" in f) ? f.body : undefined;
+    };
+    return { ...t, s, silentOther, bodyOf };
+  };
+
+  // G1: an update finds another device's save on disk (its event not handled yet)
+  {
+    const { s, silentOther, bodyOf, expects } = await setup();
+    silentOther("theirs");
+    __eq(await kindOf(s.updateNote("a1", "mine")), "conflict", "G1: refused as a conflict, not written over");
+    __eq(bodyOf("a1"), "theirs", "G1: their version kept");
+    __eq(expects[expects.length - 1], "x1", "G1: the save expected the version indexed");
+    for (let i = 0; i < 5 && s.saveIdOf("a1") !== "other"; i++) await tick();
+    __eq(s.saveIdOf("a1"), "other", "G1: the refusal reads the file again (the index catches up)");
+    __eq(await s.updateNote("a1", "mine", { force: true }), true, "G1: force still overwrites");
+    __eq([bodyOf("a1"), expects[expects.length - 1]], ["mine", undefined], "G1: a forced save names no version");
+  }
+  // G1: an edit's autosave goes stuck on it; Keep mine / Save as new still work
+  {
+    const { s, silentOther, bodyOf } = await setup();
+    await s.beginEdit("a1", "spare1");
+    silentOther("theirs");
+    s.stageEdit("mine");
+    await s.flushEdit();
+    __eq([s.editing?.stuck, bodyOf("a1")], ["conflict", "theirs"], "G1: the autosave is stuck, their text kept");
+    await s.resolveEdit("overwrite");
+    __eq([s.editing, bodyOf("a1")], [null, "mine"], "G1: Keep mine writes over theirs");
+  }
+  {
+    const { s, silentOther, bodyOf, expects } = await setup();
+    await s.beginEdit("a1", "spare1");
+    silentOther("theirs");
+    s.stageEdit("mine");
+    await s.flushEdit();
+    await s.resolveEdit("copy");
+    __eq([s.editing, bodyOf("a1"), bodyOf("spare1")], [null, "theirs", "mine"], "G1: Save as new keeps both");
+    __eq(expects[expects.length - 1], null, "G1: the copy is a new note (expects none)");
+  }
+  // G1: deleted on disk (no event yet): refused as gone, never written back
+  {
+    const { s, files, bodyOf } = await setup();
+    files.delete(`${F}/a1.stashsec`);
+    __eq(await kindOf(s.updateNote("a1", "back?")), "gone", "G1: a vanished file is gone");
+    __eq(bodyOf("a1"), undefined, "G1: and not brought back");
+  }
+  // G1: a new note never goes over a file that arrived with the same id
+  {
+    const { s, files } = await setup();
+    files.set(`${F}/n9.stashsec`, { saveId: "far", keyId: K, header: hdr("n9", "From elsewhere"), body: "far" });
+    __eq(await kindOf(s.saveNote({ header: hdr("n9", "Mine"), body: "mine" })), "conflict", "G1: a new note expecting none refuses the file there");
+    __eq((files.get(`${F}/n9.stashsec`) as { body: string }).body, "far", "G1: which is untouched");
+  }
+  // G1: a header change whose note changes on disk between its read and its write
+  {
+    const { s, silentOther, bodyOf, gate } = await setup();
+    const g = opened();
+    gate(g.p);
+    const ch = kindOf(s.changeHeaders([{ id: "a1", patch: { tagsAdd: ["task"] } }], "Mark as task"));
+    await tick(); await tick();
+    silentOther("theirs");
+    gate(null);
+    g.release();
+    __eq(await ch, "conflict", "G1: the header change is refused");
+    __eq(bodyOf("a1"), "theirs", "G1: their save isn't lost");
+    __eq(s.history.size, 0, "G1: and no undo entry for a change that didn't happen");
+  }
+  // G3: text typed while the lock's save of the edit runs is saved too
+  {
+    const { s, bodyOf, gate } = await setup();
+    await s.beginEdit("a1", "spare1");
+    s.stageEdit("one");
+    const g = opened();
+    gate(g.p);                                           // hold the lock's save
+    const l = s.lock();
+    await tick(); await tick();
+    s.stageEdit("one two");                              // typed while it is saving
+    gate(null);
+    g.release();
+    await l;
+    __eq([bodyOf("a1"), s.rescuedEdit], ["one two", null], "G3: the lock saved the latest text, not the text it started with");
+  }
+  // Fix review (G3): typing that keeps up with every save the lock makes:
+  // whatever the edit box last ACCEPTED is what ends up saved (the box stops
+  // taking text after the lock's re-saves, then one last save).
+  {
+    const { s, bodyOf, gate } = await setup();
+    await s.beginEdit("a1", "spare1");
+    let accepted = "";
+    s.onEditText((src) => { accepted = String(src); });
+    s.stageEdit("t0", "t0");
+    let g = opened();
+    gate(g.p);
+    const l = s.lock();
+    for (let i = 1; i <= 9; i++) {
+      await tick(); await tick(); await tick();
+      s.stageEdit(`t${i}`, `t${i}`);                    // typed while a save runs
+      const prev = g; g = opened(); gate(g.p); prev.release();
+    }
+    gate(null); g.release();
+    await l;
+    __eq(bodyOf("a1"), accepted, "fix review G3: the last text the box accepted is the text saved");
+    __assert(accepted !== "t9", "fix review G3: the box stopped taking text before the lock ended");
+  }
+  // G3: Done pressed while the lock saves (endEdit) leaves the edit to the
+  // lock, which saves the latest text, instead of dropping it unsaved
+  {
+    const { s, bodyOf, gate } = await setup();
+    await s.beginEdit("a1", "spare1");
+    s.stageEdit("one");
+    const g = opened();
+    gate(g.p);
+    const l = s.lock();
+    await tick(); await tick();
+    s.stageEdit("one two three");
+    await s.endEdit();                                   // Done, during the lock's save
+    gate(null);
+    g.release();
+    await l;
+    __eq(bodyOf("a1"), "one two three", "G3: the text from before Done is saved by the lock");
+  }
+  // V3: isLocking and listeners hear of the lock before the edit's save ends
+  {
+    const { s, gate } = await setup();
+    await s.beginEdit("a1", "spare1");
+    s.stageEdit("typed");
+    const heard: boolean[] = [];
+    s.onChange(() => { heard.push(s.isLocking); });
+    const g = opened();
+    gate(g.p);
+    const l = s.lock();
+    __eq([s.isLocking, s.isLocked], [true, false], "V3: locking from the moment lock() is called");
+    __assert(heard.includes(true), "V3: listeners told before the save finished");
+    gate(null);
+    g.release();
+    await l;
+    __eq(s.isLocked, true, "V3: and locked afterwards");
+  }
+  // G4: unknown non-critical prefix extensions survive a re-seal
+  {
+    const ext = [{ type: 5, data: new Uint8Array([1, 2, 3]) }];
+    const { s, files } = await setup(ext);
+    await s.readBody("a1");
+    __eq(await s.updateNote("a1", "alpha 2"), true, "G4: written");
+    __eq((files.get(`${F}/a1.stashsec`) as { exts?: unknown }).exts, ext, "G4: a text save keeps the extension");
+    await s.changeHeaders([{ id: "a1", patch: { tagsAdd: ["task"] } }], "Mark as task");
+    __eq((files.get(`${F}/a1.stashsec`) as { exts?: unknown }).exts, ext, "G4: so does a header change");
+  }
+};
+await runReview();

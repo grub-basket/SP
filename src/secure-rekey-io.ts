@@ -7,7 +7,7 @@ import type { StashKey } from "./folder-keystore";
 import {
   OLD_KEY_FILE_NAME, SECURE_OLD_KEY_DIR, oldKeyDir, rekeyBackupPath, rekeyItems, type RekeyDeps, type RekeyItem,
 } from "./secure-rekey";
-import { SECURE_TRASH_DIR } from "./secure-note-format";
+import { SECURE_TRASH_DIR, parseSecureFile, secureNoteIdFromPath } from "./secure-note-format";
 import { SECURE_FILES_DIR } from "./secure-file-format";
 import { deletedFilesGoTo, trashVaultFile } from "./trash";
 
@@ -33,6 +33,14 @@ function stagingPath(path: string): string {
 export class SecureRekeyIO implements RekeyDeps {
   constructor(private app: App) {}
   private get a(): Adapter { return this.app.vault.adapter; }
+  /** Confirming round 6 (e), 0.648.16: `path` → the save ids of this run's
+   *  re-seals of it whose write broke off with the old bytes not put back
+   *  (the backup holds the same text). In memory only. */
+  private cutShort = new Map<string, Set<string>>();
+
+  ownCutShort(path: string, saveId: string): boolean {
+    return this.cutShort.get(path)?.has(saveId) ?? false;
+  }
 
   async read(path: string): Promise<Uint8Array | null> {
     try {
@@ -72,6 +80,14 @@ export class SecureRekeyIO implements RekeyDeps {
     }
   }
 
+  async place(path: string, bytes: Uint8Array, prev: Uint8Array): Promise<"placed" | "changed" | "failed"> {
+    let now: Uint8Array;
+    try { now = new Uint8Array(await this.a.readBinary(path)); } catch { return "changed"; }
+    if (!same(now, prev)) return "changed";
+    try { await this.a.writeBinary(path, bufferOf(bytes)); } catch { return "failed"; }
+    try { return same(new Uint8Array(await this.a.readBinary(path)), bytes) ? "placed" : "failed"; } catch { return "failed"; }
+  }
+
   async replace(path: string, next: Uint8Array, prev: Uint8Array, opts: { fromBackup?: boolean } = {}): Promise<void> {
     const tmp = stagingPath(path);
     const bak = rekeyBackupPath(path);
@@ -109,8 +125,32 @@ export class SecureRekeyIO implements RekeyDeps {
       await drop(tmp);
     }
     let ok = false;
-    try { ok = placed && same(new Uint8Array(await this.a.readBinary(path)), next); } catch { ok = false; }
+    let after: Uint8Array | null = null;
+    try { after = new Uint8Array(await this.a.readBinary(path)); ok = placed && same(after, next); } catch { ok = false; }
     if (ok) { await drop(bak); return; }
+    // Fix review 6 (as the note store's Rule 5): another device's whole
+    // version of the note that landed right after this write isn't written
+    // over with the old bytes; it stays and this re-seal fails (the note is
+    // tried again, or counted, by the caller). Fix review 7: also when
+    // re-sealing from the backup: there `prev` is the damaged file (often a
+    // download cut short), and the whole version landing is the very one it
+    // was cut from. Our own bytes, and a cut-short write of ours, never get
+    // here (`same(after, prev)`, and parsing needs the exact lengths).
+    if (after && !same(after, prev)) {
+      const id = secureNoteIdFromPath(path);
+      const theirs = id ? parseSecureFile(after) : null;
+      const sid = (u: Uint8Array): string | null => { const q = parseSecureFile(u); return q.ok ? q.value.prefix.saveId : null; };
+      if (theirs?.ok && theirs.value.prefix.noteId === id && theirs.value.prefix.saveId !== sid(next) && theirs.value.prefix.saveId !== sid(prev)) {
+        // Fix review 7: the hidden backup holds the old-key version, which is
+        // kept in `_old-key` already (keepOldCopy runs first: the file's own
+        // bytes, or, from the backup, the backup's); left here it would stay
+        // readable with the old key, and the note (on the new key now) is
+        // never re-sealed again to clear it. Fix review 8: from the backup
+        // too (their whole version replaces the damage it stood in for).
+        await drop(bak);
+        throw new Error("another version of this note was saved at the same moment; it was kept, and this one wasn't re-encrypted");
+      }
+    }
     let restored = false;
     try {
       await this.a.writeBinary(path, bufferOf(prev));
@@ -119,6 +159,18 @@ export class SecureRekeyIO implements RekeyDeps {
     // The backup stays when the old bytes couldn't be put back, and always
     // when it was the good version this re-seal came from.
     if (restored && !opts.fromBackup) await drop(bak);
+    // Confirming round 6 (e), 0.648.16: not put back, the note may be left
+    // cut short naming the new bytes' save id: remembered as ours, so the
+    // next try re-seals from the backup (the same text) rather than taking
+    // it for another device's version arriving.
+    if (!restored) {
+      const q = parseSecureFile(next);
+      if (q.ok) {
+        const ids = this.cutShort.get(path) ?? new Set<string>();
+        ids.add(q.value.prefix.saveId);
+        this.cutShort.set(path, ids);
+      }
+    }
     throw new Error(restored ? "the new version didn't land intact; the old one was put back" : "the new version didn't land intact; the old one is in the hidden backup next to it and in _old-key");
   }
 
@@ -144,16 +196,21 @@ export class SecureRekeyIO implements RekeyDeps {
   /** Keep a copy of the old key file in `_old-key/<old key id>/` (before the
    *  new key is written over it). Locked under the old password: it opens
    *  only the old copies next to it, with what opened the folder before. */
-  async parkOldKey(owner: string, old: StashKey): Promise<void> {
+  /** 0.648.0 (review round 1): resolves with the path it WROTE (null when an
+   *  identical copy was already there), so a Replace key that fails after this
+   *  step removes it again: it holds the CURRENT key with the current
+   *  password slots, and after a later password change it would still open
+   *  the folder with the old password, on every device it syncs to. */
+  async parkOldKey(owner: string, old: StashKey): Promise<string | null> {
     const bytes = new TextEncoder().encode(JSON.stringify(old, null, 2));
     const dir = oldKeyDir(owner, old.keyId);
     const dot = OLD_KEY_FILE_NAME.lastIndexOf(".");
     for (let n = 1; n <= 50; n++) {
       const name = n === 1 ? OLD_KEY_FILE_NAME : `${OLD_KEY_FILE_NAME.slice(0, dot)}~${n}${OLD_KEY_FILE_NAME.slice(dot)}`;
       const path = `${dir}/${name}`;
-      if (!(await this.a.exists(path))) { await this.keep(path, bytes); return; }
+      if (!(await this.a.exists(path))) { await this.keep(path, bytes); return path; }
       const there = await this.read(path);
-      if (there && same(there, bytes)) return;
+      if (there && same(there, bytes)) return null;
     }
     throw new Error("too many old key files");
   }
@@ -162,15 +219,16 @@ export class SecureRekeyIO implements RekeyDeps {
   oldCopyPath(folder: string): string { return `${clean(folder)}/${SECURE_OLD_KEY_DIR}`; }
 
   /** How many files `_old-key/` holds (every level), or 0 when it isn't
-   *  there. Lists only; reads nothing. */
-  async oldCopyCount(folder: string): Promise<number> {
+   *  there. Lists only; reads nothing. `match` (fix review 7): count only the
+   *  files whose path it accepts (e.g. the kept damaged files). */
+  async oldCopyCount(folder: string, match?: (path: string) => boolean): Promise<number> {
     const root = this.oldCopyPath(folder);
     let n = 0;
     const walk = async (dir: string, depth: number): Promise<void> => {
       if (depth > 6) return;
       let l: { files?: string[]; folders?: string[] };
       try { l = await this.a.list(dir); } catch { return; }
-      n += (l.files ?? []).length;
+      n += match ? (l.files ?? []).filter(match).length : (l.files ?? []).length;
       for (const d of l.folders ?? []) await walk(d, depth + 1);
     };
     try { if (!(await this.a.exists(root))) return 0; } catch { return 0; }

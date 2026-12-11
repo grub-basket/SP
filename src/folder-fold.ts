@@ -33,9 +33,11 @@ import { Modal, Setting, SuggestModal, TFile, TFolder, type App } from "obsidian
 import type StashpadPlugin from "./main";
 import { FolderKeystore } from "./folder-keystore";
 import { ROOT_ID, siftMatch, type FolderPlacement, type StashpadId } from "./types";
+import { undoListEntry, undoRefusedWords, type OperationUndoResult } from "./undo-stack";
 import { readFolderSubtreeNodes } from "./encryption-ops";
+import { readId } from "./id-service";
 import { bodyToSlug, buildFilename, datePrefixFor } from "./slug-service";
-import { serializeNote, splitFrontmatter } from "./stash-package";
+import { noteEditedSince, serializeNote, splitFrontmatter } from "./stash-package";
 import { notify } from "./notify";
 import { secureFoldRefusal } from "./secure-folder-rules";
 import { isConverting } from "./convert-busy";
@@ -85,7 +87,11 @@ export interface FoldDirMapEntry { from: string; to: string }
 
 export interface FoldResult {
   manifest: FoldManifest;
-  undo: () => Promise<void>;
+  /** Resolves `false` when it REFUSED (a note it would put back or trash was
+   *  edited since; the notice says so): the undo-list entry then throws
+   *  UndoRefused and stays on top. 0.648.1. `"busy"`: the same Undo is
+   *  already running (see undoListEntry). */
+  undo: () => Promise<OperationUndoResult>;
 }
 
 const clean = (p: string): string => (p || "").replace(/^\/+|\/+$/g, "");
@@ -250,6 +256,60 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
   // worked (e.g. files go back into the old folder only once it's back).
   const undoSteps: UndoStep[] = [];
   const rollback = (): Promise<{ failed: string[]; aborted: boolean }> => runUndoSteps(undoSteps);
+  // 0.648.0 (review round 2): locked notes this merge left UNLOCKED (a
+  // re-lock that failed twice), counted from the failures it saw and the
+  // re-lock reminders written since it started (a re-lock can write its
+  // reminder and then throw). A rollback or an Undo doesn't lock them
+  // again, so their messages mustn't say nothing changed.
+  const startedAt = new Date().toISOString();
+  let unlockedLeft = 0;
+  const unlockedSinceStart = (): number => Math.max(unlockedLeft, (plugin.settings.reEncryptWatch ?? [])
+    .filter((w) => w.folder === dest && typeof w.unlockedAt === "string" && w.unlockedAt >= startedAt).length);
+  // 0.648.1 (fix review R2-B): the root ids this merge's own re-locks left
+  // unlocked. An Undo, maybe hours later, counts only those still on the
+  // watchlist (not ones unlocked by hand in the destination since, nor ones
+  // locked again by hand since).
+  const ownUnlockedRoots = new Set<string>();
+  const ownStillUnlocked = (folders: string[]): number => (plugin.settings.reEncryptWatch ?? [])
+    .filter((w) => folders.includes(w.folder) && ownUnlockedRoots.has(String(w.rootId))).length;
+  // 0.648.1 (fix review R2-B): the notes this merge WROTE (the container and
+  // the settings note) as written: an Undo trashes them, so one edited since
+  // refuses it like a moved note does.
+  const ownNotes: Array<{ path: string; text: string }> = [];
+  // Third fix review of round 2: the ids of the notes this merge wrote or
+  // moved, and those it put others under (see the Undo's `added`).
+  // Fifth fix review of round 2: id to the path it's let off at (null:
+  // anywhere), see plugin.notesPutUnder.
+  const ownIds = new Map<string, string | null>();
+  // Sixth fix review of round 2: the locked notes there when the merge is
+  // done (taken again below), so a note locked under the merged notes since
+  // counts (plugin.lockedPutUnder).
+  let lockedBase: ReadonlyMap<string, string> = plugin.lockedRootsNow();
+  const parentIds = new Set<string>();
+  const keepOwnNote = async (path: string): Promise<void> => {
+    try { ownNotes.push({ path, text: await app.vault.adapter.read(path) }); }
+    catch (e) { console.warn("[Stashpad] merge: couldn't read back a note it wrote", path, e); }
+  };
+  const ownNotesChanged = async (): Promise<number> => {
+    let n = 0;
+    for (const o of ownNotes) {
+      try { if (noteEditedSince(await app.vault.adapter.read(o.path), o.text)) n++; }
+      catch { n++; }   // gone or renamed (a new title re-slugs it): the Undo would miss it
+    }
+    return n;
+  };
+  const unlockedWords = (n: number): string => n === 1
+    ? ` One locked note was left UNLOCKED in “${baseName(dest)}” and stays unlocked: lock it by hand (listed in “Previously encrypted”).`
+    : n > 1 ? ` ${n} locked notes were left UNLOCKED in “${baseName(dest)}” and stay unlocked: lock them by hand (listed in “Previously encrypted”).` : "";
+  // Twelfth fix review of round 2: those leftovers locked by hand since (as
+  // the person was told to) left the watchlist, so the Undo said nothing
+  // about them; they stay in the destination too, at its top level.
+  const lockedByHandWords = (): string => {
+    const pres = [dest, clean(plugin.settings.foldedFolders?.[src]?.into ?? dest)].map((f) => `${f}/`);
+    const n = (plugin.settings.lockedSubtrees ?? []).filter((e) => e.rootId && ownUnlockedRoots.has(String(e.rootId)) && pres.some((p) => e.blob.startsWith(p))).length;
+    return n === 1 ? ` One note it left unlocked, locked by hand since, stays in “${baseName(dest)}” at its top level.`
+      : n > 1 ? ` ${n} notes it left unlocked, locked by hand since, stay in “${baseName(dest)}” at its top level.` : "";
+  };
   const moved: Array<{ from: string; to: string }> = [];
   const createdDirs: string[] = [];
   // Pushed first, so it runs LAST on undo — after every file has moved back.
@@ -281,18 +341,36 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
     // ---- 1. Container note ----------------------------------------------
     const container = await writeNote(plugin, dest, ROOT_ID, homeExtra ? `${name}\n\n${homeExtra}` : name);
     undoSteps.push({ label: "remove the container note", run: () => trashPath(app, container.path) });
+    await keepOwnNote(container.path);
+    ownIds.set(String(container.id), null); parentIds.add(String(container.id));
 
     // ---- 2. Live notes (cut-move through the cross-folder paste engine) ---
     let movedRootIds: StashpadId[] = [];
+    // 0.648.0 (review round 2): the move's "changed since?" check, asked by
+    // the Undo before it runs ANY step (a refusal half-way would leave a
+    // half-undone merge).
+    let movedChanged: (() => Promise<number>) | null = null;
+    let movedRebaseline: (() => Promise<void>) | null = null;
+    // Fix review of round 2: each re-locked note's own Undo conditions, asked
+    // before any step runs (see relockBundleInto's `check`).
+    const relockChecks: Array<() => Promise<string | null>> = [];
     let idRemap: Record<string, string> = {};
     let noteCount = 0;
     if (roots.length) {
       const res = await plugin.crossFolderPaste(src, roots.map((r) => r.id), dest, container.id, "cut");
       if (!res) throw new Error("the notes couldn't be moved");
-      undoSteps.push({ label: "move the notes back", run: res.undo });
+      // forceUndo: this merge's Undo asks before running any step, and a
+      // rollback must not stop half-way (fix review of round 2).
+      undoSteps.push({ label: "move the notes back", run: res.forceUndo });
+      movedChanged = res.changedSinceMove;
+      movedRebaseline = res.rebaseline;
       movedRootIds = res.rootIds;
       noteCount = res.noteCount;
-      idRemap = Object.fromEntries(Object.entries(res.idRemap ?? {}).filter(([a, b]) => a !== b));
+      for (const id of Object.values(res.idRemap ?? {})) { ownIds.set(String(id), null); parentIds.add(String(id)); }
+      // Fourth fix review of round 2: notes already under a moved one in the
+      // destination before the merge aren't "put under since" either.
+      for (const [id, at] of res.ownUnder) ownIds.set(id, at);
+      idRemap =Object.fromEntries(Object.entries(res.idRemap ?? {}).filter(([a, b]) => a !== b));
     }
     // Notes the user had unlocked are on the re-encrypt watchlist under the old
     // folder; carry their reminders over, or they'd be dropped as "gone".
@@ -313,6 +391,8 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
       const note = await writeNote(plugin, dest, container.id, body, { listPinned: "bottom", listPinnedAt: Date.now() });
       settingsNotePath = note.path;
       undoSteps.push({ label: "remove the settings note", run: () => trashPath(app, note.path) });
+      await keepOwnNote(note.path);
+      ownIds.set(String(note.id), null); parentIds.add(String(note.id));
     }
 
     // ---- Where archive / trash content goes --------------------------------
@@ -354,9 +434,22 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
         if (r.status === "moved" && r.undo) {
           relock.moved++;
           undoSteps.push({ label: `put “${label}” back under the old key`, run: r.undo });
+          if (r.check) relockChecks.push(r.check);
           if (r.oldRootId && r.rootId && r.oldRootId !== r.rootId) idRemap[r.oldRootId] = r.rootId;
         }
-        else if (r.status === "plaintext") relock.plaintext.push(`${label}: ${r.reason}`);
+        else if (r.status === "plaintext") {
+          relock.plaintext.push(`${label}: ${r.reason}`);
+          // Review round 2: warned at once (a later failure, rolled back, used
+          // to swallow the warning that came after the loop), counts only
+          // (the names go to the console).
+          unlockedLeft++;
+          // (Its root, under a moved note or the container, is this merge's
+          // own: the Undo leaves it in the destination and says so, so it
+          // isn't a note "put under them since".)
+          if (r.rootId) { ownUnlockedRoots.add(String(r.rootId)); ownIds.set(String(r.rootId), null); }
+          console.warn("[Stashpad] merge: locked notes now unlocked (re-locking failed)", label, r.reason);
+          notify(`⚠️ Merge: a locked note's notes are now UNLOCKED in “${baseName(dest)}” — re-locking failed. Lock them by hand: listed in the “Previously encrypted” view.`, { duration: 0 });
+        }
         else relock.left.push(`${label}: ${r.reason}`);
       }
     }
@@ -382,10 +475,26 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
     {
       const reparented: string[] = [];
       for (const m of moved) {
-        if (!m.to.endsWith(".md") || !m.to.startsWith(`${dest}/archive/`)) continue;
+        if (!m.to.endsWith(".md") || !(m.to.startsWith(`${dest}/archive/`) || m.to.startsWith(`${dest}/trash/`))) continue;
         const f = app.vault.getAbstractFileByPath(m.to);
         if (!(f instanceof TFile)) continue;
         const { fm } = splitFrontmatter(await app.vault.read(f));
+        // Fourth fix review of round 2: the archived (or trashed) notes this
+        // merge moved are its own. Their parent is a moved note or (below)
+        // the container, so the Undo's "put under since" count took them in,
+        // and the merge of any folder with an archived note could never be
+        // undone. Fifth fix review: only while it stays there (restored from
+        // the archive into the live list since, it counts: the Undo's "move
+        // files back" wouldn't find it and it was left without a parent).
+        const archivedId = readId(fm.id);
+        // Sixth fix review: and a parent the Undo takes back, so a note
+        // restored from under it (an archived child of an archived note)
+        // counts as put under it.
+        // Confirming review 4: never over an entry already there (a moved
+        // note's "anywhere", a leftover's): a sync-conflict copy with a moved
+        // note's id refused every Undo.
+        if (archivedId) { if (!ownIds.has(String(archivedId))) ownIds.set(String(archivedId), m.to); parentIds.add(String(archivedId)); }
+        if (!m.to.startsWith(`${dest}/archive/`)) continue;
         if (fm.parent !== ROOT_ID && fm.parent !== null && fm.parent !== undefined) continue;
         await app.fileManager.processFrontMatter(f, (x) => { x.parent = container.id; });
         reparented.push(m.to);
@@ -437,9 +546,10 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
     // Settings that name the old path: the default folder follows the content
     // to the destination; locked-subtree records follow their blobs to the shell.
     const wasDefault = clean(plugin.settings.folder || "") === src;
-    if (wasDefault) plugin.settings.folder = dest;
-    remapLockedRegistry(plugin, src, shell);
-    await plugin.saveSettings();
+    // 0.648.0 (fix review 11): the rename's undo steps are registered right
+    // after it, before the bookkeeping below that can throw (a failed save
+    // used to leave the folder archived with nothing to bring it back). Both
+    // are no-ops for whatever the bookkeeping didn't get to.
     undoSteps.push({
       label: "restore the default folder + locked records",
       run: async () => {
@@ -466,6 +576,9 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
         }
       },
     });
+    if (wasDefault) plugin.settings.folder = dest;
+    remapLockedRegistry(plugin, src, shell);
+    await plugin.saveSettings();
 
     const manifest: FoldManifest = {
       v: 1, at: new Date().toISOString(), src, dest, shell,
@@ -504,12 +617,30 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
     if (await new FolderKeystore(app).hasFile(shell)) {        // 0.615.0: .stashkey or its copy
       try { await plugin.encryption.forceFullKeyScan(); } catch (e) { console.warn("[Stashpad] fold: key re-scan failed", e); }
     }
-    if (relock.plaintext.length) {
-      notify(`⚠️ Merge: ${relock.plaintext.length} locked note${relock.plaintext.length === 1 ? " is" : "s are"} now UNLOCKED in “${baseName(dest)}” — re-locking failed. Lock ${relock.plaintext.length === 1 ? "it" : "them"} by hand:\n${relock.plaintext.join("\n")}`, { duration: 0 });
+
+    // Fix review of round 2: the steps after the paste (the container's own
+    // re-parenting, the re-locks, the settings note) changed the files the
+    // edit check compares against, so the baseline is taken again HERE, when
+    // the merge is done. Otherwise its own later writes read as "edited since"
+    // and every Undo of a merge with locked notes would refuse.
+    if (movedRebaseline) {
+      try { await movedRebaseline(); } catch (e) { console.warn("[Stashpad] merge: couldn't re-read the moved notes for Undo", e); }
+    }
+    lockedBase = plugin.lockedRootsNow();
+    for (const o of ownNotes) {
+      try { o.text = await app.vault.adapter.read(o.path); } catch { /* gone: the Undo check counts it as changed */ }
     }
 
     let undone = false;
-    const undo = async (): Promise<void> => {
+    // Fix review of round 2: one run at a time (the toast's Undo button and
+    // Mod+Z could both pass the slower check and both roll back).
+    let undoing = false;
+    const undo = async (): Promise<OperationUndoResult> => {
+      if (undoing) { notify(`The Undo of the merge of “${name}” is already running.`); return "busy"; }
+      undoing = true;
+      try { return await undoOnce(); } finally { undoing = false; }
+    };
+    const undoOnce = async (): Promise<OperationUndoResult> => {
       if (undone) { notify(`The merge of “${name}” was already undone.`); return; }
       // Still THIS fold? An Unfold (or a new folder at the old path) since then
       // makes every step below wrong — and some of them overwrite newer files.
@@ -529,28 +660,48 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
       // repoints the record, not this closure).
       const intoNow = clean(plugin.settings.foldedFolders?.[src]?.into ?? dest);
       for (const [at, shown] of [[dest, baseName(dest)], [intoNow, baseName(intoNow)], [src, name]] as const) {
-        if (isConverting(at)) { notify(`Nothing to undo: “${shown}” is being converted to a secure folder.`); return; }
-        if (plugin.secureFolderOf(at)) { notify(`Nothing to undo: “${shown}” is a secure folder now.`); return; }
+        // Eleventh fix review: refusals (the list kept them as undone).
+        if (isConverting(at)) { const refused = `Nothing to undo: “${shown}” is being converted to a secure folder.`; notify(refused); return { refused }; }
+        if (plugin.secureFolderOf(at)) { const refused = `Nothing to undo: “${shown}” is a secure folder now.`; notify(refused); return { refused }; }
       }
+      // Review round 2: notes edited since the merge would be replaced by
+      // their pre-merge copies (the edited ones to the trash): refused, so
+      // nothing changes and the edits stay.
+      // Fix review R2-B: and the container / settings note it wrote.
+      const changed = (movedChanged ? await movedChanged() : 0) + await ownNotesChanged();
+      // Fix review of round 2: and the locked notes it moved (one unlocked
+      // since can't go back under the old key; the Undo stopped half-way).
+      let lockedChanged = 0;
+      for (const c of relockChecks) if (await c()) lockedChanged++;
+      // Third fix review of round 2: and notes put under the merged notes
+      // (or its container / settings note) since: the Undo takes those away
+      // and would leave these in this folder without a parent.
+      const added = plugin.notesPutUnder(intoNow, parentIds, ownIds, lockedBase, ownUnlockedRoots);
+      if (changed || lockedChanged || added) { const refused = undoRefusedWords("merge", changed, lockedChanged, added); notify(refused); return { refused }; }
       undone = true;
+      // Review round 2: notes the merge left unlocked stay in the destination
+      // (their container note goes with the Undo): said, not "back as it was".
+      // Fix review R2-B: only this merge's own (counted before the rollback).
+      const stillUnlocked = unlockedWords(ownStillUnlocked([dest, intoNow])) + lockedByHandWords();
       const { failed, aborted } = await rollback();
       plugin.invalidateStashpadFoldersMemo();
       plugin.refreshOpenViewsForFolder(dest);
       plugin.refreshOpenViewsForFolder(src);
-      notify(aborted
+      notify((aborted
         ? `Stopped undoing the fold of “${name}”: ${failed[failed.length - 1]} failed, and the rest depends on it. Nothing else was changed — see the console.`
         : failed.length
           ? `Undid the fold of “${name}”, but some steps failed (${failed.join(", ")}) — see the console.`
-          : `Undid the merge: “${name}” is back as its own Stashpad.`);
+          : `Undid the merge: “${name}” is back as its own Stashpad.`) + stillUnlocked, stillUnlocked ? { duration: 0 } : undefined);
     };
     return { manifest, undo };
   } catch (e) {
     console.error("[Stashpad] fold failed — rolling back", e);
+    const left = unlockedSinceStart();   // before the rollback (a view's prune could drop reminders meanwhile)
     const { failed } = await rollback();
     plugin.invalidateStashpadFoldersMemo();
     plugin.refreshOpenViewsForFolder(dest);
     plugin.refreshOpenViewsForFolder(src);
-    notify(`Couldn't fold “${name}”: ${(e as Error).message}. ${failed.length ? `Rolling back also hit problems (${failed.join(", ")}) — see the console.` : "Nothing was changed."}`, { duration: 0 });
+    notify(`Couldn't fold “${name}”: ${(e as Error).message}. ${failed.length ? `Rolling back also hit problems (${failed.join(", ")}) — see the console.` : left ? "Everything else was put back." : "Nothing was changed."}${unlockedWords(left)}`, { duration: 0 });
     return null;
   }
 }
@@ -617,13 +768,25 @@ export async function retargetMergesIntoMovedFolder(plugin: StashpadPlugin, from
 }
 
 /** Repoint locked-subtree records (and their blob paths) from folder `from`
- *  (and anything under it) to `to`. Only matching entries change. */
+ *  (and anything under it) to `to`. Only matching entries change.
+ *  0.648.0 (fix review 9): the re-lock reminders (reEncryptWatch) too. Every
+ *  caller moves the folder by a raw rename (merge archiving the old folder,
+ *  unmerge bringing it back, and their undos), which Obsidian may report as a
+ *  delete rather than a rename, so its own rename handling can't be relied on:
+ *  a reminder left naming the old place is pruned (its notes aren't there). */
 export function remapLockedRegistry(plugin: StashpadPlugin, from: string, to: string): void {
   const under = (p: string): boolean => p === from || p.startsWith(`${from}/`);
   plugin.settings.lockedSubtrees = (plugin.settings.lockedSubtrees ?? []).map((l) => {
     const f = clean(l.folder);
     if (!under(f)) return l;
     return { ...l, folder: to + f.slice(from.length), blob: l.blob.startsWith(`${from}/`) ? `${to}/${l.blob.slice(from.length + 1)}` : l.blob };
+  });
+  // Fix review 10: held from pruning for a while (holdUntil): Obsidian's file
+  // list may still show the notes at the old place right after a raw rename.
+  const holdUntil = Date.now() + 10 * 60_000;
+  plugin.settings.reEncryptWatch = (plugin.settings.reEncryptWatch ?? []).map((w) => {
+    const f = clean(w.folder);
+    return under(f) ? { ...w, folder: to + f.slice(from.length), holdUntil } : w;
   });
 }
 
@@ -748,14 +911,15 @@ export async function runFoldFlow(plugin: StashpadPlugin, srcRaw: string | null,
       const res = await foldStashpadFolder(plugin, src, dest);
       if (!res) return;
       const m = res.manifest;
-      plugin.getUndoStack(dest).push({ label: `Merge “${baseName(src)}” into this folder`, undo: res.undo });
+      if (m.relockProblems?.length) console.warn("[Stashpad] merge: locked notes that couldn't be moved", m.relockProblems);
+      const undoButton = plugin.pushUndoWithButton(dest, { label: `Merge “${baseName(src)}” into this folder`, undo: undoListEntry(res.undo) });
       plugin.notifications.show({
         message: `Merged **${baseName(src)}** into **${baseName(dest)}** — ${m.noteCount} note${m.noteCount === 1 ? "" : "s"} moved.`
           + (m.relocked ? ` ${m.relocked} locked note${m.relocked === 1 ? "" : "s"} re-locked with this folder's key.` : "")
-          + (m.leftBehind.lockedSubtrees ? ` ${m.leftBehind.lockedSubtrees} locked note${m.leftBehind.lockedSubtrees === 1 ? "" : "s"} stayed in the archived folder${m.relockProblems?.length ? ` (${m.relockProblems.join("; ")})` : ""}.` : ""),
+          + (m.leftBehind.lockedSubtrees ? ` ${m.leftBehind.lockedSubtrees} locked note${m.leftBehind.lockedSubtrees === 1 ? "" : "s"} stayed in the archived folder${m.relockProblems?.length ? ` (${m.relockProblems.length} couldn't be moved: listed in the developer console)` : ""}.` : ""),
         kind: "success", category: "move", folder: dest, duration: 0,
         open: { folder: dest, id: m.containerId, button: "Open" },
-        actions: [{ label: "Undo", onClick: () => void res.undo() }],
+        actions: [{ label: "Undo", onClick: undoButton }],
       });
       void plugin.openDeepLinkTarget(dest, m.containerId, {});
     })()).open();

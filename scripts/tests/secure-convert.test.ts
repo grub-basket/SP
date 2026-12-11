@@ -6,7 +6,7 @@
 import {
   secureFmFrom, secureTagsFrom, secureHeaderFor, newIdSpace, secureIdFor, parentFor, positionFrom,
   parseBundle, parentsFirst, secureTypeForName, convertAnalysisWords, convertOutcomeWords, convertIntroWords,
-  isConvertedOldCopy, isConvertedChangedCopy, embedIsOwnNote, yamlHasComment, rawFrontmatterOf, jsonWithoutFolderRecords, plainListTitle, splitLogWithoutFolder, SiblingPlanner, namesFolder, jsonlWithoutFolder, textNamesFolder, textLogWithoutFolder, settingsWithoutFolder, type ConvertAnalysis, type LockedRootPlace, type SiblingKeys,
+  isConvertedOldCopy, isConvertedChangedCopy, embedIsOwnNote, yamlHasComment, rawFrontmatterOf, jsonWithoutFolderRecords, plainListTitle, splitLogWithoutFolder, SiblingPlanner, namesFolder, jsonlWithoutFolder, textNamesFolder, textLogWithoutFolder, settingsWithoutFolder, parseOrderSidecar, parseSortSidecar, type ConvertAnalysis, type LockedRootPlace, type SiblingKeys,
 } from "../../src/secure-convert";
 import { SECURE_HEADER_OWNED_KEYS } from "../../src/secure-note-format";
 import { SECURE_MAX_TAG_LENGTH } from "../../src/secure-tags";
@@ -466,4 +466,31 @@ for (const s of [...convertIntroWords("Secret Name"), ...w.lines]) assert(!/BODY
     { draftAppendTargets: { Else: tg("Else", "Else/Keep-y.md") } }, "append targets: its own and ones pointing into it go");
   eq(settingsWithoutFolder({ draftAppendTargets: { Other: { id: "x", path: "Work/Pad/Secret-x.md", folder: "", mode: "append" } } }, "Work/Pad"),
     { draftAppendTargets: {} }, "append target matched by its path too");
+}
+
+// --- 0.648.0: continuous-review fixes (C2-1, C2-2, C2-4) --------------------------
+{
+  // C2-2: the order / sort sidecars are read strictly: a file that's there
+  // but isn't a JSON object is null (the run refuses), never an empty order.
+  eq(parseOrderSidecar('{"__root__":["a","b"],"a":[42,"c",null,""],"bad":"x"}'), { __root__: ["a", "b"], a: ["42", "c"] },
+    "order: lists kept, a number read as its digits, junk entries and a non-list parent skipped");
+  eq([parseOrderSidecar("{not json"), parseOrderSidecar("[1,2]"), parseOrderSidecar("null"), parseOrderSidecar('{"a":')], [null, null, null, null],
+    "order: damaged, cut short, a list or null: unreadable (null), not an empty order");
+  eq([parseOrderSidecar("{}"), parseOrderSidecar(""), parseOrderSidecar(" \n")], [{}, {}, {}], "order: an empty object, or an empty file, is an empty order (nothing to lose)");
+  const evil = parseOrderSidecar('{"__proto__":["p"],"constructor":["c"]}');
+  assert(!!evil && Object.getPrototypeOf(evil) === null && Array.isArray(evil["__proto__"]) && evil.constructor?.[0] === "c",
+    "order: __proto__ / constructor are plain keys (no prototype pollution, no inherited lookups)");
+  const modes = ["manual", "title-az", "created-desc"];
+  eq(parseSortSidecar('{"__root__":"title-az","a":"bogus","b":3}', modes), { __root__: "title-az" }, "sort: only known modes kept");
+  eq([parseSortSidecar("{oops", modes), parseSortSidecar('"x"', modes)], [null, null], "sort: unreadable is null");
+  // C2-1 / C2-4: the outcome words.
+  const base = { notes: 1, trashed: 0, files: 0, unpurged: 0, parked: 0, unparked: 0 };
+  const busy = convertOutcomeWords("F", { ...base, unfinished: true, indexBusy: true });
+  assert(busy.includes("still indexing") && busy.includes("Finish converting") && !busy.includes("stopped part-way"), "C2-1: an index still filling is said as such, with where to finish");
+  assert(convertOutcomeWords("F", { ...base, unfinished: true }).includes("stopped part-way"), "C2-1: any other stop keeps its words");
+  const one = convertOutcomeWords("F", { ...base, trashedOutside: 1 });
+  const two = convertOutcomeWords("F", { ...base, trashedOutside: 2 });
+  assert(one.includes("1 plain file outside the folder") && one.includes("was moved to the trash") && one.includes("readable"), "C2-4: one file moved to the trash outside is said");
+  assert(two.includes("2 plain files outside the folder") && two.includes("were moved to the trash"), "C2-4: and several");
+  assert(!convertOutcomeWords("F", base).includes("trash"), "C2-4: nothing said when none");
 }

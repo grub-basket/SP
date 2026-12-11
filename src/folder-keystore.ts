@@ -276,6 +276,24 @@ export interface StashPreviousKey {
 }
 
 /** A key file's revision (0 before 0.615.0). */
+/** Confirming review 5: whether `sk` is the key `checked` names (same id, same
+ *  or older revision) or one it replaced: what "Remove all encryption" removes
+ *  for a folder checked with `checked`. One rule for the files and the index. */
+export function isCheckedOrOlder(sk: StashKey | null | undefined, checked: StashKey): boolean {
+  if (!sk) return false;
+  // Confirming review 9: an EQUAL revision counts only with the same content
+  // (two devices can each write the next revision: a password change here, a
+  // conversion to secure there; the other one is a different key now).
+  const k = keyRev(sk), c = keyRev(checked);
+  if (sk.keyId === checked.keyId && (k < c || (k === c && sameKeyBody(sk, checked)))) return true;
+  return supersedes(checked, sk);
+}
+
+function sameKeyBody(a: StashKey, b: StashKey): boolean {
+  const body = (k: StashKey) => JSON.stringify([k.slots, k.replaces ?? [], k.previousKeys ?? [], k.proof ?? null, k.updatedAt ?? null]);
+  return body(a) === body(b);
+}
+
 export function keyRev(sk: StashKey): number {
   return typeof sk.rev === "number" && Number.isFinite(sk.rev) && sk.rev > 0 ? Math.floor(sk.rev) : 0;
 }
@@ -313,6 +331,14 @@ export function supersedes(newer: StashKey, older: StashKey | string): boolean {
   if (!replacedIds(newer).includes(olderId)) return false;
   if (typeof older !== "string" && replacedIds(older).includes(newer.keyId)) return false;
   return true;
+}
+
+/** Confirming round 4 (g), 0.648.14 (pure, for tests): `newer` is a later key
+ *  file than `older`: a key that replaced it, or a strictly higher revision of
+ *  the same key. Equal revisions are never "newer" (two offline changes at the
+ *  same revision are left to pickKeyFile's tie-break). */
+export function newerKeyFile(newer: StashKey, older: StashKey): boolean {
+  return supersedes(newer, older) || (newer.keyId === older.keyId && keyRev(newer) > keyRev(older));
 }
 
 /** 0.633.0: the `replaces` line for a key that replaces `old`: everything `old`
@@ -392,8 +418,9 @@ export function pickKeyFile(primary: StashKey | null, copy: StashKey | null): { 
   return keyStamp(copy) > keyStamp(primary) ? { sk: copy, from: "copy" } : { sk: primary, from: "primary" };
 }
 
-/** A copy that has been unreadable for this long is not "still arriving by sync";
- *  ensureCopy() may replace it with this device's key. */
+/** A copy that this device has seen unreadable (the same bytes) for this long
+ *  is not "still arriving by sync"; ensureCopy() and write() may replace it
+ *  with this device's key (copyLooksMidSync). */
 export const COPY_STALE_MS = 10 * 60 * 1000;
 
 function b64(bytes: Uint8Array): string {
@@ -561,7 +588,7 @@ export class FolderKeystore {
       // 0.615.0: number this write above every key file on disk for this key, so
       // read() can tell it from an older file without trusting clocks.
       const primary = await this.readPath(path);
-      const copy = await this.readPath(this.copyPath(folder));
+      let copy = await this.readPath(this.copyPath(folder));
       // 0.633.0: never put back a key that a file on disk says it replaced. The
       // callers already refuse (freshKeyFor checks the disk key against the
       // session's), this keeps a stale caller from undoing a Replace key.
@@ -574,8 +601,18 @@ export class FolderKeystore {
       // device. Refuse; nothing is written. Once this device has seen it
       // unreadable for COPY_STALE_MS it counts as damaged, and the write repairs
       // it as before (copyLooksMidSync).
-      if (!copy && await this.copyLooksMidSync(folder)) {
-        throw unwritten("This folder's key file can't be read right now (it may still be arriving by sync). Nothing was changed. Try again in a few minutes.");
+      if (!copy) {
+        const cs = await this.copyState(folder);
+        if (cs.state === "arriving") {
+          throw unwritten("This folder's key file can't be read right now (it may still be arriving by sync). Nothing was changed. Try again in a few minutes.");
+        }
+        // Fix review 7: it reads on this second look (it finished arriving, or
+        // the first read failed for a moment): the same checks as any readable
+        // copy, so a key that replaced this one is never written over.
+        if (cs.state === "readable" && cs.copy) {
+          copy = cs.copy;
+          if (supersedes(copy, sk)) throw unwritten("This folder's key was replaced. Nothing was changed.");
+        }
       }
       const rev = Math.max(
         keyRev(sk),
@@ -623,8 +660,16 @@ export class FolderKeystore {
    *  is left alone (it could be the only file of that key on some device).
    *  0.633.0, one exception: a copy holding a key the primary REPLACED is brought
    *  forward ("upgraded"). That's a Replace key on this device whose copy write
-   *  failed; without this the new key would never reach the other devices. */
-  async ensureCopy(folder: string): Promise<"created" | "repaired" | "upgraded" | "current" | "skipped"> {
+   *  failed; without this the new key would never reach the other devices.
+   *
+   *  Confirming round 2 (g), 0.648.10: `upgradeOnly` writes only that upgrade
+   *  (reloadFolderKey, when another device's older key lands as the copy).
+   *  `loaded` is the key this device has loaded for the folder: when it's
+   *  newer than `.stashkey` (a key that replaced it, or a later revision of
+   *  it: a device that took a Replace key from the copy keeps its old hidden
+   *  file), a missing or damaged copy is NOT created or repaired from
+   *  `.stashkey`, since that would send the replaced key to every device. */
+  async ensureCopy(folder: string, opts: { upgradeOnly?: boolean; loaded?: StashKey | null; retired?: ReadonlySet<string> } = {}): Promise<"created" | "repaired" | "upgraded" | "current" | "skipped" | "waiting"> {
     return this.withLock(folder, async () => {
       const primaryPath = this.keyPath(folder);
       const copyPath = this.copyPath(folder);
@@ -637,10 +682,23 @@ export class FolderKeystore {
         primary = this.validate(j) ? j : null;
       } catch { return "skipped"; }
       if (!primary) return "skipped";          // never spread an unreadable key
+      const loaded = opts.loaded ?? null;
+      // Confirming round 3 (g), 0.648.12: also a key this device has retired
+      // (it opened a key that replaced it): at start, with no readable copy,
+      // the loaded key IS the stale `.stashkey`, so `loaded` can't tell.
+      const newerLoaded = !!loaded && (supersedes(loaded, primary)
+        || (loaded.keyId === primary.keyId && keyRev(loaded) > keyRev(primary)));
+      const behind = newerLoaded || !!opts.retired?.has(primary.keyId);
+      const holdBack = (): "skipped" => {
+        console.warn(`[Stashpad] ${primaryPath} is older than the key loaded for this folder; not writing it as the sync copy.`);
+        return "skipped";
+      };
 
       let copyExists = false;
       try { copyExists = await this.a.exists(copyPath); } catch { return "skipped"; }
       if (!copyExists) {
+        if (opts.upgradeOnly) return "skipped";
+        if (behind) return holdBack();
         // A folder holding nothing visible is a leftover, e.g. a folder renamed or
         // removed on another device: sync moved everything visible and left the
         // hidden `.stashkey` behind. A copy there would sync the dead folder back
@@ -649,33 +707,177 @@ export class FolderKeystore {
         return (await this.writeCopy(folder, raw)) ? "created" : "skipped";
       }
 
+      const judge = async (copy: StashKey): Promise<"upgraded" | "current" | "skipped"> => {
+        // Confirming round 3 (g): not `.stashkey` when the loaded key is
+        // newer than it (a later revision, or a key that replaced it, taken
+        // from the copy): writing the older one would undo that change on
+        // every device. The loaded key goes back instead, when it too is newer
+        // than the copy (the copy held it before, so nothing new is trusted);
+        // a retired key never goes out.
+        // Confirming round 4 (g), 0.648.14: also an OLDER REVISION of the same
+        // key in the copy (another device's offline change at a lower
+        // revision won the sync, or a device made the copy from its stale
+        // `.stashkey`): the newer revision goes back, so the copy converges on
+        // the highest one. Before, the same key id counted as current, and
+        // every device with only the copy kept the older password for good.
+        if (newerKeyFile(primary, copy)) {
+          if (newerLoaded && loaded && newerKeyFile(loaded, copy) && !opts.retired?.has(loaded.keyId)) {
+            return (await this.writeCopy(folder, JSON.stringify(loaded, null, 2))) ? "upgraded" : "skipped";
+          }
+          if (behind) return holdBack();
+          return (await this.writeCopy(folder, raw)) ? "upgraded" : "skipped";
+        }
+        // The copy replaced the primary's key: the expected state on a device
+        // that adopted a Replace key from sync. Only an unrelated key is odd.
+        if (copy.keyId !== primary.keyId && !supersedes(copy, primary)) console.warn(`[Stashpad] ${copyPath} holds a different key than ${primaryPath}; leaving both alone.`);
+        return "current";
+      };
       let copy: StashKey | null = null;
       try {
         const j = JSON.parse(await this.a.read(copyPath));
         copy = this.validate(j) ? j : null;
       } catch { copy = null; }
-      if (copy) {
-        if (copy.keyId !== primary.keyId) {
-          if (supersedes(primary, copy)) return (await this.writeCopy(folder, raw)) ? "upgraded" : "skipped";
-          // The copy replaced the primary's key: the expected state on a device
-          // that adopted a Replace key from sync. Only an unrelated key is odd.
-          if (!supersedes(copy, primary)) console.warn(`[Stashpad] ${copyPath} holds a different key than ${primaryPath}; leaving both alone.`);
-        }
-        return "current";
+      if (copy) return judge(copy);
+      // Present but unreadable: probably still arriving by sync, possibly a key
+      // that REPLACED this one, or a newer revision of it. Confirming round (g):
+      // timed as write() does (copyLooksMidSync: this device's own clock, the
+      // same unreadable bytes for COPY_STALE_MS), never by the file's modified
+      // time. Obsidian Sync gives a downloaded file the SENDING device's time,
+      // so a change made there more than COPY_STALE_MS before this device
+      // synced looked "long unreadable" the moment it started arriving, and
+      // was replaced with this device's older key, which then synced back.
+      // "waiting": the caller looks again once COPY_STALE_MS has passed.
+      // Fix review 7: only "stale" counts as damage. A copy that reads on this
+      // second look (it just finished arriving, or the first read failed for a
+      // moment) is judged like any readable copy; one gone between the checks
+      // is never written back.
+      const cs = await this.copyState(folder);
+      if (cs.state === "readable" && cs.copy) return judge(cs.copy);
+      if (opts.upgradeOnly) return "skipped";
+      if (cs.state === "arriving") {
+        console.warn(`[Stashpad] ${copyPath} can't be read (it may still be syncing); will check again later.`);
+        return "waiting";
       }
-      // Present but unreadable. Recently changed → probably still arriving by sync.
-      // (0.633.0 review round 2: kept exactly as in 0.615.0. A copy that vanishes
-      // between the checks has no stat → mtime 0 → skipped, so a removed copy is
-      // never written back.)
-      let mtime = 0;
-      try { mtime = (await this.a.stat(copyPath))?.mtime ?? 0; } catch { mtime = 0; }
-      if (!mtime || Date.now() - mtime < COPY_STALE_MS) {
-        console.warn(`[Stashpad] ${copyPath} can't be read (it may still be syncing); will check again next start.`);
-        return "skipped";
-      }
+      if (cs.state !== "stale") return "skipped";
+      if (behind) return holdBack();
       console.warn(`[Stashpad] ${copyPath} has been unreadable for a while; replacing it with this device's key.`);
       return (await this.writeCopy(folder, raw)) ? "repaired" : "skipped";
     });
+  }
+
+  /** Confirming round 3 (g), 0.648.12: after this device OPENED `sk` (its
+   *  password or recovery key unlocked that very key file), bring the hidden
+   *  `.stashkey` up to it, when it's older (a key `sk` replaced, or an earlier
+   *  revision of the same key) and the visible copy holds exactly `sk`: the
+   *  copy's own bytes, so both files match. Before, a device that took a
+   *  newer key from sync kept its old hidden file for good, and every later
+   *  repair of a missing or damaged copy (or an upgrade) sent that old key back
+   *  out. Only after an unlock: taking a key merely because it arrived would
+   *  let a planted file replace the real one here. A device with no hidden
+   *  file (only the copy) is left so. Never throws. */
+  /** Confirming round 4 (g), 0.648.14: write the key loaded for `folder` back
+   *  as the visible copy, when the copy now holds an older key file than it (a
+   *  key it replaced, or a lower revision of it) and `.stashkey` isn't newer
+   *  than it either (then ensureCopy's upgrade is the one to run). The loaded
+   *  key came from one of the two files, so the copy held it before: nothing
+   *  new is trusted. A retired key never goes out. Under the folder's lock;
+   *  the files are read again there. */
+  async putLoadedBack(folder: string, loaded: StashKey, retired?: ReadonlySet<string>): Promise<"upgraded" | "skipped"> {
+    if (retired?.has(loaded.keyId)) return "skipped";
+    return this.withLock(folder, async () => {
+      try {
+        const copyPath = this.copyPath(folder);
+        const cj = JSON.parse(await this.a.read(copyPath));
+        if (!this.validate(cj)) return "skipped";
+        const copy = cj as StashKey;
+        if (!newerKeyFile(loaded, copy)) return "skipped";
+        const primaryPath = this.keyPath(folder);
+        if (await this.a.exists(primaryPath)) {
+          try {
+            const pj = JSON.parse(await this.a.read(primaryPath));
+            if (this.validate(pj) && newerKeyFile(pj as StashKey, loaded)) return "skipped";
+          } catch { /* an unreadable `.stashkey` isn't newer */ }
+        }
+        return (await this.writeCopy(folder, JSON.stringify(loaded, null, 2))) ? "upgraded" : "skipped";
+      } catch { return "skipped"; }
+    });
+  }
+
+  async catchUpHidden(folder: string, sk: StashKey): Promise<"updated" | "current" | "skipped"> {
+    return this.withLock(folder, async () => {
+      const primaryPath = this.keyPath(folder);
+      let primary: StashKey | null = null;
+      try {
+        if (!(await this.a.exists(primaryPath))) return "skipped";
+        const j = JSON.parse(await this.a.read(primaryPath));
+        primary = this.validate(j) ? j : null;
+      } catch { return "skipped"; }
+      if (!primary) return "skipped";
+      const older = supersedes(sk, primary) || (sk.keyId === primary.keyId && keyRev(sk) > keyRev(primary));
+      if (!older) return "current";
+      let text: string;
+      let copy: StashKey | null = null;
+      try {
+        text = await this.a.read(this.copyPath(folder));
+        const j = JSON.parse(text);
+        copy = this.validate(j) ? j : null;
+      } catch { return "skipped"; }
+      if (!copy || copy.keyId !== sk.keyId || keyRev(copy) !== keyRev(sk)
+        || JSON.stringify(copy.slots) !== JSON.stringify(sk.slots)) return "skipped";
+      try {
+        await this.writeAtomic(primaryPath, `${primaryPath}.tmp`, `${primaryPath}.bak`, text);
+        return "updated";
+      } catch (e) {
+        console.warn(`[Stashpad] couldn't bring ${primaryPath} up to the folder's key: ${(e as Error).message}`);
+        return "skipped";
+      }
+    });
+  }
+
+  /** Confirming round (g): after a key change made on THIS device (a new
+   *  password), bring the visible copy (the file sync carries) up to the
+   *  primary just written, if write() couldn't. Only a copy that is missing,
+   *  an OLDER revision of the same key, a key this one replaced, or seen
+   *  unreadable for COPY_STALE_MS is written; a newer copy, another key, or
+   *  one that may still be arriving is left alone. ensureCopy never touches an
+   *  older readable copy (it may carry another device's change; this is only
+   *  for the change just made here). True when the copy now holds the
+   *  primary's exact bytes. Never throws. */
+  async bringCopyUpToDate(folder: string): Promise<"current" | "failed" | "elsewhere"> {
+    try {
+      return await this.withLock(folder, async () => {
+        const primaryPath = this.keyPath(folder);
+        const copyPath = this.copyPath(folder);
+        if (!(await this.a.exists(primaryPath))) return "failed";
+        const raw = await this.a.read(primaryPath);
+        const pj = JSON.parse(raw) as unknown;
+        if (!this.validate(pj)) return "failed";
+        const primary = pj as StashKey;
+        const put = async (): Promise<"current" | "failed"> => ((await this.writeCopy(folder, raw)) ? "current" : "failed");
+        // "elsewhere" (fix review 7): the copy holds another device's change
+        // (a newer revision, another key, the key that replaced this one), so
+        // writing again here won't help; the caller says so.
+        const judge = async (copy: StashKey): Promise<"current" | "failed" | "elsewhere"> => {
+          if (JSON.stringify(copy) === JSON.stringify(primary)) return "current";
+          const older = copy.keyId === primary.keyId && keyRev(copy) < keyRev(primary);
+          return older || supersedes(primary, copy) ? put() : "elsewhere";
+        };
+        let copyRaw: string | null = null;
+        if (await this.a.exists(copyPath)) { try { copyRaw = await this.a.read(copyPath); } catch { copyRaw = null; } }
+        else return put();
+        if (copyRaw === raw) return "current";
+        if (copyRaw !== null) {
+          try { const j = JSON.parse(copyRaw) as unknown; if (this.validate(j)) return judge(j as StashKey); } catch { /* unreadable */ }
+        }
+        // Unreadable on the first read: only "stale" is damage. One that reads
+        // now (just finished arriving, or a passing read error) is judged like
+        // any readable copy, never written over as damage.
+        const cs = await this.copyState(folder);
+        if (cs.state === "readable" && cs.copy) return judge(cs.copy);
+        if (cs.state === "absent") return put();
+        return cs.state === "stale" ? put() : "failed";
+      });
+    } catch { return "failed"; }
   }
 
   /** 0.633.0: copy path → when THIS device first saw it present but unreadable
@@ -699,20 +901,35 @@ export class FolderKeystore {
    *  unreadable bytes it counts as damaged, not arriving; different bytes (a new
    *  arrival, or one still growing) start the clock again. */
   async copyLooksMidSync(folder: string): Promise<boolean> {
+    return (await this.copyState(folder)).state === "arriving";
+  }
+
+  /** Fix review 7: what copyLooksMidSync found, told apart. "absent": no copy;
+   *  "readable": it reads now (`copy` is it), so the caller must judge it as a
+   *  readable copy (key id, revision, replaces), never as damage; "arriving":
+   *  unreadable and first seen that way (these bytes) less than COPY_STALE_MS
+   *  ago; "stale": the same unreadable bytes for COPY_STALE_MS, so damaged.
+   *  Only "stale" may be written over as damage: a copy whose first read
+   *  failed (half-arrived, or a passing read error) and that reads on this
+   *  look may be a newer revision or a key that replaced this one. */
+  async copyState(folder: string): Promise<{ state: "absent" | "readable" | "arriving" | "stale"; copy?: StashKey }> {
     const p = this.copyPath(folder);
     let present = true;
     try { present = await this.a.exists(p); } catch { present = true; }   // can't tell → assume it's there
-    if (!present) { this.unreadableSince.delete(p); return false; }
+    if (!present) { this.unreadableSince.delete(p); return { state: "absent" }; }
     let raw: string | null = null;
     try { raw = await this.a.read(p); } catch { raw = null; }
     if (raw !== null) {
-      try { if (this.validate(JSON.parse(raw))) { this.unreadableSince.delete(p); return false; } } catch { /* unreadable */ }
+      try {
+        const j = JSON.parse(raw) as unknown;
+        if (this.validate(j)) { this.unreadableSince.delete(p); return { state: "readable", copy: j as StashKey }; }
+      } catch { /* unreadable */ }
     }
     const sig = raw === null ? "(can't read)" : `${raw.length}:${fnv1a(raw)}`;
     const t = this.clock();
     const rec = this.unreadableSince.get(p);
-    if (!rec || rec.sig !== sig) { this.unreadableSince.set(p, { first: t, sig }); return true; }
-    return t - rec.first < COPY_STALE_MS;
+    if (!rec || rec.sig !== sig) { this.unreadableSince.set(p, { first: t, sig }); return { state: "arriving" }; }
+    return { state: t - rec.first < COPY_STALE_MS ? "arriving" : "stale" };
   }
 
   /** True when `folder` contains no visible file or subfolder (dot-named entries
@@ -790,11 +1007,60 @@ export class FolderKeystore {
   }
 
   /** Delete a folder's key file (used by remove-encryption). Swallows "not found".
-   *  0.615.0: the visible copy too, or the folder would still look encrypted. */
-  async remove(folder: string): Promise<void> {
+   *  0.615.0: the visible copy too, or the folder would still look encrypted.
+   *  Confirming review of round 2: with `checked` (the key the caller
+   *  checked), a file holding another key (or one that can't be read, e.g.
+   *  still syncing in) is kept: a key that replaced the checked one since
+   *  (Replace key, or another device making the folder secure) was erased
+   *  with its copy. Confirming review 2: a file holding a key the checked
+   *  one REPLACED goes too (a device that adopted a Replace key from sync
+   *  has the old key in `.stashkey`): kept, it came back at the next start.
+   *  Returns the paths kept. */
+  async remove(folder: string, checked?: StashKey): Promise<string[]> {
     return this.withLock(folder, async () => {
-      try { await this.a.remove(this.keyPath(folder)); } catch { /* already gone */ }
-      try { await this.a.remove(this.copyPath(folder)); } catch { /* already gone */ }
+      const kept: string[] = [];
+      const paths = [this.keyPath(folder), this.copyPath(folder)];
+      let toRemove = paths;
+      if (checked !== undefined) {
+        // Read both first. Confirming review 6: a folder with ANY file kept (one
+        // it can't read, a different or newer key) keeps BOTH: deleting the
+        // other file left the folder "kept" on a key no file held any more,
+        // and notes locked under it this session couldn't be opened after a
+        // restart. The folder stays encrypted, so nothing is half-removed.
+        const seen: Array<{ path: string; kind: "absent" | "unreadable" | "match" | "other" }> = [];
+        for (const path of paths) {
+          let text: string | null = null;
+          try { if (await this.a.exists(path)) text = await this.a.read(path); } catch { seen.push({ path, kind: "unreadable" }); continue; }
+          if (text === null) { seen.push({ path, kind: "absent" }); continue; }
+          const sk = this.parseKeyText(text);
+          // Confirming review 4: and a NEWER revision of the checked key (a
+          // folder converted to secure keeps its key id and bumps the rev).
+          seen.push({ path, kind: !sk ? "unreadable" : isCheckedOrOlder(sk, checked) ? "match" : "other" });
+        }
+        if (seen.some((x) => x.kind === "unreadable" || x.kind === "other")) return seen.filter((x) => x.kind !== "absent").map((x) => x.path);
+        toRemove = seen.filter((x) => x.kind === "match").map((x) => x.path);
+      }
+      for (let i = 0; i < toRemove.length; i++) {
+        const path = toRemove[i];
+        try { await this.a.remove(path); continue; } catch { /* failed, or already gone: checked */ }
+        // Confirming review 3: a delete that failed (a sync client holding
+        // the file: EBUSY) left the key while the caller said it was gone,
+        // and it came back at the next start. Still there = kept. Confirming
+        // review 10: only after a FAILED delete; one that worked is trusted
+        // (Windows "delete pending" and a stale share cache still report the
+        // file, which kept the folder on a key no file held). And it stops
+        // there: the hidden file failing left the copy deleted, so devices
+        // that only had the copy lost the key while this one kept it.
+        // Confirming review 11: stopping is for the checked removal only;
+        // without a checked key (the migration's rollback) every file is
+        // still tried, as before.
+        let still = true;
+        try { still = await this.a.exists(path); } catch { still = true; }
+        if (!still) continue;
+        if (checked === undefined) { kept.push(path); continue; }
+        kept.push(...toRemove.slice(i)); break;
+      }
+      return kept;
     });
   }
 

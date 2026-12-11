@@ -24,9 +24,10 @@
  *  `SecureSessionDeps`, so scripts/tests/secure-session.test.ts can drive it. */
 import {
   SECURE_TRASH_DIR, isSecureNotePath, secureKeyFor, secureNoteIdFromPath,
-  type SecureFailure, type SecureKey, type SecureNoteHeader, type SecureNoteInput, type SecurePrefix,
+  type SecureExtension, type SecureFailure, type SecureKey, type SecureNoteHeader, type SecureNoteInput, type SecurePrefix,
   type SecureResult,
 } from "./secure-note-format";
+import type { SecureNoteSave } from "./secure-note-store";
 import { buildSecureTree, secureSubtreeIds, secureTitleFromBody, secureTrashRestorePlan, type SecureTreeNode } from "./secure-tree";
 import { SecureHistory, type SecureHistoryEntry } from "./secure-history";
 import { withBodyTags } from "./secure-tags";
@@ -41,8 +42,38 @@ import { ROOT_ID } from "./types";
 /** 0.623.0: why an edit couldn't be saved. "conflict": the note was changed
  *  (another device, another tab) since the version the edit started from;
  *  "gone": it was deleted; "locked": the folder locked. */
+/** What a lock did with the edit in progress, in words (folder name only:
+ *  notices are kept in the notification log). `locked`: the folder was locked
+ *  (the "Replace key" hold says it without "locked"). */
+export function secureRescueWords(folder: string, how: "conflict" | "gone" | "failed" | "lost", locked: boolean, lostWhy: "conflict" | "gone" | "failed" | null = null): string {
+  const name = folder.split("/").pop() || folder;
+  const head = locked ? `“${name}” locked. Your edit` : `Your edit in “${name}”`;
+  // Fix review 2: what the note holds depends on why the edit was stuck.
+  if (how === "lost") {
+    const tail = lostWhy === "gone" ? "Its note had been deleted." : lostWhy === "conflict" ? "The note keeps the version saved somewhere else." : "The note keeps its last saved version.";
+    return `${locked ? `“${name}” locked, but your last edit` : `Your last edit in “${name}”`} couldn't be saved, and it's gone. ${tail}`;
+  }
+  if (how === "failed") return `${head} couldn't be saved over its note, so it was saved as a new note.`;
+  return `${head} was saved as a new note, because the note had been ${how === "gone" ? "deleted" : "changed somewhere else"}.`;
+}
+
+/** Confirming round (e): the notice for a lock that cleared the new-note box. */
+export function secureDraftClearedWords(folder: string, locked: boolean): string {
+  const name = folder.split("/").pop() || folder;
+  return `${locked ? `“${name}” locked. The` : `“${name}” closed. The`} note you hadn't added yet (in the box for a new note) was cleared: unsent text is never saved to disk.`;
+}
+
 export class SecureEditError extends Error {
   constructor(readonly kind: "conflict" | "gone" | "locked", message: string) { super(message); }
+}
+
+/** 0.648.0 (blind review G1): the store refused a save because the file on
+ *  disk isn't the version the save expected (SecureNoteSave.expectSaveId):
+ *  "conflict" (another version is there) or "gone" (nothing is). Null for any
+ *  other error. Read here, not imported, so this module needs no store. */
+function saveRefusal(err: unknown): "conflict" | "gone" | null {
+  const c = (err as { code?: unknown } | null)?.code;
+  return err instanceof Error && (c === "conflict" || c === "gone") ? c : null;
 }
 
 /** 0.623.0: the note being edited in a secure folder (memory only; a lock
@@ -85,7 +116,14 @@ export interface SecureSessionDeps {
   inspect(path: string): Promise<SecureResult<SecurePrefix>>;
   readHeader(path: string, key: SecureKey): Promise<SecureResult<{ prefix: SecurePrefix; header: SecureNoteHeader; fromBackup: boolean }>>;
   read(path: string, key: SecureKey): Promise<SecureResult<{ prefix: SecurePrefix; header: SecureNoteHeader; body: string; fromBackup: boolean }>>;
-  write(folder: string, key: SecureKey, note: SecureNoteInput): Promise<{ path: string; prefix: SecurePrefix }>;
+  /** Fix review 4 (round 2 (e)): where `folder`'s writes go now (a folder
+   *  renamed while open: its new place; see main.ts deps.write). Optional:
+   *  without it, the folder itself. */
+  writesGoTo?(folder: string): string;
+  /** 0.648.0 (G1): `note.expectSaveId` names the version on disk the save
+   *  replaces (SecureNoteSave); a file that isn't that one is refused with an
+   *  error whose `code` is "conflict" or "gone", nothing written. */
+  write(folder: string, key: SecureKey, note: SecureNoteSave): Promise<{ path: string; prefix: SecurePrefix }>;
   /** 0.623.0: timers for the edit autosave (the plugin passes the window's;
    *  tests pass their own). Without them an edit saves only when flushed. */
   setTimer?(fn: () => void, ms: number): number;
@@ -205,13 +243,37 @@ export class SecureSession {
   private headers = new Map<string, SecureNoteHeader>();
   /** note id → the save id of the version indexed. */
   private saveIds = new Map<string, string>();
+  /** Confirming round 4 (e), 0.648.13: notes this session first knew through a
+   *  stand-in read, and that version (recordSave, standInFlag). */
+  private standIns = new Map<string, string>();
   /** 0.635.0: notes in the list whose file is sealed with an OLDER key of the
    *  ring (Replace key not finished, or a device still on the old key wrote
    *  them since). Settings offers Continue while there are some. */
   private oldKeyIds = new Set<string>();
-  private recordSave(id: string, prefix: SecurePrefix): void {
+  /** 0.648.0 (blind review G4): note id → the unknown non-critical prefix
+   *  extensions of the version indexed (only notes that have any). The
+   *  format keeps them: every re-seal of the note carries them on. */
+  private prefixExts = new Map<string, SecureExtension[]>();
+  /** Confirming round 4 (e), 0.648.13: `fromBackup` = read as a stand-in
+   *  (the store's readWith). A note this session first knows through a
+   *  stand-in is marked (standIns), and only its saves tell the store so
+   *  (SecureNoteSave.expectStandIn); a stand-in of the version already known
+   *  from the file itself leaves that as it was. */
+  private recordSave(id: string, prefix: SecurePrefix, fromBackup = false): void {
+    if (!fromBackup) this.standIns.delete(id);
+    else if (this.saveIds.get(id) !== prefix.saveId) this.standIns.set(id, prefix.saveId);
     this.saveIds.set(id, prefix.saveId);
     if (this.key && prefix.keyId !== this.key.keyId) this.oldKeyIds.add(id); else this.oldKeyIds.delete(id);
+    if (prefix.extensions?.length) this.prefixExts.set(id, prefix.extensions); else this.prefixExts.delete(id);
+  }
+  /** Confirming round 4 (e), 0.648.13: `{ expectStandIn: true }` when this
+   *  session first knew `id` at version `saveId` through a stand-in. */
+  private standInFlag(id: string, saveId: string | null | undefined): { expectStandIn?: true } {
+    return saveId && this.standIns.get(id) === saveId ? { expectStandIn: true } : {};
+  }
+  /** The extensions to carry into a re-seal of `id` (none: left out). */
+  private extsFor(exts: readonly SecureExtension[] | undefined): { extensions?: SecureExtension[] } {
+    return exts?.length ? { extensions: [...exts] } : {};
   }
   /** 0.635.0: how many listed notes are still sealed with an older key. */
   oldKeyNoteCount(): number { return this.oldKeyIds.size; }
@@ -226,8 +288,17 @@ export class SecureSession {
   readonly history: SecureHistory;
   /** 0.623.0: set by lock() when the edit it saved had to go into a NEW note
    *  (the note had changed elsewhere, or was deleted), so the caller can say
-   *  so. Read after lock() resolves. */
-  rescuedEdit: "conflict" | "gone" | null = null;
+   *  so. Read after lock() resolves. Round 2 (e): "failed" = saving it over
+   *  its note failed (a write error), so it went into a new note; "lost" =
+   *  that failed too, and the text is gone with the lock (the caller says so;
+   *  plain text never stays behind). */
+  rescuedEdit: "conflict" | "gone" | "failed" | "lost" | null = null;
+  /** With rescuedEdit "lost": why the edit couldn't go over its note. */
+  rescueLostWhy: "conflict" | "gone" | "failed" | null = null;
+  /** Confirming round (e): the lock cleared unsent text (or files) in the
+   *  new-note box (Q7-A: never written to disk), so the caller says so. Read
+   *  after lock() resolves. */
+  clearedDraft = false;
   /** Autosave delay after the last keystroke (design §9: a crash loses
    *  seconds, not the session). */
   static AUTOSAVE_MS = 2000;
@@ -259,8 +330,10 @@ export class SecureSession {
   /** Read through a getter so TypeScript doesn't keep a narrowed `state`
    *  across an await (lock() can run meanwhile). */
   get isLocked(): boolean { return this.state === "locked"; }
-  /** Locked, or a lock has begun (no new save or read starts). */
-  get isLocking(): boolean { return this.closing || this.state === "locked"; }
+  /** Locked, or a lock has begun (no new save or read starts). 0.648.0 (blind
+   *  review V3): from the moment lock() is called, while it still saves the
+   *  edit in progress, so screens showing the folder's text close at once. */
+  get isLocking(): boolean { return this.lockBegun || this.closing || this.state === "locked"; }
   get keyId(): string | null { return this.key?.keyId ?? null; }
 
   /** Subscribe to changes (index, problems, state). Returns the unsubscribe. */
@@ -323,14 +396,25 @@ export class SecureSession {
   private loads = new Map<string, Promise<boolean>>();
   /** Set by lock() before it waits: no new save or read starts. */
   private closing = false;
+  /** 0.648.0 (V3): set the moment lock() is called (before it saves the edit
+   *  in progress, which `closing` waits for). */
+  private lockBegun = false;
+  /** Fix review (G3): set by lock() after its re-saves: the edit box's text
+   *  is taken no more, so the last save has all of it. */
+  private editFrozen = false;
   private lockPromise: Promise<void> | null = null;
 
-  /** Load `path` after any load of it in progress and any save to it. */
+  /** Load `path` after any load of it in progress and any save to it.
+   *  Confirming round (e): both captured NOW, when the load is queued. A save
+   *  queued after it waits for it (runUpdate), so looking for the save later
+   *  (after the previous load) made the two wait on each other for good: the
+   *  edit was never saved and lock() never ended (key kept, text in memory).
+   *  Everything waits only on what was queued before it. */
   private queueLoad(path: string): Promise<boolean> {
     const prevLoad = this.loads.get(path);
+    const pending = this.inFlight.get(path);
     const run = (async () => {
       if (prevLoad) { try { await prevLoad; } catch { /* its own error */ } }
-      const pending = this.inFlight.get(path);
       if (pending) { try { await pending; } catch { /* the save's own error */ } }
       return this.loadPath(path);
     })();
@@ -371,10 +455,17 @@ export class SecureSession {
     if (stale()) return false;
     if (!r.ok) {
       if (r.reason === "missing") return this.dropPath(path);   // deleted while it was read
-      return this.failId(id, path, r.reason, r.detail);
+      return this.failOrKeep(id, path, r.reason, r.detail);
+    }
+    if (this.olderBackup(id, r.value)) {
+      // Confirming round 2 (e): the file is damaged (a newer version still
+      // arriving, say) and its backup is OLDER than the version this session
+      // already has: not shown, and the entry stays as it was (a save from it
+      // is refused as changed elsewhere). Read again on the file's next change.
+      return this.setProblem({ path, reason: "truncated", detail: "can't be read right now (damaged, or perhaps still arriving by sync); the older copy kept from before isn't shown" });
     }
     this.headers.set(id, r.value.header);
-    this.recordSave(id, r.value.prefix);
+    this.recordSave(id, r.value.prefix, r.value.fromBackup);
     this.bodies.delete(id);
     this.problemsByPath.delete(path);
     this.bump(id);
@@ -390,11 +481,29 @@ export class SecureSession {
   private clearProblem(path: string): boolean {
     return this.problemsByPath.delete(path);
   }
+  /** Confirming round 2 (e): a read answered from the hidden backup, of a
+   *  version other than the one this session last had for the note (which
+   *  came later: the backup is never newer than what replaced it). */
+  private olderBackup(id: string, v: { fromBackup?: boolean; prefix: { saveId: string } }): boolean {
+    return !!v.fromBackup && this.saveIds.has(id) && this.saveIds.get(id) !== v.prefix.saveId;
+  }
+  /** Confirming round 2 (e): a read that failed with an I/O error (a network
+   *  share's hiccup) on a note already listed keeps it listed: dropping it made
+   *  the edit's next save say "deleted somewhere else". Fix review 1: the error
+   *  is still noted (cleared by the next good read), so one that persists
+   *  shows. Anything else fails it (by design: an unreadable note leaves the
+   *  list and shows among the problems; fix review 6 of 0.648.8, Known). */
+  private failOrKeep(id: string, path: string, reason: SecureFailure, detail: string): boolean {
+    if (reason === "io" && this.headers.has(id)) return this.setProblem({ path, reason, detail });
+    return this.failId(id, path, reason, detail);
+  }
   /** A note that was readable (or new) now isn't: out of the list, into problems. */
   private failId(id: string, path: string, reason: SecureFailure, detail: string): boolean {
     const had = this.headers.delete(id);
     this.saveIds.delete(id);
+    this.standIns.delete(id);
     this.oldKeyIds.delete(id);
+    this.prefixExts.delete(id);
     this.bodies.delete(id);
     this.bump(id);
     return this.setProblem({ path, reason, detail }) || had;
@@ -406,7 +515,9 @@ export class SecureSession {
     if (id) {
       changed = this.headers.delete(id) || changed;
       this.saveIds.delete(id);
+      this.standIns.delete(id);
       this.oldKeyIds.delete(id);
+      this.prefixExts.delete(id);
       this.bodies.delete(id);
       this.bump(id);
     }
@@ -996,18 +1107,25 @@ export class SecureSession {
       if (this.key !== key || this.closing) return locked;
       if (this.gen(id) !== g) continue;               // overtaken by a save or event: read again
       if (!r.ok) {
-        const changed = r.reason === "missing" ? this.dropPath(path) : this.failId(id, path, r.reason, r.detail);
+        const changed = r.reason === "missing" ? this.dropPath(path) : this.failOrKeep(id, path, r.reason, r.detail);
         if (changed) this.changed();
         return r;
+      }
+      // Confirming round 2 (e): an older backup standing in for a damaged file
+      // isn't shown or cached (see loadPath).
+      if (this.olderBackup(id, r.value)) {
+        return { ok: false, reason: "truncated", detail: "This note's file can't be read right now (damaged, or perhaps still arriving by sync). The older copy kept from before isn't shown; try again in a moment." };
       }
       // Nothing overtook the read, so this is the file as it is now: newer than
       // the index when its event hasn't been handled yet.
       if (this.saveIds.get(id) !== r.value.prefix.saveId) {
         this.headers.set(id, r.value.header);
-        this.recordSave(id, r.value.prefix);
+        this.recordSave(id, r.value.prefix, r.value.fromBackup);
         this.problemsByPath.delete(path);
         this.bump(id);
         this.changed();
+      } else if (!r.value.fromBackup && this.clearProblem(path)) {
+        this.changed();   // fix reviews 3 and 5: a good read of the file clears its problem (one answered from the backup doesn't)
       }
       this.bodies.set(id, r.value.body);
       return { ok: true, value: r.value.body };
@@ -1034,6 +1152,8 @@ export class SecureSession {
     const parentMove = parent && parent !== ROOT_ID ? this.inFlight.get(this.deps.notePath(this.folder, parent)) : undefined;
     // 0.631.0: its files count as on a note from now on (listedFileIds).
     const release = this.pinFiles((note.header.files ?? []).map((f) => f.id));
+    /** The version the save expected to replace (null: none), for its error. */
+    let expected: string | null = null;
     const run = (async () => {
       if (prev) { try { await prev; } catch { /* earlier save's own error */ } }
       if (parentMove) { try { await parentMove; } catch { /* its own error */ } }
@@ -1041,11 +1161,27 @@ export class SecureSession {
       // checked again anyway so a zeroed key can never reach the store.
       if (this.key !== key) throw new Error("The secure folder is locked.");
       if (parent && parent !== ROOT_ID && !this.headers.has(parent)) throw new Error("The note it goes under was deleted.");
-      return this.deps.write(this.folder, key, note);
+      // 0.648.0 (G1): the version indexed, or (a new note) none: a file that
+      // arrived since (another device, its event not handled yet) is refused,
+      // never written over. G4: an indexed note's extensions carry on.
+      expected = this.saveIds.get(id) ?? null;
+      return this.deps.write(this.folder, key, {
+        ...note, ...(note.extensions ? {} : this.extsFor(this.prefixExts.get(id))), expectSaveId: expected,
+        ...this.standInFlag(id, expected),
+      });
     })();
     this.inFlight.set(path, run);
     try {
-      const res = await run;
+      let res: { path: string; prefix: SecurePrefix };
+      try { res = await run; }
+      catch (err) {
+        throw this.asEditError(err, path, {
+          conflict: expected === null
+            ? "A note with the same id is already in the folder (from another device?). Try again."
+            : "The note was changed somewhere else.",
+          gone: "The note was deleted.",
+        });
+      }
       if (this.key !== key) return;                    // locked right after: written, nothing to update
       this.headers.set(id, note.header);
       this.recordSave(id, res.prefix);
@@ -1061,6 +1197,18 @@ export class SecureSession {
 
   /** 0.623.0: the save id of the indexed version of `id`, or null. */
   saveIdOf(id: string): string | null { return this.saveIds.get(id) ?? null; }
+
+  /** 0.648.0 (blind review G1): a save the store refused because the file at
+   *  `path` isn't the version expected, as the SecureEditError the callers
+   *  know (an edit's autosave goes "stuck"); the file is read again so the
+   *  index catches up (its vault event may not have been handled yet). Any
+   *  other error comes back as it is. */
+  private asEditError(err: unknown, path: string, words: { conflict: string; gone: string }): unknown {
+    const kind = saveRefusal(err);
+    if (!kind) return err;
+    if (!this.isLocking) void this.queueLoad(path).then((c) => { if (c && !this.isLocked) this.changed(); }, () => { /* its event reads it */ });
+    return new SecureEditError(kind, words[kind]);
+  }
 
   /** 0.623.0: save new text for an existing note. The header is taken from
    *  the index AT SAVE TIME (so a parent or position changed meanwhile is
@@ -1105,11 +1253,19 @@ export class SecureSession {
       if (cached && cached.text === body) return null;  // nothing to write
       // 0.632.0: the #tags in the new text go into the header with it.
       note = { header: withBodyTags({ ...cur, title: secureTitleFromBody(body), modified: new Date().toISOString() }, body), body };
-      return this.deps.write(this.folder, key, note);
+      // 0.648.0 (G1): the store checks that the file is still the version
+      // indexed (the check above only knows what the index knows), unless the
+      // person chose to overwrite (`force`). G4: its extensions carry on.
+      return this.deps.write(this.folder, key, {
+        ...note, ...this.extsFor(this.prefixExts.get(id)),
+        ...(opts.force ? {} : { expectSaveId: this.saveIds.get(id), ...this.standInFlag(id, this.saveIds.get(id)) }),
+      });
     })();
     this.inFlight.set(path, run);
     try {
-      const res = await run;
+      let res: { path: string; prefix: SecurePrefix } | null;
+      try { res = await run; }
+      catch (err) { throw this.asEditError(err, path, { conflict: "The note was changed somewhere else.", gone: "The note was deleted." }); }
       if (!res || !note || this.key !== key) return false;
       const written: SecureNoteInput = note;
       this.headers.set(id, written.header);
@@ -1140,8 +1296,20 @@ export class SecureSession {
       const b = busy();
       if (b) return b;
     }
-    const r = await this.readBody(id);
-    if (!r.ok) return r;
+    // Confirming round (e): the text and the version it expects must be the
+    // same version. A read of the note finishing between readBody's answer
+    // and this code changed the version, not the text: the edit then started
+    // from the old text yet expected the newer save, and could replace it
+    // with no conflict. So a note whose version moved during the read is
+    // read again.
+    let r: SecureResult<string> | null = null;
+    for (let attempt = 0; attempt < 4 && !r; attempt++) {
+      const g = this.gen(id);
+      const got = await this.readBody(id);
+      if (!got.ok) return got;
+      if (this.gen(id) === g) r = got;
+    }
+    if (!r || !r.ok) return { ok: false, reason: "io", detail: "the note kept changing while it was opened; try again" };
     const hd = this.headers.get(id);
     const expect = this.saveIds.get(id);
     if (!hd || !expect || this.isLocking) return { ok: false, reason: "io", detail: "the note isn't available" };
@@ -1164,7 +1332,10 @@ export class SecureSession {
    *  that typed it can tell its own change from another box's. */
   stageEdit(text: string, source?: unknown): void {
     const e = this.editing;
-    if (!e || this.isLocking) return;
+    // 0.648.0 (blind review G3): still taken while a lock that has begun saves
+    // the edit (its save loops until it has the latest text); refused only
+    // once the lock stops saving.
+    if (!e || this.closing || this.isLocked || this.editFrozen) return;
     const changedText = e.text !== text;
     e.text = text;
     // 0.623.2: every other box showing this edit (another tab, a pop-out)
@@ -1174,7 +1345,8 @@ export class SecureSession {
     if (changedText) for (const fn of [...this.editTextListeners]) { try { fn(source); } catch { /* a listener's own error */ } }
     this.stopEditTimer();
     if (e.stuck || e.text === e.saved) return;
-    if (!this.deps.setTimer) return;
+    // A lock under way saves it itself (no autosave timer outlives it).
+    if (this.lockBegun || !this.deps.setTimer) return;
     this.editTimer = this.deps.setTimer(() => { this.editTimer = null; void this.flushEdit().catch(() => { /* reported through `stuck` */ }); }, SecureSession.AUTOSAVE_MS);
   }
 
@@ -1231,6 +1403,25 @@ export class SecureSession {
   }
 
   /** Save an edit's text as a new note beside where its note was. */
+  /** Fix review 3: where the edit's text is on disk after saves that threw
+   *  (a write can land, then fail its read-back and its put-back): "note" (its
+   *  own note holds it), "copy" (the spare note does), or null. Opened with
+   *  the key, never a backup's copy. Never throws. */
+  private async editTextOnDisk(e: SecureEdit): Promise<"note" | "copy" | null> {
+    const key = this.key;
+    if (!key) return null;
+    // Fix review 4: where the writes went (a folder renamed while open).
+    let folder = this.folder;
+    try { folder = this.deps.writesGoTo?.(this.folder) ?? this.folder; } catch { /* the folder itself */ }
+    for (const [where, id] of [["note", e.id], ["copy", e.spareId]] as const) {
+      try {
+        const r = await this.deps.read(this.deps.notePath(folder, id), key);
+        if (r.ok && !r.value.fromBackup && r.value.body === e.text) return where;
+      } catch { /* not readable: not there */ }
+    }
+    return null;
+  }
+
   private async saveCopy(e: SecureEdit, forLock: boolean): Promise<void> {
     const key = this.key;
     if (!key) throw new SecureEditError("locked", "The secure folder is locked.");
@@ -1245,11 +1436,14 @@ export class SecureSession {
     const run = (async () => {
       if (prev) { try { await prev; } catch { /* its own error */ } }
       if (this.key !== key) throw new SecureEditError("locked", "The secure folder is locked.");
-      return this.deps.write(this.folder, key, { header, body: e.text });
+      // 0.648.0 (G1): a new note: never written over a file already there.
+      return this.deps.write(this.folder, key, { header, body: e.text, expectSaveId: null });
     })();
     this.inFlight.set(path, run);
     try {
-      const res = await run;
+      let res: { path: string; prefix: SecurePrefix };
+      try { res = await run; }
+      catch (err) { throw this.asEditError(err, path, { conflict: "A note with the same id is already in the folder.", gone: "The note was deleted." }); }
       if (this.key !== key) return;
       this.headers.set(e.spareId, header);
       this.recordSave(e.spareId, res.prefix);
@@ -1267,8 +1461,12 @@ export class SecureSession {
   async endEdit(discard = false): Promise<void> {
     const e = this.editing;
     if (!e) return;
+    // 0.648.0 (G3): a lock under way saves the edit itself, then drops it.
+    // Ending it here (Done pressed meanwhile) would drop text the lock hasn't
+    // saved yet: this save refuses once the lock has begun.
+    if (this.lockBegun) return;
     if (!discard) await this.flushEdit();
-    if (this.editing !== e) return;
+    if (this.editing !== e || this.lockBegun) return;   // (a lock that began during the save: the same)
     if (e.stuck && !discard) return;
     this.editing = null;
     this.stopEditTimer();
@@ -1692,9 +1890,27 @@ export class SecureSession {
           ? new SecureEditError("gone", "That note isn't in the folder any more.")
           : new Error("A note couldn't be opened to change it.");
       }
+      // Fix review 2 of 0.648.8: never over a backup older than the version
+      // this session holds (the patch would carry the older text).
+      if (this.olderBackup(id, r.value)) throw new Error("A note couldn't be changed: its file can't be read right now (damaged, or perhaps still arriving by sync). Try again in a moment.");
       const { next, inverse, changed } = applyHeaderPatch(r.value.header, patch);
       if (!changed) return { inverse, changed };
-      const res = await this.deps.write(this.folder, key, { header: next, body: r.value.body });
+      // 0.648.0 (G1): only over the version just read (another device's save
+      // landing between the read and this write is refused, never lost). G4:
+      // its extensions carry on.
+      let res: { path: string; prefix: SecurePrefix };
+      try {
+        // Confirming round 4 (e), 0.648.13: read as a stand-in, the store
+        // takes it for the file only when this session first knew the note
+        // through that stand-in (standInFlag); otherwise the empty file may be
+        // another device's version arriving, and the change is refused.
+        res = await this.deps.write(this.folder, key, {
+          header: next, body: r.value.body, ...this.extsFor(r.value.prefix.extensions), expectSaveId: r.value.prefix.saveId,
+          ...(r.value.fromBackup ? this.standInFlag(id, r.value.prefix.saveId) : {}),
+        });
+      } catch (err) {
+        throw this.asEditError(err, path, { conflict: "That note was changed somewhere else meanwhile. Try again.", gone: "That note isn't in the folder any more." });
+      }
       touched = true;
       if (this.key !== key) return { inverse, changed };
       // 0.626.0 (blind review): an edit of this note that began from the
@@ -1804,16 +2020,53 @@ export class SecureSession {
     if (this.isLocked) return Promise.resolve();
     if (this.lockPromise) return this.lockPromise;
     this.rescuedEdit = null;
+    this.rescueLostWhy = null;
+    this.clearedDraft = false;
+    // 0.648.0 (blind review V3): the lock has begun (isLocking) from here, and
+    // listeners hear it below, before the edit's save is waited for: a file
+    // viewer or the Move / Search picker showing the folder's pictures or
+    // titles closes now, not once a slow save has finished.
+    this.lockBegun = true;
     this.lockPromise = (async () => {
       this.stopEditTimer();
       const e = this.editing;
       if (e && this.key) {
+        let saveFailed = false;
         try {
           // After any edit save already running, never alongside it.
           await this.editChain;
-          await this.flushOnce(true);
+          // 0.648.0 (blind review G3): text typed while a save ran is saved
+          // too (stageEdit still takes it): again until the latest text is in.
+          // Bounded, so typing that never stops can't hold the lock open.
+          for (let i = 0; i < 5 && this.editing === e && !e.stuck && e.text !== e.saved; i++) await this.flushOnce(true);
+          // Fix review: then the box stops taking text, and what it has is
+          // saved once more, so nothing typed during those saves is dropped
+          // (typing that kept up with five saves no longer outruns the lock).
+          this.editFrozen = true;
+          if (this.editing === e && !e.stuck && e.text !== e.saved) await this.flushOnce(true);
           if (e.stuck && e.text !== e.saved) { await this.saveCopy(e, true); this.rescuedEdit = e.stuck; }
-        } catch { /* the lock goes ahead; nothing more can be done here */ }
+        } catch { saveFailed = true; }
+        // Round 2 (e): any other failure (a write error: a full disk, a share
+        // that dropped, a backup that couldn't be staged) used to end here
+        // silently, and the lock threw the typed text away. Try it once as a
+        // new note (a new file needs no backup of the old one); either way
+        // the caller says what happened. The lock goes ahead regardless.
+        if (saveFailed && this.key && e.text !== e.saved) {
+          // Fix review 2: the box stops taking text here too (a first save
+          // that failed skipped the freeze above), so the copy has all of it.
+          this.editFrozen = true;
+          // Fix review: a stuck edit whose first copy failed keeps its own
+          // reason (the note changed or went), not "couldn't be saved over".
+          try { await this.saveCopy(e, true); this.rescuedEdit = e.stuck ?? "failed"; }
+          catch {
+            // Fix review 3: a write can land and then fail its own check, so
+            // look before saying it's gone: the copy holds the text = saved as
+            // a new note; its own note does = saved, nothing to say.
+            const where = await this.editTextOnDisk(e);
+            if (where === "copy") this.rescuedEdit = e.stuck ?? "failed";
+            else if (where === null) { this.rescuedEdit = "lost"; this.rescueLostWhy = e.stuck ?? "failed"; }
+          }
+        }
       }
       this.closing = true;
       while (this.inFlight.size) await Promise.allSettled([...this.inFlight.values()]);
@@ -1827,11 +2080,14 @@ export class SecureSession {
       // (Q7-A): their sealed files are deleted (they are on no note). Taken
       // while the index still says which files notes list (never one of those).
       const pending = this.pendingFiles.map((f) => f.id);
+      this.clearedDraft = this.draft.trim() !== "" || pending.length > 0;
       this.pendingFiles = [];
       if (pending.length) { try { await this.discardFiles(pending); } catch { /* sealed leftovers */ } }
       this.headers.clear();
       this.saveIds.clear();
+      this.standIns.clear();
       this.oldKeyIds.clear();
+      this.prefixExts.clear();
       this.problemsByPath.clear();
       this.bodies.clear();
       this.draft = "";
@@ -1847,6 +2103,10 @@ export class SecureSession {
       this.listeners.clear();
       this.editTextListeners.clear();
     })();
+    // V3: told now (the body above runs on its own once it has waited for the
+    // edit's save; with nothing to wait for it has already finished, and its
+    // listeners are gone: this is then only a version bump).
+    this.changed();
     return this.lockPromise;
   }
 }

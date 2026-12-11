@@ -1,6 +1,6 @@
 {
 	"name": "stashpad-obsidian",
-	"version": "0.650.1",
+	"version": "0.654.0",
 	"private": true,
 	"scripts": {
 		"dev": "node esbuild.config.mjs",

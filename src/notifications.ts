@@ -1,6 +1,7 @@
 import { Modal, Notice, Platform, TFile, setIcon, type App } from "obsidian";
 import { DESKTOP_TOAST_LIMITS, MOBILE_TOAST_LIMITS, shortenForToast, type ToastLimits } from "./notification-text";
 import { ROOT_ID, type StashpadId } from "./types";
+import { stripFsDetail } from "./fs-error-words";
 
 /** Visual severity. Drives the toast's color + the history panel's
  *  icon. "success" reads green, "warning" reads orange, "error" reads
@@ -286,7 +287,9 @@ export class NotificationService {
    *  muted, the history is still recorded but no toast renders — so
    *  the user can review what would've shown in the history panel. */
   show(rawOpts: NotifyOptions): Notice | null {
-    const opts = this.applyOpen(rawOpts);
+    // Fifth fix review of round 2: a raw file-system error in the message is
+    // cut down to its code (the toast and the log never show a full path).
+    const opts = this.applyOpen(typeof rawOpts.message === "string" ? { ...rawOpts, message: stripFsDetail(rawOpts.message) } : rawOpts);
     const kind = opts.kind ?? "info";
     const category = opts.category ?? "system";
     const record: NotificationRecord = {

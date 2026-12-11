@@ -126,7 +126,9 @@ export class ReEncryptScheduler {
       // 0.140.1: re-check the key is STILL in memory — never pop a password
       // modal from a background timer (it may have locked during the countdown).
       if (!this.keyReady(folder)) { this.lastTouch.set(folder, Date.now()); return; }
-      const ok = await this.plugin.lockNoteSubtree(e.folder, e.rootId as unknown as import("./types").StashpadId, null, { silent: true });
+      // 0.648.0 (review round 1): a note locked with its name hidden (blank
+      // title on record) is locked with it hidden again.
+      const ok = await this.plugin.lockNoteSubtree(e.folder, e.rootId as unknown as import("./types").StashpadId, null, { silent: true, ...(e.title === "" ? { hideTitle: true } : {}) });
       if (ok) notify(`Re-encrypted “${title}”.`);
     }, 1000);
     // 0.140.1: track so dispose() clears it — a raw setInterval survived plugin

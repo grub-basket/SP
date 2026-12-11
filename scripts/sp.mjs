@@ -3,9 +3,10 @@
 // Two backends:
 //   READS  — pure filesystem. Stashpad notes are plain markdown + YAML
 //            frontmatter; this walks the folder, rebuilds the parent/child
-//            tree exactly like src/tree-index.ts (created-asc order with the
-//            .stashpad-order.json override, self-parent + cycle guards,
-//            reserved subfolders skipped), and prints it. No Obsidian needed.
+//            tree exactly like src/tree-index.ts (created-asc order with an id
+//            tie-break and the .stashpad-order.json override, self-parent +
+//            cycle guards, nested Homes and reserved subfolders skipped), and
+//            prints it. No Obsidian needed.
 //   WRITES — via the LIVE plugin over CDP (shells out to scripts/obs-dev
 //            eval), calling the same bottlenecks the UI uses (createNoteUnder,
 //            toggleCompletedForNode, deep-link open) so undo, synthetic
@@ -28,10 +29,17 @@
 // segment is a Sift match (all tokens, any order, case-insensitive) against
 // the children of the previous level. "/" alone = the folder root.
 //
-// Flags: --vault <path> (default ../Claude Dev Vault — the ONLY vault writes
-// may ever drive), --folder <name> (default Stashpad). Reads may point at any
-// vault path; WRITE verbs always go through obs-dev, which hard-verifies the
-// Claude Dev Vault sentinel before driving anything.
+// Flags: --vault <path> (default: the SP_SLOT's Claude Dev Vault, found beside
+// the shared _obs-dev driver the way obs-dev finds it — the ONLY vault writes
+// may ever drive), --folder <name> (default Stashpad; a path INSIDE the vault).
+// `--flag=value` works too; an unknown flag or a flag without its value is an
+// error, and `--` ends the flags (for text that starts with a dash). Reads may
+// point at any vault path; the CDP verbs (open, add, done, move, info --live)
+// check, in the same eval as the action, that the window is the slot's own
+// vault (name, sentinel token, folder on disk) and that no other chat's
+// testing banner is up there; before connecting, they refuse a slot another
+// chat has claimed (obs-dev's claims). Each verb takes a fixed number of
+// arguments: quote a title with spaces.
 //
 // SECURE FOLDERS (secure folders step 9+, 2026-12-05): their notes are
 // encrypted files (`.stashsec`), so the reads would look empty. Instead every
@@ -42,10 +50,11 @@
 // front (the plugin refuses plain-note writes there anyway). `open` still
 // works: the app asks for the password itself.
 //
-// SP_SLOT=<x> picks the obs-dev slot the CDP verbs drive (default a; any slot
-// a–z, aa–zz, same ports and sentinels as obs-dev). SP_PORT is gone.
+// SP_SLOT=<x> picks the obs-dev slot the CDP verbs drive (else OBS_DEV_SLOT,
+// else a; any slot a–z, aa–zz, same ports and sentinels as obs-dev). SP_PORT
+// is gone. Full docs: docs/cli.md.
 
-import { readFileSync, readdirSync, statSync, existsSync, realpathSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, lstatSync, existsSync, realpathSync, openSync, readSync, closeSync, fstatSync, constants as FS } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve, join, basename } from "node:path";
 
@@ -63,21 +72,262 @@ const RESERVED = new Set([
 const SECURE_NOTE_EXT = ".stashsec";   // src/secure-note-format.ts
 const SECURE_FILE_EXT = ".stashatt";   // src/secure-file-format.ts
 
-// ---- args -----------------------------------------------------------------
-const argv = process.argv.slice(2);
-const flags = {};
-const pos = [];
-for (let i = 0; i < argv.length; i++) {
-  const a = argv[i];
-  if (a === "--vault" || a === "--folder") flags[a.slice(2)] = argv[++i];
-  else if (a === "-d" || a === "--depth") flags.depth = parseInt(argv[++i], 10);
-  else if (a === "--live") flags.live = true;
-  else pos.push(a);
+// ---- output ---------------------------------------------------------------
+// 2026-12-06 (review L7): note text, titles, ids and file names come from files
+// anyone with sync access can write, so an escape sequence in a note could
+// rewrite the terminal. Every line goes through clean(): control characters
+// (C0, DEL, C1) are dropped, except newline and tab. Function declarations,
+// so die() works even while the arguments are still being parsed.
+function clean(s) {
+  return String(s).replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, "");
 }
+function say(s) { console.log(clean(s)); }
+function die(msg) { console.error(clean(msg)); process.exit(1); }
+
+// ---- obs-dev slots --------------------------------------------------------
+// SP_SLOT=<x> targets that obs-dev slot (else OBS_DEV_SLOT, else a). 2026-12-05: any slot, not
+// just a and b. Same table as obs-dev (_obs-dev/scripts/obs-dev.mjs): a/b/c
+// are hand-set; d..z, aa..zz derive port 9222+index, vault "Claude Dev Vault
+// <X>", sentinel file CLAUDE-DEV-VAULT-<X>-SENTINEL.md holding
+// claude-dev-vault-<x>-do-not-delete.
+const FIXED_SLOTS = {
+  a: { port: 9222, vault: "Claude Dev Vault", sentinelFile: "CLAUDE-DEV-VAULT-SENTINEL.md", sentinel: "claude-dev-vault-7f3a9c2e-do-not-delete" },
+  b: { port: 9223, vault: "Claude Dev Vault B", sentinelFile: "CLAUDE-DEV-VAULT-B-SENTINEL.md", sentinel: "claude-dev-vault-b-4e8d1f6a-do-not-delete" },
+  c: { port: 9224, vault: "Claude Dev Vault C", sentinelFile: "CLAUDE-DEV-VAULT-C-SENTINEL.md", sentinel: "claude-dev-vault-c-9b2e5d31-do-not-delete" },
+};
+function slotCfg(s) {
+  if (Object.prototype.hasOwnProperty.call(FIXED_SLOTS, s)) return FIXED_SLOTS[s];
+  const idx = /^[a-z]$/.test(s) ? s.charCodeAt(0) - 97 : /^[a-z]{2}$/.test(s) ? (s.charCodeAt(0) - 96) * 26 + (s.charCodeAt(1) - 97) : -1;
+  if (idx < 3) return null;
+  const U = s.toUpperCase();
+  return { port: 9222 + idx, vault: `Claude Dev Vault ${U}`, sentinelFile: `CLAUDE-DEV-VAULT-${U}-SENTINEL.md`, sentinel: `claude-dev-vault-${s}-do-not-delete` };
+}
+// 2026-12-06 (fix review): SP_SLOT, else the chat's own OBS_DEV_SLOT (a chat
+// working in its slot no longer drives shared slot a by default), else a.
+// Trimmed ("AE " is ae); one that still isn't a slot refuses below.
+const SLOT = (process.env.SP_SLOT || process.env.OBS_DEV_SLOT || "a").trim().toLowerCase();
+// Fix review 3: name the variable the slot came from in errors (a bad
+// OBS_DEV_SLOT was reported as SP_SLOT, which wasn't even set).
+const SLOT_VAR = !process.env.SP_SLOT && process.env.OBS_DEV_SLOT ? "OBS_DEV_SLOT" : "SP_SLOT";
+const SLOT_CFG = slotCfg(SLOT);
+const PORT = SLOT_CFG?.port ?? 0;
+
+// ---- args -----------------------------------------------------------------
+// 2026-12-06 (review M2): `--flag=value` is understood, and an unknown
+// dash-argument or a flag missing its value is an error. Before, `--folder=X`
+// and typos became positional text (`sp add / "try it" --folder=Alpha` made a
+// note "try it --folder=Alpha" in the DEFAULT folder, which holds real notes),
+// and a trailing `--vault` silently fell back to the default vault. `--` ends
+// the flags. A word that starts with a dash but not a letter ("- [ ] task",
+// "-5") is text, so a list-item note still needs no `--`.
+const VALUE_FLAGS = { "--vault": "vault", "--folder": "folder", "-d": "depth", "--depth": "depth" };
+const BOOL_FLAGS = { "--live": "live", "--help": "help", "-h": "help" };
+const looksLikeFlag = (a) => /^--?[A-Za-z]/.test(a);
+function parseArgs(argv) {
+  const flags = {};
+  const pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") { pos.push(...argv.slice(i + 1)); break; }
+    if (!looksLikeFlag(a)) { pos.push(a); continue; }
+    const eqAt = a.indexOf("=");
+    const name = eqAt < 0 ? a : a.slice(0, eqAt);
+    // 2026-12-06 (review R2 M1): a flag given twice (`--folder G --folder F`,
+    // or -d and --depth) is an error; the last one used to win silently.
+    if (Object.hasOwn(BOOL_FLAGS, name)) {
+      if (eqAt >= 0) die(`${name} takes no value`);
+      if (flags[BOOL_FLAGS[name]] !== undefined) die(`${name} is given twice`);
+      flags[BOOL_FLAGS[name]] = true;
+      continue;
+    }
+    if (!Object.hasOwn(VALUE_FLAGS, name)) die(`unknown flag “${a}” (put -- before text that starts with a dash)`);
+    if (flags[VALUE_FLAGS[name]] !== undefined) die(`${name === "-d" || name === "--depth" ? "-d / --depth" : name} is given twice`);
+    let v;
+    if (eqAt >= 0) v = a.slice(eqAt + 1);
+    else {
+      v = argv[i + 1];
+      // Fix review (R2, very low): `--folder --` is a missing value, not a
+      // folder called "--".
+      if (v === undefined || v === "--" || looksLikeFlag(v)) die(`${name} needs a value`);
+      i++;
+    }
+    if (v.trim() === "") die(`${name} needs a value`);
+    flags[VALUE_FLAGS[name]] = v;
+  }
+  if (flags.depth !== undefined) {
+    if (!/^\d+$/.test(flags.depth.trim())) die(`-d needs a whole number, not “${flags.depth}”`);
+    flags.depth = parseInt(flags.depth, 10);
+  }
+  return { flags, pos };
+}
+
+// 2026-12-06 (review L6): the vaults live beside the shared `_obs-dev` driver.
+// The old default (`<repo>/../Claude Dev Vault`) pointed INSIDE
+// `.claude/worktrees/` when sp ran from a worktree. Walk up to the folder that
+// holds `_obs-dev` (as scripts/obs-dev.mjs's shim does) and take the driver's
+// own rule: vault root = realpath(driver)/../.. .
+function driverPath() {
+  let d = REPO;
+  for (;;) {
+    const cand = join(d, "_obs-dev", "scripts", "obs-dev.mjs");
+    if (existsSync(cand)) {
+      try { return realpathSync(cand); } catch { return cand; }
+    }
+    const up = dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+}
+function vaultRoot() {
+  const p = driverPath();
+  return p ? resolve(dirname(p), "..", "..") : resolve(REPO, "..");
+}
+
+// 2026-12-06 (review R2 M2): obs-dev's slot claims (_obs-dev/claims/<slot>.json)
+// and its testing banner (window.__claudeVaultLock) belong to a chat, named by
+// OBS_DEV_OWNER, else CLAUDE_CODE_SESSION_ID, else human-<user>, exactly as
+// obs-dev names it. sp drives a slot only when no OTHER owner holds a live
+// claim on it (held for good, held until a time still ahead, or used within
+// its idle window) and no other owner's banner is up in the window. sp never
+// claims a slot itself.
+const OWNER = process.env.OBS_DEV_OWNER || process.env.CLAUDE_CODE_SESSION_ID || `human-${process.env.USER || "me"}`;
+function claimHeldElsewhere(slot) {
+  const p = driverPath();
+  if (!p) return null;
+  let c;
+  try { c = JSON.parse(readFileSync(resolve(dirname(p), "..", "claims", `${slot}.json`), "utf8")); } catch { return null; }
+  if (!c || typeof c !== "object" || !c.owner || c.owner === OWNER) return null;
+  const now = Date.now();
+  const idle = Number.isFinite(c.idleMs) && c.idleMs > 0 ? c.idleMs : (Number(process.env.OBS_DEV_CLAIM_IDLE_H) || 2) * 3600_000;
+  const live = c.holdForever === true || (Number.isFinite(c.holdUntil) && now < c.holdUntil) || now - (Number(c.lastUsed) || 0) < idle;
+  return live ? c : null;
+}
+
+// 2026-12-06 (review M1): the folder is a path INSIDE the vault. Lexically
+// first (no absolute path, no `.`/`..` segment, no `file:`, no backslash or
+// control character), then on disk (realpath under the vault's realpath, so a
+// symlink can't lead out either), and the CDP guard checks the app has it as a
+// folder too. Before, `--folder "../Plugin Test/Daily"` passed every check —
+// the vault really was the dev vault — and was handed raw to the plugin.
+function normFolder(raw) {
+  const f = String(raw).trim().normalize("NFC");
+  const bad = (why) => die(`--folder “${f}” ${why}. Give a folder path inside the vault, like Stashpad or Projects/Work.`);
+  if (/^file:/i.test(f)) bad("is a URL");
+  if (f.startsWith("/")) bad("is an absolute path");
+  if (f.includes("\\")) bad("has a backslash");
+  if (/[\u0000-\u001F\u007F-\u009F]/.test(f)) bad("has a control character");
+  const segs = f.split("/").filter(Boolean);
+  if (!segs.length) bad("is empty");
+  if (segs.some((s) => s === "." || s === "..")) bad("has a . or .. segment");
+  return segs.join("/");
+}
+function checkFolderInVault() {
+  if (!existsSync(FOLDER_ABS)) die(`folder not found: ${FOLDER_ABS}`);
+  let v, f;
+  try { v = realpathSync.native(VAULT); f = realpathSync.native(FOLDER_ABS); }
+  catch (e) { die(`can't resolve ${FOLDER_ABS}: ${e?.message ?? e}`); }
+  const vRoot = v.endsWith("/") ? v : v + "/";
+  if (!f.startsWith(vRoot)) die(`--folder “${FOLDER}” leads to ${f}, outside the vault ${v}. Refusing.`);
+  // Fix review (R2 low): a case-insensitive disk (APFS) finds `stashpad` for a
+  // folder named `Stashpad`, so the reads worked, but the app tells the two
+  // apart and the live verbs then refused as if it were still indexing. Name
+  // the spelling on disk instead. Fix review 3: segment by segment, against
+  // the names each folder actually lists (comparing the resolved path missed
+  // a wrong-case parent whenever a symlink was further along the path).
+  {
+    let cur = VAULT;
+    const onDisk = [];
+    let differs = false;
+    for (const seg of FOLDER.split("/")) {
+      let names = null;
+      try { names = readdirSync(cur); } catch { /* unlistable: keep as typed */ }
+      let real = seg;
+      if (names && !names.some((n) => n.normalize("NFC") === seg)) {
+        const alt = names.find((n) => n.normalize("NFC").toLowerCase() === seg.toLowerCase());
+        if (alt) { real = alt.normalize("NFC"); differs = true; }
+      }
+      onDisk.push(real);
+      cur = join(cur, real);
+    }
+    if (differs) {
+      const right = onDisk.join("/");
+      die(`--folder “${FOLDER}” is spelled “${right}” on disk (letter case). Use --folder "${right}": the app tells the two apart.`);
+    }
+  }
+  let isDir = false;
+  try { isDir = statSync(f).isDirectory(); } catch { /* reported below */ }
+  if (!isDir) die(`--folder “${FOLDER}” isn't a folder: ${FOLDER_ABS}`);
+}
+
+const { flags, pos } = parseArgs(process.argv.slice(2));
 const CMD = pos.shift();
-const VAULT = resolve(flags.vault ?? resolve(REPO, "..", "Claude Dev Vault"));
-const FOLDER = flags.folder ?? "Stashpad";
+const VERBS = ["ls", "tree", "cat", "find", "path", "info", "open", "add", "done", "move"];
+const DEFAULT_VAULT = join(vaultRoot(), SLOT_CFG?.vault ?? "Claude Dev Vault");
+const helpText = () => `sp — Stashpad CLI. Commands: ls tree cat find path info open add done move
+Flags: --vault <path> --folder <path in the vault> -d <depth> (tree) --live (info); --flag=value works; -- ends the flags
+Default vault: ${DEFAULT_VAULT}
+Env: SP_SLOT=<obs-dev slot> (else OBS_DEV_SLOT, else a; also picks the default vault)
+Targets: id | id-prefix | Title/Path/Segments (Sift match) | "/" for root. Quote a title with spaces.`;
+// 2026-12-06 (review R2 low): an unknown command is an error (exit 2, help on
+// stderr); it printed the help and exited 0, so `sp ad / x` read as success.
+if (flags.help || CMD === undefined || CMD === "help") { say(helpText()); process.exit(0); }
+if (!VERBS.includes(CMD)) { console.error(clean(`unknown command “${CMD}”.\n${helpText()}`)); process.exit(2); }
+// 2026-12-06 (review R2 M1): each verb takes a fixed number of arguments, and
+// only its own flags. Extra words were dropped: `sp done buy milk` matched
+// "buy" alone, toggled "Buy eggs" and said so; `done k1 k2` toggled k1 only.
+const ARITY = { ls: 1, tree: 1, cat: 1, path: 1, open: 1, done: 1, move: 2, info: 0, add: Infinity, find: Infinity };
+const VERB_FLAGS = { tree: ["depth"], info: ["live"] };
+if (pos.length > ARITY[CMD]) {
+  const what = ARITY[CMD] === 0 ? "no arguments" : ARITY[CMD] === 1 ? "one target" : "a note and a destination";
+  die(`${CMD} takes ${what}, but got ${pos.length} words. Quote a title with spaces: sp ${CMD} "buy milk"${CMD === "move" ? " \"Projects/Q4\"" : ""}`);
+}
+for (const [k, shown] of [["depth", "-d"], ["live", "--live"]]) {
+  if (flags[k] !== undefined && !(VERB_FLAGS[CMD] ?? []).includes(k)) die(`${shown} doesn't apply to ${CMD}`);
+}
+const VAULT = resolve(flags.vault ?? DEFAULT_VAULT);
+const FOLDER = normFolder(flags.folder ?? "Stashpad");
 const FOLDER_ABS = join(VAULT, FOLDER);
+// 2026-12-06 (fix review): a slot that isn't one would quietly read slot a's
+// vault (the default); with no --vault given, refuse instead.
+if (!SLOT_CFG && flags.vault === undefined) die(`${SLOT_VAR}="${SLOT}" isn't an obs-dev slot (a–z, aa–zz). Fix it, or pass --vault.`);
+checkFolderInVault();
+
+// ---- bounded, non-following reads ----------------------------------------
+// 2026-12-06 (review L3): the secure check used to readFileSync every
+// top-level `*.md` by NAME, following symlinks: a FIFO, or a symlink to
+// /dev/zero, hung every read verb, and a symlink to a file outside the vault
+// got read. Now only real files (Dirent.isFile(), which doesn't follow links)
+// are opened, with O_NOFOLLOW | O_NONBLOCK as a second fence, and only their
+// head is read (the frontmatter is at the top).
+const HEAD_BYTES = 16 * 1024;
+/** Fix review: a Home note's frontmatter can run long (its `children:` list
+ *  names every top-level note), and the secure mark may come after it: read
+ *  on, a chunk at a time, until the frontmatter closes, up to this much. */
+const HEAD_MAX_BYTES = 1024 * 1024;
+const OPEN_FLAGS = FS.O_RDONLY | (FS.O_NOFOLLOW ?? 0) | (FS.O_NONBLOCK ?? 0);
+function readHead(p, max = HEAD_MAX_BYTES) {
+  const fd = openSync(p, OPEN_FLAGS);
+  try {
+    if (!fstatSync(fd).isFile()) return "";
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const want = Math.min(HEAD_BYTES, max - total);
+      if (want <= 0) break;
+      const buf = Buffer.alloc(want);
+      const n = readSync(fd, buf, 0, want, total);
+      if (n <= 0) break;
+      chunks.push(buf.subarray(0, n));
+      total += n;
+      const text = Buffer.concat(chunks).toString("utf8");
+      // Not frontmatter at all, or it has closed: the head is enough.
+      const t0 = text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;   // a byte-order mark
+      if (!/^---\r?\n/.test(t0) || /\r?\n---[ \t]*(\r?\n|$)/.test(t0.slice(3))) return text;
+      if (n < want) break;   // end of file
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  } finally { closeSync(fd); }
+}
 
 // ---- secure folders: detected from the disk, never opened -----------------
 // A folder is secure when its Home note carries the secure mark
@@ -93,25 +343,36 @@ function countExt(dir, ext, recurse) {
   }
   return n;
 }
+/** Fix review (R2 low): readdirSync follows a symlinked folder, so a `_trash`
+ *  or `_attachments` linked outside the vault was counted (and a link to `/`
+ *  walked the whole disk). Such a subfolder counts as empty; folders below
+ *  it are Dirents, which countExt never follows. (Not applied to the folder
+ *  itself: --folder may be a symlink to another folder inside the vault,
+ *  which checkFolderInVault allows.) */
+function countSubfolder(name, ext) {
+  const dir = join(FOLDER_ABS, name);
+  try { if (lstatSync(dir).isSymbolicLink()) return 0; } catch { return 0; }
+  return countExt(dir, ext, true);
+}
 function secureFacts() {
   if (!existsSync(FOLDER_ABS)) return null;
   let marked = false;
-  let names = [];
-  try { names = readdirSync(FOLDER_ABS); } catch { /* unreadable: decided by the files below */ }
-  for (const e of names) {
-    if (!e.endsWith(".md")) continue;
+  let entries = [];
+  try { entries = readdirSync(FOLDER_ABS, { withFileTypes: true }); } catch { /* unreadable: decided by the files below */ }
+  for (const e of entries) {
+    if (!e.isFile() || !e.name.endsWith(".md")) continue;
     // 0.647.0 (review low): one unreadable .md no longer ends the look.
     try {
-      const [fm] = parseFrontmatter(readFileSync(join(FOLDER_ABS, e), "utf8"));
-      if (fm.id === ROOT_ID && fm.stashpadSecure) { marked = true; break; }
+      const [fm] = parseFrontmatter(readHead(join(FOLDER_ABS, e.name)));
+      if (readId(fm.id) === ROOT_ID && fm.stashpadSecure) { marked = true; break; }
     } catch { /* skip it */ }
   }
   const notes = countExt(FOLDER_ABS, SECURE_NOTE_EXT, false);
   if (!marked && !notes) return null;
   return {
     notes,
-    deleted: countExt(join(FOLDER_ABS, "_trash"), SECURE_NOTE_EXT, true),
-    files: countExt(join(FOLDER_ABS, "_attachments"), SECURE_FILE_EXT, true),
+    deleted: countSubfolder("_trash", SECURE_NOTE_EXT),
+    files: countSubfolder("_attachments", SECURE_FILE_EXT),
     oldKey: existsSync(join(FOLDER_ABS, "_old-key")),
   };
 }
@@ -120,38 +381,88 @@ function secureLine(s) {
 }
 
 // ---- tiny YAML frontmatter parser (Stashpad's schema is simple) -----------
+// 2026-12-06 (review L2): an empty value (`created:` with nothing after it) is
+// null, as YAML reads it, not an empty list. An empty list made every verb
+// crash: the sort called [].localeCompare, a blank `id:` reached padEnd. It
+// becomes a list only when `- item` lines follow. The object has no prototype,
+// so a `__proto__:` key is just a key.
 function parseFrontmatter(text) {
   // 0.647.0 (review low): a byte-order mark or Windows line endings (CRLF)
   // hid the frontmatter, so a secure Home note's mark was missed.
-  text = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-  if (!text.startsWith("---")) return [{}, text];
-  const end = text.indexOf("\n---", 3);
-  if (end < 0) return [{}, text];
-  const raw = text.slice(text.indexOf("\n") + 1, end);
-  const body = text.slice(text.indexOf("\n", end + 1) + 1);
-  const fm = {};
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  text = text.replace(/\r\n?/g, "\n");
+  const fm = Object.create(null);
+  // 2026-12-06 (review R2 low): the opening and closing lines are `---` alone
+  // (trailing spaces allowed), and a file that ends right at the closing line
+  // has an empty body. It used to match any line STARTING with `---`, and the
+  // body of `---\nid: x\n---` (no final newline) was the whole file, so the
+  // frontmatter showed as the title and was searched as text.
+  if (!/^---[ \t]*\n/.test(text)) return [fm, text];
+  const open = text.indexOf("\n") + 1;
+  const closeRe = /^---[ \t]*$/gm;
+  closeRe.lastIndex = open;
+  const close = closeRe.exec(text);
+  if (!close) return [fm, text];
+  const raw = text.slice(open, close.index);
+  const after = close.index + close[0].length;
+  const body = after < text.length ? text.slice(after + 1) : "";
   let listKey = null;
   for (const line of raw.split("\n")) {
     const li = line.match(/^\s+-\s+(.*)$/);
-    if (li && listKey) { fm[listKey].push(unquote(li[1])); continue; }
+    if (li && listKey) {
+      if (!Array.isArray(fm[listKey])) fm[listKey] = [];
+      fm[listKey].push(scalar(li[1]));
+      continue;
+    }
     const kv = line.match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
     if (!kv) { listKey = null; continue; }
     const [, k, vRaw] = kv;
-    const v = vRaw.trim();
-    if (v === "") { fm[k] = []; listKey = k; continue; }
+    const v = stripComment(vRaw.trim());
+    if (v === "") { fm[k] = null; listKey = k; continue; }
     listKey = null;
     if (v.startsWith("[") && v.endsWith("]")) {
       const inner = v.slice(1, -1).trim();
-      fm[k] = inner ? inner.split(",").map((s) => unquote(s.trim())) : [];
-    } else if (v === "true") fm[k] = true;
-    else if (v === "false") fm[k] = false;
-    else fm[k] = unquote(v);
+      fm[k] = inner ? inner.split(",").map((s) => scalar(s.trim())) : [];
+    } else fm[k] = scalar(v);
   }
   return [fm, body];
 }
-function unquote(s) {
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) return s.slice(1, -1);
-  return s;
+// 2026-12-06 (review R2 low): YAML comments. ` #` starts a comment after a
+// plain value (`parent: eee111 # moved` is eee111; it was read as the whole
+// text, an unknown parent, so the note showed at the root while the app kept
+// it under eee111), and after a quoted value's closing quote. A value that is
+// only a comment is empty. As src/secure-home-mark.ts's scalar() reads it.
+function stripComment(v) {
+  if (v.startsWith("#")) return "";
+  if (v[0] === "[") { const m = /^(\[.*\])[ \t]+#.*$/.exec(v); return m ? m[1] : v; }
+  if (v[0] === '"' || v[0] === "'") {
+    const m = /^(["'])(.*)\1[ \t]+#.*$/.exec(v);
+    return m ? `${m[1]}${m[2]}${m[1]}` : v;
+  }
+  return v.replace(/[ \t]+#.*$/, "");
+}
+// One scalar as YAML 1.2 (core schema) reads it: quoted text is text; unquoted
+// true/false, null/~, and numbers are those, so an id the parser reads as a
+// number (`93e6`) is keyed as the plugin keys it (readId: "93000000").
+function scalar(raw) {
+  const v = stripComment(raw.trim());
+  if (v.length >= 2 && ((v[0] === '"' && v.endsWith('"')) || (v[0] === "'" && v.endsWith("'")))) return v.slice(1, -1);
+  if (/^(?:true|True|TRUE)$/.test(v)) return true;
+  if (/^(?:false|False|FALSE)$/.test(v)) return false;
+  if (v === "" || /^(?:null|Null|NULL|~)$/.test(v)) return null;
+  if (/^0o[0-7]+$/.test(v)) return parseInt(v.slice(2), 8);
+  if (/^0x[0-9a-fA-F]+$/.test(v)) return parseInt(v.slice(2), 16);
+  if (/^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$/.test(v)) return Number(v);
+  if (/^[-+]?\.(?:inf|Inf|INF)$/.test(v)) return v.startsWith("-") ? -Infinity : Infinity;
+  if (/^\.(?:nan|NaN|NAN)$/.test(v)) return NaN;
+  return v;
+}
+/** src/id-service.ts readId: a string as is, a finite number as its digits,
+ *  anything else (null, a list, true) is no id. */
+function readId(v) {
+  if (typeof v === "string") return v;
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return null;
 }
 
 // ---- load the folder into a tree ------------------------------------------
@@ -167,36 +478,115 @@ function walkMarkdown(dir, out = []) {
   return out;
 }
 
+/** The `.stashpad-order.json` map, read like src/order-store.ts: only a JSON
+ *  object counts (2026-12-06, review L2: a file holding `null` threw on every
+ *  read verb), and each entry is read with readId, skipping what isn't an id.
+ *  Opened without following links or blocking, and only if it is a real file
+ *  of a sane size (review L3's FIFO, applied here too). */
+function readSidecarObject(name) {
+  let text;
+  try {
+    const fd = openSync(join(FOLDER_ABS, name), OPEN_FLAGS);
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size > 8 * 1024 * 1024) return null;
+      text = readFileSync(fd, "utf8");
+    } finally { closeSync(fd); }
+  } catch { return null; }
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return null; }
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+}
+function readOrderMap() {
+  const map = new Map();
+  const parsed = readSidecarObject(".stashpad-order.json");
+  if (!parsed) return map;
+  for (const [k, v] of Object.entries(parsed)) {
+    if (!Array.isArray(v)) continue;
+    const ids = [];
+    for (const x of v) { const id = readId(x); if (id !== null && id !== "") ids.push(id); }
+    map.set(k, ids);
+  }
+  return map;
+}
+/** 2026-12-06 (review R2 low): `.stashpad-sort.json`, read like
+ *  src/sort-store.ts: each parent's saved sort mode; anything else is manual. */
+const SORT_MODES = new Set(["manual", "created-asc", "created-desc", "modified-asc", "modified-desc", "title-az", "title-za"]);
+function readSortModes() {
+  const map = new Map();
+  const parsed = readSidecarObject(".stashpad-sort.json");
+  if (parsed) for (const [k, v] of Object.entries(parsed)) if (typeof v === "string" && SORT_MODES.has(v)) map.set(k, v);
+  return map;
+}
+const titleCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+/** src/view-sort.ts compareForSort, on what sp has: `modified` (a string,
+ *  else created), and the title as sp shows it. */
+function compareForMode(a, b, mode) {
+  const created = (n) => String(n.created || "");
+  const modified = (n) => String((typeof n.fm.modified === "string" ? n.fm.modified : "") || n.created || "");
+  switch (mode) {
+    case "created-asc": return created(a).localeCompare(created(b));
+    case "created-desc": return created(b).localeCompare(created(a));
+    case "modified-asc": return modified(a).localeCompare(modified(b));
+    case "modified-desc": return modified(b).localeCompare(modified(a));
+    case "title-az": return titleCollator.compare(a.title, b.title);
+    case "title-za": return titleCollator.compare(b.title, a.title);
+    default: return 0;
+  }
+}
+/** src/view.ts hoistListPinned: notes pinned "top" (or `true`) lead, "bottom"
+ *  trail, each by when they were pinned; nothing pinned, nothing changes. */
+function pinEdge(n) {
+  const v = n.fm.listPinned;
+  return v === true || v === "top" ? "top" : v === "bottom" ? "bottom" : null;
+}
+function hoistListPinned(ids, nodes) {
+  if (!ids.some((id) => pinEdge(nodes.get(id)))) return ids;
+  const at = (id) => { const v = nodes.get(id).fm.listPinnedAt; const t = typeof v === "string" ? Date.parse(v) : NaN; return Number.isNaN(t) ? 0 : t; };
+  const byAt = (a, b) => at(a) - at(b);
+  const top = ids.filter((id) => pinEdge(nodes.get(id)) === "top").sort(byAt);
+  const bottom = ids.filter((id) => pinEdge(nodes.get(id)) === "bottom").sort(byAt);
+  return [...top, ...ids.filter((id) => pinEdge(nodes.get(id)) === null), ...bottom];
+}
+
 function loadTree() {
   if (!existsSync(FOLDER_ABS)) die(`folder not found: ${FOLDER_ABS}`);
   const nodes = new Map();
-  nodes.set(ROOT_ID, { id: ROOT_ID, parent: null, children: [], title: "(root)", fm: {}, body: "", path: null });
+  nodes.set(ROOT_ID, { id: ROOT_ID, parent: null, children: [], title: "(root)", fm: Object.create(null), body: "", path: null });
   for (const p of walkMarkdown(FOLDER_ABS)) {
     let text;
     try { text = readFileSync(p, "utf8"); } catch { continue; }
     const [fm, body] = parseFrontmatter(text);
-    const id = fm.id;
-    if (!id || id === ROOT_ID) {
-      if (id === ROOT_ID) nodes.get(ROOT_ID).path = p;
+    const id = readId(fm.id);
+    if (!id) continue;
+    if (id === ROOT_ID) {
+      // 2026-12-06 (review L5): only the folder's OWN Home is the root. A
+      // `__root__` note deeper down is a nested Stashpad's Home and is left
+      // out (src/tree-index.ts 0.521.0); it used to overwrite the root's path.
+      if (dirname(p) === FOLDER_ABS) nodes.get(ROOT_ID).path = p;
       continue;
     }
-    let parent = fm.parent ?? ROOT_ID;
-    if (parent === id) parent = ROOT_ID; // self-parent guard (tree-index parity)
+    let parent = readId(fm.parent);
+    if (!parent || parent === id) parent = ROOT_ID; // self-parent guard (tree-index parity)
     const firstLine = (body.split("\n").find((l) => l.trim()) ?? "").trim();
     nodes.set(id, {
       id, parent, children: [],
       title: firstLine.replace(/^(?:[-*+]\s+)?\[[ xX]?\]\s*/, "").slice(0, 200) || "(empty)",
       fm, body, path: p,
-      created: fm.created ?? "",
+      created: fm.created == null ? "" : fm.created,
     });
   }
-  // multi-node cycle guard (tree-index parity): reparent cycle members to root
+  // Multi-node cycle guard, as src/tree-index.ts 0.620.3 does it (review L5):
+  // only a node whose parent chain comes back to ITSELF goes to the root. A
+  // node that merely leads into a cycle (C → A → B → A) keeps its parent; the
+  // cycle is broken when one of its members is walked.
   for (const n of nodes.values()) {
     if (n.id === ROOT_ID) continue;
     const seen = new Set([n.id]);
     let p = n.parent ?? ROOT_ID;
     while (p !== ROOT_ID && nodes.has(p)) {
-      if (seen.has(p)) { n.parent = ROOT_ID; break; }
+      if (p === n.id) { n.parent = ROOT_ID; break; }
+      if (seen.has(p)) break;
       seen.add(p);
       p = nodes.get(p).parent ?? ROOT_ID;
     }
@@ -206,16 +596,27 @@ function loadTree() {
     const parent = nodes.get(n.parent) ?? nodes.get(ROOT_ID);
     parent.children.push(n.id);
   }
-  // created-asc, then explicit order override
-  let order = {};
-  try { order = JSON.parse(readFileSync(join(FOLDER_ABS, ".stashpad-order.json"), "utf8")); } catch { /* none */ }
+  // created-asc with an id tie-break (String() both sides: a `created` can be
+  // true or a list), then the explicit order override — tree-index.ts rules.
+  // 2026-12-06 (review R2 low): then the parent's saved sort mode (a mode
+  // other than manual ignores the manual order, as the app does), then
+  // list-pinned notes to their ends.
+  const order = readOrderMap();
+  const modes = readSortModes();
   for (const n of nodes.values()) {
-    n.children.sort((a, b) => (nodes.get(a).created || "").localeCompare(nodes.get(b).created || ""));
-    const explicit = order[n.id];
-    if (Array.isArray(explicit) && explicit.length) {
+    n.children.sort((a, b) => String(nodes.get(a).created || "").localeCompare(String(nodes.get(b).created || "")) || String(a).localeCompare(String(b)));
+    const mode = modes.get(n.id) ?? "manual";
+    const explicit = mode === "manual" ? order.get(n.id) : null;
+    if (mode !== "manual") n.children.sort((a, b) => compareForMode(nodes.get(a), nodes.get(b), mode));
+    else if (explicit && explicit.length) {
       const posOf = new Map(explicit.map((id, i) => [id, i]));
-      n.children.sort((a, b) => (posOf.get(a) ?? Infinity) - (posOf.get(b) ?? Infinity));
+      n.children.sort((a, b) => {
+        const pa = posOf.has(a) ? posOf.get(a) : Infinity;
+        const pb = posOf.has(b) ? posOf.get(b) : Infinity;
+        return pa === pb ? 0 : pa - pb;
+      });
     }
+    n.children = hoistListPinned(n.children, nodes);
   }
   return nodes;
 }
@@ -286,43 +687,58 @@ function breadcrumb(nodes, n) {
 // Self-contained client for the obs-dev instance on :9222 (same protocol as
 // scripts/obs-dev.mjs, including the SAME safety interlock: refuse to drive
 // unless the target is the Claude Dev Vault, verified by name + sentinel).
-// SP_SLOT=<x> targets that obs-dev slot (default a). 2026-12-05: any slot, not
-// just a and b. Same table as obs-dev (_obs-dev/scripts/obs-dev.mjs): a/b/c
-// are hand-set; d..z, aa..zz derive port 9222+index, vault "Claude Dev Vault
-// <X>", sentinel file CLAUDE-DEV-VAULT-<X>-SENTINEL.md holding
-// claude-dev-vault-<x>-do-not-delete.
-const FIXED_SLOTS = {
-  a: { port: 9222, vault: "Claude Dev Vault", sentinelFile: "CLAUDE-DEV-VAULT-SENTINEL.md", sentinel: "claude-dev-vault-7f3a9c2e-do-not-delete" },
-  b: { port: 9223, vault: "Claude Dev Vault B", sentinelFile: "CLAUDE-DEV-VAULT-B-SENTINEL.md", sentinel: "claude-dev-vault-b-4e8d1f6a-do-not-delete" },
-  c: { port: 9224, vault: "Claude Dev Vault C", sentinelFile: "CLAUDE-DEV-VAULT-C-SENTINEL.md", sentinel: "claude-dev-vault-c-9b2e5d31-do-not-delete" },
-};
-function slotCfg(s) {
-  if (Object.prototype.hasOwnProperty.call(FIXED_SLOTS, s)) return FIXED_SLOTS[s];
-  const idx = /^[a-z]$/.test(s) ? s.charCodeAt(0) - 97 : /^[a-z]{2}$/.test(s) ? (s.charCodeAt(0) - 96) * 26 + (s.charCodeAt(1) - 97) : -1;
-  if (idx < 3) return null;
-  const U = s.toUpperCase();
-  return { port: 9222 + idx, vault: `Claude Dev Vault ${U}`, sentinelFile: `CLAUDE-DEV-VAULT-${U}-SENTINEL.md`, sentinel: `claude-dev-vault-${s}-do-not-delete` };
-}
-const SLOT = (process.env.SP_SLOT || "a").toLowerCase();
-const SLOT_CFG = slotCfg(SLOT);
-const PORT = SLOT_CFG?.port ?? 0;
-
+//
+// 2026-12-06 (review L4): the reply is waited for with a timeout and a close
+// handler, and a CDP `error` reply is reported, not crashed on. When the
+// answer is lost AFTER the command was sent, sp says the command may or may
+// not have run (before, a closed socket exited 13 with no word at all).
+const CDP_TIMEOUT_MS = 30000;
+let cdpOpened = false;
 async function cdpEvalRaw(body) {
-  if (!SLOT_CFG) die(`SP_SLOT="${SLOT}" isn't an obs-dev slot (a–z, aa–zz).`);
+  if (!SLOT_CFG) die(`${SLOT_VAR}="${SLOT}" isn't an obs-dev slot (a–z, aa–zz).`);
+  const held = claimHeldElsewhere(SLOT);
+  const purpose = typeof held?.purpose === "string" ? held.purpose.trim() : "";
+  if (held) die(`slot ${SLOT} is claimed by another chat${purpose ? ` (${purpose.length > 80 ? purpose.slice(0, 79) + "…" : purpose})` : ""}, so sp won't drive it. Use your own slot: SP_SLOT=<x> (obs-dev slots lists them).`);
+  cdpOpened = true;
   let targets;
   try { targets = await (await fetch(`http://localhost:${PORT}/json`, { signal: AbortSignal.timeout(1500) })).json(); }
   catch { die(`obs-dev slot ${SLOT} isn't reachable on :${PORT} — run: OBS_DEV_SLOT=${SLOT} scripts/obs-dev start`); }
   if (!Array.isArray(targets)) die(`:${PORT} isn't an Obsidian debug port (slot ${SLOT}).`);
   const page = targets.find((t) => t.type === "page" && /obsidian\.md|app:\/\/obsidian/.test(t.url)) || targets[0];
   if (!page) die("no CDP page target");
-  const ws = new WebSocket(page.webSocketDebuggerUrl);
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(die("CDP websocket error")); });
   const expr = `(async () => { try { const __r = await (async () => { ${body} })(); return JSON.stringify(__r) ?? "undefined"; } catch (e) { return JSON.stringify({ __error: String(e && e.stack || e) }); } })()`;
-  const out = await new Promise((res) => {
-    ws.onmessage = (m) => { const msg = JSON.parse(m.data); if (msg.id === 1) res(msg.result); };
-    ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: expr, awaitPromise: true, returnByValue: true } }));
+  const reply = await new Promise((res) => {
+    let sent = false, done = false, ws = null;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { ws?.close(); } catch { /* already closed */ }
+      res(v);
+    };
+    const lost = (why) => finish({ fail: sent
+      ? `${why} after the command was sent, so it may or may not have run. Check with “sp ls” or in the app.`
+      : `${why} before anything was sent; nothing ran.` });
+    const timer = setTimeout(() => lost(`no answer from the app within ${CDP_TIMEOUT_MS / 1000}s`), CDP_TIMEOUT_MS);
+    try { ws = new WebSocket(page.webSocketDebuggerUrl); }
+    catch (e) { lost(`couldn't open the CDP connection (${e?.message ?? e})`); return; }
+    ws.onopen = () => {
+      sent = true;   // conservative: from here on, the command may have run
+      ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: expr, awaitPromise: true, returnByValue: true } }));
+    };
+    ws.onmessage = (m) => {
+      let msg;
+      try { msg = JSON.parse(typeof m.data === "string" ? m.data : String(m.data)); } catch { return; }
+      if (msg && msg.id === 1) finish({ msg });
+    };
+    ws.onerror = () => lost("the CDP connection failed");
+    ws.onclose = () => lost("the CDP connection closed");
   });
-  ws.close();
+  if (reply.fail) die(`CDP: ${reply.fail}`);
+  const msg = reply.msg;
+  if (msg.error) die(`CDP error: ${String(msg.error.message ?? JSON.stringify(msg.error)).replace(/\.+$/, "")}. The command may or may not have run; check with “sp ls” or in the app.`);
+  const out = msg.result;
+  if (!out) die("CDP: an empty reply. The command may or may not have run; check with “sp ls” or in the app.");
   if (out.exceptionDetails) die(`CDP eval exception: ${out.exceptionDetails.exception?.description ?? out.exceptionDetails.text}`);
   return out.result?.value;
 }
@@ -334,6 +750,8 @@ async function cdpEvalRaw(body) {
 // not just the name (a stale copy named "Claude Dev Vault" elsewhere passed).
 // realpathSync.native: the on-disk letter case (plain realpathSync keeps a
 // typed lowercase path, which would never match the app's basePath).
+// 2026-12-06 (review M1): and that --folder is a folder of THIS vault in the
+// app (a TFolder), on top of the disk checks in checkFolderInVault().
 function vaultReal() { try { return realpathSync.native(VAULT); } catch { return VAULT; } }
 function guardJs() {
   return `
@@ -344,10 +762,16 @@ function guardJs() {
     { let __bp = (app.vault.adapter && app.vault.adapter.basePath) || "";
       try { __bp = require("fs").realpathSync.native(__bp); } catch {}
       if (__bp !== ${JSON.stringify(vaultReal())}) return { __safety: "its vault folder is " + JSON.stringify(__bp) }; }
+    { const __L = window.__claudeVaultLock;
+      if (__L && __L.owner && __L.owner !== ${JSON.stringify(OWNER)} && __L.expiresAt > Date.now()) return { __refused: "another chat is testing in this window (its “don't touch” banner is up), so sp won't drive it. Try again when it's done, or use your own slot (SP_SLOT)." }; }
+    { const __fo = app.vault.getAbstractFileByPath(${JSON.stringify(FOLDER)});
+      let __TF = null; try { __TF = require("obsidian").TFolder; } catch {}
+      const __isF = !!__fo && (__TF ? __fo instanceof __TF : Array.isArray(__fo.children));
+      if (!__isF) return { __refused: ${JSON.stringify(`“${FOLDER}” isn't a folder in the app yet (it may still be indexing): try again in a moment, or check --folder.`)} }; }
   `;
 }
 async function obsDevEval(js) {
-  if (!SLOT_CFG) die(`SP_SLOT="${SLOT}" isn't an obs-dev slot (a–z, aa–zz).`);
+  if (!SLOT_CFG) die(`${SLOT_VAR}="${SLOT}" isn't an obs-dev slot (a–z, aa–zz).`);
   // 2026-12-05: the targets were resolved in --vault; the app verbs act in the
   // slot's vault. They must be the same vault, or an id read in one is acted
   // on in the other.
@@ -355,22 +779,26 @@ async function obsDevEval(js) {
   // The slot's own vault, by name AND sentinel token (obs-dev's interlock)
   // AND folder on disk, checked in the same eval as the action.
   const raw = await cdpEvalRaw(guardJs() + js);
-  let v; try { v = JSON.parse(raw); } catch { return raw; }
-  if (v && v.__safety) die(`SAFETY ABORT — the instance on :${PORT} is not ${SLOT_CFG.vault} at ${vaultReal()} (slot ${SLOT}): ${v.__safety}. Refusing to drive.`);
-  if (v && v.__error) die(`in-app error: ${v.__error}`);
+  let v;
+  try { v = JSON.parse(raw); } catch { v = undefined; }
+  if (!v || typeof v !== "object") die(`unexpected reply from the app: ${String(raw).slice(0, 200)}. The command may or may not have run; check with “sp ls” or in the app.`);
+  if (v.__safety) die(`SAFETY ABORT — the instance on :${PORT} is not ${SLOT_CFG.vault} at ${vaultReal()} (slot ${SLOT}): ${v.__safety}. Refusing to drive.`);
+  if (v.__refused) die(v.__refused);
+  if (v.__error) die(`in-app error: ${v.__error}`);
   return v;
 }
 // Find the Stashpad view for FOLDER by duck-typing (no view-type constant needed).
+const NO_VIEW = (folder) => `if (!view) return { __refused: ${JSON.stringify(`no open Stashpad view on folder ${folder} — run: sp open / first`)} };`;
 const FIND_VIEW = (folder) => `
   let view = null;
   app.workspace.iterateAllLeaves((l) => {
     const v = l.view;
     if (!view && v && typeof v.createNoteUnder === "function" && v.noteFolder === ${JSON.stringify(folder)}) view = v;
   });
+  ${NO_VIEW(folder)}
 `;
 
 // ---- commands -------------------------------------------------------------
-function die(msg) { console.error(msg); process.exit(1); }
 
 // 2026-12-05: a secure folder. Reads say what it is and stop (an empty list
 // would look like data loss); add/done/move refuse before touching the app;
@@ -381,11 +809,11 @@ if (SECURE) {
   if (["add", "done", "move"].includes(CMD)) {
     die(`“${FOLDER}” is a secure folder: notes can't be added, completed or moved from the terminal (the CLI never decrypts or takes a password). Do it in Stashpad.`);
   }
-  if (CMD !== "info") { console.log(secureLine(SECURE)); process.exit(0); }
-  console.log(`${FOLDER} @ ${VAULT}`);
-  console.log(secureLine(SECURE));
-  if (SECURE.files) console.log(`${SECURE.files} encrypted attached file${SECURE.files === 1 ? "" : "s"}.`);
-  if (SECURE.oldKey) console.log("An old copy from “Replace key” is in “_old-key” (encrypted with the old key). Remove it in Stashpad once every device has the new key.");
+  if (CMD !== "info") { say(secureLine(SECURE)); process.exit(0); }
+  say(`${FOLDER} @ ${VAULT}`);
+  say(secureLine(SECURE));
+  if (SECURE.files) say(`${SECURE.files} encrypted attached file${SECURE.files === 1 ? "" : "s"}.`);
+  if (SECURE.oldKey) say("An old copy from “Replace key” is in “_old-key” (encrypted with the old key). Remove it in Stashpad once every device has the new key.");
   if (flags.live) {
     const r = await obsDevEval(`
       const p = app.plugins.plugins.stashpad;
@@ -400,82 +828,90 @@ if (SECURE) {
         rekeyUnfinished: !!p.secureRekeyUnfinished?.(f),
         olderKeyNotes: s && typeof s.oldKeyNoteCount === "function" ? s.oldKeyNoteCount() : null,
       };`);
-    if (!r.secure) console.log(`In the app (slot ${SLOT}): this device doesn't have the folder's secure key.`);
+    if (!r.secure) say(`In the app (slot ${SLOT}): this device doesn't have the folder's secure key.`);
     else {
       const keys = r.noRecoveryKey ? "opens with your own password; no recovery key yet"
         : r.ownPassword ? "opens with your own password or the recovery key" : "opens with the recovery key only";
-      console.log(`In the app (slot ${SLOT}): ${r.open ? "open" : "locked"}; ${keys}.`);
-      if (r.rekeyUnfinished) console.log("A “Replace key” isn't finished: continue it in Stashpad.");
-      if (r.olderKeyNotes) console.log(`${r.olderKeyNotes} note${r.olderKeyNotes === 1 ? " is" : "s are"} still on the older key.`);
+      say(`In the app (slot ${SLOT}): ${r.open ? "open" : "locked"}; ${keys}.`);
+      if (r.rekeyUnfinished) say("A “Replace key” isn't finished: continue it in Stashpad.");
+      if (r.olderKeyNotes) say(`${r.olderKeyNotes} note${r.olderKeyNotes === 1 ? " is" : "s are"} still on the older key.`);
     }
   }
   process.exit(0);
 }
 
-const nodesNeeded = ["ls", "tree", "cat", "find", "path", "info", "open", "add", "done", "move"].includes(CMD);
-const nodes = nodesNeeded ? loadTree() : null;
+const nodes = VERBS.includes(CMD) ? loadTree() : null;
 
 switch (CMD) {
   case "ls": {
     const t = resolveTarget(nodes, pos[0]);
-    console.log(`${breadcrumb(nodes, t)}  [${t.id}]`);
-    for (const cid of t.children) console.log("  " + line(nodes.get(cid)));
-    if (!t.children.length) console.log("  (no children)");
+    say(`${breadcrumb(nodes, t)}  [${t.id}]`);
+    for (const cid of t.children) say("  " + line(nodes.get(cid)));
+    if (!t.children.length) say("  (no children)");
     break;
   }
   case "tree": {
     const t = resolveTarget(nodes, pos[0]);
     const depth = flags.depth ?? 3;
-    console.log(`${breadcrumb(nodes, t)}  [${t.id}]`);
-    const rec = (id, d) => {
-      if (d > depth) return;
-      for (const cid of nodes.get(id).children) {
-        console.log("  ".repeat(d) + line(nodes.get(cid)));
-        rec(cid, d + 1);
-      }
-    };
-    rec(t.id, 1);
+    say(`${breadcrumb(nodes, t)}  [${t.id}]`);
+    // 2026-12-06 (review R2 low): a stack, not recursion (a chain thousands
+    // deep overflowed the call stack with a raw RangeError).
+    const stack = depth >= 1 ? t.children.slice().reverse().map((cid) => [cid, 1]) : [];
+    while (stack.length) {
+      const [cid, d] = stack.pop();
+      const n = nodes.get(cid);
+      say("  ".repeat(d) + line(n));
+      if (d + 1 <= depth) for (const k of n.children.slice().reverse()) stack.push([k, d + 1]);
+    }
     break;
   }
   case "cat": {
     const t = resolveTarget(nodes, pos[0] ?? die("cat needs a target"));
     const fm = t.fm ?? {};
-    console.log(`# ${breadcrumb(nodes, t)}`);
-    console.log(`id: ${t.id}  parent: ${t.parent}  created: ${t.created ?? ""}`);
+    say(`# ${breadcrumb(nodes, t)}`);
+    say(`id: ${t.id}  parent: ${t.parent}  created: ${t.created ?? ""}`);
     const extras = Object.entries(fm).filter(([k]) => !["id", "parent", "created", "attachments", "modified", "author", "contributors", "parentLink", "children"].includes(k));
-    if (extras.length) console.log(extras.map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("  "));
-    if (Array.isArray(fm.attachments) && fm.attachments.length) console.log(`attachments: ${fm.attachments.join(", ")}`);
-    console.log(`file: ${t.path}`);
-    console.log("---");
-    console.log(t.body.trimEnd());
+    if (extras.length) say(extras.map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("  "));
+    if (Array.isArray(fm.attachments) && fm.attachments.length) say(`attachments: ${fm.attachments.join(", ")}`);
+    say(`file: ${t.path}`);
+    say("---");
+    say(t.body.trimEnd());
     break;
   }
   case "find": {
     const q = pos.join(" ");
     if (!q) die("find needs a query");
     const hits = [...nodes.values()].filter((n) => n.id !== ROOT_ID && sift(n.body, q));
-    for (const n of hits.slice(0, 50)) console.log(`${line(n)}\n    ${breadcrumb(nodes, n)}`);
-    console.log(`${hits.length} match(es)${hits.length > 50 ? " (showing 50)" : ""}`);
+    for (const n of hits.slice(0, 50)) say(`${line(n)}\n    ${breadcrumb(nodes, n)}`);
+    say(`${hits.length} match(es)${hits.length > 50 ? " (showing 50)" : ""}`);
     break;
   }
   case "path": {
     const t = resolveTarget(nodes, pos[0] ?? die("path needs a target"));
-    console.log(breadcrumb(nodes, t) + `  [${t.id}]`);
-    console.log(t.path ?? "(no file)");
+    say(breadcrumb(nodes, t) + `  [${t.id}]`);
+    say(t.path ?? "(no file)");
     break;
   }
   case "info": {
+    // Fix review (R2 low): --live was silently ignored on a plain folder
+    // (it asks the app for a SECURE folder's state); a flag that does nothing
+    // is refused like any other.
+    if (flags.live) die(`--live applies to a secure folder only (it asks the app whether it's open or locked); “${FOLDER}” is a plain folder. Run sp info without it.`);
     const all = [...nodes.values()].filter((n) => n.id !== ROOT_ID);
     const tasks = all.filter((n) => n.fm.completed !== undefined || n.fm.task || n.fm.due);
     const open = tasks.filter((n) => !n.fm.completed);
-    console.log(`${FOLDER} @ ${VAULT}`);
-    console.log(`${all.length} notes, ${nodes.get(ROOT_ID).children.length} top-level, ${tasks.length} tasks (${open.length} open)`);
+    say(`${FOLDER} @ ${VAULT}`);
+    say(`${all.length} notes, ${nodes.get(ROOT_ID).children.length} top-level, ${tasks.length} tasks (${open.length} open)`);
     break;
   }
   case "open": {
     const t = resolveTarget(nodes, pos[0] ?? die("open needs a target"));
-    await obsDevEval(`await app.plugins.plugins.stashpad.openDeepLinkTarget(${JSON.stringify(FOLDER)}, ${JSON.stringify(t.id)}); return ${JSON.stringify(`opened ${t.id}`)}`);
-    console.log(`opened ${t.id} — ${t.title.slice(0, 60)}`);
+    // 2026-12-06 (review L4): report what the app did, not what was asked.
+    const r = await obsDevEval(`
+      const __l = await app.plugins.plugins.stashpad.openDeepLinkTarget(${JSON.stringify(FOLDER)}, ${JSON.stringify(t.id)});
+      return { opened: !!(__l && __l.leaf), how: (__l && __l.how) || null };`);
+    if (!r.opened) die(`the app didn't open a tab for ${t.id}.`);
+    say(`opened ${t.id} — ${t.title.slice(0, 60)}${r.how === "already-showing" ? " (a tab was already showing it)" : ""}`);
     break;
   }
   case "add": {
@@ -484,24 +920,41 @@ switch (CMD) {
     if (!text) die("add needs note text");
     // Always pass the explicit id (ROOT_ID included): createNoteUnder treats
     // null as "the view's current drill-in focus", which is NOT necessarily root.
-    const parentArg = JSON.stringify(t.id);
+    // 2026-12-06 (review L1): the parent must be in the app's tree, or the new
+    // note would hang from an id the plugin can't see (an orphan). And
+    // createNoteUnder's null (it refused: a notice in the app says why) is
+    // reported, not printed as "created null" (review L4).
     const r = await obsDevEval(`${FIND_VIEW(FOLDER)}
-      if (!view) return { __error: ${JSON.stringify(`no open Stashpad view on folder ${FOLDER} — run: sp open / first`)} };
-      const id = await view.createNoteUnder(${JSON.stringify(text)}, ${parentArg});
-      return { id };`);
-    console.log(`created ${r.id} under ${t.id}`);
+      const pid = ${JSON.stringify(t.id)};
+      if (pid !== "__root__" && !view.tree.get(pid)) return { __refused: ${JSON.stringify(`${t.id} isn't in the app's tree of ${FOLDER} (the disk and the app disagree; try again once the app has caught up). Nothing was created.`)} };
+      const id = await view.createNoteUnder(${JSON.stringify(text)}, pid);
+      return { id: id == null ? null : String(id) };`);
+    if (!r.id) die(`the app didn't create the note (it shows why in a notice).`);
+    say(`created ${r.id} under ${t.id}`);
     break;
   }
   case "done": {
     const t = resolveTarget(nodes, pos[0] ?? die("done needs a target"));
     if (t.id === ROOT_ID) die("can't toggle the root");
+    // 2026-12-06 (review L4): the new state is read back from the app after
+    // the toggle (its completedState override, set before any cache event),
+    // not guessed from the disk: a repeating task rolls to its next date and
+    // stays open instead of completing.
     const r = await obsDevEval(`${FIND_VIEW(FOLDER)}
-      if (!view) return { __error: ${JSON.stringify(`no open Stashpad view on folder ${FOLDER} — run: sp open / first`)} };
-      const node = view.tree.get(${JSON.stringify(t.id)});
-      if (!node) return { __error: "id not in live tree (view on a different folder?)" };
+      const tid = ${JSON.stringify(t.id)};
+      const node = view.tree.get(tid);
+      if (!node) return { __refused: "id not in live tree (view on a different folder?)" };
+      if (!node.file) return { __refused: "that note has no file in the app yet; try again in a moment. Nothing was changed." };
+      const path = node.file.path;
+      const was = typeof view.isCompleted === "function" ? !!view.isCompleted(node) : null;
       await view.toggleCompletedForNode(node);
-      return { completed: !${JSON.stringify(!!t.fm.completed)} };`);
-    console.log(`${t.id} → ${r.completed ? "completed" : "reopened"}`);
+      const st = view.completedState instanceof Map ? view.completedState.get(path) : undefined;
+      const now = typeof st === "boolean" ? st
+        : typeof view.isCompleted === "function" ? !!view.isCompleted(view.tree.get(tid) ?? node) : null;
+      return { was, now };`);
+    if (typeof r.now !== "boolean") say(`${t.id}: toggled (the app didn't say the new state; check with: sp cat ${t.id})`);
+    else if (r.was === false && r.now === false) say(`${t.id} → done for now: it repeats, so it moved to its next date and stays open`);
+    else say(`${t.id} → ${r.now ? "completed" : "reopened"}`);
     break;
   }
   case "move": {
@@ -520,26 +973,38 @@ switch (CMD) {
     if (t.id === ROOT_ID) die("can't move the root");
     if (t.id === dest.id) die("a note cannot be its own parent");
     const r = await obsDevEval(`${FIND_VIEW(FOLDER)}
-      if (!view) return { __error: ${JSON.stringify(`no open Stashpad view on folder ${FOLDER} — run: sp open / first`)} };
       const node = view.tree.get(${JSON.stringify(t.id)});
-      if (!node) return { __error: "id not in live tree (view on a different folder?)" };
+      if (!node) return { __refused: "id not in live tree (view on a different folder?)" };
+      // 2026-12-06 (review L1): the destination must be in the app's tree too,
+      // or changeParent writes a parent the plugin can't see (an orphan) and
+      // still returns true.
+      const destId = ${JSON.stringify(dest.id)};
+      if (destId !== "__root__" && !view.tree.get(destId)) return { __refused: ${JSON.stringify(`the destination ${dest.id} isn't in the app's tree of ${FOLDER} (the disk and the app disagree). Nothing was moved.`)} };
       // Guard the cycle here as well as in the plugin: a CLI is exactly where
       // someone types a descendant's id by mistake, and the failure mode is a
       // tree that cannot be rendered.
-      let walk = view.tree.get(${JSON.stringify(dest.id)});
-      while (walk && walk.id !== "__root__") {
-        if (walk.id === node.id) return { __error: "that destination is inside the note you are moving" };
+      let walk = view.tree.get(destId);
+      const seenWalk = new Set();
+      while (walk && walk.id !== "__root__" && !seenWalk.has(walk.id)) {
+        if (walk.id === node.id) return { __refused: "that destination is inside the note you are moving" };
+        seenWalk.add(walk.id);
         walk = walk.parent ? view.tree.get(walk.parent) : null;
       }
-      const ok = await view.changeParent(node, ${JSON.stringify(dest.id)}, { silentSuccess: true });
+      const ok = await view.changeParent(node, destId, { silentSuccess: true });
       view.render();
-      return { ok };`);
-    if (!r.ok) die("move refused by the plugin");
-    console.log(`moved ${t.id} → ${dest.id === ROOT_ID ? "/" : dest.id}`);
+      return { ok: ok === true };`);
+    if (!r.ok) die("move refused by the plugin (a notice in the app says why)");
+    say(`moved ${t.id} → ${dest.id === ROOT_ID ? "/" : dest.id}`);
     break;
   }
   default:
-    console.log(`sp — Stashpad CLI. Commands: ls tree cat find path info open add done move
-Flags: --vault <path> --folder <name> -d <depth> --live (info)   Env: SP_SLOT=<obs-dev slot> (default a)
-Targets: id | id-prefix | Title/Path/Segments (Sift match) | "/" for root`);
+    say(helpText());
 }
+
+// The answer is printed. A WebSocket whose close handshake the far end never
+// completes would otherwise hold the process open; this timer doesn't keep
+// Node alive by itself (unref), so it only fires in that case.
+// Fix review: only when a CDP connection was opened, and only once stdout has
+// drained (the write callback runs after everything queued before it): a slow
+// reader of piped output (`sp tree / | less`) was cut off at ~64 KB.
+if (cdpOpened) process.stdout.write("", () => { setTimeout(() => process.exit(process.exitCode ?? 0), 2000).unref(); });

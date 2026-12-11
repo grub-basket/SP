@@ -708,3 +708,174 @@ eq(secureNoteStagingPaths("abc123.stashsec"), { tmp: ".abc123.stashsec.tmp", bak
   const both = await Promise.all([s.write(F, KEY, note("abc123", "a")), s.write(F, KEY, note("def456", "d"))]);
   eq(both.map((x) => x.path), [P1, `${F}/def456.stashsec`], "saves of two different notes both land");
 }
+
+// ---- 0.648.0 (blind review G1): a save that names the version it replaces ----
+{
+  const codeOf = async (fn: () => Promise<unknown>): Promise<string> => {
+    try { await fn(); return "ok"; } catch (e) { return String((e as { code?: unknown }).code ?? "error"); }
+  };
+  const v = fakeVault();
+  const s = new SecureNoteStore(v.app);
+  const w1 = await s.write(F, KEY, note("abc123", "mine v1"));
+  // Another device's save lands (this side hasn't read it).
+  const theirs = await encodeSecureNote(note("abc123", "theirs"), KEY);
+  v.fs.set(P1, theirs.slice());
+  eq(await codeOf(() => s.write(F, KEY, { ...note("abc123", "mine v2"), expectSaveId: w1.prefix.saveId })), "conflict",
+    "a save expecting the version it read is refused when another one is there");
+  eq(hex(v.fs.get(P1)!), hex(theirs), "their version is left as it was");
+  eq(leftovers(v.fs), [], "with no staging file or backup left");
+  const there = await s.inspect(P1);
+  assert(there.ok, "test setup: their file inspects");
+  const w2 = await s.write(F, KEY, { ...note("abc123", "mine v2"), expectSaveId: there.ok ? there.value.saveId : "" });
+  const r2 = await s.read(P1, KEY);
+  assert(r2.ok && r2.value.body === "mine v2" && r2.value.prefix.saveId === w2.prefix.saveId, "expecting the version that IS there saves");
+  // No expectation (an overwrite the person chose) writes over anything.
+  v.fs.set(P1, theirs.slice());
+  eq(await codeOf(() => s.write(F, KEY, note("abc123", "forced"))), "ok", "without expectSaveId nothing is checked");
+  const r3 = await s.read(P1, KEY);
+  assert(r3.ok && r3.value.body === "forced", "the forced save is on disk");
+  // A new note (expects none) never goes over a file already there.
+  const before = hex(v.fs.get(P1)!);
+  eq(await codeOf(() => s.write(F, KEY, { ...note("abc123", "brand new"), expectSaveId: null })), "conflict", "a new note refuses an existing file");
+  eq(hex(v.fs.get(P1)!), before, "which is left alone");
+  eq(await codeOf(() => s.write(F, KEY, { ...note("def456", "brand new"), expectSaveId: null })), "ok", "and saves where nothing is");
+  // Round 2 (e): a save landing from another device AFTER the version check
+  // (while the backup is written) is still not replaced.
+  {
+    const cur = await s.inspect(P1);
+    assert(cur.ok, "test setup: the note inspects");
+    const theirs2 = await encodeSecureNote(note("abc123", "theirs, late"), KEY);
+    const read0 = v.fs.get(P1)!.slice();
+    const ad = v.app.vault.adapter; const wb = ad.writeBinary;
+    ad.writeBinary = async (p: string, d: ArrayBuffer) => { await wb.call(ad, p, d); if (p.endsWith(".bak") || p.includes(".bak")) { ad.writeBinary = wb; v.fs.set(P1, theirs2.slice()); } };
+    eq(await codeOf(() => s.write(F, KEY, { ...note("abc123", "mine v3"), expectSaveId: cur.ok ? cur.value.saveId : "" })), "conflict",
+      "a version landing while the backup is written is refused");
+    ad.writeBinary = wb;
+    eq(hex(v.fs.get(P1)!), hex(theirs2), "and theirs is left as it was");
+    // Confirming round 2 (e): theirs is whole, so the backup of the version
+    // read is superseded and goes (kept, it would answer for a later damaged
+    // version of theirs). Kept while theirs is damaged: secure-stale-backup.test.ts.
+    eq(leftovers(v.fs), [], "with no staging file left, and no backup (theirs is whole)");
+    void read0;
+    // Fix review: deleted in that window is refused as gone.
+    const cur2 = await s.inspect(P1);
+    ad.writeBinary = async (p: string, d: ArrayBuffer) => { await wb.call(ad, p, d); if (p.includes(".bak")) { ad.writeBinary = wb; v.fs.delete(P1); } };
+    eq(await codeOf(() => s.write(F, KEY, { ...note("abc123", "mine v4"), expectSaveId: cur2.ok ? cur2.value.saveId : "" })), "gone",
+      "a note deleted while the backup is written is refused as gone");
+    ad.writeBinary = wb;
+    assert(!v.fs.has(P1), "and not written back");
+    eq(leftovers(v.fs), [B1], "with no staging file left; the backup is kept (gone)");
+    v.fs.delete(B1);
+    // Fix review 2: deleted between the re-check's stat and its read: gone.
+    v.fs.set(P1, theirs2.slice());
+    const cur3 = await s.inspect(P1);
+    const rb = ad.readBinary; let armed = false;
+    ad.writeBinary = async (p: string, d: ArrayBuffer) => { await wb.call(ad, p, d); if (p.includes(".bak")) { ad.writeBinary = wb; armed = true; } };
+    ad.readBinary = async (p: string) => { if (armed && p === P1) { armed = false; v.fs.delete(P1); throw new Error("ENOENT: no such file"); } return rb.call(ad, p); };
+    eq(await codeOf(() => s.write(F, KEY, { ...note("abc123", "mine v5"), expectSaveId: cur3.ok ? cur3.value.saveId : "" })), "gone",
+      "deleted between the re-check's size check and its read: refused as gone");
+    ad.readBinary = rb; ad.writeBinary = wb;
+    assert(!v.fs.has(P1), "and not written back (stat-to-read window)");
+    v.fs.delete(B1);
+    v.fs.set(P1, theirs2.slice());
+  }
+  // Gone since it was read: refused, never brought back.
+  v.fs.delete(P1);
+  eq(await codeOf(() => s.write(F, KEY, { ...note("abc123", "back?"), expectSaveId: w2.prefix.saveId })), "gone", "a note deleted since it was read is refused as gone");
+  assert(!v.fs.has(P1), "and not written back");
+  eq(leftovers(v.fs), [], "nothing left over");
+}
+// A damaged note read from its backup: the save expecting the backup's
+// version goes through (that repair is the point of the backup).
+{
+  const v = fakeVault();
+  const s = new SecureNoteStore(v.app);
+  await s.write(F, KEY, note("abc123", "kept"));
+  const good = v.fs.get(P1)!.slice();
+  await s.write(F, KEY, note("abc123", "later"));
+  const later = v.fs.get(P1)!.slice();
+  later[later.length - 1] ^= 0xff;                       // damaged ciphertext, prefix intact (its own save id)
+  v.fs.set(P1, later);
+  v.fs.set(B1, good.slice());
+  const r = await s.read(P1, KEY);
+  assert(r.ok && r.value.fromBackup && r.value.body === "kept", "test setup: the read answers from the backup");
+  const w = await s.write(F, KEY, { ...note("abc123", "repaired"), expectSaveId: r.ok ? r.value.prefix.saveId : "" });
+  const r2 = await s.read(P1, KEY);
+  assert(r2.ok && !r2.value.fromBackup && r2.value.body === "repaired" && r2.value.prefix.saveId === w.prefix.saveId, "a save expecting the backup's version repairs the note");
+  // The same damage with no backup to vouch for that version: refused.
+  v.fs.set(P1, later.slice());
+  v.fs.delete(B1);
+  let code = "ok";
+  try { await s.write(F, KEY, { ...note("abc123", "x"), expectSaveId: r.ok ? r.value.prefix.saveId : "" }); } catch (e) { code = String((e as { code?: unknown }).code); }
+  eq(code, "conflict", "without that backup, the damaged file is another version: refused");
+}
+// Confirming round of pair (e): a backup left by an interrupted save, and
+// another device's version on top that this device can't open (a key it
+// doesn't have yet, a newer format). That file isn't damaged: reads never
+// answer it from the backup. A save expecting the backup's version used to go
+// through and replace theirs, keeping no copy. Now it's refused; and an
+// Overwrite (no version check) keeps theirs as the backup.
+for (const kind of ["other key", "newer format"]) {
+  const codeOf = async (fn: () => Promise<unknown>): Promise<string> => {
+    try { await fn(); return "ok"; } catch (e) { return String((e as { code?: unknown }).code ?? "error"); }
+  };
+  const v = fakeVault();
+  const s = new SecureNoteStore(v.app);
+  const w1 = await s.write(F, KEY, note("abc123", "mine v1"));
+  v.fs.set(B1, v.fs.get(P1)!.slice());                   // the interrupted save's backup of v1
+  let theirs = await encodeSecureNote(note("abc123", "THEIRS"), kind === "other key" ? { keyId: "key00009", dek: new Uint8Array(32).fill(7) } : KEY);
+  if (kind === "newer format") { theirs = theirs.slice(); theirs[8] = 2; }
+  v.fs.set(P1, theirs.slice());
+  const r = await s.read(P1, KEY);
+  eq(r.ok ? "read" : r.reason, kind === "other key" ? "other-key" : "unsupported-version", `${kind}: test setup: why this device can't read their version`);
+  eq(await codeOf(() => s.write(F, KEY, { ...note("abc123", "mine v2"), expectSaveId: w1.prefix.saveId })), "conflict",
+    `${kind}: a save expecting the version before theirs is refused`);
+  eq(hex(v.fs.get(P1)!), hex(theirs), `${kind}: their version is still in place`);
+  // An Overwrite (no version check) whose replace fails, and the put-back
+  // too: the backup it leaves is THEIR version (the one it was replacing), not
+  // the older one of ours.
+  v.o.noRename = true;
+  v.o.failWrite = (p) => p === P1;
+  eq(await codeOf(() => s.write(F, KEY, note("abc123", "overwrite"))), "error", `${kind}: test setup: the Overwrite fails`);
+  eq(hex(v.fs.get(B1) ?? new Uint8Array(0)), hex(theirs), `${kind}: and the backup it leaves is their version`);
+  v.o.noRename = false; v.o.failWrite = undefined;
+  eq(await codeOf(() => s.write(F, KEY, note("abc123", "overwrite"))), "ok", `${kind}: an Overwrite that works goes through`);
+}
+// Confirming round of pair (e): another device's whole version landing right
+// after this save's replace, before its read-back. The old bytes used to be
+// written back over theirs. Theirs now stays and the save is refused as
+// changed elsewhere. Confirming round 2 (e): their version is whole, so the
+// backup of the version replaced is superseded and goes.
+{
+  const codeOf = async (fn: () => Promise<unknown>): Promise<string> => {
+    try { await fn(); return "ok"; } catch (e) { return String((e as { code?: unknown }).code ?? "error"); }
+  };
+  const v = fakeVault();
+  const s = new SecureNoteStore(v.app);
+  const w1 = await s.write(F, KEY, note("abc123", "mine v1"));
+  const mine1 = v.fs.get(P1)!.slice();
+  const theirs = await encodeSecureNote(note("abc123", "THEIRS"), KEY);
+  let landed = false;
+  // (Like Obsidian's, the fake's rename refuses an existing file, so the new
+  // bytes go in with a plain write.)
+  const realWrite = v.app.vault.adapter.writeBinary;
+  v.app.vault.adapter.writeBinary = async (p: string, d: ArrayBuffer) => {
+    await realWrite(p, d);
+    if (p === P1 && !landed) { landed = true; v.fs.set(P1, theirs.slice()); }
+  };
+  eq(await codeOf(() => s.write(F, KEY, { ...note("abc123", "mine v2"), expectSaveId: w1.prefix.saveId })), "conflict",
+    "a save overtaken right after its replace is refused as changed elsewhere");
+  assert(landed, "test setup: their version landed after the replace");
+  eq(hex(v.fs.get(P1)!), hex(theirs), "their version stays in place");
+  assert(!v.fs.has(B1), "the backup of the version replaced, superseded by their whole version, goes");
+  // A damaged write of ours (same save id, bytes wrong) is still put back.
+  v.app.vault.adapter.writeBinary = realWrite;
+  v.fs.delete(B1);
+  v.fs.set(P1, mine1.slice());
+  const nth = nextWrite(v, P1);
+  v.o.truncateWrite = (p, n) => p === P1 && n === nth;     // only the save's own write
+  v.o.noRename = true;
+  eq(await codeOf(() => s.write(F, KEY, note("abc123", "mine v3"))), "error", "a write of ours that lands damaged fails");
+  eq(hex(v.fs.get(P1)!), hex(mine1), "and the previous version is put back, as before");
+  v.o.truncateWrite = undefined; v.o.noRename = false;
+}

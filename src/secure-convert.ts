@@ -635,6 +635,45 @@ export class SiblingPlanner {
   }
 }
 
+/** 0.648.0 (blind review C2-2): the plain list's saved sibling order
+ *  (`.stashpad-order.json`: parent id → child ids), read STRICTLY: null when
+ *  the text isn't a JSON object, so the run refuses instead of quietly
+ *  converting in created-time order (OrderStore.load falls back silently, and
+ *  the file is removed after the switch: the order would be lost). Inside it,
+ *  the same rules as OrderStore.load: a parent whose value isn't a list is
+ *  skipped, ids are read as text (a number as its digits, readId), empty ones
+ *  dropped. */
+export function parseOrderSidecar(text: string): Record<string, string[]> | null {
+  // An empty file holds no order (nothing to lose), as no file doesn't.
+  if (!text.trim()) return Object.create(null) as Record<string, string[]>;
+  let v: unknown;
+  try { v = JSON.parse(text); } catch { return null; }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  // No prototype: a key like "__proto__" or "constructor" is just a key.
+  const out = Object.create(null) as Record<string, string[]>;
+  for (const [k, list] of Object.entries(v as Record<string, unknown>)) {
+    if (!Array.isArray(list)) continue;
+    const ids: string[] = [];
+    for (const x of list) { const id = readId(x); if (id !== null && id !== "") ids.push(id); }
+    out[k] = ids;
+  }
+  return out;
+}
+
+/** 0.648.0 (C2-2): the plain list's per-parent sort modes
+ *  (`.stashpad-sort.json`), read strictly like parseOrderSidecar (null when
+ *  the text isn't a JSON object). Only the modes in `valid` are kept, as
+ *  SortStore.load does. */
+export function parseSortSidecar(text: string, valid: readonly string[]): Record<string, string> | null {
+  if (!text.trim()) return Object.create(null) as Record<string, string>;
+  let v: unknown;
+  try { v = JSON.parse(text); } catch { return null; }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const out = Object.create(null) as Record<string, string>;
+  for (const [k, m] of Object.entries(v as Record<string, unknown>)) if (typeof m === "string" && valid.includes(m)) out[k] = m;
+  return out;
+}
+
 // ------------------------------------------------------------ bundles ----
 
 /** Same pattern the bundle builder rewrites (stash-package.ts), linear. */
@@ -868,6 +907,13 @@ export interface ConvertReport {
   /** Round 10: locked files changed after they were converted (on another
    *  device?): left where they are, not moved aside with the old copy. */
   changedAfter?: number;
+  /** 0.648.0 (blind review C2-1): the tidy-up stopped because Obsidian was
+   *  still indexing the vault (nothing removed yet). */
+  indexBusy?: boolean;
+  /** 0.648.0 (blind review C2-4): plain files OUTSIDE the folder (attached
+   *  files only its notes used) moved to the trash, where they stay readable
+   *  until it's emptied. A count only, never names. */
+  trashedOutside?: number;
 }
 
 /** The outcome, in words. Pure, for the unit test. */
@@ -876,7 +922,12 @@ export function convertOutcomeWords(name: string, r: ConvertReport): string {
   if (r.unpurged) parts.push(`${plural(r.unpurged, "plain file", "plain files")} couldn't be removed (changed meanwhile, or in use) and ${r.unpurged === 1 ? "is" : "are"} still there in plain text. Check the folder.`);
   if (r.unparked) parts.push(`${plural(r.unparked, "old locked file", "old locked files")} couldn't be moved aside and ${r.unparked === 1 ? "stays" : "stay"} where ${r.unparked === 1 ? "it was" : "they were"} (still encrypted).`);
   if (r.unpurgedOutside) parts.push(`${plural(r.unpurgedOutside, "plain file", "plain files")} outside the folder that only its notes used couldn't be removed and ${r.unpurgedOutside === 1 ? "is" : "are"} still there in plain text.`);
+  if (r.trashedOutside) parts.push(`${plural(r.trashedOutside, "plain file", "plain files")} outside the folder that only its notes used ${r.trashedOutside === 1 ? "was" : "were"} moved to the trash, where ${r.trashedOutside === 1 ? "it stays" : "they stay"} readable until the trash is emptied.`);
   if (r.changedAfter) parts.push(`${plural(r.changedAfter, "locked file", "locked files")} changed after ${r.changedAfter === 1 ? "it was" : "they were"} converted (on another device?), so ${r.changedAfter === 1 ? "it's" : "they're"} left where ${r.changedAfter === 1 ? "it was" : "they were"}, still encrypted, and not put with the old copy: ${r.changedAfter === 1 ? "it holds" : "they hold"} changes the secure folder doesn't have (named “_changed-…”). Don't delete ${r.changedAfter === 1 ? "it" : "them"}: Encryption settings → the folder → “Locked files from another device” unlocks ${r.changedAfter === 1 ? "it" : "them"} into another folder.`);
-  if (r.unfinished) parts.push("Tidying up stopped part-way, so the old plain notes may still be there: finish it in Encryption settings → the folder → Finish converting.");
+  if (r.unfinished) {
+    parts.push(r.indexBusy
+      ? "Obsidian was still indexing the vault, so the old plain notes haven't been removed yet: in a minute, finish it in Encryption settings → the folder → Finish converting."
+      : "Tidying up stopped part-way, so the old plain notes may still be there: finish it in Encryption settings → the folder → Finish converting.");
+  }
   return parts.join(" ");
 }

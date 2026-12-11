@@ -8,10 +8,13 @@ import { settleNewTab } from "./view-helpers";
 import { notify } from "./notify";
 import { focusKey, titleFromText, type FocusNote, type FocusService } from "./focus-service";
 import { dayKey, formatSpent, type FocusMode } from "./focus-time";
-import { parseDueString } from "./due-warmth";
+import { endOfLocalDay, parseDueString } from "./due-warmth";
 import { formatDateOnly, formatDateTime } from "./format";
 
 interface FocusViewState { single?: boolean }
+
+/** 0.651.0: device-local; the newest earlier day seen with a list (only moves forward). */
+const LAST_LIST_DAY_KEY = "stashpad-focus-last-list-day";
 
 const plural = (n: number, w: string): string => `${n} ${w}${n === 1 ? "" : "s"}`;
 
@@ -24,6 +27,10 @@ const plural = (n: number, w: string): string => `${n} ${w}${n === 1 ? "" : "s"}
  *  - "One at a time" hides the list and shows just the current task, big, with
  *    Done & next / Skip.
  *  - Unfinished tasks from earlier days show as a carry-over banner.
+ *  - 0.651.0: layout is header → timer → add strip (Add tasks + "bring back")
+ *    → list. The bring-back banner also offers the repeating tasks ticked on
+ *    your last list day (rolled forward, so "done" for that day and otherwise
+ *    gone the next morning), so a routine list comes back in one click.
  *
  *  The timer itself lives in FocusService (plugin-level), so closing this tab
  *  doesn't stop it; the status bar keeps ticking. */
@@ -112,14 +119,38 @@ export class StashpadFocusView extends ItemView {
 
   // ---- data ----
 
-  private lists(): { today: FocusNote[]; open: FocusNote[]; done: FocusNote[]; carry: FocusNote[] } {
+  private lists(): { today: FocusNote[]; open: FocusNote[]; done: FocusNote[]; carry: FocusNote[]; rolled: FocusNote[]; lastDay: string | null } {
     if (!this.notes) this.notes = this.svc.collectNotes();
     const todayKey = dayKey(Date.now());
     const today = this.svc.sortToday(this.notes.filter((n) => n.focusDate === todayKey));
     const carry = this.notes
       .filter((n) => n.focusDate != null && n.focusDate < todayKey && !n.done)
       .sort((a, b) => (a.focusDate ?? "").localeCompare(b.focusDate ?? "") || a.title.localeCompare(b.title));
-    return { today, open: today.filter((n) => !n.done), done: today.filter((n) => n.done), carry };
+    // 0.651.0: the most recent earlier day that had a list, and its repeating
+    // tasks that were ticked there (rolled forward: done for that day, not
+    // completed). They'd otherwise vanish from Focus the next morning.
+    // The banner must not walk back through history when that day's tasks
+    // are moved or cleared, so the day is remembered (device-local) and only
+    // ever moves forward: the newest earlier day this device has seen a list on.
+    // A stored day of today or later (clock was ahead, or a time-zone change)
+    // is ignored rather than blocking every real day until time catches up.
+    const stored = this.lastListDay();
+    let lastDay = stored != null && stored < todayKey ? stored : null;
+    for (const n of this.notes) if (n.focusDate != null && n.focusDate < todayKey && (lastDay == null || n.focusDate > lastDay)) lastDay = n.focusDate;
+    if (lastDay != null && lastDay !== stored) this.app.saveLocalStorage(LAST_LIST_DAY_KEY, lastDay);
+    // Only repeats that are DUE again by today: ticking rolled `due` forward
+    // from the old due date, so re-ticking a weekly task early would skip a week.
+    // Parsed in LOCAL time: a rolled timed due is stored as UTC ISO, so the
+    // first 10 characters can be the wrong day. Unreadable dues count as due.
+    const endToday = endOfLocalDay(Date.now());
+    const dueByToday = (n: FocusNote): boolean => {
+      if (n.due == null) return true;
+      const ms = /^\d+$/.test(n.due.trim()) ? Number(n.due) : parseDueString(n.due);
+      return !Number.isFinite(ms) || ms <= endToday;
+    };
+    const rolled = lastDay == null ? []
+      : this.svc.sortToday(this.notes.filter((n) => n.focusDate === lastDay && n.repeats && n.done && !n.completed && dueByToday(n)));
+    return { today, open: today.filter((n) => !n.done), done: today.filter((n) => n.done), carry, rolled, lastDay };
   }
 
   // ---- render ----
@@ -132,11 +163,11 @@ export class StashpadFocusView extends ItemView {
     this.clockEls = [];
     this.structKey = this.computeStructKey();
 
-    const { today, open, done, carry } = this.lists();
+    const { today, open, done, carry, rolled, lastDay } = this.lists();
     const st = this.svc.state;
     // 0.583.0: real first-line titles for on-screen notes the render cache
     // doesn't know yet (emits one change → re-render when any title differs).
-    void this.svc.warmTitles([...today, ...carry]);
+    void this.svc.warmTitles([...today, ...carry, ...rolled]);
 
     // ---- header ----
     const bar = root.createDiv({ cls: "stashpad-focus-bar" });
@@ -151,16 +182,15 @@ export class StashpadFocusView extends ItemView {
       cls: "stashpad-focus-summary",
       text: today.length ? `${done.length}/${today.length} done · ${formatSpent(trackedToday)} tracked` : "",
     });
+    // 0.651.0: in list view adding moved below the timer; One at a time has
+    // no add strip, so it keeps the button here.
     const actions = bar.createDiv({ cls: "stashpad-focus-actions" });
-    this.button(actions, "plus", "Add tasks", "Search notes and tasks to add to today", () => this.openPicker(), true);
+    if (this.single) this.button(actions, "plus", "Add tasks", "Search notes and tasks to add to today", () => this.openPicker(), !this.svc.state && !open.length);
     this.button(actions, this.single ? "list" : "crosshair", this.single ? "Show list" : "One at a time",
       this.single ? "Show the whole list" : "Show just the current task", () => { this.single = !this.single; this.persist(); this.render(); });
     this.button(actions, "settings-2", "", "Timer settings", () => { this.showSettings = !this.showSettings; this.render(); });
 
     if (this.showSettings) this.renderSettings(root);
-
-    // ---- carry-over ----
-    if (carry.length && !this.single) this.renderCarry(root, carry);
 
     // ---- timer card ----
     if (st) this.chosenKey = null; // a running/paused timer supersedes the "Choose task" pick
@@ -174,12 +204,14 @@ export class StashpadFocusView extends ItemView {
 
     if (this.single) return;
 
+    // ---- add strip (0.651.0: below the timer, above the list) ----
+    const add = root.createDiv({ cls: "stashpad-focus-add" });
+    this.button(add, "plus", "Add tasks", "Search notes and tasks to add to today", () => this.openPicker(), true);
+    if (carry.length || rolled.length) this.renderCarry(add, carry, rolled, lastDay);
+
     // ---- list ----
     if (!today.length) {
-      const empty = root.createDiv({ cls: "stashpad-focus-empty" });
-      empty.createDiv({ text: "Nothing on today's list yet." });
-      const b = empty.createEl("button", { cls: "mod-cta", text: "Add tasks…" });
-      b.onclick = () => this.openPicker();
+      root.createDiv({ cls: "stashpad-focus-empty", text: "Nothing on today's list yet." });
       return;
     }
     const list = root.createDiv({ cls: "stashpad-focus-list" });
@@ -225,23 +257,46 @@ export class StashpadFocusView extends ItemView {
     });
   }
 
-  private renderCarry(root: HTMLElement, carry: FocusNote[]): void {
-    const box = root.createDiv({ cls: "stashpad-focus-carry" });
+  /** 0.651.0: "bring back" banner: unfinished tasks from earlier days plus the
+   *  repeating tasks ticked on the last list day. Bringing them back puts them
+   *  on today's list (a rolled task starts the day unticked again). */
+  private renderCarry(host: HTMLElement, carry: FocusNote[], rolled: FocusNote[], lastDay: string | null): void {
+    const all = [...carry, ...rolled.filter((r) => !carry.includes(r))];
+    const box = host.createDiv({ cls: "stashpad-focus-carry" });
     const head = box.createDiv({ cls: "stashpad-focus-carry-head" });
-    head.createSpan({ text: `${plural(carry.length, "unfinished task")} from earlier days` });
+    const parts: string[] = [];
+    if (carry.length) parts.push(plural(carry.length, "unfinished task"));
+    if (rolled.length) parts.push(plural(rolled.length, "repeating task") + " you ticked");
+    const when = lastDay ? this.dayLabel(lastDay) : "";
+    head.createSpan({ text: `From earlier lists${when ? ` (last: ${when})` : ""}: ${parts.join(", ")}` });
     const acts = head.createDiv({ cls: "stashpad-focus-actions" });
-    this.button(acts, "arrow-down-to-line", "Move all to today", "Put them on today's list", () => void this.svc.setFocus(carry.map((n) => n.file), true));
+    this.button(acts, "rotate-ccw", "Bring all back", "Put them all on today's list", () => void this.svc.setFocus(all.map((n) => n.file), true));
     this.button(acts, this.showCarry ? "chevron-up" : "chevron-down", this.showCarry ? "Hide" : "Show", "List them", () => { this.showCarry = !this.showCarry; this.render(); });
-    this.button(acts, "x", "Clear", "Take them off the list (they stay tasks; undo with the Stashpad undo)", () => void this.svc.setFocus(carry.map((n) => n.file), false));
+    this.button(acts, "x", "Clear", "Take them off the list (they stay tasks; undo with the Stashpad undo)", () => void this.svc.setFocus(all.map((n) => n.file), false));
     if (!this.showCarry) return;
     const list = box.createDiv({ cls: "stashpad-focus-carry-list" });
-    for (const n of carry) {
+    for (const n of all) {
       const row = list.createDiv({ cls: "stashpad-focus-carry-row" });
       const t = row.createSpan({ cls: "stashpad-focus-row-title", text: n.title || "Untitled" });
       t.onclick = () => this.openNote(n);
-      row.createSpan({ cls: "stashpad-focus-meta", text: `${n.focusDate} · ${this.folderName(n.folder)}` });
-      this.button(row, "arrow-down-to-line", "Today", "Move to today", () => void this.svc.setFocus([n.file], true));
+      const ticked = !carry.includes(n);
+      const day = n.focusDate ? this.dayLabel(n.focusDate) : "";
+      row.createSpan({ cls: "stashpad-focus-meta", text: `${ticked ? `repeats · ticked ${day}` : day} · ${this.folderName(n.folder)}` });
+      this.button(row, "arrow-down-to-line", "Today", "Put it on today's list", () => void this.svc.setFocus([n.file], true));
     }
+  }
+
+  /** The newest earlier day this device has seen a Focus list on, or null. */
+  private lastListDay(): string | null {
+    const v: unknown = this.app.loadLocalStorage(LAST_LIST_DAY_KEY);
+    return typeof v === "string" ? v : null;
+  }
+
+  /** "Mon, Dec 8" for a YYYY-MM-DD day key (local date, no time-zone shift). */
+  private dayLabel(day: string): string {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+    if (!m) return day;
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
   }
 
   private folderName(folder: string): string { return folder.split("/").pop() || folder || "/"; }
@@ -302,8 +357,6 @@ export class StashpadFocusView extends ItemView {
       if (this.single && nextUp) this.button(ctl, "arrow-right", "Skip", `Switch to “${nextUp.title}”`, () => void this.svc.start(nextUp));
     } else if (target) {
       this.button(ctl, "play", "Start", `Start timing “${target.title}”`, () => void this.svc.start(target), true);
-    } else {
-      this.button(ctl, "plus", "Add tasks", "Search notes and tasks to add to today", () => this.openPicker(), true);
     }
 
     // 0.583.0: One at a time — pick which open task to focus on.

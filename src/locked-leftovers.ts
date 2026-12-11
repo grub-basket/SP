@@ -11,7 +11,7 @@ import type StashpadPlugin from "./main";
 import { notify } from "./notify";
 import {
   isGroupIndex, groupIdOf, isGroupId, openGroupIndex, lockedSubtreeOpensFully, groupSignature, findStoredTwice, sameBytes,
-  LOCKED_PARTS_DIR, OLD_BUNDLES_DIR, STASHOLD_EXT, SPLIT_TMP_EXT, FOREIGN_TMP_STALE_MS,
+  LOCKED_PARTS_DIR, OLD_BUNDLES_DIR, STASHOLD_EXT, SPLIT_TMP_EXT, FOREIGN_TMP_STALE_MS, killedWriteTempOld,
 } from "./locked-group";
 import { isEncryptedStash } from "./stash-crypto";
 import { isConflictCopy } from "./conflict-copy";
@@ -111,9 +111,15 @@ export async function scanLeftovers(plugin: StashpadPlugin, folder: string, key:
     // (unreadable, empty, damaged, cut short) may name a group, so nothing
     // is called unused while one exists.
     const oneFile = !!h && !isGroupIndex(h) && isEncryptedStash(h);
+    // Fix review: what a killed write left at a temp's path (an empty file,
+    // or a cut-short start of the index header, all of it read), with no
+    // change for over a day (created or modified on this device), is known
+    // garbage: it no longer blinds the whole scan, and goes as a dropped
+    // split (the file only, to the trash, with Undo).
+    const garbageOld = ext === SPLIT_TMP_EXT && !id && await killedWriteTempOld(a, p, h, now);
     // Re-review: a temp index is always a split index, so one-file bytes in
     // a `.stashsplit` are unknown too.
-    if (!id && (!oneFile || ext === SPLIT_TMP_EXT)) facts.unreadable = true;
+    if (!id && (!oneFile || ext === SPLIT_TMP_EXT) && !garbageOld) facts.unreadable = true;
     if (ext === STASHOLD_EXT) {
       const b = p.slice(p.lastIndexOf("/") + 1, -(STASHOLD_EXT.length + 1));
       const nameId = isGroupId(b.slice(0, 32)) && !/^[0-9a-f]/.test(b.slice(32)) ? b.slice(0, 32) : null;
@@ -153,6 +159,7 @@ export async function scanLeftovers(plugin: StashpadPlugin, folder: string, key:
           blobSameGroup: same,
           parkedThere: !!id && await a.exists(`${dir ? `${dir}/` : ""}${OLD_BUNDLES_DIR}/${id}.${STASHOLD_EXT}`),
           foreignFresh: !(id && ctx.ours(id)) && (m === null || now - m < FOREIGN_TMP_STALE_MS),
+          ...(garbageOld ? { garbageOld: true } : {}),
         });
       }
       continue;
@@ -253,7 +260,12 @@ async function snapshot(plugin: StashpadPlugin, p: string, budget: { left: numbe
 /** Move the items to the trash (folders whole), tidy the `_locked` /
  *  `_old-bundles` folders that leaves empty (never recursively), drop the
  *  registry lines of locked notes moved, and offer Undo. */
-async function trashItems(plugin: StashpadPlugin, folder: string, items: LeftoverItem[], redraw: () => void): Promise<{ moved: number; failed: number; undo: boolean }> {
+async function trashItems(plugin: StashpadPlugin, folder: string, items: LeftoverItem[], redraw: () => void,
+  /** 0.648.0 (review round 1): what still qualifies NOW (a fresh look), for
+   *  Redo. Without it Redo moved the same paths again whatever had synced in
+   *  since the Undo (a remainder, damage), past the rules. */
+  rescan: () => Promise<LeftoverItem[]> = async () => items,
+): Promise<{ moved: number; failed: number; undo: boolean }> {
   const app = plugin.app, a = app.vault.adapter;
   const budget = { left: UNDO_LIMIT_BYTES };
   let snaps: Snap[] | null = [];
@@ -265,10 +277,11 @@ async function trashItems(plugin: StashpadPlugin, folder: string, items: Leftove
   const paths = items.flatMap((i) => i.paths);
   const prevReg = (plugin.settings.lockedSubtrees ?? []).filter((e) => paths.includes(e.blob));
   let moved = 0, failed = 0;
-  const run = async (): Promise<void> => {
+  const run = async (list: LeftoverItem[] = items): Promise<void> => {
     moved = 0; failed = 0;
     const gone = new Set<string>();
-    for (const it of items) {
+    const paths = list.flatMap((i) => i.paths);
+    for (const it of list) {
       // 0.647.0 (review low): in order, and the rest of an item stays when
       // one of its files won't move (a stored-twice index that stays keeps
       // its parts, sidecar and registry line, so it isn't left broken).
@@ -324,7 +337,11 @@ async function trashItems(plugin: StashpadPlugin, folder: string, items: Leftove
         }
         redraw();
       },
-      redo: run,
+      // 0.648.0 (review round 1): only what a fresh look still allows.
+      redo: async () => {
+        const still = new Set((await rescan()).map(itemSig));
+        await run(items.filter((i) => still.has(itemSig(i))));
+      },
     });
   }
   return { moved, failed, undo: !!snaps && moved > 0 };
@@ -358,12 +375,21 @@ class LeftoverModal extends Modal {
 
 /** Settings → the folder → "Clean up leftovers…", the post-split offer and
  *  the command. */
+/** Review round 2 (pair d): a secure folder (or inside one), however this
+ *  device knows it: the settings entry, the key's own mark (which also reads
+ *  this device's remembered Home marks and isn't fooled by a differently
+ *  spelled settings entry), or the held markers. */
+function secureForCleanUp(plugin: StashpadPlugin, f: string): boolean {
+  return !!plugin.settings.folderEncPrefs?.[f]?.secure || plugin.encryption.isSecureFolderKey(f) || !!plugin.secureFolderOf(f);
+}
+
 export async function openCleanUpLeftovers(plugin: StashpadPlugin, folder: string, redraw: () => void = () => undefined): Promise<void> {
   const f = clean(folder);
   const name = baseName(f);
-  if (plugin.settings.folderEncPrefs?.[f]?.secure) { notify("Secure folders don't keep these leftovers."); return; }
+  if (secureForCleanUp(plugin, f)) { notify("Secure folders don't keep these leftovers."); return; }
   if (!plugin.encryption.hasOwnFolderKey(f)) { notify(`“${name}” has no key of its own.`); return; }
   const refuse = (): boolean => {
+    if (secureForCleanUp(plugin, f)) { notify(`“${name}” is a secure folder now.`); return true; }
     if (isSplitting(f)) { notify(`“${name}” is being split into separate files. Clean up once that's done.`); return true; }
     if (isConverting(f)) { notify(`“${name}” is being converted to a secure folder.`); return true; }
     return false;
@@ -390,7 +416,14 @@ export async function openCleanUpLeftovers(plugin: StashpadPlugin, folder: strin
             const shown = new Set(first.plan.remove.map(itemSig));
             const act = again.plan.remove.filter((i) => shown.has(itemSig(i)));
             if (!act.length) { notify(`Nothing left to clean up in “${name}”.`); redraw(); return; }
-            const r = await trashItems(plugin, f, act, redraw);
+            // Redo looks again the same way (refusals, busy, the rules).
+            const rescan = async (): Promise<LeftoverItem[]> => {
+              if (refuse()) return [];
+              const k = key ? await plugin.ensureFolderUnlocked(f) : null;
+              try { const s = await scanLeftovers(plugin, f, k); return s.plan.busy ? [] : s.plan.remove; }
+              finally { k?.fill(0); }
+            };
+            const r = await trashItems(plugin, f, act, redraw, rescan);
             const skipped = first.plan.remove.length - act.length;
             notify(`Moved ${r.moved} leftover${r.moved === 1 ? "" : "s"} from “${name}” to the trash.${r.failed ? ` ${r.failed} couldn't be moved and stay where they are.` : ""}${skipped > 0 ? ` ${skipped} changed since you looked and stay.` : ""}${r.undo ? " Undo (in the folder's view) puts them back." : ""}`, r.failed ? 15000 : undefined);
           } catch (e) {
@@ -455,26 +488,41 @@ export async function leftoversForRemoval(plugin: StashpadPlugin): Promise<Remov
     const base = file.path.slice(file.path.lastIndexOf("/") + 1);
     if (ext === STASHOLD_EXT && oneFile && !/-unread/i.test(base)) out.oldCopies.push(file.path);
   }
-  if (!blind && !foreignBusy) {
-    for (const fo of app.vault.getAllFolders()) {
-      const id = fo.name;
-      if (!isGroupId(id) || fo.parent?.name !== LOCKED_PARTS_DIR || named.has(id)) continue;
-      // Created/modified, folder included (parts MOVED in keep old times).
-      const newest = await partsNewest(plugin, fo.path);
-      if (newest !== null && now - newest >= ORPHAN_PARTS_MIN_AGE_MS) out.partDirs.push(fo.path);
+  for (const fo of app.vault.getAllFolders()) {
+    const id = fo.name;
+    if (!isGroupId(id) || fo.parent?.name !== LOCKED_PARTS_DIR || named.has(id)) continue;
+    // Created/modified, folder included (parts MOVED in keep old times).
+    const newest = await partsNewest(plugin, fo.path);
+    if (newest !== null && now - newest >= ORPHAN_PARTS_MIN_AGE_MS) {
+      // Never listed for the trash while a file can't be read (it may name
+      // them) or another device is splitting.
+      if (!blind && !foreignBusy) out.partDirs.push(fo.path);
     }
+    // Review round 2 (pair d): a young one is left alone by the clean-up AND
+    // stops the removal (it erased the key anyway, and the locked file that
+    // names these pieces could then never be opened when it arrived). Fix
+    // review: counted even when a file can't be read (that made the whole
+    // scan "blind" and let the removal through), and when the pieces' times
+    // can't be read (age unknown: refuse rather than guess).
+    else out.fresh = (out.fresh ?? 0) + 1;
   }
-  for (const k of Object.keys(out) as (keyof RemovalLeftovers)[]) out[k].sort();
+  for (const k of ["oldCopies", "sidecars", "claims", "partDirs"] as const) out[k].sort();
+  if (foreignBusy) out.busy = true;
   return out;
 }
 
 /** Move the removal leftovers to the trash (re-listed now: only what still
  *  qualifies), tidy emptied `_locked` / `_old-bundles` folders. Never needs a
  *  key; never throws. */
-export async function trashLeftoversForRemoval(plugin: StashpadPlugin): Promise<{ moved: number; failed: number }> {
+export async function trashLeftoversForRemoval(plugin: StashpadPlugin): Promise<{ moved: number; failed: number; busy?: boolean; fresh?: number }> {
   const a = plugin.app.vault.adapter;
   const r = await leftoversForRemoval(plugin);
   let moved = 0, failed = 0;
+  // 0.648.0 (review round 1): nothing while another device is splitting; the
+  // caller stops the removal on `busy` (it may have arrived since its own check).
+  // Review round 2 (pair d): nor while young pieces wait for their locked file.
+  if (r.busy) return { moved, failed, busy: true };
+  if (r.fresh) return { moved, failed, fresh: r.fresh };
   const all = [...r.oldCopies, ...r.sidecars, ...r.claims, ...r.partDirs];
   for (const p of all) { if (await trashPath(plugin.app, p)) moved++; else failed++; }
   const holders = new Set<string>();
@@ -510,7 +558,7 @@ export class CleanUpFolderPicker extends FuzzySuggestModal<string> {
   }
   getItems(): string[] {
     return this.plugin.encryption.ownKeyFolders()
-      .filter((f) => !this.plugin.settings.folderEncPrefs?.[f]?.secure && this.plugin.app.vault.getAbstractFileByPath(f) instanceof TFolder)
+      .filter((f) => !secureForCleanUp(this.plugin, f) && this.plugin.app.vault.getAbstractFileByPath(f) instanceof TFolder)
       .sort();
   }
   getItemText(f: string): string { const last = baseName(f); return last === f ? f : `${last}  —  ${f}`; }

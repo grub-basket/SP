@@ -2,6 +2,7 @@
 // 0.644.0 (D, group 1): what "Clean up leftovers…" may move to the trash and
 // what it keeps (src/locked-leftover-rules.ts), and the window's words.
 import { classifyLeftovers, leftoverWords, removalLeftoverWords, ORPHAN_PARTS_MIN_AGE_MS, type LeftoverFacts } from "../../src/locked-leftover-rules";
+import { killedWriteTempOld } from "../../src/locked-group";
 
 const assert = (globalThis as any).__assert as (c: boolean, m: string) => void;
 const eq = (globalThis as any).__eq as (a: unknown, b: unknown, m: string) => void;
@@ -162,9 +163,72 @@ const kinds = (p: ReturnType<typeof classifyLeftovers>) => ({
   f.opens = { "F/a.stashenc": true, "F/a (1).stashenc": true, "F/b.stashenc": true, "F/c.stashenc": true };
   eq(kinds(classifyLeftovers(f, NOW)).remove, [["stored-twice", "F/a (1).stashenc"], ["stored-twice", "F/b.stashenc", `F/_locked/${B}`]],
     "the conflict-named copy goes (its parts are shared, so they stay); of two splits the one with a sidecar stays and the other goes with its own parts");
-  // The copy that would stay doesn't open completely: the intact one stays instead.
+  // 0.648.0 (review round 1): the copy that stays is chosen the same way on
+  // every device; if it doesn't open completely HERE, nothing in its set goes
+  // (it may just be waiting for its parts), never the other one instead.
   f.opens = { "F/a.stashenc": true, "F/a (1).stashenc": true, "F/b.stashenc": true, "F/c.stashenc": false };
-  eq(kinds(classifyLeftovers(f, NOW)).remove, [["stored-twice", "F/a (1).stashenc"], ["stored-twice", "F/c.stashenc", `F/_locked/${C}`]], "the damaged copy goes, the whole one stays (even without a sidecar)");
+  eq(kinds(classifyLeftovers(f, NOW)).remove, [["stored-twice", "F/a (1).stashenc"]], "the keeper doesn't open completely here: nothing in that set goes");
+  // Two devices, each with its own split opening and the other's parts not
+  // there yet: they agree on the keeper (X, with the sidecar). On B (only Y
+  // opens) nothing goes; on A (X opens) Y goes. Never both.
+  {
+    const X = "a".repeat(32), Y = "b".repeat(32);
+    const g = base();
+    g.twice = [[{ path: "F/n.stashenc", id: X, primary: true }, { path: "F/n (1).stashenc", id: Y, primary: false }]];
+    g.refs = { [X]: [{ path: "F/n.stashenc", kind: "live" }], [Y]: [{ path: "F/n (1).stashenc", kind: "live" }] };
+    g.partDirs = [{ path: `F/_locked/${X}`, id: X, newest: NOW }, { path: `F/_locked/${Y}`, id: Y, newest: NOW }];
+    g.opens = { "F/n.stashenc": false, "F/n (1).stashenc": true };   // device B
+    eq(kinds(classifyLeftovers(g, NOW)).remove, [], "device B: its own copy opens, the keeper doesn't yet: nothing goes");
+    g.opens = { "F/n.stashenc": true, "F/n (1).stashenc": false };   // device A
+    eq(kinds(classifyLeftovers(g, NOW)).remove, [["stored-twice", "F/n (1).stashenc", `F/_locked/${Y}`]], "device A: the other copy goes; the keeper is the same one");
+  }
+  // Fix review: a garbage temp seen here for a day is a dropped split (the
+  // file only), and (scan side) it no longer sets `unreadable`.
+  {
+    const g = base();
+    g.tmps = [{ path: "F/n.stashsplit", id: null, blobThere: true, parkedThere: false, foreignFresh: false, garbageOld: true }];
+    eq(kinds(classifyLeftovers(g, NOW)).remove, [["dropped-split", "F/n.stashsplit"]], "garbage temp: the file alone goes");
+    g.tmps = [{ path: "F/n.stashsplit", id: null, blobThere: true, parkedThere: false, foreignFresh: false }];
+    g.unreadable = true;
+    eq(kinds(classifyLeftovers(g, NOW)).remove, [], "an unknown temp (not proven garbage) still stays");
+  }
+  // Fix review (scan side): which temps count as old killed-write garbage.
+  {
+    const DAY = 24 * 3600 * 1000;
+    const st = (size: number, mtime: number, ctime: number) => ({ stat: async () => ({ size, mtime, ctime }) });
+    const empty = new Uint8Array(0), cut = new TextEncoder().encode("STASH");
+    assert(await killedWriteTempOld(st(0, NOW - 2 * DAY, NOW - 2 * DAY), "t", empty, NOW), "empty, two days unchanged: garbage");
+    assert(await killedWriteTempOld(st(5, NOW - 2 * DAY, NOW - 2 * DAY), "t", cut, NOW), "cut-short header, two days: garbage");
+    assert(!(await killedWriteTempOld(st(0, NOW - 2 * DAY, NOW - 60_000), "t", empty, NOW)), "created here a minute ago (synced in, old modified time): not yet");
+    assert(!(await killedWriteTempOld(st(0, NOW - 60_000, NOW - 2 * DAY), "t", empty, NOW)), "modified a minute ago: not yet");
+    assert(!(await killedWriteTempOld(st(4096, NOW - 2 * DAY, NOW - 2 * DAY), "t", cut, NOW)), "a short read of a bigger file: not");
+    assert(!(await killedWriteTempOld({ stat: async () => null }, "t", empty, NOW)), "no stat: not");
+    assert(!(await killedWriteTempOld({ stat: async () => { throw new Error("EIO"); } }, "t", empty, NOW)), "stat fails: not");
+    assert(!(await killedWriteTempOld(st(0, NaN, NOW - 2 * DAY), "t", empty, NOW)), "a time missing: not");
+    assert(!(await killedWriteTempOld(st(0, NOW - 2 * DAY, NOW - 2 * DAY), "t", null, NOW)), "nothing read: not");
+  }
+  // Fix review: the keeper rule is one shared function (Clean up and the
+  // unlock's stored-twice refusal ask the same question).
+  {
+    const { storedTwiceKeeper } = await import("../../src/locked-leftover-rules");
+    eq(storedTwiceKeeper([{ path: "F/n (1).stashenc", primary: false }, { path: "F/n.stashenc", primary: false }])?.path, "F/n.stashenc", "no sidecar anywhere: the name without a conflict suffix");
+    eq(storedTwiceKeeper([{ path: "F/n.stashenc", primary: false }, { path: "F/n (1).stashenc", primary: true }])?.path, "F/n (1).stashenc", "the one with the sidecar wins");
+    eq(storedTwiceKeeper([{ path: "F/b.stashenc", primary: false }, { path: "F/a.stashenc", primary: false }])?.path, "F/a.stashenc", "else the first by path");
+    eq(storedTwiceKeeper([]), null, "nothing: null");
+  }
+  // 0.648.0 (review round 1): an old copy whose group nothing names yet, but
+  // whose parts folder is recent (a remainder still syncing in): kept.
+  {
+    const G = "c".repeat(32);
+    const g = base();
+    g.oldCopies = [{ path: `F/_old-bundles/${G}.stashold`, id: G, isIndex: false }];
+    g.partDirs = [{ path: `F/_locked/${G}`, id: G, newest: NOW - 1000 }];
+    eq(kinds(classifyLeftovers(g, NOW)).remove, [], "parts of its group still arriving: the old copy stays");
+    g.partDirs = [{ path: `F/_locked/${G}`, id: G, newest: null }];
+    eq(kinds(classifyLeftovers(g, NOW)).remove, [], "parts of unknown age: the old copy stays");
+    g.partDirs = [{ path: `F/_locked/${G}`, id: G, newest: NOW - 8 * 24 * 3600 * 1000 }];
+    eq(kinds(classifyLeftovers(g, NOW)).remove.map((r) => r[0]).sort(), ["old-copy", "orphan-parts"], "a week on with nothing naming the group: both go");
+  }
   // Neither opens completely, or not checked: nothing in the set goes.
   f.opens = { "F/a.stashenc": null, "F/a (1).stashenc": false, "F/b.stashenc": false, "F/c.stashenc": false };
   eq(kinds(classifyLeftovers(f, NOW)).remove, [], "no copy that opens completely: both stay");
