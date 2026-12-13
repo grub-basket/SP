@@ -27,7 +27,9 @@ export type ReactionMap = Record<string, string[]>;
  *  format `{ "<emoji>": ["<id>"] }` for notes reacted before the switch. */
 export function readReactions(fm: Record<string, unknown> | undefined | null): ReactionMap {
   const raw = fm?.reactions;
-  const out: ReactionMap = {};
+  // No prototype: a hand-edited "constructor:x" found Object's own one and threw,
+  // which stopped the whole list drawing (0.653.38, review (p) r1 L6).
+  const out = Object.create(null) as ReactionMap;
   const add = (emoji: string, id: string): void => {
     if (!emoji || !id) return;
     (out[emoji] ??= []);

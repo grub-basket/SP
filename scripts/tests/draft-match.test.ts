@@ -77,3 +77,12 @@ __eq(wordDiff("can’t be made", "can't be made #bugs"),
   [{ type: "same", text: "can't be made" }, { type: "add", text: "#bugs" }], "curly vs straight quote is the same word");
 __eq(wordDiff("old words here", "here"), [{ type: "del", text: "old words" }, { type: "same", text: "here" }], "draft-only words are 'del'");
 __eq(wordDiff("a b", "c d", 3), null, "over the cell cap: null");
+
+// 0.653.41 (phase 2 review (m) round 13 M1): an undone send no longer counts as sent.
+{
+  const { withoutSend } = await import("../../src/draft-match");
+  __eq(withoutSend(["Can’t call the bank", "buy milk"], "Can't call the bank"), ["buy milk"], "the undone send goes, others stay");
+  __eq(withoutSend(["one\ntwo\nthree"], "one\n\ntwo"), [], "a split's parts are the start of what was sent");
+  __eq(withoutSend(["buy"], "buy milk"), ["buy"], "a shorter earlier send doesn't match it");
+  __eq(withoutSend(["buy"], "  "), ["buy"], "no text: nothing forgotten");
+}

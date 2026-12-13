@@ -157,6 +157,10 @@ export const RESERVED_FRONTMATTER: readonly string[] = [
   // 0.78.1: task scheduling/assignment — Stashpad-managed, so clones /
   // templates must not carry someone else's due date or assignees.
   "due", "assignedTo", "assignedBy",
+  // 0.653.10 (review (o) H1): a repeating task's spawned occurrence / archive
+  // snapshot names the note it came from, so un-completing that note can take
+  // the copy back. A clone carrying it would be taken back in its place.
+  "spawnedFrom", "archivedFrom", "occurrenceSig",
   // 0.237.0: visual obscuring ("blurred until tapped"). Stashpad-managed, so a
   // clone or template must not silently inherit someone else's hidden state —
   // inheriting it the WRONG way (a note that should be blurred arriving
@@ -360,6 +364,24 @@ export function matchesObsidianIgnore(path: string, filters: string[] | undefine
  *  turns the closing quote into \" and breaks the whole block). */
 export function yamlQuote(v: string): string {
   return `"${v.replace(/[\r\n]+/g, " ").replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+/** Phase 2 (k), 0.653.0: a value for a text-built `key: value` line, left bare
+ *  when YAML reads it back as the same text (a minted id, an ISO date) and
+ *  double-quoted otherwise. `parent:` and `created:` were written bare, so a
+ *  note id like `@smith2020` broke the new note's whole frontmatter, `#a`
+ *  read back as null (the note was moved to Home), and a hand-edited
+ *  `created` such as `a: b` or `x # y` broke or cut it. */
+export function yamlScalar(v: string): string {
+  return /^[A-Za-z0-9_][A-Za-z0-9_.:+-]*$/.test(v) && !/:$/.test(v) && !/^(null|true|false|yes|no|on|off|y|n)$/i.test(v)
+    // 0.653.1 (phase 2 (k) round 2): and not number-shaped. Obsidian reads
+    // frontmatter with YAML's core schema, so a bare `234e5` came back as
+    // 23400000, `22e527` as Infinity (readId: null) and `0123` as 123: an older
+    // id like that gave a reply or clone a parent no note has. All-digit ids
+    // are quoted too, as numeric-id-quote.ts already does for existing notes.
+    && !/^(?:[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?|0x[0-9a-fA-F]+|0o[0-7]+)$/.test(v)
+    ? v
+    : yamlQuote(v);
 }
 
 /** 0.273.1: the ONE way to flip a task's completion in frontmatter. Also

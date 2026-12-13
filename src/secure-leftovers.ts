@@ -71,7 +71,9 @@ export function isOkfIndexText(text: string): boolean {
   if (typeof text !== "string") return false;
   const fm = frontmatterLines(text);
   if (!fm || fm.get("type") !== "index") return false;
-  if (!/\(OKF index\)$/.test(fm.get("title") ?? "")) return false;
+  // 0.653.20: the title is quoted now (a folder name like `[Work]` or `#ideas`
+  // broke the YAML); older indexes have it bare.
+  if (!/\(OKF index\)["']?$/.test(fm.get("title") ?? "")) return false;
   // 0.648.0 (review round 1): only an index with nothing added. It used to
   // count as Stashpad's if the legend line was anywhere in it, so text the
   // person wrote into index.md went to the trash with it. Now, like the

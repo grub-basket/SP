@@ -33,6 +33,28 @@ export interface RenderEntry {
    *  that contains `obsidian://` without it predates the deep-link fix (links cut
    *  at `_`/`*`, `&note` shown as `¬e`) and is re-rendered on next view. */
   dlX?: number;
+  /** 0.653.58: the notes whose text is in `html` (`![[Note]]`, nested ones too).
+   *  One that wasn't found is "?" and its link. */
+  embeds?: string[];
+}
+
+/** `html` holds other notes' text. Such a render is never written to disk. */
+export const holdsEmbeds = (e: RenderEntry): boolean => !!e.html?.includes("internal-embed");
+/** The entry without its render: the note's own text stays (titles use it), and
+ *  it's drawn anew when it's next shown. */
+export const withoutRender = (e: RenderEntry): RenderEntry => ({ mtime: -1, text: e.text, attachments: e.attachments, html: "", dlX: e.dlX });
+
+/** The notes embedded in a rendered body (see RenderEntry.embeds). */
+export function embeddedPaths(el: HTMLElement, sourcePath: string, resolve: (link: string, from: string) => string | null): string[] {
+  const at = new Map<Element, string>(), out = new Set<string>();
+  el.querySelectorAll(".internal-embed[src]").forEach((e) => { // outer ones come first
+    const src = e.getAttribute("src") ?? "", outer = e.parentElement?.closest(".internal-embed[src]");
+    const link = src.split("#")[0], from = (outer && at.get(outer)) || sourcePath;
+    const path = link ? resolve(link, from) : from;
+    if (path) at.set(e, path);
+    out.add(path ?? `?${link}`);
+  });
+  return [...out];
 }
 
 /** Bump when the deep-link render rules change (see `dlX`). Only renders whose
@@ -112,6 +134,23 @@ export class NoteBodyRenderer {
     if (this.renderCache.ready) await this.renderCache.ready;
     const cached = this.renderCache.get(file.path);
     if (isFreshEntry(cached, file.stat.mtime)) { perf.record("render.row.cacheHit", 0); return cached; }
+    // 0.653.58 (review (r) r1 M3): the file's time is taken BEFORE the read, and
+    // it's done again when the note, or one embedded in it, changed meanwhile.
+    // Old text used to be stored under the new time, and stayed.
+    let last: RenderEntry | null = null;
+    for (let tries = 0; ; tries++) {
+      const mtime = file.stat.mtime, began = this.renderCache.changeMark?.() ?? 0;
+      const entry = await this.renderFile(file, mtime, last);
+      const steady = file.stat.mtime === mtime && !this.renderCache.changedSince?.(entry.embeds ?? [], began);
+      if (steady) this.renderCache.set(file.path, entry);
+      if (steady || tries >= 3) return entry;
+      last = file.stat.mtime !== mtime && !entry.embeds?.length ? entry : null;
+    }
+  }
+
+  /** `last`: what was just rendered; its html is kept when the text is the same
+   *  (only a property changed). */
+  private async renderFile(file: TFile, mtime: number, last: RenderEntry | null): Promise<RenderEntry> {
     // Cache miss / stale entry. Read + parse + render into a detached div
     // and stash the result before returning. 0.81.1: split the body READ
     // (network I/O on a share) from the markdown RENDER (CPU) so the
@@ -119,12 +158,18 @@ export class NoteBodyRenderer {
     const md = await perf.timeAsync("render.row.read", () => this.host.app.vault.cachedRead(file));
     const raw = this.host.stripFrontmatter(md);
     const { text, attachments } = this.splitAttachments(raw);
+    if (last && last.text === text) return { ...last, mtime, attachments };
     const detached = createDiv({ cls: "stashpad-note-text" });
-    await perf.timeAsync("render.row.markdown", () => this.renderMarkdown(text, detached, file.path));
-    const html = detached.innerHTML;
-    const entry: RenderEntry = { mtime: file.stat.mtime, text, attachments, html, dlX: DEEP_LINK_RENDER_VERSION };
-    this.renderCache.set(file.path, entry);
-    return entry;
+    const comp = this.renderScope();
+    try {
+      await perf.timeAsync("render.row.markdown", () => this.renderMarkdown(text, detached, file.path, comp));
+      return { mtime, text, attachments, html: detached.innerHTML, dlX: DEEP_LINK_RENDER_VERSION, embeds: this.embedsIn(detached, file.path) };
+    } finally { comp.unload(); }
+  }
+
+  private embedsIn(el: HTMLElement, path: string): string[] | undefined {
+    const found = embeddedPaths(el, path, (link, from) => this.host.app.metadataCache.getFirstLinkpathDest(link, from)?.path ?? null);
+    return found.length ? found : undefined;
   }
 
   /** 0.159.0: seed the render cache for a JUST-created note from the body we
@@ -139,10 +184,11 @@ export class NoteBodyRenderer {
   async primeRender(file: TFile, rawBody: string): Promise<void> {
     try {
       const { text, attachments } = this.splitAttachments(this.host.stripFrontmatter(rawBody));
-      const detached = createDiv({ cls: "stashpad-note-text" });
-      await this.renderMarkdown(text, detached, file.path);
-      const entry: RenderEntry = { mtime: file.stat.mtime, text, attachments, html: detached.innerHTML, dlX: DEEP_LINK_RENDER_VERSION };
-      this.renderCache.set(file.path, entry);
+      const detached = createDiv({ cls: "stashpad-note-text" }), began = this.renderCache.changeMark?.() ?? 0;
+      const comp = this.renderScope();
+      try { await this.renderMarkdown(text, detached, file.path, comp); } finally { comp.unload(); }
+      const entry: RenderEntry = { mtime: file.stat.mtime, text, attachments, html: detached.innerHTML, dlX: DEEP_LINK_RENDER_VERSION, embeds: this.embedsIn(detached, file.path) };
+      if (!this.renderCache.changedSince?.(entry.embeds ?? [], began)) this.renderCache.set(file.path, entry);
     } catch (e) {
       console.warn("[Stashpad] primeRender failed", e);
     }
@@ -152,9 +198,21 @@ export class NoteBodyRenderer {
    *  paths so both produce the same html. 0.542.0: bare deep links are swapped
    *  for inert tokens around the markdown pass so emphasis and `&not` can't
    *  split or mangle them (see deep-link-markdown.ts). */
-  private async renderMarkdown(text: string, el: HTMLElement, sourcePath: string): Promise<void> {
+  /** 0.653.63 (review (r) r5 M1): a row is drawn into a detached div and only
+   *  its html is kept, so whatever Obsidian or a plugin's code block attaches
+   *  while drawing it (embed watchers, live query renderers) belongs to a
+   *  component of its own, unloaded once the html is taken. Attached to the
+   *  view's component they stayed loaded, one more per redraw, until the tab
+   *  closed (detail-view.ts has done this since 0.140.12). */
+  private renderScope(): Component {
+    const comp = new Component();
+    comp.load();
+    return comp;
+  }
+
+  private async renderMarkdown(text: string, el: HTMLElement, sourcePath: string, comp: Component): Promise<void> {
     const { md, links } = protectDeepLinks(text);
-    await MarkdownRenderer.render(this.host.app, md, el, sourcePath, this.component);
+    await MarkdownRenderer.render(this.host.app, md, el, sourcePath, comp);
     restoreDeepLinks(el, links);
     this.colorizeHighlights(el);
     this.autolinkDeepLinks(el);
@@ -362,7 +420,25 @@ export class NoteBodyRenderer {
    *  create flash). No-ops if there's no entry (nothing rendered yet). */
   retagMtime(path: string, mtime: number): void {
     const c = this.renderCache.get(path);
-    if (c && c.mtime !== mtime) this.renderCache.set(path, { ...c, mtime });
+    // 0.653.58: one without its render (withoutRender) stays due.
+    if (c && c.mtime !== mtime && c.mtime !== -1) this.renderCache.set(path, { ...c, mtime });
+  }
+
+  /** 0.653.40: after `retagMtime`: drop the entry when the file's text isn't
+   *  what it was made from. True when it was dropped. The read is the one
+   *  Obsidian's own index makes for the same change (cachedRead). */
+  async dropIfOutdated(file: TFile): Promise<boolean> {
+    const c = this.renderCache.get(file.path);
+    if (!c) return false;
+    const mtime = file.stat.mtime;
+    let now: { text: string; attachments: string[] };
+    try { now = this.splitAttachments(this.host.stripFrontmatter(await this.host.app.vault.cachedRead(file))); }
+    catch { return false; }
+    const have = this.renderCache.get(file.path);
+    if (!have || file.stat.mtime !== mtime || have.mtime !== mtime) return false; // a later write handles itself
+    if (have.text.trim() === now.text.trim()) return false;
+    this.evict(file);
+    return true;
   }
 
   /** Register a deferred render for a cold row: run `fn` once the container

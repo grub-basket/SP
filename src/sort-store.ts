@@ -49,8 +49,18 @@ export class SortStore {
   /** folder -> { parentId -> SortMode }. "manual" may appear here as a
    *  this-session marker (see setMode); it is never written to disk. */
   private cache = new Map<string, Record<string, SortMode>>();
+  /** Phase 2 (k) round 2, 0.653.1: the parents this store changed since its
+   *  last write (see OrderStore.dirty: a tab or device saving one parent's
+   *  sort mode wrote its stale copy of every other parent's back). */
+  private dirty = new Map<string, Set<string>>();
 
   constructor(private app: App) {}
+
+  private touch(folder: string, parentId: string): void {
+    let s = this.dirty.get(folder);
+    if (!s) { s = new Set(); this.dirty.set(folder, s); }
+    s.add(parentId);
+  }
 
   /** Load the per-parent sort-mode map for a folder. Never throws. */
   async load(folder: string): Promise<Record<string, SortMode>> {
@@ -108,6 +118,8 @@ export class SortStore {
     const t = this.pendingTimers.get(from);
     if (t != null) { window.clearTimeout(t); this.pendingTimers.delete(from); }
     this.writeInFlight.delete(from);
+    const d = this.dirty.get(from);
+    if (d) { this.dirty.set(to, d); this.dirty.delete(from); }
     if (this.cache.has(from)) {
       this.cache.set(to, this.cache.get(from)!);
       this.cache.delete(from);
@@ -140,26 +152,30 @@ export class SortStore {
   }
 
   private async doWrite(folder: string): Promise<void> {
-    const map = this.cache.get(folder) ?? {};
     const path = `${folder}/${SORT_FILE}`;
     const adapter = this.app.vault.adapter;
     // 0.140.3 (review): merge on-disk parents we didn't touch this session, so a
     // mutation before load() resolves can't clobber other parents' sort modes.
+    // Phase 2 (k) round 2, 0.653.1: the disk is the base for every parent not in
+    // `dirty`, so another tab's or device's newer mode for it isn't reverted.
+    let disk: Record<string, SortMode> | null = null;
     let existedButUnreadable = false;
     try {
       // 0.541.1: write a missing sidecar only into a folder that still exists —
       // adapter.write would otherwise recreate a deleted/renamed folder. One
       // extra `exists` only when the sidecar is absent.
       if (!(await adapter.exists(path)) && !(await adapter.exists(folder))) return;
+      disk = {};
       if (await adapter.exists(path)) {
         const parsed = JSON.parse(await adapter.read(path));
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           for (const [k, v] of Object.entries(parsed)) {
-            if (!(k in map) && typeof v === "string" && VALID_MODES.has(v as SortMode)) map[k] = v as SortMode;
+            if (typeof v === "string" && VALID_MODES.has(v as SortMode)) disk[k] = v as SortMode;
           }
         }
       }
     } catch {
+      disk = null;
       // 0.211.8: an EXISTING file we couldn't read must not be deleted below. The
       // read is inside this try, so a JSON parse error or an I/O failure landed here
       // with `map` holding only whatever this session touched — which for an
@@ -173,8 +189,16 @@ export class SortStore {
     // on-disk mode back over them; strip them here so disk keeps "manual = no
     // entry". The empty check runs on what we'd write, so a folder whose only
     // entries are manual removes the sidecar — unless it was unreadable.
+    // No await from here to the cache update (see OrderStore.doWrite).
+    const cached = this.cache.get(folder) ?? {};
+    const touched = this.dirty.get(folder) ?? new Set<string>();
+    this.dirty.delete(folder);
+    const map: Record<string, SortMode> = disk ? { ...disk } : { ...cached };
+    if (disk) for (const k of touched) { if (k in cached) map[k] = cached[k]; else delete map[k]; }
     const persisted: Record<string, SortMode> = {};
     for (const [k, v] of Object.entries(map)) if (v !== "manual") persisted[k] = v;
+    // What the disk will say (a "manual" mark is the absence of an entry).
+    this.cache.set(folder, { ...persisted });
     try {
       if (Object.keys(persisted).length === 0) {
         if (existedButUnreadable) {
@@ -189,6 +213,9 @@ export class SortStore {
       }
     } catch (e) {
       console.warn("Stashpad: sort save failed", e);
+      // Not on disk: keep this store's changes and try them again next write.
+      this.cache.set(folder, map);
+      for (const k of touched) this.touch(folder, k);
     }
   }
 
@@ -210,6 +237,7 @@ export class SortStore {
     const map = this.cache.get(folder) ?? {};
     map[parentId] = mode;
     this.cache.set(folder, map);
+    this.touch(folder, String(parentId));
   }
 
   /** Drop a parent's entry — used when a parent note is deleted. 0.526.1: marks
@@ -219,7 +247,8 @@ export class SortStore {
     const map = this.cache.get(folder);
     if (!map) return;
     map[parentId] = "manual";
+    this.touch(folder, String(parentId));
   }
 
-  invalidate(folder: string): void { this.cache.delete(folder); }
+  invalidate(folder: string): void { this.cache.delete(folder); this.dirty.delete(folder); }
 }

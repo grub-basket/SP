@@ -32,8 +32,22 @@ function orderIds(v: unknown): string[] | null {
  *  created-timestamp order, sorted after the explicit ones. */
 export class OrderStore {
   private cache = new Map<string, Record<string, string[]>>(); // folder -> map
+  /** Phase 2 (k) round 2, 0.653.1: the parents this store changed since its
+   *  last write, per folder. Each Stashpad tab has its own store and loads the
+   *  sidecar once; the write used to keep every key this store had cached and
+   *  take from disk only keys it had never seen, so a tab (or a device, through
+   *  sync) saving an order for one parent wrote its stale copy of every other
+   *  parent's order back over a newer one. The write now starts from the disk
+   *  and puts back only these. */
+  private dirty = new Map<string, Set<string>>();
 
   constructor(private app: App) {}
+
+  private touch(folder: string, parentId: string): void {
+    let s = this.dirty.get(folder);
+    if (!s) { s = new Set(); this.dirty.set(folder, s); }
+    s.add(parentId);
+  }
 
   /** Returns the order map for a folder (cached). Never throws. */
   async load(folder: string): Promise<Record<string, string[]>> {
@@ -100,6 +114,8 @@ export class OrderStore {
     const t = this.pendingTimers.get(from);
     if (t != null) { window.clearTimeout(t); this.pendingTimers.delete(from); }
     this.writeInFlight.delete(from);
+    const d = this.dirty.get(from);
+    if (d) { this.dirty.set(to, d); this.dirty.delete(from); }
     if (this.cache.has(from)) {
       this.cache.set(to, this.cache.get(from)!);
       this.cache.delete(from);
@@ -134,31 +150,33 @@ export class OrderStore {
   }
 
   private async doWrite(folder: string): Promise<void> {
-    const map = this.cache.get(folder) ?? {};
     const path = `${folder}/${ORDER_FILE}`;
     const adapter = this.app.vault.adapter;
     // 0.140.3 (review): a mutation (setOrder/appendChild) that fires BEFORE this
     // folder's load() has resolved seeds the cache with ONLY the touched parent,
     // so writing it verbatim would clobber every other parent's saved order.
-    // Merge in any on-disk parents we DIDN'T touch this session (cache wins per
-    // key) so untouched orders survive.
+    // Phase 2 (k) round 2, 0.653.1: the disk is the base for EVERY parent this
+    // store didn't change since its last write (another tab or device may have
+    // saved a newer order for it); only the parents in `dirty` come from here.
+    let disk: Record<string, string[]> | null = null;
     let existedButUnreadable = false;
     try {
       // 0.541.1: write a missing sidecar only into a folder that still exists —
       // adapter.write would otherwise recreate a deleted/renamed folder. One
       // extra `exists` only when the sidecar is absent.
       if (!(await adapter.exists(path)) && !(await adapter.exists(folder))) return;
+      disk = {};
       if (await adapter.exists(path)) {
         const parsed = JSON.parse(await adapter.read(path));
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           for (const [k, v] of Object.entries(parsed)) {
-            if (k in map) continue;
             const ids = orderIds(v);
-            if (ids) map[k] = ids;
+            if (ids) disk[k] = ids;
           }
         }
       }
     } catch {
+      disk = null;
       // 0.211.8: an EXISTING file we couldn't read must not be deleted below. The
       // read is inside this try, so a JSON parse error or an I/O failure landed here
       // with `map` holding only whatever this session touched — which for an
@@ -167,6 +185,14 @@ export class OrderStore {
       // parse it. Treat unreadable as "leave it exactly as it is".
       try { existedButUnreadable = await adapter.exists(path); } catch { existedButUnreadable = true; }
     }
+    // No await from here to cache.set: a reorder made while the read was in
+    // flight is already in `cache` and `dirty`, and one made later lands on the
+    // new map with its own dirty mark.
+    const cached = this.cache.get(folder) ?? {};
+    const touched = this.dirty.get(folder) ?? new Set<string>();
+    this.dirty.delete(folder);
+    const map: Record<string, string[]> = disk ? { ...disk } : { ...cached };
+    if (disk) for (const k of touched) { if (k in cached) map[k] = cached[k]; else delete map[k]; }
     const trimmed: Record<string, string[]> = {};
     for (const [k, v] of Object.entries(map)) if (v.length > 0) trimmed[k] = v;
     this.cache.set(folder, trimmed);
@@ -183,7 +209,11 @@ export class OrderStore {
       } else {
         await adapter.write(path, JSON.stringify(trimmed, null, 2));
       }
-    } catch (e) { console.warn("Stashpad: order save failed", e); }
+    } catch (e) {
+      console.warn("Stashpad: order save failed", e);
+      // Not on disk: the next write tries these parents again.
+      for (const k of touched) this.touch(folder, k);
+    }
   }
 
   /** Get the explicit order for a parent (may be empty). Synchronous — caller must load first. */
@@ -196,13 +226,27 @@ export class OrderStore {
     const map = this.cache.get(folder) ?? {};
     map[parentId] = ids.slice();
     this.cache.set(folder, map);
+    this.touch(folder, String(parentId));
+  }
+
+  /** Phase 2 (l) round 4, 0.653.3: forget a parent's manual order (back to the
+   *  default sort), marked as this store's change so the next write removes it
+   *  from disk too. The Undo of a parent's FIRST reorder used to delete the
+   *  entry from `cache` directly; since 0.653.1 a write puts back only the
+   *  parents a store marked, so that delete never reached the disk and the
+   *  Undo did nothing. Call save() after, as with setOrder. */
+  clearOrder(folder: string, parentId: StashpadId): void {
+    const map = this.cache.get(folder) ?? {};
+    delete map[parentId];
+    this.cache.set(folder, map);
+    this.touch(folder, String(parentId));
   }
 
   /** Append a child to the parent's order (no-op if already present). */
   appendChild(folder: string, parentId: StashpadId, childId: StashpadId): void {
     const map = this.cache.get(folder) ?? {};
     const arr = map[parentId] ?? [];
-    if (!arr.includes(childId)) arr.push(childId);
+    if (!arr.includes(childId)) { arr.push(childId); this.touch(folder, String(parentId)); }
     map[parentId] = arr;
     this.cache.set(folder, map);
   }
@@ -211,14 +255,14 @@ export class OrderStore {
   removeChild(folder: string, childId: StashpadId): void {
     const map = this.cache.get(folder);
     if (!map) return;
-    for (const arr of Object.values(map)) {
+    for (const [k, arr] of Object.entries(map)) {
       const i = arr.indexOf(childId);
-      if (i >= 0) arr.splice(i, 1);
+      if (i >= 0) { arr.splice(i, 1); this.touch(folder, k); }
     }
   }
 
   /** Drop the cache for a folder (forces re-read on next load). */
-  invalidate(folder: string): void { this.cache.delete(folder); }
+  invalidate(folder: string): void { this.cache.delete(folder); this.dirty.delete(folder); }
 }
 
 /** Sort children using an explicit-order array; unknown ids fall to the end

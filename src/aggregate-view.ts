@@ -103,7 +103,9 @@ export class StashpadAggregateView extends ItemView {
     // 0.274.0: the calendar + heatmap also read every plain note (calendar for
     // created/due/link days; heatmap resolves ids → titles), so any .md
     // create/delete/rename refreshes them too. Debounced by scheduleRender.
-    const mdModes = () => this.mode === "index" || this.mode === "timeline" || this.mode === "calendar" || this.mode === "heatmap";
+    // 0.653.10 (review (o) M4): + the Tasks tab, which showed a task's old
+    // state (and its checkbox flipped the CURRENT one) until a manual refresh.
+    const mdModes = () => this.mode === "index" || this.mode === "timeline" || this.mode === "calendar" || this.mode === "heatmap" || this.mode === "tasks";
     const touch = (p: string) => touchEnc(p) || touchArchiveMd(p) || (mdModes() && p.endsWith(".md"));
     this.registerEvent(this.app.vault.on("create", (f) => { if (touch(f.path)) this.scheduleRender(); }));
     this.registerEvent(this.app.vault.on("delete", (f) => { if (touch(f.path)) this.scheduleRender(); }));
@@ -124,7 +126,7 @@ export class StashpadAggregateView extends ItemView {
     // metadata "changed" that follows), so its brand-new folder shows on the
     // next refresh or vault change instead.
     this.registerEvent(this.app.vault.on("modify", (f) => {
-      if ((this.mode === "index" || this.mode === "timeline" || this.mode === "calendar") && f.path.endsWith(".md")
+      if ((this.mode === "index" || this.mode === "timeline" || this.mode === "calendar" || this.mode === "tasks") && f.path.endsWith(".md")
           && this.plugin.stashpadFolderMemoHas(f.parent?.path ?? "") !== false) this.scheduleRender();
     }));
     // 0.274.3 (perf): when this aggregate tab is in the BACKGROUND, a vault

@@ -93,3 +93,22 @@ export async function trashPath(app: App, p: string): Promise<boolean> {
     return !(await a.exists(p));
   } catch { return false; }
 }
+
+/** Phase 2 (l) round 2, 0.653.1: the paths in `targets` that a note outside
+ *  `excludingNotes` still links to (`resolvedLinks`: source note → target file
+ *  → count). An attachment one of them uses must not go to the trash with the
+ *  notes being removed. */
+export function linkedFromOutside(
+  resolved: Record<string, Record<string, number> | undefined>,
+  targets: Iterable<string>,
+  excludingNotes: ReadonlySet<string>,
+): Set<string> {
+  const want = new Set(targets);
+  const out = new Set<string>();
+  if (!want.size) return out;
+  for (const [src, links] of Object.entries(resolved)) {
+    if (excludingNotes.has(src) || !links) continue;
+    for (const t of Object.keys(links)) if (want.has(t)) out.add(t);
+  }
+  return out;
+}

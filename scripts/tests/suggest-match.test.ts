@@ -1,5 +1,5 @@
 /* Pure tests for src/suggest-match.ts (autocomplete-everywhere, 0.494.0) */
-import { siftRank, tokenAt, otherTokens, replaceToken, keepMatchInClamp } from "../../src/suggest-match";
+import { enterPicks, siftRank, tagKeyAction, tokenAt, otherTokens, replaceToken, keepMatchInClamp } from "../../src/suggest-match";
 
 declare const __assert: (c: boolean, m: string) => void;
 declare const __eq: (a: unknown, b: unknown, m: string) => void;
@@ -78,3 +78,31 @@ __assert(keepMatchInClamp(longWin, 2, [], 80) === longWin, "no tokens -> untouch
 // Long context, but the match is at the START of the match line: still fits.
 const startWin = [para(7), para(8), "zebra " + para(9), para(10), para(11)];
 __assert(keepMatchInClamp(startWin, 2, ["zebra"], 80) === startWin, "match at line start -> untouched");
+
+// 0.653.43 ((m) round 14 M1): which key inserts the highlighted tag.
+const key = (k: "enter" | "tab" | "space", query: string, row: string | undefined, moved = false, fallback = false): string => tagKeyAction(k, { query, row, moved, fallback });
+__eq(key("enter", "art", "#party"), "keep", "Enter doesn't swap a new tag for one that only contains it");
+__eq(key("space", "art", "#party"), "pass", "nor does Space");
+__eq(key("tab", "art", "#party"), "pick", "Tab always picks");
+__eq(key("enter", "art", "#party", true), "pick", "a row reached with the arrows is picked");
+__eq(key("space", "art", "#party", true), "pick", "with Space too");
+__eq(key("enter", "1", "#1st"), "keep", "a number isn't a tag: Enter");
+__eq(key("space", "1", "#1st"), "pass", "a number isn't a tag: Space");
+__eq(key("space", "ta", "#task"), "pick", "Space still completes a tag you began");
+__eq(key("enter", "Home", "#home"), "pick", "exact, any case");
+__eq(key("space", "", "#task"), "pass", "a bare # starts a heading");
+__eq(key("enter", "", "#task"), "pick", "bare # + Enter takes the first of the list");
+__eq(key("enter", "zzz", "#task", false, true), "keep", "fallback list: kept as typed");
+__eq(key("enter", "zzz", undefined), "keep", "no row");
+__eq(siftRank("home", ["#homework", "#at/home", "#home"], (t) => t.slice(1)), ["#home", "#homework", "#at/home"], "the exact tag comes before a more used one");
+
+// 0.653.45: a plain Enter on the `/`, `@` and `>` popups.
+const ent = (kind: "command" | "at" | "dest", query: string, label: string, o: { moved?: boolean; atStart?: boolean; phrase?: boolean } = {}) =>
+  enterPicks({ kind, query, label, moved: false, atStart: false, phrase: false, ...o });
+__eq([ent("command", "s", "⚡ Split note"), ent("command", "s", "⚡ Split note", { atStart: true }), ent("command", "s", "⚡ Split note", { moved: true })], [false, true, true], "great idea /s: kept; /s on its own or after an arrow: run");
+__eq([ent("command", "", "⚡ Add"), ent("command", "", "⚡ Add", { atStart: true })], [false, true], "a lone / after text runs nothing");
+__eq([ent("command", "or", "⚡ Close this or that"), ent("command", "split n", "⚡ Split note"), ent("command", "split x", "⚡ Split note")], [false, true, false], "after text: the beginning of a command's name");
+__eq([ent("command", "due se", "⚡ Set due date", { atStart: true }), ent("command", "ue", "⚡ Set due date", { atStart: true })], [true, false], "at the start: each word typed begins a word of it");
+__eq([ent("at", "tom", "📅 tom"), ent("at", "now", "📅 now", { phrase: true }), ent("at", "tod", "📅 today"), ent("at", "tomorrow", "📅 tomorrow"), ent("at", "3pm", "📅 3pm"), ent("at", "in 2 d", "📅 in 2 d")], [false, true, true, true, true, true], "ask @tom is a person, the rest are dates");
+__eq([ent("at", "meet", "Meeting"), ent("at", "tom", "Customer list"), ent("at", "zoë", "Mia-Zoë"), ent("at", "", "📅 today")], [true, false, true, true], "a note whose name has a word beginning with it");
+__eq([ent("dest", "5", "Notes 2025"), ent("dest", "base", "Bases Toolbox")], [false, true], "keep if >5");

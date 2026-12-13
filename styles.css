@@ -13927,3 +13927,10 @@ body.is-mobile .stashpad-secure-file-remove {
 .stashpad-secure-viewer-note {
   color: var(--text-muted);
 }
+
+/* Phase 2 (l) round 5, 0.653.5: an Undo / Redo this tab made runs for a folder
+   the tab has left (runUndoStep). For that moment the tab's tree is the other
+   folder's, so clicks wait. */
+.stashpad-undo-running .view-content {
+  pointer-events: none;
+}

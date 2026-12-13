@@ -1,5 +1,5 @@
 import type { App } from "obsidian";
-import type { RenderEntry } from "./note-body-renderer";
+import { holdsEmbeds, withoutRender, type RenderEntry } from "./note-body-renderer";
 import { inSecureFolder } from "./secure-write-guard";
 
 /** Bump when the shape of a cached render changes in a way that makes old
@@ -32,6 +32,10 @@ export interface RenderCacheLike {
    *  async (a lazy body render) awaits it so it still gets a cache hit; every
    *  synchronous consumer just sees a miss until then. */
   ready?: Promise<void>;
+  /** 0.653.58: where we are in the row of changes, and whether one of these
+   *  notes changed or went after such a point. */
+  changeMark?(): number;
+  changedSince?(paths: readonly string[], mark: number): boolean;
 }
 
 /** 0.83.2: persisted render cache — one bulk load on startup repopulates the
@@ -147,6 +151,7 @@ export class RenderCacheStore implements RenderCacheLike {
   }
 
   private async loadInner(): Promise<void> {
+    let stale = false;
     let parsed: { schema?: number; entries?: Record<string, RenderEntry>; used?: Record<string, number> } | null = null;
     try {
       parsed = (await this.idbGet()) as typeof parsed;
@@ -193,6 +198,9 @@ export class RenderCacheStore implements RenderCacheLike {
         //     plaintext we just purged comes straight back.
         for (const [k, v] of Object.entries(parsed.entries)) {
           if (this.map.has(k) || this.tombstoned(k)) continue;
+          // 0.653.58: stored before renders with other notes' text were kept off
+          // the disk. Rewritten now, not at the next change.
+          if (holdsEmbeds(v)) { this.map.set(k, withoutRender(v)); this.dirty = true; stale = true; continue; }
           this.map.set(k, v);
         }
         for (const [k, t] of Object.entries(parsed.used ?? {})) {
@@ -211,6 +219,35 @@ export class RenderCacheStore implements RenderCacheLike {
     } finally {
       this.loaded = true;
     }
+    if (stale) this.scheduleSave();
+  }
+
+  /** Which notes changed or went, for renders that are still running. Counted,
+   *  not timed: two things in one millisecond have an order too. */
+  private touched = new Map<string, number>();
+  private changes = 0;
+  /** What came before this is forgotten: it counts as changed. */
+  private touchedFrom = 0;
+  changeMark(): number { return this.changes; }
+  changedSince(paths: readonly string[], mark: number): boolean {
+    return paths.length > 0 && (mark < this.touchedFrom || paths.some((p) => (this.touched.get(p) ?? 0) > mark));
+  }
+
+  /** 0.653.58 (review (r) r1 H1, M1): `path` changed or is gone. A note that
+   *  embeds it has its text in the render: that render goes. Returns those
+   *  notes, for the rows on screen. `name`: also the notes with an embed that
+   *  wasn't found and may be this one (a new or renamed note). */
+  dropHosts(path: string, name?: string): string[] {
+    const want = name?.toLowerCase(), out: string[] = [];
+    if (this.touched.size > 5000) { this.touched.clear(); this.touchedFrom = this.changes; }
+    this.touched.set(path, ++this.changes);
+    const maybe = (e: string): boolean => e.startsWith("?") && e.slice(1).split("/").pop()?.replace(/\.md$/i, "").toLowerCase() === want;
+    for (const [k, e] of this.map) {
+      if (!e.embeds || (k === path && e.embeds.length === 1) || !e.embeds.some((x) => x === path || (want !== undefined && maybe(x)))) continue;
+      this.map.set(k, withoutRender(e));
+      out.push(k);
+    }
+    return out;
   }
 
   /** 0.294.0 (perf): drop entries whose file no longer exists — bounds growth.
@@ -392,7 +429,7 @@ export class RenderCacheStore implements RenderCacheLike {
         this.pruneLru();
         const obj = {
           schema: CACHE_SCHEMA,
-          entries: Object.fromEntries(this.map),
+          entries: Object.fromEntries([...this.map].map(([k, e]) => [k, holdsEmbeds(e) ? withoutRender(e) : e])),
           used: Object.fromEntries(this.used),
         };
         if (!this.idbBroken) {

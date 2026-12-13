@@ -1111,7 +1111,7 @@ export class MediaViewerModal extends Modal {
     try { raw = await this.app.vault.cachedRead(file); }
     catch { code.setText("Couldn't read this file."); return; }
     // The user may have navigated while the read was in flight.
-    if (this.current()?.path !== file.path) return;
+    if (!this.stillShowing(file)) return; // 0.653.60: not by path, an item's path is its link text
 
     const truncated = raw.length > cap;
     let expanded = false;
@@ -1831,8 +1831,9 @@ function formatWhen(ms: number): string {
   return `${date}, ${d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
 }
 
-export function mediaItemsFor(app: App, paths: string[]): MediaItem[] {
-  return paths.map((p) => ({ path: p, file: app.metadataCache.getFirstLinkpathDest(p, "") }));
+/** `from`: the note the links are in (a same-named file can exist elsewhere). */
+export function mediaItemsFor(app: App, paths: string[], from = ""): MediaItem[] {
+  return paths.map((p) => ({ path: p, file: app.metadataCache.getFirstLinkpathDest(p, from) }));
 }
 
 /** True when this attachment should open in the viewer rather than a tab.

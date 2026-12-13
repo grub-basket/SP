@@ -106,6 +106,15 @@ export function parseHtmlTable(html: string): string[][] {
   return out;
 }
 
+/** 0.653.35 (review (m) r10 M1): the marker Obsidian's own editor puts in the
+ *  HTML it copies. Its text/plain is the Markdown itself, so that is what to
+ *  paste (Obsidian does the same): turning the HTML back into Markdown lost
+ *  [[links]], tags, embeds, callouts, comments and math. */
+export function isObsidianCopy(data: DataTransfer): boolean {
+  const html = data.getData("text/html");
+  return !!html && html.includes("<!-- obsidian -->") && !!data.getData("text/plain");
+}
+
 /**
  * True when this clipboard payload looks like a copied spreadsheet range (or an
  * HTML table). The presence of an HTML `<table>` is the reliable signal —
@@ -126,14 +135,44 @@ export function clipboardHasTable(data: DataTransfer): boolean {
  * the DATA is returned rather than the spurious image.
  */
 export function clipboardToMarkdownTable(data: DataTransfer): string | null {
-  if (!clipboardHasTable(data)) return null;
+  if (!clipboardHasTable(data) || isObsidianCopy(data)) return null;
 
   const plain = data.getData("text/plain");
-  const rows =
-    plain && plain.includes(COL_DELIM)
-      ? parseSpreadsheetTSV(plain.trim())
-      : parseHtmlTable(data.getData("text/html"));
-  return gridToMarkdown(rows);
+  // 0.653.28 (review (m) r7 M1): convert only when the WHOLE paste is the
+  // table. Any HTML holding a <table> (a web page, an email's layout tables)
+  // was turned into one table — prose became rows, quotes were eaten — or
+  // lost everything outside its first table. Otherwise the normal paste runs.
+  if (plain && plain.includes(COL_DELIM)) {
+    // 0.653.30 (review (m) r8 M1): trim line breaks only — trim() also took
+    // the tab before a blank top-left cell (a cross-tab's empty corner) or
+    // after a blank last cell, so the grid wasn't rectangular any more and the
+    // paste fell through to the picture of the cells.
+    const rows = parseSpreadsheetTSV(plain.replace(/^[\r\n]+|[\r\n]+$/g, ""));
+    return isRectangular(rows) ? gridToMarkdown(rows) : null;
+  }
+  const html = data.getData("text/html");
+  if (!htmlIsOneTable(html)) return null;
+  return gridToMarkdown(parseHtmlTable(html));
+}
+
+/** 0.653.28: a spreadsheet range is always rectangular (every row has every
+ *  column); prose around a pasted table isn't. Pure, unit-tested. */
+export function isRectangular(rows: string[][]): boolean {
+  const grid = rows.filter((r) => r.length > 0 && !(r.length === 1 && r[0] === ""));
+  if (grid.length === 0) return false;
+  const n = grid[0].length;
+  return n >= 2 && grid.every((r) => r.length === n);
+}
+
+/** 0.653.28: the HTML body is one table (not nested in or beside other text). */
+function htmlIsOneTable(html: string): boolean {
+  if (!html) return false;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc.querySelectorAll("style,script,meta,title,link").forEach((n) => n.remove());
+  const tables = doc.querySelectorAll("table");
+  if (tables.length !== 1) return false;
+  const norm = (t: string | null | undefined): string => (t ?? "").replace(/[\s\u00a0]+/g, "");
+  return norm(doc.body?.textContent) === norm(tables[0].textContent);
 }
 
 /**

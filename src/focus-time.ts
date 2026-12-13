@@ -24,7 +24,11 @@ export const FOCUS_DATE_KEY = "focusDate";
 export const FOCUS_DONE_KEY = "focusDone";
 /** Every Focus key — stripped from a spawned next occurrence / archive snapshot,
  *  so a copy never lands on today's list or carries the original's time log. */
-export const FOCUS_KEYS = ["focusDate", "focusDone", "focusLog", "focusMinutes"] as const;
+/** 0.653.25 (review (o) r8 M1): a repeat that rolled while on today's Focus
+ *  list records `{ from, to }` (the due it rolled from and to), so unticking
+ *  it in Focus — where a rolled task shows as checked — moves the due back. */
+export const FOCUS_ROLLED_KEY = "focusRolled";
+export const FOCUS_KEYS = ["focusDate", "focusDone", "focusLog", "focusMinutes", FOCUS_ROLLED_KEY] as const;
 export const TIME_LOG_KEY = "focusLog";
 export const TIME_SPENT_KEY = "focusMinutes";
 

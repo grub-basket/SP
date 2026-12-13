@@ -246,3 +246,11 @@ export function compareMatches(a: DraftMatch, b: DraftMatch): number {
   const order: DraftMatchKind[] = ["exact", "prefix", "contains", "timing", "extends", "similar", "title"];
   return order.indexOf(a.kind) - order.indexOf(b.kind) || b.score - a.score;
 }
+
+/** 0.653.41 (review (m) r13 M1): the recent sends without those `text` would be
+ *  a leftover of, for a send that was undone: otherwise its text, given back as
+ *  a draft, is thrown away as already sent. */
+export function withoutSend(recent: string[], text: string): string[] {
+  const d = normalizeForMatch(text);
+  return d ? recent.filter((x) => !isLeftoverNormalized(d, normalizeForMatch(x), false)) : recent;
+}

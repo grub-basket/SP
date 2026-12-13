@@ -1,6 +1,6 @@
 import { TFile } from "obsidian";
 import type { App } from "obsidian";
-import { splitFrontmatter } from "./stash-package";
+import { splitFrontmatter, attachmentRefParts, bodyStart, isAttachedFile } from "./stash-package";
 import { okfTitleFromFile, buildOkfIndex, OKF_LEGEND } from "./okf";
 
 /** OKF export (Phase 4): turn an exported subtree into an OKF BUNDLE — concept
@@ -22,22 +22,37 @@ const enc = (s: string): Uint8Array => te.encode(s);
 function yamlScalar(v: unknown): string {
   if (typeof v === "number" || typeof v === "boolean") return String(v);
   const s = String(v ?? "");
-  return /[:#[\]{}",&*!|>%@`]|^\s|\s$|^$/.test(s) ? JSON.stringify(s) : s;
+  // 0.653.16 (review (n) r2 M2): also quote what YAML reads as something else
+  // at the start (a quote, a list dash, a complex-key `?`) and the words and
+  // numbers it would not read back as a string — unquoted, `'Quoted' idea`
+  // broke the whole block, so `id` was lost on re-import.
+  // 0.653.29 (review (n) r7 M3): and any line break — unquoted, a two-line
+  // description made the block invalid YAML (JSON.stringify writes it as \n).
+  if (/[:#[\]{}",&*!|>%@`\r\n]|^\s|\s$|^$|^['\-?]/.test(s)) return JSON.stringify(s);
+  if (/^(?:true|false|yes|no|on|off|null|~|[-+]?(?:\d[\d_]*)?\.?\d+(?:e[-+]?\d+)?|0x[\da-f]+|0o[0-7]+|\.inf|\.nan)$/i.test(s)) return JSON.stringify(s);
+  return s;
 }
 
 /** Inject the OKF spec keys at the TOP of a note's frontmatter, mapped from its
  *  `okf*` fields, keeping the rest of the frontmatter verbatim (so id/parent/okf*
  *  survive for a lossless Stashpad re-import). */
-function toConceptMarkdown(raw: string, file: TFile): string {
+export function toConceptMarkdown(raw: string, file: Pick<TFile, "basename">): string {
   const { fm } = splitFrontmatter(raw);
+  // Phase 2 review (n) round 1: a key the note already has at the top level
+  // is NOT added again. A second `title:` / `tags:` made the whole block
+  // invalid YAML, so the exported copy lost every key, `id` included, and
+  // could not be re-imported. The note's own value stands.
+  const fmBlock = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(raw)?.[1] ?? "";
+  const has = (key: string): boolean => new RegExp(`^${key}[ \\t]*:`, "m").test(fmBlock);
   const lines: string[] = [];
-  lines.push(`type: ${yamlScalar(typeof fm.okfType === "string" && fm.okfType ? fm.okfType : "concept")}`);
-  lines.push(`title: ${yamlScalar(typeof fm.okfTitle === "string" && fm.okfTitle ? fm.okfTitle : okfTitleFromFile(file))}`);
-  if (typeof fm.okfDescription === "string" && fm.okfDescription) lines.push(`description: ${yamlScalar(fm.okfDescription)}`);
+  if (!has("type")) lines.push(`type: ${yamlScalar(typeof fm.okfType === "string" && fm.okfType ? fm.okfType : "concept")}`);
+  if (!has("title")) lines.push(`title: ${yamlScalar(typeof fm.okfTitle === "string" && fm.okfTitle ? fm.okfTitle : okfTitleFromFile(file as TFile))}`);
+  if (!has("description") && typeof fm.okfDescription === "string" && fm.okfDescription) lines.push(`description: ${yamlScalar(fm.okfDescription)}`);
   const tags = fm.okfTags;
-  if (Array.isArray(tags) && tags.length) { lines.push("tags:"); for (const t of tags) lines.push(`  - ${yamlScalar(t)}`); }
+  if (!has("tags") && Array.isArray(tags) && tags.length) { lines.push("tags:"); for (const t of tags) lines.push(`  - ${yamlScalar(t)}`); }
   const ts = (typeof fm.okfTimestamp === "string" && fm.okfTimestamp) || (typeof fm.modified === "string" && fm.modified) || (typeof fm.created === "string" && fm.created) || "";
-  if (ts) lines.push(`timestamp: ${yamlScalar(ts)}`);
+  if (!has("timestamp") && ts) lines.push(`timestamp: ${yamlScalar(ts)}`);
+  if (!lines.length) return raw;
   const block = lines.join("\n");
   const m = raw.match(/^---\r?\n/);
   if (m) return raw.slice(0, m[0].length) + block + "\n" + raw.slice(m[0].length);
@@ -69,7 +84,7 @@ export async function buildOkfBundleFiles(
   };
   // `[^[\]]` rather than `[^\]]` — bounds each attempt at the next bracket so a run of
   // unterminated `![[` can't be rescanned quadratically (the F1 fix, applied here too).
-  const EMBED_RE = /!\[\[([^[\]]+?)\]\]/g;
+  const EMBED_RE = /(!?)\[\[([^[\]]+?)\]\]/g; // 0.653.49: plain links to attached files too
   for (const f of files) {
     const raw = await app.vault.read(f);
     // 0.211.8: rewrite embeds to RELATIVE MARKDOWN links pointing into `_attachments/`.
@@ -78,10 +93,12 @@ export async function buildOkfBundleFiles(
     // attachments were exported but unusable, and OKF consumers expect relative
     // markdown links, not Obsidian wikilinks. Resolution is synchronous
     // (getFirstLinkpathDest), so this fits in a plain replace.
-    const rewritten = raw.replace(EMBED_RE, (m: string, innerRaw: string) => {
+    const from = bodyStart(raw);
+    const rewritten = raw.replace(EMBED_RE, (m: string, bang: string, innerRaw: string, at: number) => {
+      if (!bang && at < from) return m; // a property
       const parts = String(innerRaw).split("|");
       const alias = parts.length > 1 ? parts.slice(1).join("|").trim() : "";
-      const inner = parts[0].split("#")[0].trim();
+      const inner = attachmentRefParts(parts[0]).path.trim();
       // 0.209.0: same defensive fallback as the .stash exporter — see the longer
       // note there. Measured, getFirstLinkpathDest already handles full paths;
       // this only covers a not-yet-indexed file.
@@ -89,10 +106,11 @@ export async function buildOkfBundleFiles(
       const byPath = app.vault.getAbstractFileByPath(inner);
       const af = app.metadataCache.getFirstLinkpathDest(inner, f.path)
         ?? (byPath instanceof TFile ? byPath : null);
+      if (!bang && !(af && af.extension !== "md" && (isAttachedFile(af) || attBundleName.has(af.path)))) return m;
       if (!af) return m; // unresolved — leave the original text rather than a dead link
       const bn = nameFor(af);
       attachments.set(bn, af);
-      return `![${alias || af.name}](_attachments/${encodeURI(bn)})`;
+      return `${bang}[${alias || af.name}](_attachments/${encodeURI(bn)})`;
     });
     out.push({ name: f.name, data: enc(toConceptMarkdown(rewritten, f)) });
   }

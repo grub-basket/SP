@@ -1,7 +1,7 @@
 import { App, moment, setIcon } from "obsidian";
 import type StashpadPlugin from "./main";
 import { collectIndexRows, type IndexRow } from "./aggregate-index";
-import { parseRecurrence } from "./recurrence";
+import { parseRecurrence, recurrenceFor } from "./recurrence";
 
 /** 0.274.0: the DUE CALENDAR — a month grid where each day cell lists the notes
  *  that "belong" to that day under the SAME rule as the main view's day filter
@@ -108,7 +108,10 @@ export async function renderDueCalendar(
     const winEnd = (state.view === "day" ? a.clone().endOf("day") : state.view === "week" ? weekStart(a).clone().add(6, "day") : a.clone().endOf("month")).add(7, "day").valueOf();
     for (const r of rows) {
       if (r.isHome || !r.repeat || r.dueMs == null) continue;
-      const rec = parseRecurrence(r.repeat);
+      // 0.653.12: from the due's own day, so a month-end task projects onto
+      // each month's end (a stored repeatDay isn't in the row; the due's day
+      // is the anchor except while a short month has shortened it).
+      const rec = recurrenceFor(r.repeat, null, r.dueMs).rec;
       if (!rec) continue;
       let t = r.dueMs;
       let guard = 0;

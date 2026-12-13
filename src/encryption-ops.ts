@@ -35,6 +35,10 @@ export interface LockedMeta {
   items?: LockedItemState[];
   /** Fast filter: at least one surfaced item is pinned. */
   bundlePinned?: boolean;
+  /** 0.653.48: every note in the bundle, so another device can tell which of its
+   *  own version histories belong to a locked note (history-sweep.ts). Ids say
+   *  nothing about the notes, so hidden titles don't leave them out. */
+  ids?: string[];
 }
 
 /** 0.306.0: the subset of a locked note's frontmatter that is safe (per the
@@ -54,6 +58,50 @@ function sidecarPath(blobPath: string): string { return blobPath.replace(/\.(sta
 export async function readLockedMeta(app: App, blobPath: string): Promise<LockedMeta | null> {
   try { return JSON.parse(await app.vault.adapter.read(sidecarPath(blobPath))) as LockedMeta; }
   catch { return null; }
+}
+
+type PutHistory = (folder: string, id: string, raw: string) => Promise<string | null>;
+/** 0.653.46 (review (p) r5 H1): the notes' version history while they're
+ *  locked or sent to the encrypted trash. NoteHistoryStore is the real one. */
+export interface LockHistory {
+  takeForLock(folder: string, id: string): Promise<string | null>;
+  removeLocked(folder: string, id: string): Promise<string[]>;
+  endLock(folder: string, id: string): void;
+}
+const historyFolderOf = (f: TFile): string => f.path.slice(0, Math.max(0, f.path.lastIndexOf("/")));
+/** 0.653.50 (review (p) r7 M1): `ids` is what lets history-sweep.ts remove a
+ *  note's versions, here too. Not for a note whose versions, or text, are still
+ *  on the disk because they aren't in the locked file. */
+async function dropSidecarIds(app: App, blobPath: string, notIn: ReadonlySet<string>): Promise<void> {
+  try {
+    const p = sidecarPath(blobPath), m = JSON.parse(await app.vault.adapter.read(p)) as { ids?: string[] };
+    if (!Array.isArray(m.ids)) return;
+    m.ids = m.ids.filter((x) => !notIn.has(x));
+    await app.vault.adapter.write(p, JSON.stringify(m));
+  } catch (e) { console.warn("[Stashpad] couldn't update a locked file's note list", e); }
+}
+/** Run `work` with the notes' history in hand, then remove the history of every
+ *  note whose plain file went. What couldn't be removed joins `unpurged`. */
+async function withHistory<R extends { unpurged: string[]; blobPath: string }>(
+  app: App, notes: readonly { id: StashpadId; file: TFile }[], history: LockHistory | undefined, work: (byPath: Map<string, string>) => Promise<R>,
+): Promise<R> {
+  const at = notes.map((n) => ({ path: n.file.path, folder: historyFolderOf(n.file), id: String(n.id) })), byPath = new Map<string, string>();
+  try {
+    if (history) for (const n of at) { const h = await history.takeForLock(n.folder, n.id); if (h !== null) byPath.set(n.path, h); }
+    const r = await work(byPath);
+    if (!history) return r;
+    const kept = new Set(r.unpurged), left: string[] = [], notIn = new Set<string>();
+    for (const n of at) {
+      const still = kept.has(n.path) ? [] : await history.removeLocked(n.folder, n.id);
+      left.push(...still);
+      if (still.length || kept.has(n.path)) notIn.add(n.id);
+    }
+    if (notIn.size) await dropSidecarIds(app, r.blobPath, notIn);
+    if (left.length) console.warn("[Stashpad] couldn't remove a locked note's version history", left);
+    return { ...r, unpurged: [...r.unpurged, ...left] };
+  } finally {
+    if (history) for (const n of at) history.endLock(n.folder, n.id);
+  }
 }
 
 export interface LockResult {
@@ -542,10 +590,18 @@ export async function lockSubtree(
   hideTitle = false, blobFolder?: string, companionExts: string[] = [],
   /** 0.636.0: write a split locked subtree (one sealed file per note,
    *  locked-group.ts) instead of one `.stashenc` bundle. */
-  lockOpts: { split?: boolean } = {},
+  lockOpts: { split?: boolean; history?: LockHistory } = {},
 ): Promise<LockResult> {
   const sub = await collectSubtree(app, folder, rootId);
   if (!sub) throw new Error("Couldn't find that note to lock.");
+  return withHistory(app, [sub.rootNote, ...sub.descendants], lockOpts.history, (historyByPath) =>
+    lockCollected(app, folder, rootId, dek, prevSibling, hideTitle, blobFolder, companionExts, lockOpts, sub, historyByPath));
+}
+async function lockCollected(
+  app: App, folder: string, rootId: StashpadId, dek: Uint8Array, prevSibling: StashpadId | null, hideTitle: boolean,
+  blobFolder: string | undefined, companionExts: string[], lockOpts: { split?: boolean },
+  sub: NonNullable<Awaited<ReturnType<typeof collectSubtree>>>, historyByPath: ReadonlyMap<string, string>,
+): Promise<LockResult> {
   const { rootNote, descendants, parentId } = sub;
 
   // Baseline mtimes BEFORE bundling — purge skips any file edited after this
@@ -561,6 +617,7 @@ export async function lockSubtree(
   // purge may only permanently delete those (purge set ⊆ bundle set).
   const bundledAttachmentPaths = new Set<string>();
   const zip = await buildStashZip(app, {
+    historyByPath,
     rootNotes: [{ id: rootNote.id, file: rootNote.file, companions: companionsByPath.get(rootNote.file.path) }],
     allDescendants: descendants.map((d) => ({ id: d.id, file: d.file, companions: companionsByPath.get(d.file.path) })),
     sourceFolder: folder,
@@ -627,7 +684,7 @@ export async function lockSubtree(
     // Empty title when hiding — the real title lives ONLY inside the encrypted
     // blob. Placement uses parentId/rootId/prevSibling, so "" doesn't break it.
     v: items ? 2 : 1, parentId, title: hideTitle ? "" : titleFromFile(rootNote.file), count: all.length,
-    created: rootNote.created, rootId, prevSibling,
+    created: rootNote.created, rootId, prevSibling, ids: all.map((n) => String(n.id)),
     ...(items ? { items, bundlePinned } : {}),
   };
   try { await app.vault.adapter.write(sidecarPath(blobPath), JSON.stringify(meta)); }
@@ -650,7 +707,7 @@ export async function unlockBundle(
   isStashpadFolder?: (folder: string) => boolean,
   /** 0.558.1: where the bundle's root lands when its parent isn't in the
    *  destination (a fold relocking into another folder). Default: unchanged. */
-  opts: { reparentRootsTo?: StashpadId | null; allowMissing?: boolean; noReuse?: (path: string) => boolean } = {},
+  opts: { reparentRootsTo?: StashpadId | null; allowMissing?: boolean; noReuse?: (path: string) => boolean; putHistory?: PutHistory } = {},
 ): Promise<UnlockBundleResult> {
   // 0.636.0: a one-file bundle or a split subtree (locked-group.ts). Throws on
   // a wrong key / tampered bundle / unreadable index, before anything changes.
@@ -710,6 +767,7 @@ export async function unlockBundle(
       dedupeExisting: true, isStashpadFolder, importDate, createdPaths: created,
       ...(opts.reparentRootsTo ? { reparentRootsTo: opts.reparentRootsTo } : {}),
       ...(opts.noReuse ? { noReuse: opts.noReuse } : {}),
+      ...(opts.putHistory ? { putHistory: opts.putHistory } : {}),
       ...(heldParents?.size ? { heldBackParents: heldParents } : {}),
     });
     assertCompleteImport(summary, toImport);
@@ -1173,6 +1231,8 @@ export interface DeletedMeta {
   originalFolderEnc?: string;
   parentId: string | null; title: string; count: number; created: string;
   rootId: string; deletedAt: string;
+  /** 0.653.48: as LockedMeta.ids. */
+  ids?: string[];
   /** Per-folder trash keys: the FOLDER key id this blob was encrypted under
    *  (plaintext — just an identifier, safe to expose). Absent ⇒ encrypted under the
    *  vault DEK (legacy / vault-keyed folders). Restore resolves the right key by this
@@ -1258,9 +1318,18 @@ export async function deleteEncryptSubtree(
   destDir: string = DELETED_DIR,
   /** 0.277.0: companion sidecar extensions to bundle + purge with each note. */
   companionExts: string[] = [],
-): Promise<{ blobPath: string; noteCount: number; rootId: StashpadId; originalFolder: string; title: string; unpurged: string[] }> {
+  history?: LockHistory,
+): Promise<TrashedSubtree> {
   const sub = await collectSubtree(app, folder, rootId);
   if (!sub) throw new Error("Couldn't find that note to delete.");
+  return withHistory(app, [sub.rootNote, ...sub.descendants], history, (historyByPath) =>
+    deleteEncryptCollected(app, folder, rootId, dek, deletedAt, hideTitle, keyId, destDir, companionExts, sub, historyByPath));
+}
+type TrashedSubtree = { blobPath: string; noteCount: number; rootId: StashpadId; originalFolder: string; title: string; unpurged: string[] };
+async function deleteEncryptCollected(
+  app: App, folder: string, rootId: StashpadId, dek: Uint8Array, deletedAt: string, hideTitle: boolean, keyId: string | undefined,
+  destDir: string, companionExts: string[], sub: NonNullable<Awaited<ReturnType<typeof collectSubtree>>>, historyByPath: ReadonlyMap<string, string>,
+): Promise<TrashedSubtree> {
   const { rootNote, descendants, parentId } = sub;
 
   const allNodes = [rootNote, ...descendants];
@@ -1271,6 +1340,7 @@ export async function deleteEncryptSubtree(
   // 0.516.0: purge set ⊆ bundle set — see lockSubtree / purgeSubtreePlaintext.
   const bundledAttachmentPaths = new Set<string>();
   const zip = await buildStashZip(app, {
+    historyByPath,
     rootNotes: [{ id: rootNote.id, file: rootNote.file, companions: companionsByPath.get(rootNote.file.path) }],
     allDescendants: descendants.map((d) => ({ id: d.id, file: d.file, companions: companionsByPath.get(d.file.path) })),
     sourceFolder: folder,
@@ -1307,7 +1377,7 @@ export async function deleteEncryptSubtree(
     ...(hideTitle ? { originalFolderEnc: bytesToB64(await encryptWithKey(new TextEncoder().encode(cleanedFolder), dek)) } : {}),
     parentId,
     title: hideTitle ? "" : titleFromFile(rootNote.file), count: all.length,
-    created: rootNote.created, rootId, deletedAt,
+    created: rootNote.created, rootId, deletedAt, ids: all.map((n) => String(n.id)),
     ...(keyId ? { keyId } : {}),
   };
   try { await app.vault.adapter.write(sidecarPath(blobPath), JSON.stringify(meta)); }
@@ -1334,6 +1404,7 @@ export async function restoreDeleted(
   /** 0.637.1 (Convert to secure folder, blind review round 60): files never
    *  reused (StashImportOptions.noReuse). */
   noReuse?: (path: string) => boolean,
+  putHistory?: PutHistory,
 ): Promise<{ notesWritten: number; restoredTo: string; idRemap: Record<string, StashpadId> }> {
   const blob = new Uint8Array(await readQuiet(app, blobPath, "the encrypted file", "Nothing was changed."));
   if (!isEncryptedStash(blob)) throw new Error("Not an encrypted bundle.");
@@ -1347,7 +1418,7 @@ export async function restoreDeleted(
   const created: string[] = [];
   let summary: Awaited<ReturnType<typeof importFromFileMap>>;
   try {
-    summary = await importFromFileMap(app, entries, dest, existingIds, { dedupeExisting: true, isStashpadFolder, createdPaths: created, ...(noReuse ? { noReuse } : {}) });
+    summary = await importFromFileMap(app, entries, dest, existingIds, { dedupeExisting: true, isStashpadFolder, createdPaths: created, ...(noReuse ? { noReuse } : {}), ...(putHistory ? { putHistory } : {}) });
     assertCompleteImport(summary, entries);
   } catch (e) {
     throw withLeftovers(e, await removeCreated(app, created));

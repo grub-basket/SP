@@ -1,4 +1,5 @@
 import type StashpadPlugin from "./main";
+import { KeptText, watchText, type KeptCopy } from "./kept-text";
 import { parseDueString, isBareDateDue } from "./due-warmth";
 import { App, Modal, ItemView, WorkspaceLeaf, Platform, TFile, Menu, moment, setIcon, Setting, type SecretStorage } from "obsidian";
 import { notify } from "./notify";
@@ -39,6 +40,9 @@ import { LINK_KIND_LABELS, LINK_OUTCOME_LABELS, type LinkLog, type LinkLogEntry 
 export interface AssigneeRef { id: string; name: string }
 export interface DuePickResult {
   iso: string | null;
+  /** 0.653.40: the user set, nudged or cleared the date here, even to the same
+   *  value. False = `iso` is only the date the picker opened with. */
+  dueTouched?: boolean;
   assignees: AssigneeRef[];
   /** 0.276.0: tags to write to the note (`tags:` frontmatter). undefined =
    *  the picker didn't show the tags section, so the caller must not touch tags. */
@@ -58,6 +62,9 @@ export interface DuePickResult {
   color?: string | null;
 }
 export interface DuePickerOptions {
+  /** 0.653.40: how many notes this is for. Over one, the picker says that each
+   *  keeps its own date until one is set here. */
+  noteCount?: number;
   /** 0.140.0: show the "Repeat & reminders" section, pre-filled from these. */
   showRecurrence?: boolean;
   currentRepeat?: string;
@@ -603,14 +610,21 @@ export interface WorkbenchState {
 export interface WorkbenchReplyTarget { id: string; title: string; path: string }
 
 export interface WorkbenchCallbacks {
-  onSplitAtLine: (firstLineOfSecondPart: number, nest: boolean) => void | Promise<void>;
-  onSplitAtChar: (text: string, charIndex: number, nest: boolean) => void | Promise<void>;
-  onSplitMany: (parts: string[], nest: boolean) => void | Promise<void>;
+  /** Phase 2 (l) round 3, 0.653.2: resolving to `false` = the split was
+   *  refused (the note changed since the window opened), so the window stays
+   *  open and keeps what was typed in it. Anything else closes it. */
+  onSplitAtLine: (firstLineOfSecondPart: number, nest: boolean) => void | boolean | Promise<void | boolean>;
+  onSplitAtChar: (text: string, charIndex: number, nest: boolean) => void | boolean | Promise<void | boolean>;
+  onSplitMany: (parts: string[], nest: boolean) => void | boolean | Promise<void | boolean>;
   /** 0.170.0: Edit surface — write the edited body back to the note.
    *  0.317.1: `reply` is the surface's pending reply-link change (see
    *  WorkbenchState.pendingReply); the host writes it AFTER a successful body
-   *  save. `undefined` = untouched. */
-  onSave: (text: string, reply?: WorkbenchReplyTarget | null) => void | Promise<void>;
+   *  save. `undefined` = untouched.
+   *  Phase 2 (m) round 1, 0.653.8: resolving to `false` = the save was refused
+   *  (the divergence prompt was cancelled, the note's frontmatter was cut
+   *  short, an empty body, the note is gone): the window stays open with what
+   *  was typed in it. Anything else closes it. */
+  onSave: (text: string, reply?: WorkbenchReplyTarget | null) => void | boolean | Promise<void | boolean>;
   /** 0.170.1: open the note in a full Obsidian markdown tab (leaves the modal). */
   onOpenExternal?: () => void;
   /** Dismiss the host WITHOUT committing (Cancel / Esc). */
@@ -622,6 +636,13 @@ export interface WorkbenchCallbacks {
   onTitle?: (title: string) => void;
   /** When present, an "Open in a tab" button appears; called with the live state. */
   popOut?: (state: WorkbenchState) => void;
+  /** 0.653.23 (review (m) r5 M5): the popped-out tab closed natively (Cmd+W,
+   *  the tab ×, quitting) with unsaved text — keep it (as a draft) instead of
+   *  dropping it. Absent: the old after-the-fact warning. 0.653.57: also while
+   *  it's open (`copy.quiet`), into the same draft each time (`copy.id`). */
+  keepOnClose?: (text: string, copy?: KeptCopy) => void | Promise<void>;
+  /** 0.653.57: the text was saved or discarded: that draft goes. */
+  dropKept?: (id: string, text: string) => void;
   /** 0.185.0: import a pasted/dropped file as an attachment and return its
    *  `![[wikilink]]` (or null). Wired to the view's `importAttachment` so the
    *  edit/split textarea gets the composer's paste-a-file-as-a-link behaviour. */
@@ -659,6 +680,17 @@ function applyCase(s: string, form: "lower" | "upper" | "title" | "sentence"): s
 }
 
 export class NoteWorkbench {
+  private kept = new KeptText();
+  private unwatch: () => void = () => { /* set in the constructor */ };
+  /** Keep the unsaved text as a draft (kept-text.ts). */
+  async keepText(quiet: boolean): Promise<void> {
+    const text = this.currentText();
+    if (!this.isDirty() || !text.trim()) { this.dropKept(); return; }
+    await this.kept.save(text, quiet, this.cb);
+  }
+  keeps(id: string): boolean { return this.kept.has(id); }
+  letGo(): void { this.kept.letGo(); }
+  private dropKept(): void { this.kept.drop(this.cb); }
   private lines: string[];
   private lineCursorIdx: number;
   /** 0.509.0: the full set of line-split markers (see WorkbenchState.splitLines).
@@ -720,6 +752,7 @@ export class NoteWorkbench {
     // escaping to the modal × or getting stuck).
     this.host.addEventListener("keydown", (e) => this.onTabKey(e));
     this.render();
+    this.unwatch = watchText(this, this.host);
   }
 
   private visibleFocusables(): HTMLElement[] {
@@ -769,7 +802,7 @@ export class NoteWorkbench {
    *  (handled by the modal scope / tab keydown, not here). Split mode never
    *  saves on Enter — its textarea is for picking a split point. */
   private enterSaves(e: KeyboardEvent): boolean {
-    if (this.surface !== "edit" || e.key !== "Enter" || e.isComposing) return false;
+    if (this.surface !== "edit" || e.key !== "Enter" || e.isComposing || e.keyCode === 229) return false;
     if (e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return false;
     return !this.enterNewline();
   }
@@ -1007,6 +1040,8 @@ export class NoteWorkbench {
   private lineNumberCleanups: Array<() => void> = [];
 
   destroy(): void {
+    this.unwatch();
+    this.dropKept();
     this.autocomplete?.detach();
     this.autocomplete = null;
     for (const off of this.lineNumberCleanups) { try { off(); } catch { /* ignore */ } }
@@ -1034,16 +1069,41 @@ export class NoteWorkbench {
   }
 
   private async commitCustom(): Promise<void> {
-    const chunks = splitByDelimiter(this.body, this.customDelimiter, this.customRemove);
+    const chunks = splitByDelimiter(this.splitText(), this.customDelimiter, this.customRemove);
     if (chunks.length < 2) { notify("That delimiter wouldn't split this note into more than one part."); return; }
-    await this.cb.onSplitMany(chunks, this.nest);
+    if ((await this.cb.onSplitMany(chunks, this.nest)) === false) return;
     this.cb.onDone();
+  }
+
+  /** Phase 2 (m) round 1, 0.653.8: the text the split modes split: the text
+   *  as edited in this window. Line, preset and custom splits used to split
+   *  `body` (the note as it was when the window opened), so text typed in the
+   *  window was thrown away and the window closed with it (only the cursor
+   *  split used the edited text). */
+  private splitText(): string { return this.cursorTextarea?.value ?? this.cursorText; }
+
+  /** Keep `lines` (what line mode shows and splits) on the edited text: when
+   *  it changed, re-cut the lines and keep each marker inside them. */
+  private syncLinesToText(): void {
+    const next = this.splitText().replace(/\r\n/g, "\n").split("\n");
+    if (next.length === this.lines.length && next.every((l, i) => l === this.lines[i])) return;
+    this.lines = next;
+    const max = this.lines.length - 1;
+    const kept = [...this.splitLines].filter((n) => n >= 1 && n <= max);
+    this.splitLines.clear();
+    for (const n of kept) this.splitLines.add(n);
+    if (this.lines.length >= 2) {
+      if (this.splitLines.size === 0) this.splitLines.add(Math.max(1, Math.min(max, Math.floor(this.lines.length / 2))));
+      if (!this.splitLines.has(this.lineCursorIdx)) this.lineCursorIdx = Math.min(...this.splitLines);
+    } else if (this.mode === "line") this.mode = "cursor";
   }
 
   private async saveEdit(): Promise<void> {
     const ta = this.cursorTextarea;
     if (!ta) return;
-    await this.cb.onSave(ta.value, this.pendingReply);
+    // 0.653.8: a refused save used to close the window anyway (without the
+    // unsaved-changes prompt), so the typed text was gone.
+    if ((await this.cb.onSave(ta.value, this.pendingReply)) === false) return;
     this.cb.onDone();
   }
 
@@ -1052,6 +1112,8 @@ export class NoteWorkbench {
   isDirty(): boolean {
     return (this.cursorTextarea?.value ?? this.cursorText) !== this.body || this.pendingReply !== undefined;
   }
+  /** 0.653.23: the text as typed (for keep-on-close). */
+  currentText(): string { return this.cursorTextarea?.value ?? this.cursorText; }
 
   /** 0.170.3: switch surface (Mod+E / Mod+S host shortcuts). No-op if already there. */
   setSurface(s: "edit" | "split"): void {
@@ -1103,9 +1165,10 @@ export class NoteWorkbench {
   private async commitLine(): Promise<void> {
     // 0.509.0: every marker is honored at once — the segments route through the
     // one onSplitMany path, so nest applies per-segment exactly like preset/custom.
+    this.syncLinesToText();
     const segs = this.lineSegments();
     if (segs.length < 2) { notify("Mark at least one split line to divide the note."); return; }
-    await this.cb.onSplitMany(segs, this.nest);
+    if ((await this.cb.onSplitMany(segs, this.nest)) === false) return;
     this.cb.onDone();
   }
 
@@ -1118,14 +1181,14 @@ export class NoteWorkbench {
       return;
     }
     // 0.168.0: split the CURRENT (possibly edited) textarea content at the cursor.
-    await this.cb.onSplitAtChar(ta.value, ch, this.nest);
+    if ((await this.cb.onSplitAtChar(ta.value, ch, this.nest)) === false) return;
     this.cb.onDone();
   }
 
   private async commitPreset(): Promise<void> {
-    const chunks = splitIntoChunks(this.body, this.presetMode);
+    const chunks = splitIntoChunks(this.splitText(), this.presetMode);
     if (chunks.length < 2) { notify("That delimiter wouldn't split this note."); return; }
-    await this.cb.onSplitMany(chunks, this.nest);
+    if ((await this.cb.onSplitMany(chunks, this.nest)) === false) return;
     this.cb.onDone();
   }
 
@@ -1135,6 +1198,7 @@ export class NoteWorkbench {
     // when the new render creates a cursor textarea.
     this.autocomplete?.detach();
     this.autocomplete = null;
+    this.syncLinesToText();
     this.host.empty();
     this.host.toggleClass("stashpad-edit-surface", this.surface === "edit");
     this.cb.onTitle?.(this.surface === "edit" ? "Edit note" : "Split note");
@@ -1193,8 +1257,10 @@ export class NoteWorkbench {
   async openExternalSaving(): Promise<void> {
     if (!this.cb.onOpenExternal) return;
     if (this.isDirty()) {
-      try { await this.cb.onSave(this.cursorTextarea?.value ?? this.cursorText, this.pendingReply); }
+      let saved: void | boolean;
+      try { saved = await this.cb.onSave(this.cursorTextarea?.value ?? this.cursorText, this.pendingReply); }
       catch (e) { console.warn("[Stashpad] save-before-open failed", e); notify("Couldn't save the edits — not opening. See console."); return; }
+      if (saved === false) return;   // 0.653.8: refused: stay, with the typed text
     }
     this.cb.onOpenExternal();
     this.cb.onDone(); // committing close — the dirty guard must not fire
@@ -1475,7 +1541,7 @@ export class NoteWorkbench {
     modeBtn("Cursor", this.mode === "cursor", () => { this.mode = "cursor"; this.render(); }, "text-cursor-input");
     const presetIcon: Record<SplitMode, string> = { lines: "list", paragraphs: "pilcrow", headings: "heading" };
     (["lines", "paragraphs", "headings"] as SplitMode[]).forEach((m) => {
-      const n = splitIntoChunks(this.body, m).length;
+      const n = splitIntoChunks(this.splitText(), m).length;
       const disabled = n < 2;
       // 0.168.4: shorter label for the paragraph split in this modal only (the
       // shared SPLIT_MODE_LABELS is still used by menus/settings).
@@ -1541,8 +1607,8 @@ export class NoteWorkbench {
     // Update just the help line — a full re-render would drop the cursor caret.
     nestCb.onchange = () => { this.nest = nestCb.checked; setHelp(); };
 
-    const splitCount = this.mode === "preset" ? splitIntoChunks(this.body, this.presetMode).length
-      : this.mode === "custom" ? splitByDelimiter(this.body, this.customDelimiter, this.customRemove).length
+    const splitCount = this.mode === "preset" ? splitIntoChunks(this.splitText(), this.presetMode).length
+      : this.mode === "custom" ? splitByDelimiter(this.splitText(), this.customDelimiter, this.customRemove).length
       : this.mode === "line" ? this.lineSegments().length : 0;
     const splitBtn = right.createEl("button", { cls: "stashpad-split-confirm-btn mod-cta" });
     setIcon(splitBtn.createSpan({ cls: "stashpad-split-btn-icon" }), "split");
@@ -1552,7 +1618,7 @@ export class NoteWorkbench {
   }
 
   private renderPresetMode(): void {
-    const chunks = splitIntoChunks(this.body, this.presetMode);
+    const chunks = splitIntoChunks(this.splitText(), this.presetMode);
     const list = this.host.createDiv({ cls: "stashpad-split-preset-list" });
     if (chunks.length < 2) {
       list.createDiv({ cls: "stashpad-split-empty", text: "This delimiter wouldn't split the note into more than one part." });
@@ -1583,7 +1649,7 @@ export class NoteWorkbench {
     const paint = (): void => {
       this.customDelimiter = input.value;
       this.customRemove = rmCb.checked;
-      const chunks = splitByDelimiter(this.body, this.customDelimiter, this.customRemove);
+      const chunks = splitByDelimiter(this.splitText(), this.customDelimiter, this.customRemove);
       list.empty();
       if (!this.customDelimiter) {
         list.createDiv({ cls: "stashpad-split-empty", text: "Type a symbol or text to split on. It stays in each note unless you tick “Remove it on split”." });
@@ -1913,6 +1979,8 @@ export class NoteWorkbenchModal extends Modal {
       onSave: this.cbs.onSave,
       onOpenExternal: this.cbs.onOpenExternal,
       onImportFile: this.cbs.onImportFile,
+      keepOnClose: this.cbs.keepOnClose,
+      dropKept: this.cbs.dropKept,
       reply: this.cbs.reply,
       color: this.cbs.color,
       history: this.cbs.history,
@@ -2030,6 +2098,8 @@ export class NoteWorkbenchView extends ItemView {
       onSave: this.ctx.cbs.onSave,
       onOpenExternal: this.ctx.cbs.onOpenExternal,
       onImportFile: this.ctx.cbs.onImportFile,
+      keepOnClose: this.ctx.cbs.keepOnClose,
+      dropKept: this.ctx.cbs.dropKept,
       reply: this.ctx.cbs.reply,
       color: this.ctx.cbs.color,
       history: this.ctx.cbs.history,
@@ -2134,7 +2204,12 @@ export class NoteWorkbenchView extends ItemView {
     // confirmed — warn AFTER the fact instead. Guarded closes set the flag so this
     // doesn't fire when the user already chose to discard / saved.
     if (!this.closingIntentionally && this.ui?.isDirty()) {
-      notify("Closed the Stashpad editor with unsaved changes — they were discarded. Use Save (⌘/Ctrl+Enter) next time.", 7000);
+      if (this.ctx?.cbs.keepOnClose && this.ui.currentText().trim()) {
+        try { await this.ui.keepText(false); }
+        catch (e) { console.error("[Stashpad] keeping the closed editor's text failed", e); notify("Stashpad: the closed editor's text couldn't be kept as a draft — see console.", 7000); }
+      } else {
+        notify("Closed the Stashpad editor with unsaved changes — they were discarded. Use Save (⌘/Ctrl+Enter) next time.", 7000);
+      }
     }
     if (this.autoCloseTimer != null) { window.clearInterval(this.autoCloseTimer); this.autoCloseTimer = null; }
     if (this.expiredGrace != null) { window.clearTimeout(this.expiredGrace); this.expiredGrace = null; }
@@ -4800,6 +4875,7 @@ export class DueDatePickerModal extends Modal {
     }
 
     const wrap = this.contentEl.createDiv({ cls: "stashpad-due-picker" });
+    if ((this.opts.noteCount ?? 1) > 1) wrap.createDiv({ cls: "setting-item-description", text: `${this.opts.noteCount} notes selected. Each keeps its own date unless you set or clear one here, and its own tags and people apart from the ones you add or remove.` });
     // 0.544.0: type the date in words ("next fri 3pm", "in 2 weeks") — the same
     // parser as the composer's `@` trigger (natural-date.ts, future-leaning). Each
     // keystroke fills the date/time fields below, so they always show what will be
@@ -4889,14 +4965,17 @@ export class DueDatePickerModal extends Modal {
     // 0.104.x: dedicated × to clear this field independently.
     const dateClear = dateField.createSpan({ cls: "stashpad-due-clear", attr: { "aria-label": "Clear date" } });
     setIcon(dateClear, "x");
-    dateClear.onclick = () => { dateInput.value = ""; dateInput.focus(); };
+    // 0.653.40 (review (o) r13 M1): see DuePickResult.dueTouched.
+    let dueTouched = false;
+    dateClear.onclick = () => { dueTouched = true; dateInput.value = ""; dateInput.focus(); };
     const timeField = fields.createDiv({ cls: "stashpad-due-field" });
     const timeIcon = timeField.createSpan({ cls: "stashpad-due-field-icon" });
     setIcon(timeIcon, "clock");
     const timeInput = timeField.createEl("input", { type: "time", cls: "stashpad-due-time" });
     const timeClear = timeField.createSpan({ cls: "stashpad-due-clear", attr: { "aria-label": "Clear time" } });
     setIcon(timeClear, "x");
-    timeClear.onclick = () => { timeInput.value = ""; timeInput.focus(); };
+    for (const el of [dateInput, timeInput]) el.addEventListener("input", () => { dueTouched = true; });
+    timeClear.onclick = () => { dueTouched = true; timeInput.value = ""; timeInput.focus(); };
     // 0.76.8: the leading icon IS the picker button. The native
     // ::-webkit-calendar-picker-indicator (on the input's right) is
     // hidden via CSS; clicking our left icon opens the OS picker via
@@ -4924,7 +5003,10 @@ export class DueDatePickerModal extends Modal {
     // date and keep the time as is — an empty time stays empty (a date-only due
     // stays date-only) unless the date was empty too, where "+1d" from nothing
     // still means "this time tomorrow".
+    const shownDue = `${dateInput.value} ${timeInput.value}`;
+    const touched = (): boolean => dueTouched || !!nlParsed || `${dateInput.value} ${timeInput.value}` !== shownDue;
     const nudge = (stepMin: number, dir: 1 | -1, dayUnit: boolean): void => {
+      dueTouched = true;
       const now = new Date();
       const hadDate = !!dateInput.value;
       const hadTime = !!timeInput.value;
@@ -5007,6 +5089,7 @@ export class DueDatePickerModal extends Modal {
       for (const hhmm of timePresets) {
         const b = row.createEl("button", { cls: "stashpad-due-adjust-btn stashpad-due-timechip", text: formatTimeChip(hhmm), attr: { type: "button" } });
         b.onclick = () => {
+          dueTouched = true;
           if (!dateInput.value) {
             const [h, m] = hhmm.split(":").map((n) => parseInt(n, 10));
             const d = this.startOfTodayLocal();
@@ -5067,6 +5150,7 @@ export class DueDatePickerModal extends Modal {
       const b = presetGrid.createEl("button", { cls: "stashpad-due-btn stashpad-due-preset", text: label });
       b.onclick = () => {
         const d = build();
+        dueTouched = true;
         dateInput.value = this.toDateValue(d);
         if (!timeInput.value) timeInput.value = this.toTimeValue(d);
       };
@@ -5309,6 +5393,7 @@ export class DueDatePickerModal extends Modal {
     // the due, clear then Set (empty Set commits null). To keep it, Cancel.
     const clear = actionGrid.createEl("button", { cls: "stashpad-due-btn", text: "Clear" });
     clear.onclick = () => {
+      dueTouched = true;
       dateInput.value = "";
       timeInput.value = "";
       nlInput.value = ""; nlPreview.setText(""); nlParsed = null; nlBase = null; nlApplied = null;
@@ -5323,7 +5408,7 @@ export class DueDatePickerModal extends Modal {
       if (!dateInput.value) {
         this.didChoose = true;
         this.close();
-        this.onPick({ iso: null, assignees: this.assignees, tags: this.tagsResult(), color: this.colorResult(), ...recur() });
+        this.onPick({ iso: null, dueTouched: touched(), assignees: this.assignees, tags: this.tagsResult(), color: this.colorResult(), ...recur() });
         return;
       }
       // 0.546.2: a date-only due opened in the picker and saved with the time box
@@ -5333,7 +5418,7 @@ export class DueDatePickerModal extends Modal {
       if (!timeInput.value && isBareDateDue(this.current)) {
         this.didChoose = true;
         this.close();
-        this.onPick({ iso: dateInput.value, assignees: this.assignees, tags: this.tagsResult(), color: this.colorResult(), ...recur() });
+        this.onPick({ iso: dateInput.value, dueTouched: touched(), assignees: this.assignees, tags: this.tagsResult(), color: this.colorResult(), ...recur() });
         return;
       }
       // Default time to 09:00 when only a date was chosen.
@@ -5343,7 +5428,7 @@ export class DueDatePickerModal extends Modal {
       const due = new Date(y, m - 1, d, hh, mm, 0, 0);
       this.didChoose = true;
       this.close();
-      this.onPick({ iso: due.toISOString(), assignees: this.assignees, tags: this.tagsResult(), color: this.colorResult(), ...recur() });
+      this.onPick({ iso: due.toISOString(), dueTouched: touched(), assignees: this.assignees, tags: this.tagsResult(), color: this.colorResult(), ...recur() });
     };
     // 0.544.0: desktop starts in the typed-date box (type + Enter is the fastest
     // path). Mobile keeps the date field, so the keyboard doesn't cover the modal.

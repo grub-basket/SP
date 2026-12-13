@@ -207,6 +207,15 @@ interface NoteIndex {
   cross: Map<string, Map<string, NoteBody>>;
 }
 
+/** 0.653.60 (review (r) r2 M3): which notes are covered, set once by the plugin.
+ *  A covered note can be found and picked, but a result never shows its words:
+ *  not its title, first line or matching lines, nor its title as the parent or
+ *  in the path of another result. */
+let isCovered: (file: TFile) => boolean = () => false;
+export function setCoverCheck(f: (file: TFile) => boolean): void { isCovered = f; }
+export const COVERED_TITLE = "Hidden note";
+const coveredTitle = (file: TFile | null | undefined): string | null => (file && isCovered(file) ? COVERED_TITLE : null);
+
 export class StashpadSuggest extends SuggestModal<PickerItem> {
   private notes: NoteBody[] = [];
   /** 0.92.1: true once the user has opted into searching excluded folders
@@ -345,8 +354,12 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
       }
       for (const c of this.tree.getChildren(id)) walk(c.id, depth + 1);
     };
-    if (rootNode.file) this.notes.push({ node: rootNode, title: localHomeTitle, body: "" });
-    for (const c of this.tree.getChildren(ROOT_ID)) walk(c.id, 1);
+    // 0.653.62 (review (r) r4 M1): walk from the tree's root as given, so a
+    // tree scoped to one note's subtree (Search in parent) lists only that
+    // subtree. That root is a note, named by its own title.
+    const scoped = rootNode.id !== ROOT_ID;
+    if (rootNode.file) this.notes.push({ node: rootNode, title: scoped ? this.titleFn(rootNode) : localHomeTitle, body: "" });
+    for (const c of this.tree.getChildren(rootNode.id)) walk(c.id, 1);
 
     // 0.124.0: locked (encrypted) notes — not tree nodes, so add them as their
     // own candidates. Body can't be searched (it's encrypted); only the visible
@@ -658,7 +671,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     const emit = (scored: Scored[]): PickerItem[] => {
       const out: PickerItem[] = [];
       for (const { n, matchLines } of scored) {
-        if (this.opts.mode === "search" && q && matchLines.length > 0) {
+        if (this.opts.mode === "search" && q && matchLines.length > 0 && !coveredTitle(n.node?.file ?? n.cross?.file)) {
           const clusterHeads: number[] = [];
           let last = -100;
           for (const ln of matchLines) { if (ln - last > 5) clusterHeads.push(ln); last = ln; }
@@ -958,10 +971,13 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     // 0.69.3: re-parse the current input so we know which free-text tokens to
     // highlight (filter prefixes excluded) — once per pass as of 0.518.5.
     const tokens = this.highlightTokens();
+    // 0.653.60: covered → no words of its own. A Home's label is its folder.
+    const isHome = (item.crossFolder ? item.crossId : item.id) === ROOT_ID;
+    const hidden = coveredTitle(note?.node?.file ?? note?.cross?.file ?? item.node?.file ?? item.crossFile);
     // Top line: body's first non-empty line (or fallback to the label).
-    const bodyTop = this.firstLineOfBody(note?.body ?? "") || item.label.trim();
+    const bodyTop = hidden ? (isHome ? item.label.trim() : hidden) : this.firstLineOfBody(note?.body ?? "") || item.label.trim();
     const top = body.createDiv({ cls: "stashpad-suggest-title" });
-    this.highlightInto(top, bodyTop, tokens);
+    this.highlightInto(top, bodyTop, hidden ? [] : tokens);
     // 0.69.5: folder badge moves OFF the title row and onto the right
     // rail (under the timestamp). The badge logic is the same — local
     // rows use the active folder, cross-folder rows use their source.
@@ -971,14 +987,17 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     // window around their matchLine) — previously this was computed
     // but never displayed, so every cluster row visually anchored to
     // the note's first line. Now each cluster shows its own context.
-    if (item.bodyPreview && item.matchLine != null && item.matchLine >= 0) {
+    if (!hidden && item.bodyPreview && item.matchLine != null && item.matchLine >= 0) {
       const snippet = body.createDiv({ cls: "stashpad-suggest-preview stashpad-suggest-snippet" });
       this.highlightInto(snippet, item.bodyPreview, tokens);
     }
     // Bottom line: parent body. For local results, walk the tree. For
     // cross-folder results, the loader pre-supplies parentBlurb.
     let parentBlurb = "";
-    if (item.crossFolder) parentBlurb = note?.cross?.parentBlurb ?? "";
+    if (item.crossFolder) {
+      const up = note?.cross?.parentId ? idx.cross.get(item.crossFolder)?.get(note.cross.parentId) : undefined;
+      parentBlurb = (note?.cross?.parentBlurb && coveredTitle(up?.cross?.file)) || (note?.cross?.parentBlurb ?? "");
+    }
     else parentBlurb = this.parentBlurbFor(item.node);
     if (parentBlurb) {
       const prev = body.createDiv({ cls: "stashpad-suggest-preview" });
@@ -1082,7 +1101,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     while (cur && cur.id !== ROOT_ID) {
       if (seen.has(cur.id)) break; // cycle detected
       seen.add(cur.id);
-      chain.unshift(this.titleFn(cur));
+      chain.unshift(coveredTitle(cur.file) ?? this.titleFn(cur));
       cur = cur.parent && cur.parent !== ROOT_ID ? this.tree.get(cur.parent) : undefined;
     }
     return chain.join(" › ");
@@ -1114,7 +1133,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     while (cur) {
       if (seen.has(cur.id)) break; // cycle detected
       seen.add(cur.id);
-      chain.unshift(cur.title);
+      chain.unshift(coveredTitle(cur.file) ?? cur.title);
       cur = cur.parentId ? byId.get(cur.parentId) : null;
     }
     return chain.join(" › ");
@@ -1138,6 +1157,8 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     if (!node || !node.parent || node.parent === ROOT_ID) return "";
     const parent = this.tree.get(node.parent);
     if (!parent || !parent.file) return "";
+    const hidden = coveredTitle(parent.file);
+    if (hidden) return hidden;
     const parentEntry = this.noteLookup().local.get(parent.id); // 0.518.5 (perf P86): was a notes.find scan
     return parentEntry ? this.firstLineOfBody(parentEntry.body) : "";
   }

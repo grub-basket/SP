@@ -129,9 +129,16 @@ function takeColorMeta(s: string): { rest: string; color: string | null; alias: 
   return { rest, color: null, alias, name: value };
 }
 
+/** 0.653.37 (review (m) r11 M1): a checkbox at the start of a line: `[ ]`, `[x]`
+ *  or `[]`, after an optional list marker, with text after it. Not the start of
+ *  a link: `[X](https://…)`, `[x][ref]` and `[x]: …` are links titled "X", and
+ *  were saved as a finished task with the link cut off. The one pattern for the
+ *  composer (createNoteUnder) and the importer. Group 1 = the mark. */
+export const CHECKBOX_START = /^\s*(?:[-*+]\s+)?\[([ xX]?)\](?![([:])\s*(?=\S)/;
+
 /** Extract a `[ ]` / `[x]` checkbox from the front of a line. */
 function takeCheckbox(s: string): { rest: string; task: "none" | "open" | "done" } {
-  const m = s.match(/^\[([ xX]?)\]\s*/);
+  const m = s.match(/^\[([ xX]?)\](?![([:])\s*/);
   if (!m) return { rest: s, task: "none" };
   return { rest: s.slice(m[0].length), task: /[xX]/.test(m[1]) ? "done" : "open" };
 }
@@ -167,7 +174,7 @@ function nonFencedLines(text: string): string[] {
 
 /** True when a single line is a checkbox item ("- [ ] x", "[x] y", …). */
 export function isCheckboxLine(line: string): boolean {
-  return /^\s*(?:[-*+]\s+)?\[[ xX]?\]\s*\S/.test(line);
+  return CHECKBOX_START.test(line);
 }
 
 /** True when a block MIXES checkbox and non-checkbox lines — at least one of

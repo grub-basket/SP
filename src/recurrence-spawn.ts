@@ -1,17 +1,23 @@
-import { App, TFile } from "obsidian";
-import { newId } from "./id-service";
+import { App, TFile, TFolder, parseYaml, stringifyYaml } from "obsidian";
+import { newId, readId } from "./id-service";
+import { markMadeHere } from "./local-arrivals";
+import { frontmatterParts } from "./frontmatter-patch";
+import { trashVaultFile } from "./trash";
 import { FOCUS_KEYS } from "./focus-time";
 import { redateStem, createdMsOf } from "./slug-service";
 import { inSecureFolder } from "./secure-write-guard";
+import { recurrenceFor, stampRepeatDay } from "./recurrence";
+import { parseDueString } from "./due-warmth";
 
 /** 0.197.0 — clone a repeating task into its NEXT occurrence.
  *
  *  Lives apart from the view on purpose: occurrences are spawned both from
  *  cmdToggleComplete (a view) and from the interval sweep in main.ts (no view).
  *
- *  Implemented as vault.copy + processFrontMatter rather than rebuilding the note
- *  by hand — Obsidian then owns the YAML, so nested values (assignees, arrays)
- *  survive a round trip that hand-written frontmatter would mangle.
+ *  The YAML goes through Obsidian's parseYaml / stringifyYaml (the round trip
+ *  processFrontMatter does), so nested values (assignees, arrays) survive.
+ *  0.653.10: written in one create (createCopyWithFm), no longer vault.copy +
+ *  processFrontMatter — the copy briefly carried the source's id.
  *
  *  0.210.3: ids come from an injected `mintId`, which callers pass as
  *  `plugin.mintNoteId`. Raw `newId()` (the old behaviour, still the default so this
@@ -26,11 +32,29 @@ export async function spawnNextOccurrence(
   nextDueIso: string,
   /** 0.210.3: MUST be plugin.mintNoteId. See the note in this file's mintId use. */
   mintId: () => string = newId,
+  /** 0.653.12 (review (o) r3 M4): a fixed creation time, so the same spawn
+   *  on two devices writes the same file (with a fixed id from occurrenceId). */
+  opts?: { createdMs?: number },
 ): Promise<TFile | null> {
   // 0.637.1 (Convert to secure folder, blind review round 58): a plain task
   // left in a secure folder (a cut-short tidy-up, or from a device that
   // hadn't caught up) never gets a plain, title-named copy written beside it.
   if (inSecureFolder(src.path)) return null;
+  const srcId = await ownId(app, src);
+  // 0.653.10 (review (o) H1 / L9): already an open occurrence spawned from this
+  // one (completed twice, ticked again after an undo or untick that kept the
+  // copy, a redo)? Hand that back rather than making a twin. 0.653.12 (review
+  // (o) r2 M2/M3): any OPEN copy, whatever its due — a kept copy whose due the
+  // user moved is still this occurrence's next one.
+  // 0.653.19 (review (o) r5 H1): a FINISHED or missed copy counts too — it
+  // means this occurrence's successor already happened, so re-ticking an old
+  // occurrence (after an untick, or the sweep closing a reopened one) never
+  // makes a second copy of a day that's already been done or closed.
+  if (srcId) {
+    const copies = await occurrencesFrom(app, src, srcId, SPAWNED_FROM_KEY);
+    const twin = copies.find((o) => o.fm.completed !== true) ?? copies[0];
+    if (twin) return twin.file;
+  }
   try {
     const id = mintId();
     // Keep the human part of the filename, swap the trailing -<id>.
@@ -38,19 +62,39 @@ export async function spawnNextOccurrence(
     // re-dated to now (same separator) rather than copied stale. The archive
     // snapshot below keeps its prefix: it IS the old occurrence.
     const srcCreated = createdMsOf(app.metadataCache.getFileCache(src)?.frontmatter?.created);
-    const stem = redateStem(src.basename.replace(/-[a-z0-9]{4,12}$/, "") || "task", Date.now(), srcCreated);
+    const madeAt = opts?.createdMs ?? Date.now();
+    const stem = redateStem(src.basename.replace(/-[a-z0-9]{4,12}$/, "") || "task", madeAt, srcCreated);
     const dir = src.parent?.path ? `${src.parent.path}/` : "";
     let path = `${dir}${stem}-${id}.md`;
+    // A fixed-id spawn whose file is already there (synced in from the other
+    // device) IS this occurrence: never a second file carrying the same id.
+    if (opts?.createdMs != null && await app.vault.adapter.exists(path)) {
+      const there = app.vault.getAbstractFileByPath(path);
+      return there instanceof TFile ? there : null;
+    }
     for (let i = 2; await app.vault.adapter.exists(path); i++) path = `${dir}${stem}-${id}-${i}.md`;
 
-    const copy = await app.vault.copy(src, path);
-    await app.fileManager.processFrontMatter(copy, (fm: Record<string, unknown>) => {
+    const copy = await createCopyWithFm(app, src, path, (fm: Record<string, unknown>) => {
       fm.id = id;
-      fm.created = new Date().toISOString();
+      fm.created = new Date(madeAt).toISOString();
+      // 0.653.36 (review (o) r11 M1): the copy's month-end day (a "31st" task
+      // clamped by a short month), from the source's due and day.
+      const was = fm.due != null ? parseDueString(String(fm.due)) : NaN;
+      const { anchorDay } = recurrenceFor(fm.repeat as string | undefined, fm, Number.isFinite(was) ? was : null);
+      stampRepeatDay(fm, anchorDay, parseDueString(nextDueIso));
       fm.due = nextDueIso;
+      // 0.653.10 (review (o) H1): which occurrence this one came from, so an
+      // untick / undo of that completion can take it back (retractOccurrences)
+      // and a second completion doesn't spawn a twin.
+      if (srcId) fm[SPAWNED_FROM_KEY] = srcId; else delete fm[SPAWNED_FROM_KEY];
+      delete fm[ARCHIVED_FROM_KEY];
       // A fresh occurrence starts clean: not done, not missed, and without the
       // previous instance's edit/authorship trail.
       delete fm.completed;
+      // 0.653.24 (review (o) r7 M3): the source's completion time isn't the new
+      // occurrence's (and it made a tick's copy differ from the sweep's copy
+      // of the same occurrence, at the same path: a sync conflict).
+      delete fm.completedAt;
       delete fm.missed;
       delete fm.missedAt;
       delete fm.modified;
@@ -100,6 +144,10 @@ export async function claimOccurrenceMissed(app: App, file: TFile, whenMs: numbe
 /** 0.197.0 — `repeatMode: "archive"`: the live note rolls forward as before, but a
  *  COMPLETED snapshot of the occurrence just finished is filed into the folder's
  *  `archive/` subfolder. History without cluttering the active list. */
+/** 0.653.25: created time of each occurrence copy taken back, by `<src id>|<due>`
+ *  (this session only — what an undo of the un-complete re-makes). */
+export const retractedCreated = new Map<string, number>();
+
 export async function archiveOccurrenceSnapshot(
   app: App,
   src: TFile,
@@ -107,21 +155,39 @@ export async function archiveOccurrenceSnapshot(
   mintId: () => string = newId,
 ): Promise<TFile | null> {
   if (inSecureFolder(src.path)) return null;   // round 58, as spawnNextOccurrence
+  // 0.653.12 (review (o) r2 M2): one snapshot per completed due. A redo (or a
+  // completion from another surface after an undo that kept the snapshot) filed
+  // a second one.
+  const sid = await ownId(app, src);
+  if (sid) {
+    const have = (await occurrencesFrom(app, src, sid, ARCHIVED_FROM_KEY))
+      .find((o) => String(o.fm.due ?? "") === (dueIso ?? ""));
+    if (have) return have.file;
+  }
   try {
     const dir = `${src.parent?.path ? `${src.parent.path}/` : ""}archive`;
     if (!(await app.vault.adapter.exists(dir))) await app.vault.createFolder(dir);
-    const id = mintId();
+    // 0.653.25 (review (o) r8 M2): fixed by (source, due), like the spawned
+    // copy — the same completion on two devices files ONE snapshot.
+    const id = sid && dueIso ? occurrenceId(sid, `archive|${dueIso}`) : mintId();
     const stem = src.basename.replace(/-[a-z0-9]{4,12}$/, "") || "task";
     let path = `${dir}/${stem}-${id}.md`;
     for (let i = 2; await app.vault.adapter.exists(path); i++) path = `${dir}/${stem}-${id}-${i}.md`;
 
-    const copy = await app.vault.copy(src, path);
-    await app.fileManager.processFrontMatter(copy, (fm: Record<string, unknown>) => {
+    const srcId = await ownId(app, src);
+    const copy = await createCopyWithFm(app, src, path, (fm: Record<string, unknown>) => {
       fm.id = id;
       fm.completed = true;
+      // 0.653.10 (review (o) H1): which live note this snapshot was filed for,
+      // so undoing that completion can take the snapshot back.
+      if (srcId) fm[ARCHIVED_FROM_KEY] = srcId; else delete fm[ARCHIVED_FROM_KEY];
+      delete fm[SPAWNED_FROM_KEY];
       // The snapshot records the occurrence that was just finished, so it keeps the
       // due date it was completed AGAINST — not the rolled-forward one.
-      if (dueIso) fm.due = dueIso;
+      // 0.653.12 (review (o) r3 M3): an occurrence with no due files a
+      // snapshot with no due (it carried the rolled-forward one, so neither
+      // the duplicate check nor undo could find it).
+      if (dueIso) fm.due = dueIso; else delete fm.due;
       fm.completedAt = new Date().toISOString();
       // A snapshot must never repeat again, or the archive would breed.
       delete fm.repeat;
@@ -137,4 +203,208 @@ export async function archiveOccurrenceSnapshot(
     console.error("[Stashpad] failed to archive the completed occurrence", e);
     return null;
   }
+}
+
+/** 0.653.10 (found live-testing review (o) H1): write a copy of `src` with
+ *  its frontmatter already changed, in ONE create. This used vault.copy and
+ *  then processFrontMatter, so for a moment the copy carried the source's id:
+ *  the list's index (last file wins) pointed the TASK's row at the copy, and a
+ *  quick second tick toggled the copy instead. Same YAML round trip that
+ *  processFrontMatter does (parseYaml / stringifyYaml). */
+async function createCopyWithFm(app: App, src: TFile, path: string, mutate: (fm: Record<string, unknown>) => void): Promise<TFile> {
+  const text = await app.vault.read(src);
+  const parts = frontmatterParts(text);
+  let fm: Record<string, unknown> = {};
+  // Unparseable YAML throws (the caller logs and spawns nothing), as
+  // processFrontMatter did: a copy with its frontmatter dropped would be worse.
+  if (parts) fm = (parseYaml(parts.yamlText) as Record<string, unknown>) ?? {};
+  mutate(fm);
+  const body = parts ? parts.body : text;
+  // 0.653.12 (review (o) r2 M1/M3): fingerprint the copy as written (after the
+  // same YAML round trip a later read does), so "untouched" means untouched —
+  // its text AND its frontmatter (a moved due, a Focus day, an assignee) —
+  // and doesn't depend on the source note, which the user may edit after.
+  delete fm[OCCURRENCE_SIG_KEY];
+  fm[OCCURRENCE_SIG_KEY] = occurrenceSig((parseYaml(stringifyYaml(fm)) as Record<string, unknown>) ?? {}, body);
+  markMadeHere(path); // 0.653.40 (review (p) r2 M3): not a teammate's new note
+  return app.vault.create(path, `---\n${stringifyYaml(fm)}---\n${body}`);
+}
+
+/** Keys left out of the fingerprint: the ones Stashpad itself writes after a
+ *  note is made without the user doing anything (recovery links, authorship
+ *  stamps, the id trail). Everything else — due, Focus day, assignees,
+ *  reactions, a move (`parent`) — counts as use. */
+const SIG_SKIP = new Set(["id", "created", "modified", "author", "contributors", "position", "parentLink", "children", "spawnedFrom", "archivedFrom", "occurrenceSig"]);
+export const OCCURRENCE_SIG_KEY = "occurrenceSig";
+/** 0.653.12 (review (o) r3 M4): the id an interval-sweep spawn gets — the same
+ *  on every device for the same source and due. */
+// 0.653.20: moved to ./recurrence (pure) so task-complete-fm can use it.
+import { occurrenceId } from "./recurrence";
+export { occurrenceId };
+export function occurrenceSig(fm: Record<string, unknown>, body: string): string {
+  const keys = Object.keys(fm).filter((k) => !SIG_SKIP.has(k)).sort();
+  const canon = JSON.stringify([keys.map((k) => [k, fm[k]]), body.replace(/\s+$/, "")]);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < canon.length; i++) { h ^= canon.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(36);
+}
+
+/** 0.653.10 (review (o) H1): frontmatter keys tying a spawned occurrence /
+ *  archive snapshot to the note it was made from. Reserved (types.ts), so a
+ *  clone or template never carries them. */
+export const SPAWNED_FROM_KEY = "spawnedFrom";
+export const ARCHIVED_FROM_KEY = "archivedFrom";
+
+interface Occ { file: TFile; fm: Record<string, unknown>; body: string }
+
+/** Frontmatter + body of a note, read from the FILE (the metadata cache lags a
+ *  copy made a moment ago, which is exactly the one an undo looks for). */
+async function readNote(app: App, f: TFile): Promise<{ fm: Record<string, unknown>; body: string } | null> {
+  try {
+    const text = await app.vault.read(f);
+    const parts = frontmatterParts(text);
+    if (!parts) return { fm: {}, body: text };
+    let fm: Record<string, unknown> = {};
+    try { fm = (parseYaml(parts.yamlText) as Record<string, unknown>) ?? {}; } catch { fm = {}; }
+    return { fm, body: parts.body };
+  } catch { return null; }
+}
+
+export async function ownId(app: App, f: TFile): Promise<string | null> {
+  const cached = readId(app.metadataCache.getFileCache(f)?.frontmatter?.id);
+  if (cached) return cached;
+  return readId((await readNote(app, f))?.fm.id);
+}
+
+/** Notes in `src`'s folder (or its archive/ subfolder) whose `key` names
+ *  `srcId`. The cache narrows the search; a note the cache hasn't parsed yet
+ *  (just copied) is read from disk. */
+async function occurrencesFrom(app: App, src: TFile, srcId: string, key: string): Promise<Occ[]> {
+  const dir = src.parent?.path && src.parent.path !== "/" ? src.parent.path : "";
+  const inScope = (p: string): boolean => {
+    const rest = dir ? (p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : null) : p;
+    if (rest == null) return false;
+    return !rest.includes("/") || (key === ARCHIVED_FROM_KEY && rest.startsWith("archive/") && !rest.slice(8).includes("/"));
+  };
+  const out: Occ[] = [];
+  for (const f of app.vault.getMarkdownFiles()) {
+    if (f.path === src.path || !inScope(f.path)) continue;
+    const cached = app.metadataCache.getFileCache(f)?.frontmatter as Record<string, unknown> | undefined;
+    if (cached && readId(cached[key]) !== srcId) continue;
+    const n = await readNote(app, f);
+    if (n && readId(n.fm[key]) === srcId) out.push({ file: f, ...n });
+  }
+  return out;
+}
+
+/** Does any note in the folder name `id` as its parent? A spawned occurrence
+ *  the user has hung notes under is theirs now. */
+function hasChildren(app: App, folder: TFolder | null, id: string): boolean {
+  const dir = folder?.path && folder.path !== "/" ? `${folder.path}/` : "";
+  return app.vault.getMarkdownFiles().some((f) =>
+    f.path.startsWith(dir) && !f.path.slice(dir.length).includes("/")
+    && readId(app.metadataCache.getFileCache(f)?.frontmatter?.parent) === id);
+}
+
+/** 0.653.34 (review (o) r10 M2): the same occurrence ticked on two devices
+ *  before they synced makes two copies of its ONE successor: same id and
+ *  source, but another creation day (so another date-prefixed name) or, for a
+ *  "when done" rule, another due. No fixed name avoids that without dating the
+ *  copy to a day it wasn't made. The list shows one note per id, so the other
+ *  copy was hidden yet still reminded. Here one copy stays.
+ *
+ *  `files`: notes the cache says share an id and a source. Read again from
+ *  disk; only an UNTOUCHED copy goes (to the trash, recoverable), and a copy
+ *  someone worked in always stays. Between untouched ones every device keeps
+ *  the same one: properly named first, then the lowest path. Two touched
+ *  copies both stay, for the Duplicates window. Notes filed under the id need
+ *  no check: they belong to whichever copy stays. Returns how many went. */
+export async function settleTwinOccurrences(app: App, files: TFile[]): Promise<number> {
+  const twins: { file: TFile; touched: boolean }[] = [];
+  let key: string | null = null, id = "";
+  for (const file of files) {
+    const n = await readNote(app, file);
+    const nid = readId(n?.fm.id), from = readId(n?.fm[SPAWNED_FROM_KEY]);
+    if (!n || !nid || !from) continue;
+    const k = `${file.parent?.path ?? ""}|${nid}|${from}`;
+    if (key == null) { key = k; id = nid; }
+    if (k !== key) continue; // changed since the cache was read
+    const sig = n.fm[OCCURRENCE_SIG_KEY];
+    twins.push({ file, touched: !(typeof sig === "string" && sig === occurrenceSig(n.fm, n.body)) });
+  }
+  if (twins.length < 2) return 0;
+  const rank = (t: { file: TFile }): string => `${t.file.path.endsWith(`-${id}.md`) ? 0 : 1}${t.file.path}`;
+  const untouched = twins.filter((t) => !t.touched).sort((a, b) => (rank(a) < rank(b) ? -1 : 1));
+  const going = untouched.length === twins.length ? untouched.slice(1) : untouched;
+  let gone = 0;
+  for (const t of going) {
+    try { await trashVaultFile(app, t.file); gone++; }
+    catch (e) { console.error("[Stashpad] couldn't remove a twin occurrence", e); }
+  }
+  return gone;
+}
+
+export interface RetractResult {
+  /** `due` of each spawned occurrence taken back (so a redo can re-spawn it). */
+  removedDues: string[];
+  /** archive snapshots taken back. */
+  removedSnapshots: number;
+  /** occurrences / snapshots left alone because they'd been used. */
+  kept: number;
+}
+
+/** 0.653.10 (review (o) H1) — take back what completing `src` created: the
+ *  next occurrence it spawned and/or the archive snapshot it filed. Called on
+ *  every un-complete and every undo of a completion, so tick → untick → tick
+ *  leaves ONE open copy, not two.
+ *
+ *  Only an UNTOUCHED copy is removed (to the trash, recoverable): still open
+ *  (the spawn) / still the snapshot of this due (the archive), body identical
+ *  to the source's, nothing filed under it. Anything else is counted as `kept`
+ *  so the caller can say so — a copy the user already worked in is theirs. */
+export async function retractOccurrences(
+  app: App, src: TFile, what: {
+    spawn?: boolean; archiveDue?: string | null | false;
+    /** 0.653.36 (review (o) r11 L1): notes reopened in the same step. Reopening
+     *  a finished task and its finished next one trashed the second, which by
+     *  then was open and untouched. */
+    spare?: ReadonlySet<string>;
+  },
+): Promise<RetractResult> {
+  const res: RetractResult = { removedDues: [], removedSnapshots: 0, kept: 0 };
+  const srcId = await ownId(app, src);
+  if (!srcId) return res;
+  // 0.653.12 (review (o) r2 M1/M3): untouched = still matches the fingerprint
+  // it was written with (text and frontmatter); a copy without one is kept.
+  const untouched = (o: Occ): boolean => {
+    const sig = o.fm[OCCURRENCE_SIG_KEY];
+    return typeof sig === "string" && sig === occurrenceSig(o.fm, o.body)
+      && !hasChildren(app, o.file.parent, readId(o.fm.id) ?? "\u0000");
+  };
+  if (what.spawn) {
+    for (const o of await occurrencesFrom(app, src, srcId, SPAWNED_FROM_KEY)) {
+      if (what.spare?.has(o.file.path)) continue;
+      if (o.fm.completed === true) continue; // a finished later occurrence is history
+      if (!untouched(o)) { res.kept++; continue; }
+      try {
+        await trashVaultFile(app, o.file);
+        res.removedDues.push(String(o.fm.due ?? ""));
+        // 0.653.25 (review (o) r8 M4): a re-spawn (undo of this un-complete)
+        // re-makes the copy with its own created time, not a guessed one.
+        const c = Date.parse(String(o.fm.created ?? ""));
+        if (Number.isFinite(c)) retractedCreated.set(`${srcId}|${String(o.fm.due ?? "")}`, c);
+      }
+      catch (e) { console.error("[Stashpad] couldn't remove the spawned occurrence", e); res.kept++; }
+    }
+  }
+  if (what.archiveDue !== undefined && what.archiveDue !== false) {
+    const due = what.archiveDue == null ? "" : String(what.archiveDue);
+    for (const o of await occurrencesFrom(app, src, srcId, ARCHIVED_FROM_KEY)) {
+      if (String(o.fm.due ?? "") !== due) continue; // another occurrence's snapshot
+      if (!untouched(o)) { res.kept++; continue; }
+      try { await trashVaultFile(app, o.file); res.removedSnapshots++; }
+      catch (e) { console.error("[Stashpad] couldn't remove the archive snapshot", e); res.kept++; }
+    }
+  }
+  return res;
 }

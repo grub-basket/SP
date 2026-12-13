@@ -77,9 +77,12 @@ export function localDateString(ms: number): string {
  *  skip, a snooze-to-next): a date-only due stays date-only (`YYYY-MM-DD` of the
  *  new day), anything else is an ISO timestamp as before. Writing an ISO for a
  *  rolled bare date turned "due Oct 6" into "due Oct 7 12:00 AM" after one cycle
- *  — reminding at midnight and going overdue at the start of the day. */
-export function nextDueValue(prevRaw: unknown, nextMs: number): string {
-  return isBareDateDue(prevRaw) ? localDateString(nextMs) : new Date(nextMs).toISOString();
+ *  — reminding at midnight and going overdue at the start of the day.
+ *  0.653.40 (review (o) r13 M2): `timed` (a rule in hours or minutes) always
+ *  writes a time. As a bare date the next due was the same day again, so an
+ *  "every 2 hours" interval task was missed and re-made every 5 minutes. */
+export function nextDueValue(prevRaw: unknown, nextMs: number, timed = false): string {
+  return !timed && isBareDateDue(prevRaw) ? localDateString(nextMs) : new Date(nextMs).toISOString();
 }
 
 /** Parse a frontmatter `due` the same way task-collect does, except a bare

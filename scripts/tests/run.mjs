@@ -26,6 +26,9 @@ const yamlDir = (() => {
 const stubs = {
   name: "test-stubs",
   setup(b) {
+    // 0.653.42: the authorship tracker needs one dialog from modals.ts, which pulls in the whole UI.
+    b.onResolve({ filter: /^\.\/modals$/ }, (a) => a.importer.endsWith("authorship-tracker.ts") ? { path: "modals", namespace: "no-ui" } : undefined);
+    b.onLoad({ filter: /.*/, namespace: "no-ui" }, () => ({ contents: "export class ConfirmModal {}" }));
     b.onResolve({ filter: /^\.\/stash-crypto$/ }, (args) =>
       args.importer.replace(/\\/g, "/").endsWith("src/folder-keystore.ts")
         ? { path: resolve("scripts/tests/stubs/stash-crypto.ts") }
@@ -48,6 +51,14 @@ const stubs = {
 
 const ENTRIES = [
   "scripts/tests/config-layout.test.ts",
+  "scripts/tests/settings-store.test.ts",
+  "scripts/tests/key-choices.test.ts",
+  "scripts/tests/composer-popup.test.ts",
+  "scripts/tests/search-parent.test.ts",
+  "scripts/tests/render-scope.test.ts",
+  "scripts/tests/sub-link.test.ts",
+  "scripts/tests/folder-panel-divider.test.ts",
+  "scripts/tests/settings-sync.test.ts",
   "scripts/tests/md-tables.test.ts",
   "scripts/tests/suggest-match.test.ts",
   "scripts/tests/excel-paste.test.ts",
@@ -106,6 +117,39 @@ const ENTRIES = [
   "scripts/tests/secure-removal.test.ts",
   "scripts/tests/unlock-races.test.ts",
   "scripts/tests/raw-error-words.test.ts",
+  "scripts/tests/paste-all-or-nothing.test.ts",
+  "scripts/tests/yaml-scalar.test.ts",
+  "scripts/tests/order-sort-merge.test.ts",
+  "scripts/tests/snapshot-live-path.test.ts",
+  "scripts/tests/linked-from-outside.test.ts",
+  "scripts/tests/emphasis-fix.test.ts",
+  "scripts/tests/app-import-rerun.test.ts",
+  "scripts/tests/stash-claim-ids.test.ts",
+  "scripts/tests/import-broken-yaml.test.ts",
+  "scripts/tests/okf-concept.test.ts",
+  "scripts/tests/occurrence-retract.test.ts",
+  "scripts/tests/occurrence-twins.test.ts",
+  "scripts/tests/inbox-adopt.test.ts",
+  "scripts/tests/retick.test.ts",
+  "scripts/tests/moved-links.test.ts",
+  "scripts/tests/edit-undo.test.ts",
+  "scripts/tests/embed-bundle.test.ts",
+  "scripts/tests/draft-remap.test.ts",
+  "scripts/tests/bulk-due.test.ts",
+  "scripts/tests/edit-origin.test.ts",
+  "scripts/tests/left-alone.test.ts",
+  "scripts/tests/sweep-settle.test.ts",
+  "scripts/tests/lock-history.test.ts",
+  "scripts/tests/history-sweep.test.ts",
+  "scripts/tests/author-registry.test.ts",
+  "scripts/tests/reimport-attachments.test.ts",
+  "scripts/tests/checkbox-start.test.ts",
+  "scripts/tests/recurrence-dst.test.ts",
+  "scripts/tests/fm-undo.test.ts",
+  "scripts/tests/body-tasks.test.ts",
+  "scripts/tests/render-embeds.test.ts",
+  "scripts/tests/list-rows.test.ts",
+  "scripts/tests/floating-capture.test.ts",
 ];
 
 let passed = 0;

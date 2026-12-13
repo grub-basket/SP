@@ -1,13 +1,19 @@
 import { TFile, setIcon } from "obsidian";
 import type StashpadPlugin from "./main";
 import { ROOT_ID, fmAddTag, fmHasTag, type StashpadId } from "./types";
-import { applyCompleteFm, finishCompletion, type CompletionPlan } from "./task-complete";
+import { applyCompleteFm, finishCompletion, undoCompletionCopies, afterUncomplete, respawnOccurrences, sameDue, shownDueMs, STALE_TASK_MESSAGE, type CompletionPlan } from "./task-complete";
+import { archiveOccurrenceSnapshot } from "./recurrence-spawn";
+
+/** The archive half of a roll from `from` (to take back that day's snapshot). */
+const unrollPlan = (from: string): CompletionPlan => ({ dueBefore: from, rolledTo: null, spawnNextIso: null, archive: true, nextWhen: null });
 import { titleFromTaskFile } from "./task-collect";
 import { stripInlineMarkdown } from "./slug-service";
 import { stashpadLeaves } from "./leaf-lookup";
 import { notify } from "./notify";
+import { snapKeys, restoreKeys, completionKept } from "./fm-undo";
+import { REPEAT_DAY_KEY } from "./recurrence";
 import {
-  FOCUS_DATE_KEY, FOCUS_DONE_KEY, TIME_LOG_KEY, TIME_SPENT_KEY, MIN_LOG_SECONDS,
+  FOCUS_DATE_KEY, FOCUS_DONE_KEY, FOCUS_ROLLED_KEY, TIME_LOG_KEY, TIME_SPENT_KEY, MIN_LOG_SECONDS,
   dayKey, normFocusDate, formatLogEntry, appendLogEntry, logSeconds, spentMinutes, formatClock,
   phaseElapsed, phaseLength, breakLengthMs, displayMs,
   type FocusMode, type FocusTimerConfig, type FocusTimerState,
@@ -52,7 +58,7 @@ export function titleFromText(text: string): string {
 export const focusKey = (folder: string, id: string): string => `${folder}::${id}`;
 
 /** Frontmatter keys a Focus write can touch — snapshotted for exact undo. */
-const UNDO_KEYS = [FOCUS_DATE_KEY, FOCUS_DONE_KEY, "tags", "completed", "completedAt", "task", "due", "missed"] as const;
+const UNDO_KEYS = [FOCUS_DATE_KEY, FOCUS_DONE_KEY, FOCUS_ROLLED_KEY, "tags", "completed", "completedAt", "task", "due", "missed", "missedAt", REPEAT_DAY_KEY] as const;
 type FmSnap = Partial<Record<(typeof UNDO_KEYS)[number], unknown>>;
 
 /** 0.577.0: plugin-level half of the Focus view — owns the timer (so it keeps
@@ -226,9 +232,17 @@ export class FocusService {
 
   /** Apply `fn` to each note's frontmatter, snapshotting UNDO_KEYS first, and
    *  push ONE undo entry per folder (that's how Stashpad's undo is scoped). */
-  private async mutate(files: TFile[], label: string, fn: (fm: Record<string, unknown>) => void): Promise<number> {
+  private async mutate(
+    files: TFile[], label: string, fn: (fm: Record<string, unknown>) => void,
+    /** 0.653.10 (review (o) H1): I/O to run after each file's undo / redo write. */
+    hooks?: { afterUndo?: (f: TFile) => Promise<void>; afterRedo?: (f: TFile) => Promise<void>; rolled?: () => boolean },
+  ): Promise<number> {
     const { app } = this.plugin;
     const snaps = new Map<TFile, FmSnap>();
+    // 0.653.12 (review (o) r2 M4): what the step wrote, so undo / redo put
+    // back only keys still as the step left them (a snooze or tag made since,
+    // from another view or device, stays) — like the list and the board.
+    const wrote = new Map<TFile, FmSnap>();
     const apply = async (f: TFile, g: (fm: Record<string, unknown>) => void): Promise<boolean> => {
       try { this.markSelfWrite(f); await app.fileManager.processFrontMatter(f, g); return true; }
       catch (e) { notify(`Stashpad Focus: couldn't update ${f.basename} (${(e as Error).message})`, { kind: "error" }); return false; }
@@ -239,10 +253,21 @@ export class FocusService {
         for (const k of UNDO_KEYS) snap[k] = k in fm ? structuredClone(fm[k]) : undefined;
         snaps.set(f, snap);
         fn(fm);
+        wrote.set(f, snapKeys(fm, UNDO_KEYS));
       });
     }
-    const restore = (fm: Record<string, unknown>, snap: FmSnap): void => {
-      for (const k of UNDO_KEYS) { if (snap[k] === undefined) delete fm[k]; else fm[k] = structuredClone(snap[k]); }
+    let keptAny = 0;
+    // 0.653.19 (review (o) r5 M1): files whose completion was changed since —
+    // their occurrence copies are left alone (they may be the later one's).
+    const completionChanged = new Set<TFile>();
+    const back = (f: TFile, to: FmSnap, from: FmSnap) => (fm: Record<string, unknown>): void => {
+      const kept = restoreKeys(fm, UNDO_KEYS, to, from);
+      if (kept.length) keptAny++;
+      if (completionKept(kept, hooks?.rolled?.() ?? false)) completionChanged.add(f); else completionChanged.delete(f);
+    };
+    const sayKept = (): void => {
+      if (keptAny) notify(`${keptAny === 1 ? "A change" : `Changes to ${keptAny} notes`} made since ${keptAny === 1 ? "was" : "were"} kept.`);
+      keptAny = 0;
     };
     const byFolder = new Map<string, TFile[]>();
     for (const f of snaps.keys()) {
@@ -250,11 +275,15 @@ export class FocusService {
       if (!byFolder.has(folder)) byFolder.set(folder, []);
       byFolder.get(folder)!.push(f);
     }
-    for (const [folder, fs] of byFolder) {
+    for (const [folder, all] of byFolder) {
+      // 0.653.34: only files the step changed (a refused stale completion
+      // changes nothing, and must not leave an empty "Complete task" undo).
+      const fs = all.filter((f) => JSON.stringify(snaps.get(f)) !== JSON.stringify(wrote.get(f)));
+      if (fs.length === 0) continue;
       this.plugin.getUndoStack(folder).push({
         label,
-        undo: async () => { for (const f of fs) { const s = snaps.get(f); if (s) await apply(f, (fm) => restore(fm, s)); } this.emit(); },
-        redo: async () => { for (const f of fs) await apply(f, fn); this.emit(); },
+        undo: async () => { for (const f of fs) { const s = snaps.get(f), w = wrote.get(f); if (s && w && await apply(f, back(f, s, w)) && hooks?.afterUndo && !completionChanged.has(f)) await hooks.afterUndo(f); } sayKept(); this.emit(); },
+        redo: async () => { for (const f of fs) { const s = snaps.get(f), w = wrote.get(f); if (s && w && await apply(f, back(f, w, s)) && hooks?.afterRedo && !completionChanged.has(f)) await hooks.afterRedo(f); } sayKept(); this.emit(); },
       });
     }
     this.emit();
@@ -286,6 +315,7 @@ export class FocusService {
         if (fm.completed === undefined) fm.completed = false;
         delete fm.task;
         delete fm[FOCUS_DONE_KEY]; // a fresh day on the list: not done yet
+        delete fm[FOCUS_ROLLED_KEY];
       } else {
         delete fm[FOCUS_DATE_KEY];
       }
@@ -310,15 +340,61 @@ export class FocusService {
   async setCompleted(file: TFile, on: boolean): Promise<void> {
     const st = this.state;
     if (on && st && st.path === file.path) await this.stop();
+    const app = this.plugin.app;
+    const mint = (): string => this.plugin.mintNoteId();
     let plan = null as CompletionPlan | null;
+    let reopened = false;
+    // 0.653.10 (review (o) H1): what the first write did, kept for undo / redo
+    // (the callback re-runs on redo; its plan then is a no-op one).
+    let done: CompletionPlan | null = null;
+    let respawn: string[] = [];
+    // 0.653.25 (review (o) r8 M1): an untick that moved a rolled due back —
+    // the due it went back to, and whether that day's archive snapshot goes too.
+    let unrolled = null as { from: string; archive: boolean } | null;
+    // 0.653.34 (review (o) r10 M1): the due Focus shows; a roll since (a
+    // double click on Done, another surface) isn't rolled a second time.
+    const shown = shownDueMs(app, file);
+    let stale = false;
     await this.mutate([file], on ? "Complete task" : "Reopen task", (fm) => {
-      if (on) { plan = applyCompleteFm(fm); return; }
-      if (fm.completed === true) { fm.completed = false; delete fm.completedAt; }
+      if (on) {
+        if (shown !== undefined && !sameDue(fm.due, shown)) { stale = true; return; }
+        plan = applyCompleteFm(fm); return;
+      }
+      if (fm.completed === true) { fm.completed = false; delete fm.completedAt; reopened = true; }
+      // A rolled repeat shows as done today; unticking it un-rolls it (only
+      // while the due is still where that roll put it). Ticking again then
+      // rolls the same occurrence, instead of skipping one.
+      const r = fm[FOCUS_ROLLED_KEY] as { from?: unknown; to?: unknown; day?: unknown } | undefined;
+      if (r && typeof r === "object" && r.from != null && String(fm.due ?? "") === String(r.to ?? "")) {
+        fm.due = r.from;
+        if (r.day != null) fm[REPEAT_DAY_KEY] = r.day; // 0.653.36: its month-end day too
+        unrolled = { from: String(r.from), archive: fm.repeatMode === "archive" };
+      }
+      delete fm[FOCUS_ROLLED_KEY];
       delete fm[FOCUS_DONE_KEY];
+    }, {
+      rolled: () => done?.rolledTo != null, // 0.653.24 (review (o) r7 M2)
+      afterUndo: async (f) => {
+        if (done) await undoCompletionCopies(app, f, done);
+        else if (unrolled?.archive) await archiveOccurrenceSnapshot(app, f, unrolled.from, mint);
+        else await respawnOccurrences(app, f, respawn, mint);
+      },
+      afterRedo: async (f) => {
+        if (done) { if (done.spawnNextIso || done.archive) await finishCompletion(app, f, done, mint); }
+        else if (unrolled?.archive) await undoCompletionCopies(app, f, unrollPlan(unrolled.from));
+        else if (respawn.length > 0) respawn = (await afterUncomplete(app, f)).removedDues;
+      },
     });
+    if (stale) { notify(STALE_TASK_MESSAGE); return; }
     if (plan) {
-      await finishCompletion(this.plugin.app, file, plan, () => this.plugin.mintNoteId());
-      plan = null; // redo re-runs the callback above; don't let it re-spawn
+      done = plan;
+      await finishCompletion(app, file, plan, mint);
+      plan = null; // redo re-runs the callback above; afterRedo does the spawn
+    } else if ((unrolled as { from: string; archive: boolean } | null)?.archive) {
+      // that day's snapshot was filed by the roll being reversed
+      await undoCompletionCopies(app, file, unrollPlan((unrolled as unknown as { from: string }).from));
+    } else if (reopened) {
+      respawn = (await afterUncomplete(app, file)).removedDues;
     }
   }
 

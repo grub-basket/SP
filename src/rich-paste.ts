@@ -1,4 +1,5 @@
 import { htmlToMarkdown } from "obsidian";
+import { isObsidianCopy } from "./excel-paste";
 
 /** Formatting tags whose presence means the HTML clipboard flavor carries
  *  something worth converting (bold/links/headings/lists/etc.). If none are
@@ -13,6 +14,7 @@ const FORMATTING_TAGS = /<(a|strong|b|em|i|u|s|del|mark|h[1-6]|ul|ol|li|code|pre
  *
  *  Returns null (→ caller lets the native plain-text paste through) when:
  *   - there's no text/html flavor,
+ *   - it was copied from Obsidian's own editor (text/plain is the Markdown),
  *   - the HTML has no real formatting (see FORMATTING_TAGS),
  *   - conversion fails or yields nothing,
  *   - the result collapses to exactly the plain-text flavor (no gain).
@@ -24,7 +26,7 @@ const FORMATTING_TAGS = /<(a|strong|b|em|i|u|s|del|mark|h[1-6]|ul|ol|li|code|pre
 export function richClipboardToMarkdown(data: DataTransfer): string | null {
   let html = "";
   try { html = data.getData("text/html") ?? ""; } catch { return null; }
-  if (!html || !FORMATTING_TAGS.test(html)) return null;
+  if (!html || !FORMATTING_TAGS.test(html) || isObsidianCopy(data)) return null;
   try {
     const md = htmlToMarkdown(html).trim();
     if (!md) return null;

@@ -29,7 +29,7 @@ import type { SecureSession, SecureProblem, SecureEdit } from "./secure-session"
 import type { SecureHistoryEntry } from "./secure-history";
 import { MarkdownInput } from "./markdown-input";
 import type { CommandBindingMap } from "./settings";
-import { matchBinding } from "./view-keys";
+import { isTypingKey, matchBinding } from "./view-keys";
 import { notify } from "./notify";
 import { isSecureNoteId, type SecureNoteHeader } from "./secure-note-format";
 import { buildSecureTree, nextSecurePosition, secureSubtreeIds, secureTitleFromBody, type SecureTreeEntry, type SecureTreeNode } from "./secure-tree";
@@ -1587,10 +1587,11 @@ export class SecureListView {
           return true;
         }
       }
-      if (matchBinding(e, b.findInList)) { this.toggleFind(); return true; }
-      if (matchBinding(e, b.searchInParent)) { this.openFindPicker("here"); return true; }
-      if (matchBinding(e, b.search)) { this.openFindPicker("folder"); return true; }
-      if (box && t === box && ((plain && e.key === "Escape") || matchBinding(e, b.focusList))) {
+      const typing = isTypingKey(e); // 0.653.55: a letter set as one of these is text here
+      if (!typing && matchBinding(e, b.findInList)) { this.toggleFind(); return true; }
+      if (!typing && matchBinding(e, b.searchInParent)) { this.openFindPicker("here"); return true; }
+      if (!typing && matchBinding(e, b.search)) { this.openFindPicker("folder"); return true; }
+      if (box && t === box && ((plain && e.key === "Escape") || (!typing && matchBinding(e, b.focusList)))) {
         box.blur();
         h.focusRoot();
         if (!this.cursorId) this.cursorId = this.shownKids(this.focusNode().id)[0]?.id ?? null;

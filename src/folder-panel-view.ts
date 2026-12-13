@@ -225,7 +225,11 @@ export class StashpadFolderPanelView extends ItemView {
       }
       cleanup();
     };
-    this.registerDomEvent(divider, "pointerdown", (ev: PointerEvent) => {
+    // 0.653.64 (review (r) r6 M1): a listener on the divider itself, not
+    // registerDomEvent: the panel rebuilds the divider on every redraw, and a
+    // registration lasts as long as the view, so each one kept its removed
+    // divider and pinned list alive. This one goes away with the element.
+    divider.addEventListener("pointerdown", (ev: PointerEvent) => {
       ev.preventDefault();
       document.body.addClass("stashpad-folderpanel-resizing");
       try { divider.setPointerCapture(ev.pointerId); } catch { /* noop */ }
@@ -671,7 +675,7 @@ export class StashpadFolderPanelView extends ItemView {
     // 0.461.0: show the pin's nickname (pinAlias) when set, so a vague pin reads
     // clearly; the real title becomes the tooltip. No alias → title as before.
     const title = this.titleFromFile(file);
-    const alias = typeof fm.pinAlias === "string" && fm.pinAlias.trim() ? fm.pinAlias.trim() : null;
+    const alias = typeof fm.pinAlias === "string" && fm.pinAlias.trim() && !this.plugin.isFileObscured(file) ? fm.pinAlias.trim() : null;
     const label = row.createSpan({ cls: "stashpad-pinned-label", text: alias ?? title });
     if (alias) { label.addClass("has-alias"); label.title = title; }
     label.onclick = () => { this.onNavigateAway(); void this.plugin.revealNoteInStashpad(file); };
@@ -804,7 +808,9 @@ export class StashpadFolderPanelView extends ItemView {
     this.app.workspace.leftSplit?.collapse?.();
   }
 
+  refreshObscured(): void { this.scheduleRender(); }
   private titleFromFile(file: TFile): string {
+    if (this.plugin.isFileObscured(file)) return "Hidden note"; // 0.653.58 (review (r) r1 M5)
     return titleFromBasename(file.basename).trim() || file.basename;
   }
 

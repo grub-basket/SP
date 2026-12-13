@@ -52,7 +52,14 @@ const REGISTRY_VERSION = 1;
 export class AuthorRegistry {
   private readonly path: string;
   private data: RegistryFile = { version: REGISTRY_VERSION, authors: {} };
-  private loaded = false;
+  private loading: Promise<void> | null = null;
+  /** 0.653.38 (review (p) r1 M4): nothing is written before the file has been
+   *  read, and records made earlier (a settings save during startup) wait for
+   *  it. They used to be saved at once, over everyone else's. */
+  private ready = false;
+  private early: Array<Parameters<AuthorRegistry["record"]>> = [];
+  /** The file is there but couldn't be read: leave it (until a rebuild). */
+  private keepFile = false;
   private dirOk = false;
   /** Serializes saves so concurrent writes don't trample each other. */
   private writeChain: Promise<void> = Promise.resolve();
@@ -63,9 +70,14 @@ export class AuthorRegistry {
 
   getPath(): string { return this.path; }
 
-  async load(): Promise<void> {
-    if (this.loaded) return;
-    this.loaded = true;
+  load(): Promise<void> {
+    return this.loading ??= this.read().finally(() => {
+      this.ready = true;
+      for (const args of this.early.splice(0)) this.record(...args);
+    });
+  }
+
+  private async read(): Promise<void> {
     const adapter = this.app.vault.adapter;
     // 0.517.2 (perf): read directly instead of exists-then-read. This runs on
     // the awaited startup path, and once anyone has an author identity the
@@ -83,6 +95,7 @@ export class AuthorRegistry {
       let present = true;
       try { present = await adapter.exists(this.path); } catch { /* can't tell — warn as before */ }
       if (present) {
+        this.keepFile = true;
         console.warn("[Stashpad] author registry load failed; starting empty", e);
         this.data = { version: REGISTRY_VERSION, authors: {} };
       }
@@ -97,6 +110,7 @@ export class AuthorRegistry {
         };
       }
     } catch (e) {
+      this.keepFile = true;
       console.warn("[Stashpad] author registry load failed; starting empty", e);
       this.data = { version: REGISTRY_VERSION, authors: {} };
     }
@@ -127,6 +141,7 @@ export class AuthorRegistry {
   record(info: { id: string; name?: string; role?: string; department?: string; bot?: boolean; at?: string }, opts?: { silent?: boolean }): boolean {
     const id = (info.id ?? "").trim();
     if (!id) return false;
+    if (!this.ready) { this.early.push([{ ...info }, opts]); return false; }
     const now = info.at ?? new Date().toISOString();
     const name = (info.name ?? "").trim();
     const existing = this.data.authors[id];
@@ -243,6 +258,7 @@ export class AuthorRegistry {
       };
     }
     this.data = { version: REGISTRY_VERSION, authors: next };
+    this.keepFile = false; // a rebuild replaces an unreadable file
     void this.save();
   }
 
@@ -262,6 +278,7 @@ export class AuthorRegistry {
   /** Persist the registry. Chained so overlapping saves serialize. */
   save(): Promise<void> {
     this.writeChain = this.writeChain.then(async () => {
+      if (!this.ready || this.keepFile) return;
       try {
         await this.ensureDir();
         await this.app.vault.adapter.write(this.path, JSON.stringify(this.data, null, 2));
@@ -271,4 +288,19 @@ export class AuthorRegistry {
     });
     return this.writeChain;
   }
+}
+
+/** 0.653.38 (review (p) r1 M1): the name to adopt after the local user's author
+ *  page went from `oldPath` to `newPath`, or null for none. A moved or renamed
+ *  Stashpad folder fires a rename for the page as well, and the file name is a
+ *  lossy copy of the name ("José Núñez" → "Jos-Nez"), so reading it back
+ *  rewrote the name. `alias` = the page's own display name, used when it's what
+ *  the new file name was made from. */
+export function adoptedAuthorName(oldPath: string, newPath: string, current: string, alias: string | null, toSafe: (name: string) => string): string | null {
+  const base = (p: string): string => p.slice(p.lastIndexOf("/") + 1);
+  if (base(oldPath) === base(newPath)) return null;
+  const safe = /^(.+)-[a-z0-9]{4,12}\.md$/i.exec(base(newPath))?.[1];
+  if (!safe || (current && toSafe(current) === safe)) return null;
+  const name = alias?.trim() && toSafe(alias.trim()) === safe ? alias.trim() : safe.replace(/-/g, " ").trim();
+  return name && name !== current ? name : null;
 }

@@ -1973,6 +1973,7 @@ function scrubPlainRecords(plugin: StashpadPlugin, f: string): Promise<void> {
 async function scrubPlainRecordsNow(plugin: StashpadPlugin, f: string): Promise<void> {
   const a = plugin.app.vault.adapter;
   try { await plugin.importLog.forgetFolder(f); } catch { /* best effort */ }
+  try { plugin.importService.leftAlone.forgetFolder(f); } catch { /* best effort */ }
   try { await plugin.linkLog.forgetFolder(f); } catch { /* best effort */ }
   const dir = plugin.pluginPrivatePath();
   let files: string[] = [];

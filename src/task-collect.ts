@@ -82,8 +82,8 @@ export function collectTasks(app: App, plugin: StashpadPlugin): TaskItem[] {
     // "events" / "sagas" / product-outage tags, etc. Excludes the "task" marker
     // tag itself (it's on every task, so useless as a filter).
     const tagSet = new Set<string>();
-    if (Array.isArray(fm.tags)) for (const t of fm.tags) if (typeof t === "string") tagSet.add(t.replace(/^#/, ""));
-    else if (typeof fm.tags === "string") for (const t of fm.tags.split(/[,\s]+/)) if (t) tagSet.add(t.replace(/^#/, ""));
+    const fmTags: unknown[] = Array.isArray(fm.tags) ? fm.tags : typeof fm.tags === "string" ? fm.tags.split(/[,\s]+/) : [];
+    for (const t of fmTags) if (typeof t === "string" && t) tagSet.add(t.replace(/^#/, ""));
     for (const t of cache?.tags ?? []) tagSet.add(t.tag.replace(/^#/, ""));
     tagSet.delete("task");
     out.push({

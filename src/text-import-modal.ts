@@ -1,6 +1,7 @@
 import { App, ItemView, Modal, Setting, WorkspaceLeaf, setIcon } from "obsidian";
 import { parseImport, relinkParents, DEFAULT_IMPORT_OPTIONS, type ImportOptions, type ImportNote } from "./text-importer";
 import { ColorPickerModal } from "./modals";
+import { notify } from "./notify";
 import { BUILTIN_COLOR_NAMES } from "./text-importer";
 
 /** hex (lower-case) -> human name, inverted from BUILTIN_COLOR_NAMES.
@@ -25,7 +26,8 @@ export const TEXT_IMPORT_VIEW_TYPE = "stashpad-text-import";
 export interface ImporterState { text: string; opts: ImportOptions }
 
 export interface ImporterCallbacks {
-  onImport: (notes: ImportNote[]) => void | Promise<void>;
+  /** Resolves when the import is over, with how many notes were made. */
+  onImport: (notes: ImportNote[]) => Promise<number>;
   /** Dismiss the host (modal close / tab detach). */
   close: () => void;
   /** Present only on the modal — pops the importer out into a full tab. */
@@ -46,6 +48,9 @@ export class TextImporterUI {
   /** Shown after an import, since the surface no longer closes to signal success. */
   private importedEl: HTMLElement | null = null;
   private lastImported = 0;
+  /** 0.653.35 (review (n) r9 M2): an import is running. A double click, or a
+   *  second click during a long one, imported every note twice. */
+  private busy = false;
   /** 0.211.0: per-row user overrides, by row index. Kept SEPARATE from the parsed
    *  notes so re-parsing (an option change, an edit to the text) does not wipe
    *  them — they are re-applied after every parse. */
@@ -111,11 +116,12 @@ export class TextImporterUI {
     if (this.cbs.popOut) {
       const pop = btns.createEl("button", { text: "Open in a tab" });
       setIcon(pop.createSpan({ cls: "stashpad-import-popicon" }), "external-link");
-      pop.onclick = () => this.cbs.popOut!(this.getState());
+      // Not while importing: the tab would offer the same text to import again.
+      pop.onclick = () => { if (!this.busy) this.cbs.popOut!(this.getState()); };
     }
     this.importBtn = btns.createEl("button", { cls: "mod-cta", text: "Import" });
     this.importBtn.onclick = () => {
-      if (!this.notes.length) return;
+      if (!this.notes.length || this.busy) return;
       const notes = this.notes;
       // 0.210.0: do NOT close on import. Closing threw away the pasted text and the
       // options along with it, so importing a second batch — or fixing the indent
@@ -123,9 +129,16 @@ export class TextImporterUI {
       // notification carries a "Show imported notes" button, so the way to the
       // result no longer depends on this surface closing itself. Cancel still
       // closes, and the popped-out tab is closed the normal way.
-      void this.cbs.onImport(notes);
-      this.lastImported = notes.length;
+      this.busy = true;
+      this.lastImported = 0;
       this.refresh();
+      void (async () => {
+        try { this.lastImported = await this.cbs.onImport(notes); }
+        catch (e) {
+          console.error("[Stashpad] text import failed", e);
+          notify(`Import stopped: ${(e as Error)?.message ?? String(e)}`, 8000);
+        } finally { this.busy = false; this.refresh(); }
+      })();
     };
 
     this.refresh();
@@ -165,8 +178,8 @@ export class TextImporterUI {
     const n = this.notes.length;
     this.countEl?.setText(n === 0 ? "Nothing to import yet." : `${n} note${n === 1 ? "" : "s"} will be created:`);
     if (this.importBtn) {
-      this.importBtn.disabled = n === 0;
-      this.importBtn.setText(n === 0 ? "Import" : `Import ${n} note${n === 1 ? "" : "s"}`);
+      this.importBtn.disabled = n === 0 || this.busy;
+      this.importBtn.setText(this.busy ? "Importing…" : n === 0 ? "Import" : `Import ${n} note${n === 1 ? "" : "s"}`);
     }
     // The surface stays open after importing now, so it has to say so itself —
     // otherwise a successful import looks like nothing happened.
@@ -275,7 +288,7 @@ export class TextImportModal extends Modal {
   constructor(
     app: App,
     private destinationLabel: string,
-    private onImport: (notes: ImportNote[]) => void | Promise<void>,
+    private onImport: (notes: ImportNote[]) => Promise<number>,
     private popOut?: (state: ImporterState) => void,
     private init: Partial<ImporterState> = {},
   ) { super(app); }
@@ -297,7 +310,7 @@ export class TextImportModal extends Modal {
 export interface ImporterViewContext {
   state: Partial<ImporterState>;
   destinationLabel: string;
-  onImport: (notes: ImportNote[]) => void | Promise<void>;
+  onImport: (notes: ImportNote[]) => Promise<number>;
   prevLeaf?: WorkspaceLeaf | null;
 }
 

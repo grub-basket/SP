@@ -4,7 +4,7 @@ import { App, TFile, moment, setIcon } from "obsidian";
 import { notify } from "./notify";
 import type StashpadPlugin from "./main";
 import { ROOT_ID, siftMatch, parseAuthorRef } from "./types";
-import { completeTaskFile, applyUncompleteFm } from "./task-complete";
+import { completeTaskFile, applyUncompleteFm, afterUncomplete, dueMsOf, STALE_TASK_MESSAGE } from "./task-complete";
 import { stripInlineMarkdown, titleFromBasename } from "./slug-service";
 import { readId } from "./id-service";
 import { ConfirmModal } from "./modals";
@@ -64,6 +64,9 @@ export interface IndexRow {
    *  (null when absent/invalid) and its `repeat` rule string, so the calendar
    *  can compute future occurrences without re-reading frontmatter. */
   dueMs: number | null;
+  /** 0.653.34: the due this row was built from, as task-complete compares it
+   *  (sameDue), so completing an outdated row is refused, not rolled twice. */
+  dueShown: number | null;
   repeat: string | null;
   /** 0.274.0: every "YYYY-MM-DD" this note LINKS to (`[[2026-08-18]]`), for the
    *  calendar's "links to this day" membership rule. */
@@ -101,6 +104,10 @@ export interface IndexState {
   /** 0.276.6: multi-select mode + the selected note file paths, for bulk acts. */
   selectMode: boolean;
   selected: Set<string>;
+  /** 0.653.34 (review (o) r10 M1): the due each selected note had when it was
+   *  picked. The selection outlives a refresh, so "Complete" compares with this,
+   *  not with the refreshed row. */
+  selectedDue: Map<string, number | null>;
   /** 0.295.2 (perf): the last collected row set, reused by every UI-only
    *  repaint (facet dropdowns, chips, sort, select-mode, search). Collection is
    *  a vault-wide sweep with a cachedRead per note, so it must happen once per
@@ -113,7 +120,7 @@ export function defaultIndexState(): IndexState {
     query: "", folder: "all", author: "", tag: "", color: "",
     attachmentsOnly: false, importedOnly: false, internalOnly: false, externalOnly: false,
     orphansOnly: false, brokenOnly: false, staleOnly: false, includeHome: false, sort: "modified", revealed: new Set(),
-    selectMode: false, selected: new Set(),
+    selectMode: false, selected: new Set(), selectedDue: new Map(),
     rowsCache: null,
   };
 }
@@ -239,8 +246,12 @@ export async function collectIndexRows(
       isHome: id === ROOT_ID,
       obscured: plugin.isFileObscured(f),
       dueDay: dayStr(fm.due),
+      dueShown: dueMsOf(fm.due),
       dueMs: (() => { if (fm.due == null || fm.due === "") return null; const m = (moment as unknown as (x: unknown) => { isValid: () => boolean; valueOf: () => number })(typeof fm.due === "number" ? fm.due : String(fm.due)); return m.isValid() ? m.valueOf() : null; })(),
-      repeat: typeof fm.repeat === "string" && fm.repeat.trim() ? fm.repeat.trim() : null,
+      // 0.653.17 (review (o) r4 M3): only a LIVE repeating task projects future
+      // dates — a finished or missed occurrence keeps its `repeat`, and each one
+      // projected its own series (~30 chips a day for a month-old daily task).
+      repeat: fm.completed !== true && typeof fm.repeat === "string" && fm.repeat.trim() ? fm.repeat.trim() : null,
       linkedDays: [...linkedDays],
       orphan: id !== ROOT_ID && (() => {
         const parent = readId(fm.parent) ?? "";
@@ -493,6 +504,8 @@ export async function renderMasterIndex(
   };
   const repaintBulk = (): void => {
     bulkBar.empty();
+    for (const p of [...state.selectedDue.keys()]) if (!state.selected.has(p)) state.selectedDue.delete(p);
+    for (const r of rows) if (state.selected.has(r.file.path) && !state.selectedDue.has(r.file.path)) state.selectedDue.set(r.file.path, r.dueShown);
     if (!state.selectMode) { bulkBar.toggleClass("is-active", false); return; }
     bulkBar.toggleClass("is-active", true);
     const n = state.selected.size;
@@ -512,8 +525,25 @@ export async function renderMasterIndex(
     act("Open", "external-link", () => { for (const r of selectedRows()) opts.onOpen(r.folder, r.id); });
     // 0.578.0: repeat-aware — a repeating task rolls forward / spawns its next
     // occurrence like the list does, instead of staying done forever.
-    act("Complete", "check", () => void applyToSelected(async (r) => { await completeTaskFile(app, r.file, () => plugin.mintNoteId()); }, "Complete"));
-    act("Reopen", "rotate-ccw", () => void applyToSelected((r) => app.fileManager.processFrontMatter(r.file, (m) => applyUncompleteFm(m as Record<string, unknown>)), "Reopen"));
+    // 0.653.34 (review (o) r10 M1): not a task completed (rolled) elsewhere since.
+    act("Complete", "check", () => void (async () => {
+      const stale: string[] = [];
+      await applyToSelected(async (r) => {
+        const p = r.file.path;
+        if (await completeTaskFile(app, r.file, () => plugin.mintNoteId(), state.selectedDue.has(p) ? state.selectedDue.get(p) : r.dueShown) === "stale") { stale.push(p); throw new Error("stale"); }
+      }, "Complete");
+      if (stale.length === 0) return;
+      // Unpicked, so completing the date it has now takes picking it again.
+      for (const p of stale) state.selected.delete(p);
+      notify(stale.length === 1 ? STALE_TASK_MESSAGE : `${stale.length} of those tasks changed since they were selected, so they were left as they are.`);
+      recollect();
+    })());
+    // 0.653.10 (review (o) H1): reopening takes back the occurrence the completion spawned.
+    act("Reopen", "rotate-ccw", () => void applyToSelected(async (r) => {
+      let reopened = false;
+      await app.fileManager.processFrontMatter(r.file, (m) => { reopened = (m as Record<string, unknown>).completed === true; applyUncompleteFm(m as Record<string, unknown>); });
+      if (reopened) await afterUncomplete(app, r.file, new Set(selectedRows().map((x) => x.file.path)));
+    }, "Reopen"));
     act("Copy links", "copy", () => {
       const md = selectedRows().map((r) => `[[${r.file.path.replace(/\.md$/, "")}|${r.title}]]`).join("\n");
       void navigator.clipboard.writeText(md); notify(`Copied ${state.selected.size} link${state.selected.size === 1 ? "" : "s"}.`);

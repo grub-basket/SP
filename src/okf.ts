@@ -1,7 +1,8 @@
 import type { App, TFile } from "obsidian";
-import { ROOT_ID } from "./types";
+import { ROOT_ID, yamlScalar } from "./types";
 import { splitFrontmatter } from "./stash-package";
 import { titleFromBasename } from "./slug-service";
+import { isOkfIndexText } from "./secure-leftovers";
 
 /** OKF (Open Knowledge Format) — Phase 2: the complementary frontmatter model +
  *  the template + the per-folder rebuild. See docs/branches/okf.md.
@@ -107,6 +108,15 @@ export async function rebuildOkfForFolder(app: App, folder: string, opts?: { ski
   // 0.541.1: this runs on a timer after file events — never recreate a folder
   // that was deleted or renamed in the meantime.
   if (!(await app.vault.adapter.exists(cleaned))) return { checked, written };
+  // 0.653.21 (review (n) r5 M3): never over a file that isn't Stashpad's own
+  // index (the user's own index.md, or an imported note named index.md).
+  try {
+    const idx = `${cleaned}/index.md`;
+    if (await app.vault.adapter.exists(idx) && !isOkfIndexText(await app.vault.adapter.read(idx))) {
+      console.warn("[Stashpad] OKF: left an index.md that Stashpad didn't write alone", idx);
+      return { checked, written };
+    }
+  } catch { return { checked, written }; }
   try { await app.vault.adapter.write(`${cleaned}/index.md`, await buildOkfIndex(app, cleaned)); }
   catch (err) { console.warn("[Stashpad] OKF index.md write failed", cleaned, err); }
   return { checked, written };
@@ -155,7 +165,9 @@ export async function buildOkfIndex(app: App, folder: string, scopeIds?: Set<str
 
   const folderName = cleaned.split("/").pop() || cleaned;
   return [
-    "---", "type: index", `title: ${folderName} (OKF index)`, "---", "",
+    // 0.653.20 (review (n) r4 M3): quoted — `[Work]`, `{x}`, `#ideas` or `&Co`
+    // as a bare value broke or emptied the block (index and OKF exports).
+    "---", "type: index", `title: ${yamlScalar(`${folderName} (OKF index)`)}`, "---", "",
     `# ${folderName}`, "", OKF_LEGEND, "", "## Concepts",
     lines.length ? lines.join("\n") : "_No concepts yet._", "",
   ].join("\n");

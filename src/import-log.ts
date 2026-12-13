@@ -56,9 +56,14 @@ export class ImportLog {
   /** A prior import with the same name AND size (the heuristic for "you
    *  probably already imported this"). Size match avoids flagging two
    *  genuinely different files that happen to share a name. */
-  findDuplicate(name: string, size: number | null): ImportLogEntry | null {
+  findDuplicate(name: string, size: number | null, folder?: string): ImportLogEntry | null {
+    // Phase 2 review (n) round 1: with a folder, only an import INTO that
+    // folder counts. "Replace existing" trashes the match's notes, and a
+    // same-named file imported into another Stashpad folder is not this one.
+    const want = folder?.replace(/\/+$/, "");
     for (let i = this.entries.length - 1; i >= 0; i--) {
       const e = this.entries[i];
+      if (want !== undefined && (e.folder ?? "").replace(/\/+$/, "") !== want) continue;
       if (e.originalName === name && (size == null || e.size == null || e.size === size)) return e;
     }
     return null;

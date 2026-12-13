@@ -1,3 +1,4 @@
+import { isAttachedFile } from "../stash-package";
 import { Component, MarkdownRenderer, Notice, Platform, TFile, moment, parseLinktext } from "obsidian";
 import type { StashpadId, TreeNode } from "../types";
 import type { StashpadView } from "../view";
@@ -150,8 +151,10 @@ async function handleAttachments(
   for (const span of embeds) {
     const linkpath = span.getAttribute("src") || "";
     if (!linkpath) continue;
-    const dest = view.app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath);
-    if (!dest) continue; // note transclusion / unresolved — leave as-is
+    // 0.653.39 (review (n) r11 M1): `doc.pdf#page=2` names doc.pdf; a part of a note stays as rendered.
+    const hash = linkpath.indexOf("#");
+    const dest = view.app.metadataCache.getFirstLinkpathDest(hash > 0 ? linkpath.slice(0, hash) : linkpath, sourcePath);
+    if (!dest || (hash > 0 && dest.extension === "md")) continue; // note transclusion / unresolved — leave as-is
     const ext = (dest.extension || "").toLowerCase();
     if (IMG_EXTS.has(ext)) {
       span.replaceWith(await figureFor(dest, ext, linkpath));
@@ -163,6 +166,17 @@ async function handleAttachments(
       a.textContent = linkpath;
       span.replaceWith(a);
     }
+  }
+  // 0.653.49 (review (n) r16 M1): files attached as plain links.
+  for (const a of Array.from(bodyEl.querySelectorAll<HTMLAnchorElement>("a.internal-link[data-href]"))) {
+    const linkpath = (a.getAttribute("data-href") || "").split("#")[0];
+    const dest = linkpath ? view.app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath) : null;
+    if (!dest || dest.extension === "md" || !isAttachedFile(dest)) continue;
+    const link = doc.createElement("a");
+    link.className = "sp-export-asset-link";
+    link.setAttribute("href", `${assetsRelDir}/${encodeURIComponent(await copyToFolder(dest))}`);
+    link.textContent = a.textContent;
+    a.replaceWith(link);
   }
   // Bare markdown images (`![](path)` → app:// URL): resolve via alt/filename.
   for (const img of Array.from(bodyEl.querySelectorAll<HTMLImageElement>("img"))) {

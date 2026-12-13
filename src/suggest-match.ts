@@ -42,6 +42,52 @@ export function siftRank<T>(
   return scored.map((s) => s.item);
 }
 
+/** 0.653.43 (phase 2 review (m) round 14 M1): what a key does on the `#` popup.
+ *  The first row is always highlighted and may be a tag that only CONTAINS what
+ *  was typed, so a plain Enter or Space swapped the typed tag for another one.
+ *  - "pick": insert the highlighted tag.
+ *  - "keep": close the popup, leave the text, swallow the key.
+ *  - "pass": close the popup and let the key do its normal job.
+ *  `moved` = the highlight was moved with the arrow keys. Rows come from
+ *  siftRank, so an exact match is the first row and picking it changes nothing.
+ *  A number on its own is never a tag ("we're #1"). Space completing a tag you
+ *  began (`#ta` → `#task`) is deliberate (0.187.0); Tab always picks. */
+export function tagKeyAction(
+  key: "enter" | "tab" | "space",
+  o: { query: string; row: string | undefined; moved: boolean; fallback: boolean },
+): "pick" | "keep" | "pass" {
+  const no = key === "space" ? "pass" : "keep";
+  if (!o.row) return no;
+  if (o.moved) return "pick";
+  if (o.fallback) return no;
+  if (o.query === "") return key === "space" ? "pass" : "pick";
+  if (key === "tab") return "pick";
+  if (/^\d+$/.test(o.query)) return no;
+  return o.row.toLowerCase().startsWith(`#${o.query.toLowerCase()}`) ? "pick" : no;
+}
+
+/** 0.653.45 (review (m) r15 M2): does a plain Enter pick the highlighted row of
+ *  the `/`, `@` or `>` popup? Row 1 is highlighted without being asked for, and
+ *  these marks turn up in ordinary text: "great idea /s" ran the first command
+ *  with an "s" in it, "ask @tom" became tomorrow's date. When it doesn't, the
+ *  popup closes, the text stays, and the next Enter sends. Tab, the arrows and a
+ *  click always pick.
+ *  - Every word typed must begin a word of the row.
+ *  - `/` after other text needs two letters that begin the command's name ("either
+ *    /or" found an "or" inside one); on its own a mark picks only at the
+ *    start of the box (`@` anywhere: that is today's date).
+ *  - A date is picked unless it came from a bare short word ("tom", "sat", "jan")
+ *    that isn't one of the offered phrases ("now"). */
+export function enterPicks(o: { kind: "command" | "at" | "dest"; query: string; label: string; moved: boolean; atStart: boolean; phrase: boolean }): boolean {
+  if (o.moved) return true;
+  const q = o.query.trim();
+  if (!q) return o.kind === "at" || o.atStart;
+  if (o.kind === "command" && !o.atStart && (q.length < 2 || !o.label.replace(/^⚡ /, "").toLowerCase().startsWith(siftTokens(q)[0]))) return false;
+  if (o.label.startsWith("📅 ")) return o.phrase || !/^\p{L}{1,3}$/u.test(q) || o.label.slice(3).trim().toLowerCase() !== q.toLowerCase();
+  const label = o.label.toLowerCase();
+  return siftTokens(q).every((t) => new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRegExp(t)}`, "u").test(label));
+}
+
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

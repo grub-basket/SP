@@ -82,3 +82,12 @@ export function freshId(isUsed: (id: string) => boolean, len = 6): string {
   }
   throw new Error("Could not generate a unique note id");
 }
+
+/** Phase 2 review (n) round 1. */
+/** True when `text` opens with a frontmatter block holding a non-empty
+ *  top-level `id:` line, whether or not the YAML as a whole parses. */
+export function frontmatterHasIdLine(text: string): boolean {
+  const m = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(text);
+  if (!m) return false;
+  return /^id:[ \t]*(?!['"]?['"]?[ \t]*(?:#.*)?$)\S/m.test(m[1]);
+}

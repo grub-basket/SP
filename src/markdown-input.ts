@@ -122,17 +122,9 @@ export function straightenCurlyQuotes(text: string): string {
     .replace(/[‘’]/g, "'");  // ‘ ’ → '
 }
 
-export function fixDuplicatedEmphasisOpeners(text: string): string {
-  let out = text;
-  for (const m of ["*", "~", "=", "`", "|", '"', "'"]) {
-    const e = m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    // <opener run of 2+> <inner: no marker, no newline> <closer run of 1+>
-    const re = new RegExp(`(${e}{2,})([^${e}\\n]+?)(${e}+)`, "g");
-    out = out.replace(re, (full, open: string, inner: string, close: string) =>
-      open.length > close.length ? close + inner + close : full);
-  }
-  return out;
-}
+// Phase 2 (m) round 1, 0.653.8: the send-time doubled-opener cleanup moved to
+// ./emphasis-fix (narrowed to real emphasis spans, never inside code).
+export { fixDuplicatedEmphasisOpeners } from "./emphasis-fix";
 
 /** 0.555.0: move the line(s) the selection touches one line up (`dir` -1) or
  *  down (+1) — VS Code's / Obsidian's "Move line up/down". The block is every
@@ -249,7 +241,10 @@ export class MarkdownInput {
   // ---------- key handling ----------
 
   private onKeyDown = (e: KeyboardEvent): void => {
-    if (e.isComposing) return; // never interfere with IME composition
+    // never interfere with IME composition. 0.653.23 (review (m) r5 M3): iOS
+    // sends the Enter that confirms a conversion with isComposing false and
+    // keyCode 229; it ran list/table continuation (a stray bullet or row).
+    if (e.isComposing || e.keyCode === 229) return;
     const start = this.ta.selectionStart;
     const end = this.ta.selectionEnd;
     if (start == null || end == null) return;
@@ -548,6 +543,20 @@ export class MarkdownInput {
       return;
     }
     if (e.key.length !== 1) return;
+
+    // 0.653.23 (review (m) r5 M2): `==`, `**`, `~~` typed and then a SPACE (or a
+    // third `=`) is an operator (`a == b`, `2 ** 3`, `a === b`), not emphasis:
+    // drop the closer the second marker added. Only for the pair just opened
+    // (exactly two markers before the caret, exactly two after).
+    const m2 = v.slice(start - 2, start);
+    // 0.653.47 (review (m) r16 M3): `||` too, the spoiler pair (`a || b`, an empty table cell).
+    if (prev !== undefined && (DOUBLED.has(prev) || (prev === "|" && spoilerPair)) && m2 === prev + prev && v[start - 3] !== prev
+        && v.slice(start, start + 2) === prev + prev && v[start + 2] !== prev
+        && (e.key === " " || (e.key === "=" && prev === "="))) {
+      e.preventDefault();
+      this.splice(start, start + 2, e.key, start + 1);
+      return;
+    }
 
     // Type-over an existing closer (spoiler `|` included when enabled).
     if ((CLOSERS.has(e.key) || (e.key === "|" && spoilerPair)) && next === e.key) {

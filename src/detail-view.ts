@@ -486,9 +486,12 @@ export class DetailPanel extends Component {
     this.composerAutocomplete.attach();
   }
 
+  /** 0.653.41: a note is being written; a second Enter waits for it. */
+  private submitting = false;
+
   private async submitComposer(sel: { folder: string; id: StashpadId; file: TFile }): Promise<void> {
     const text = (this.composerInputEl?.value ?? "").trim();
-    if (!text) return;
+    if (!text || this.submitting) return;
     const view = this.source.view();
     if (!view || view.getViewType?.() !== STASHPAD_VIEW_TYPE || typeof view.createNoteUnder !== "function") {
       notify("Open a Stashpad view to add notes.");
@@ -497,17 +500,28 @@ export class DetailPanel extends Component {
     // createNoteUnder is view-private but callable at runtime; the
     // explicit parentOverride (sel.id) makes the new note a child of
     // the displayed note regardless of the view's current focus.
+    // 0.653.41 (review (m) r13 M3): null = refused or failed (it said why).
+    // The box was cleared all the same, and the text was lost.
+    let id: StashpadId | null = null;
+    this.submitting = true;
     try {
-      await view.createNoteUnder(text, sel.id);
+      id = await view.createNoteUnder(text, sel.id);
     } catch (e) {
       notify(`Couldn't add note: ${(e as Error).message}`);
+    } finally { this.submitting = false; }
+    const here = this.composerDraftForId === sel.id;
+    if (id === null) {
+      // The panel shows another note by now, so its box is gone.
+      if (!here) void view.keepAsDraft?.(sel.folder, text, "Your text");
       return;
     }
-    // Clear the draft + textarea, re-render to show the new child,
-    // and keep focus in the composer for rapid successive entry.
-    this.composerDraft = "";
-    this.composerDraftForId = sel.id;
-    if (this.composerInputEl) this.composerInputEl.value = "";
+    if (!here) return;
+    // Clear what was sent (text typed since stays), re-render to show the new
+    // child, and keep focus in the composer for rapid successive entry.
+    const now = this.composerInputEl?.value ?? this.composerDraft;
+    const left = now.trim() === text ? "" : now.trimStart().startsWith(text) ? now.trimStart().slice(text.length).trimStart() : now;
+    this.composerDraft = left;
+    if (this.composerInputEl) this.composerInputEl.value = left;
     await this.render();
     window.setTimeout(() => this.composerInputEl?.focus(), 0);
   }
@@ -651,7 +665,7 @@ export class DetailPanel extends Component {
     setIcon(icon, hasGrandkids ? "folder-tree" : "file-text");
     if (color) icon.style.color = color;
 
-    const label = row.createSpan({ cls: "stashpad-detail-child-title", text: this.titleFor(node.file) });
+    const label = row.createSpan({ cls: "stashpad-detail-child-title", text: this.plugin.isFileObscured(node.file) ? "Hidden note" : this.titleFor(node.file) });
     label.onclick = () => { if (view?.navigateTo) view.navigateTo(node.id); };
 
     if (hasGrandkids && isExpanded) {
@@ -695,6 +709,9 @@ export class DetailPanel extends Component {
   }
 
   // ---------- Helpers ----------
+
+  /** 0.653.58: "Cover everything" covers a note revealed here as well. */
+  refreshObscured(): void { this.detailObscureRevealed = null; this.scheduleRender(); }
 
   private titleFor(file: TFile): string {
     // Strip the trailing -id suffix that Stashpad slug filenames carry.

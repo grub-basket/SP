@@ -125,6 +125,11 @@ export interface AppImportNote extends ImportNote {
   orphaned: boolean;
   /** Metadata only — the image bytes no longer exist anywhere. */
   attachments: Array<{ name: string; type: string; size: number }>;
+  /** 0.653.16 (review (n) r2 H2): set when this note's parent was imported by
+   *  an earlier run (and skipped now): the app id of that parent, which the
+   *  creator resolves to the vault note through `stashpadAppId`. parentIndex
+   *  is null then. */
+  existingParentSourceId?: string;
   /** Ids of any parent beyond the first. Non-empty only for genuinely
    *  multi-parent notes, which a folder tree cannot represent. */
   extraParents: string[];
@@ -490,28 +495,55 @@ export function buildAppImport(
   let alreadyImported = 0;
   let finalNotes = notes;
   if (opts.skipAlreadyImported && existingSourceIds.size) {
-    const keep = notes.map((n) => n.synthetic || !existingSourceIds.has(n.sourceId));
-    alreadyImported = keep.filter((k) => !k).length;
+    // Phase 2 review (n) round 1: a section root (the app's own HOME / TRASH /
+    // TODOS note) is KEPT even when its id is already here. The importer then
+    // reuses the existing section note (existingSectionParents) instead of
+    // making a new one; dropping it sent every new child of that section to
+    // the top level, so a note deleted in the app landed in Home.
+    const existing = notes.map((n) => !n.synthetic && existingSourceIds.has(n.sourceId));
+    const keep = notes.map((n, i) => !existing[i] || !!n.sectionRoot);
+    alreadyImported = notes.filter((n, i) => existing[i] && !n.sectionRoot).length;
     if (alreadyImported) {
-      const remap = new Array<number | null>(notes.length).fill(null);
-      let next = 0;
-      notes.forEach((_, i) => { if (keep[i]) remap[i] = next++; });
-      const survivingAncestor = (i: number | null): number | null => {
+      // Nearest kept ancestor, as an index into the ORIGINAL array — or, when
+      // the nearest one is a note an earlier run imported (skipped now), that
+      // note's app id: a new child of an existing note goes under it (0.653.16,
+      // review (n) r2 H2; it went to the section or the top level).
+      const viaExisting = new Array<string | undefined>(notes.length).fill(undefined);
+      const keptAncestor = (i: number | null, self: number): number | null => {
         let cur = i;
         const guard = new Set<number>();
         while (cur !== null && !guard.has(cur)) {
           guard.add(cur);
-          if (keep[cur]) return remap[cur];
+          if (keep[cur]) return cur;
+          if (existing[cur]) { viaExisting[self] = notes[cur].sourceId; return null; }
           cur = notes[cur].parentIndex;
         }
         return null;
       };
+      const parentOld = notes.map((n, i) => keptAncestor(n.parentIndex, i));
+      // A grouping parent (invented, or a section note that is already here)
+      // with nothing new under it is just noise. Decide this BEFORE renumbering:
+      // filtering after the remap shifted every later index while their
+      // parentIndex kept the old numbering, so notes were misparented (one
+      // pointed at itself).
+      const used = new Set<number>();
+      notes.forEach((_, i) => { if (keep[i] && parentOld[i] !== null) used.add(parentOld[i]!); });
+      notes.forEach((n, i) => {
+        if (keep[i] && (n.synthetic || existing[i]) && !used.has(i)) keep[i] = false;
+      });
+      const remap = new Array<number | null>(notes.length).fill(null);
+      let next = 0;
+      notes.forEach((_, i) => { if (keep[i]) remap[i] = next++; });
       finalNotes = notes
-        .filter((_, i) => keep[i])
-        .map((n) => ({ ...n, parentIndex: survivingAncestor(n.parentIndex) }));
-      // A synthetic parent with nothing left under it is just noise.
-      const used = new Set(finalNotes.map((n) => n.parentIndex));
-      finalNotes = finalNotes.filter((n, i) => !n.synthetic || used.has(i));
+        .map((n, i) => ({ n, i }))
+        .filter(({ i }) => keep[i])
+        .map(({ n, i }) => {
+          // parentOld is always a kept note or null (grouping parents are only
+          // dropped when nothing points at them).
+          const p = parentOld[i];
+          const ex = p === null ? viaExisting[i] : undefined;
+          return ex ? { ...n, parentIndex: null, existingParentSourceId: ex } : { ...n, parentIndex: p === null ? null : remap[p] };
+        });
     }
     if (alreadyImported) {
       warnings.push(

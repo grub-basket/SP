@@ -1,11 +1,12 @@
 import { ItemView, WorkspaceLeaf, setIcon, type Menu, type ViewStateResult } from "obsidian";
 import { addCopyTabLinkItem } from "./tab-link-menu";
 import { notify } from "./notify";
+import { snapKeys, restoreKeys, completionKept, TASK_UNDO_KEYS, type FmSnap } from "./fm-undo";
 import type StashpadPlugin from "./main";
 import { STASHPAD_KANBAN_VIEW_TYPE, type StashpadId, fmAddTag, fmRemoveTag, writeCompletedFm } from "./types";
 import { collectIndexRows, type IndexRow } from "./aggregate-index";
 import { ColorPickerModal } from "./modals";
-import { applyCompleteFm, finishCompletion, type CompletionPlan } from "./task-complete";
+import { applyCompleteFm, finishCompletion, undoCompletionCopies, afterUncomplete, respawnOccurrences, sameDue, STALE_TASK_MESSAGE, type CompletionPlan } from "./task-complete";
 import { FOCUS_DONE_KEY } from "./focus-time";
 import { returnToOriginOnClose } from "./leaf-return";
 import { settleNewTab } from "./view-helpers";
@@ -77,7 +78,42 @@ export class StashpadKanbanView extends ItemView {
     await this.render();
   }
 
-  async onOpen(): Promise<void> { await this.render(); }
+  async onOpen(): Promise<void> {
+    // 0.653.10 (review (o) M3): the board re-reads notes when one in its scope
+    // changes elsewhere (the list, another device, a hand edit). It used to
+    // show what it read when opened until Refresh — and dragging or undoing
+    // from that stale card wrote stale values back.
+    const inScope = (path: string): boolean => {
+      if (!path.endsWith(".md")) return false;
+      const f = this.cleanFolder(this.folder ?? "");
+      const dir = path.slice(0, path.lastIndexOf("/"));
+      // 0.653.25 (review (o) r8 M3): an unscoped board only reads Stashpad
+      // folders' notes, so an edit to any other note can't change it (a
+      // definite "not a Stashpad folder" from the warm memo; cold → refresh).
+      if (!f) return this.plugin.stashpadFolderMemoHas(dir) !== false;
+      return dir === f;
+    };
+    const changed = (path: string): void => {
+      if (!inScope(path)) return;
+      this.rows = null;
+      // 0.653.25 (review (o) r8 M3): a board in a background tab re-read every
+      // note on each save. Hidden: mark it and re-read when it's shown.
+      if (!this.containerEl.offsetParent) { this.stale = true; return; }
+      if (this.refreshTimer != null) window.clearTimeout(this.refreshTimer);
+      this.refreshTimer = window.setTimeout(() => { this.refreshTimer = null; void this.render(); }, 300);
+    };
+    this.registerEvent(this.app.metadataCache.on("changed", (f) => changed(f.path)));
+    this.registerEvent(this.app.vault.on("delete", (f) => changed(f.path)));
+    this.registerEvent(this.app.vault.on("rename", (f, old) => { changed(f.path); changed(old); }));
+    this.register(() => { if (this.refreshTimer != null) window.clearTimeout(this.refreshTimer); });
+    this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => {
+      if (leaf === this.leaf && this.stale) { this.stale = false; this.rows = null; void this.render(); }
+    }));
+    await this.render();
+  }
+  private refreshTimer: number | null = null;
+  /** 0.653.25: a change arrived while hidden; re-read when shown. */
+  private stale = false;
 
   private cleanFolder(f: string): string { return (f || "").replace(/\/+$/, ""); }
 
@@ -144,6 +180,13 @@ export class StashpadKanbanView extends ItemView {
     let localBack: () => void;
     /** 0.578.0: run after the first forward write (spawn / archive a repeat). */
     let afterFirstWrite: (() => Promise<void>) | null = null;
+    /** 0.653.10 (review (o) H1): I/O after an undo / redo write (take back or
+     *  re-make a repeat's spawned occurrence / archive snapshot). */
+    // 0.653.24 (review (o) r7 M1/M2): told what the undo/redo kept, so a
+    // completion changed since keeps its copies.
+    let afterUndo: ((kept: string[]) => Promise<void>) | null = null;
+    let afterRedo: ((kept: string[]) => Promise<void>) | null = null;
+    let stale = false; // 0.653.34: a completion refused (the task moved on)
 
     if (this.groupBy === "color") {
       const prev = card.color; const next = toKey === NONE ? null : toKey;
@@ -171,7 +214,10 @@ export class StashpadKanbanView extends ItemView {
         // exactly like the list. Undo restores the due + Focus stamp a roll changed.
         let plan: CompletionPlan | null = null;
         let before: { due: unknown; focusDone: unknown } | null = null;
+        // 0.653.34 (review (o) r10 M1): not a task rolled since the board drew it.
+        const shown = card.dueShown;
         forward = (fm) => {
+          if (!sameDue(fm.due, shown)) { stale = true; return; }
           if (!before) before = { due: fm.due, focusDone: fm[FOCUS_DONE_KEY] };
           plan = applyCompleteFm(fm);
         };
@@ -185,22 +231,45 @@ export class StashpadKanbanView extends ItemView {
         localFwd = () => { card.completed = plan?.rolledTo != null ? false : true; };
         localBack = () => { card.completed = prev; };
         afterFirstWrite = async () => {
-          if (plan && (plan.spawnNextIso || plan.archive)) {
-            await finishCompletion(this.app, file, plan, () => this.plugin.mintNoteId());
+          const first = plan as CompletionPlan | null;
+          if (first && (first.spawnNextIso || first.archive)) {
+            await finishCompletion(this.app, file, first, () => this.plugin.mintNoteId());
             this.rows = null; // a new occurrence card exists now
+            afterUndo = async (kept) => { if (completionKept(kept, first.rolledTo != null)) return; await undoCompletionCopies(this.app, file, first); this.rows = null; };
+            afterRedo = async (kept) => { if (completionKept(kept, first.rolledTo != null)) return; await finishCompletion(this.app, file, first, () => this.plugin.mintNoteId()); this.rows = null; };
           }
         };
       } else {
         forward = (fm) => setFm(fm, next);
         backward = (fm) => setFm(fm, prev);
         localFwd = () => { card.completed = next; }; localBack = () => { card.completed = prev; };
+        if (prev === true) {
+          // 0.653.10 (review (o) H1): out of Done takes back the occurrence
+          // its completion spawned; undo re-makes it.
+          let respawn: string[] = [];
+          afterFirstWrite = async () => {
+            respawn = (await afterUncomplete(this.app, file)).removedDues;
+            if (respawn.length > 0) this.rows = null;
+          };
+          afterUndo = async (kept) => { if (completionKept(kept)) return; if (respawn.length > 0) { await respawnOccurrences(this.app, file, respawn, () => this.plugin.mintNoteId()); this.rows = null; } };
+          afterRedo = async (kept) => { if (completionKept(kept)) return; if (respawn.length > 0) { respawn = (await afterUncomplete(this.app, file)).removedDues; this.rows = null; } };
+        }
       }
     }
 
     const write = async (fn: (fm: Record<string, unknown>) => void): Promise<void> => {
       await this.app.fileManager.processFrontMatter(file, fn);
     };
-    try { await write(forward); } catch (e) { notify(`Stashpad: couldn't update note (${(e as Error).message})`); return; }
+    // 0.653.10 (review (o) M3): undo / redo put back only the keys still as
+    // the other side left them — the card's `prev` could be stale (completed
+    // on another surface since), and writing it reopened the task.
+    const KEYS = ["color", "tags", ...TASK_UNDO_KEYS];
+    let before: FmSnap = {}, wrote: FmSnap = {};
+    try {
+      await write((fm) => { before = snapKeys(fm, KEYS); forward(fm); wrote = snapKeys(fm, KEYS); });
+    } catch (e) { notify(`Stashpad: couldn't update note (${(e as Error).message})`); return; }
+    if (stale) { notify(STALE_TASK_MESSAGE); this.rows = null; await this.render(); return; }
+    void backward; // the inverse each branch spells out; undo now goes through restoreKeys (0.653.10)
     localFwd();
     if (afterFirstWrite) await afterFirstWrite();
     await this.render();
@@ -216,8 +285,19 @@ export class StashpadKanbanView extends ItemView {
     };
     this.plugin.getUndoStack(card.folder).push({
       label: "Board change",
-      undo: async () => { try { await write(backward); } catch { /* ignore */ } localBack(); syncLive(); await this.render(); },
-      redo: async () => { try { await write(forward); } catch { /* ignore */ } localFwd(); syncLive(); await this.render(); },
+      undo: async () => {
+        let kept: string[] = [];
+        // 0.653.19 (review (o) r5 M1): a completion changed since keeps its copies.
+        try { await write((fm) => { kept = restoreKeys(fm, KEYS, before, wrote); }); if (afterUndo) await afterUndo(kept); } catch { /* ignore */ }
+        if (kept.length > 0) notify("Undo kept a change made since.");
+        localBack(); this.rows = null; syncLive(); await this.render();
+      },
+      redo: async () => {
+        let kept: string[] = [];
+        try { await write((fm) => { kept = restoreKeys(fm, KEYS, wrote, before); }); if (afterRedo) await afterRedo(kept); } catch { /* ignore */ }
+        if (kept.length > 0) notify("Redo kept a change made since.");
+        localFwd(); this.rows = null; syncLive(); await this.render();
+      },
     });
   }
 

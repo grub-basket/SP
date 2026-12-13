@@ -6,6 +6,8 @@ import {
   CONFIG_SENTINEL, CONFIG_SENTINEL_BODY, CONFIG_BACKUP_FILE,
 } from "./config-layout";
 
+import { LIST_KEYS, mergeSetting, SEEN_KEY, SettingsSync, type SyncHost } from "./settings-sync";
+
 /** 0.189.0 — persistence layer for plugin settings, split across several files.
  *
  *  Everything used to live in one `data.json`: 94 keys, ~15 KB, rewritten in full by
@@ -51,6 +53,54 @@ export const BACKUP_FILE = "data.json.pre-split.bak";
 
 type Bag = Record<string, unknown>;
 
+/** 0.653.54: what reading one of our files found. "Absent", "damaged" and
+ *  "can't be read right now" used to look the same (null), so a file that
+ *  failed to read once was treated as empty and written over. */
+export type FileRead =
+  | { state: "ok"; bag: Bag; raw: string }
+  | { state: "absent" }
+  | { state: "damaged"; raw: string }
+  | { state: "unreadable" };
+
+/** The config folder and mirrors a data.json names. */
+export function pointerOf(core: Bag): { folder: string | null; mirrors: string[] } {
+  const v = core[CONFIG_POINTER_KEY];
+  const folder = typeof v === "string" && v.trim() ? v.trim() : null;
+  const m = core["configMirrors"];
+  return { folder, mirrors: folder && Array.isArray(m) ? (m as unknown[]).filter((x): x is string => typeof x === "string" && !!x && x !== folder) : [] };
+}
+
+/** `found`: nothing was done, because the folder already holds settings that
+ *  differ from this device's. `unread`: these files can't be read here. */
+export interface ConfigFolderResult { ok: boolean; error?: string; oldFolder?: string; found?: boolean; unread?: string[] }
+const NOT_LOADED: ConfigFolderResult = { ok: false, error: "your settings file couldn't be read when Stashpad started. Fix that and restart Obsidian first" };
+
+const isBag = (v: unknown): v is Bag => !!v && typeof v === "object" && !Array.isArray(v);
+const parseBag = (raw: string): Bag | null => {
+  try { const p: unknown = JSON.parse(raw); return isBag(p) ? p : null; } catch { return null; }
+};
+
+/** 0.653.54: `theirs` is the first sight of a file we hadn't been able to read,
+ *  `ours` what we showed meanwhile, `base` what we started from. The file wins;
+ *  entries the person added meanwhile are kept beside it. */
+export function keepAdditions(theirs: unknown, ours: unknown, base: unknown): unknown {
+  if (isBag(theirs) && isBag(ours)) {
+    const was = isBag(base) ? base : {};
+    const out: Bag = { ...theirs };
+    for (const [k, v] of Object.entries(ours)) {
+      if (!Object.prototype.hasOwnProperty.call(out, k) && JSON.stringify(v) !== JSON.stringify(was[k])) out[k] = v;
+    }
+    return out;
+  }
+  const idOf = (v: unknown): unknown => (isBag(v) ? v.id : undefined);
+  if (Array.isArray(theirs) && Array.isArray(ours) && ours.length && ours.every((v) => idOf(v) !== undefined)) {
+    const was = new Set((Array.isArray(base) ? base as unknown[] : []).map((v) => JSON.stringify(v)));
+    const have = new Set((theirs as unknown[]).map(idOf));
+    return [...(theirs as unknown[]), ...(ours as unknown[]).filter((v) => !have.has(idOf(v)) && !was.has(JSON.stringify(v)))];
+  }
+  return theirs;
+}
+
 /** Reported back to the caller so it can notify / refresh UI for adopted domains. */
 export interface AdoptionReport {
   /** file → keys whose on-disk value we adopted instead of overwriting. */
@@ -93,7 +143,32 @@ export class SettingsStore {
     for (const k of keys) delete this.baseline[k];
   }
 
-  constructor(private plugin: Plugin) {}
+  /** 0.653.56: which saves each file has in it, and our lists merged into one
+   *  that lacks ours. data.json and the config files; history.json is this
+   *  device's own. */
+  private sync: SettingsSync;
+  constructor(private plugin: Plugin, host?: SyncHost) {
+    let kept: unknown = null;
+    this.sync = new SettingsSync(host ?? { device: () => "here", load: () => kept, save: (v) => { kept = v; } });
+  }
+  /** file → its text when last settled: the same text has nothing new. */
+  private settledRaw = new Map<string, string>();
+  /** A file just read → what to take from it. */
+  private take(file: string, bag: Bag, raw: string): Bag {
+    if (file in SPLIT_FILES) return bag;
+    if (this.settledRaw.get(file) === raw && !this.sync.isBehind(file)) { const out = { ...bag }; delete out[SEEN_KEY]; return out; }
+    this.settledRaw.set(file, raw);
+    return this.sync.settle(file, bag, file === "data.json");
+  }
+  /** data.json lacks lists of ours: write it with the next save. */
+  coreBehind(): boolean { return this.sync.isBehind("data.json"); }
+  /** Any file does. */
+  anyBehind(): boolean { return this.sync.anyBehind(); }
+  /** A folder became secure: keep no copy of what other devices had about it. */
+  dropOthersLists(): void { this.sync.dropOthers(); }
+  /** Mark settings about to be put in data.json by hand (a restored backup) as
+   *  chosen: they replace every device's, not merge with them. */
+  markChosen(core: Bag): void { core[SEEN_KEY] = this.sync.stamp("data.json"); }
 
   private dir(): string {
     // manifest.dir is `.obsidian/plugins/stashpad` (or the user's configDir equivalent).
@@ -120,12 +195,12 @@ export class SettingsStore {
   }
 
   /** 0.379.0: stop mirroring to `folder` (leaves the folder on disk). */
-  async removeConfigMirror(folder: string, settings: Bag): Promise<{ ok: boolean; error?: string }> {
+  async removeConfigMirror(folder: string, settings: Bag): Promise<ConfigFolderResult> {
+    if (this.loadFailed()) return NOT_LOADED;
     try {
       this.configMirrors = this.configMirrors.filter((m) => m !== folder);
-      (settings as Bag)["configMirrors"] = [...this.configMirrors];
+      settings["configMirrors"] = [...this.configMirrors];
       await this.writeCoreWithPointer(settings, this.configFolder ?? "");
-      this.snapshotKeys(settings, Object.keys(settings));
       return { ok: true };
     } catch (e) {
       return { ok: false, error: (e as Error).message };
@@ -135,26 +210,85 @@ export class SettingsStore {
   /** 0.379.2: start mirroring to `folder` — create + sentinel it, add it to the
    *  list, and populate it now (a full config write fans out to it). Symmetric
    *  with removeConfigMirror. Requires the config folder to be on, and the folder
-   *  to be a different, valid path. */
-  async addConfigMirror(folder: string, settings: Bag): Promise<{ ok: boolean; error?: string }> {
+   *  to be a different, valid path. 0.653.54: one that already holds other
+   *  settings is refused, not written over. */
+  async addConfigMirror(folder: string, settings: Bag): Promise<ConfigFolderResult> {
+    if (this.loadFailed()) return NOT_LOADED;
     if (!this.configFolder) return { ok: false, error: "the config folder is off" };
     const clean = folder.trim().replace(/^\/+|\/+$/g, "");
     if (!clean) return { ok: false, error: "empty folder" };
     if (clean === this.configFolder) return { ok: false, error: "that's already the primary config folder" };
     if (this.configMirrors.includes(clean)) return { ok: true }; // already mirroring
+    if (this.unseenConfig().length) return { ok: false, error: `${this.unseenConfig().join(", ")} in the config folder can't be read on this device yet` };
     try {
+      const there = await this.lookIntoFolder(clean, settings);
+      if (there.bad.length || there.differs) return { ok: false, error: "that folder already holds other Stashpad settings. Choose an empty folder, or delete the settings in it first" };
       await this.ensureConfigFolder(clean);
       if (!(await this.sentinelPresent(clean))) return { ok: false, error: "couldn't create the folder or its sentinel" };
       this.configMirrors = [...this.configMirrors, clean];
-      (settings as Bag)["configMirrors"] = [...this.configMirrors];
+      settings["configMirrors"] = [...this.configMirrors];
       await this.writeAllConfigFiles(settings); // fans out to the new mirror, populating it
       await this.writeCoreWithPointer(settings, this.configFolder);
-      this.snapshotKeys(settings, Object.keys(settings));
       return { ok: true };
     } catch (e) {
       this.configMirrors = this.configMirrors.filter((m) => m !== clean); // roll back
+      settings["configMirrors"] = [...this.configMirrors];
       return { ok: false, error: (e as Error).message };
     }
+  }
+
+  /** 0.653.54: what a folder's config files hold already, before we write there.
+   *  `differs`: some setting in them isn't what this device has. */
+  async lookIntoFolder(folder: string, settings: Bag): Promise<{ bags: Record<string, Bag>; differs: boolean; bad: string[] }> {
+    const bags: Record<string, Bag> = {};
+    const bad: string[] = [];
+    let differs = false;
+    for (const [file, keys] of Object.entries(CONFIG_FILES)) {
+      const r = await this.readFile(`${folder}/${file}`);
+      if (r.state === "absent") continue;
+      if (r.state !== "ok") { bad.push(file.split("/").pop() ?? file); continue; }
+      bags[file] = r.bag;
+      if (keys.some((k) => r.bag[k] !== undefined && JSON.stringify(r.bag[k]) !== JSON.stringify(settings[k]))) differs = true;
+    }
+    return { bags, differs, bad };
+  }
+
+  /** Names of the config files this device hasn't been able to read. */
+  unseenConfig(): string[] {
+    return [...this.unseen].filter((f) => f in CONFIG_FILES).map((f) => f.split("/").pop() ?? f);
+  }
+
+  /** 0.653.54: the folder setting changed OUTSIDE this device's own switches:
+   *  another device turned it on, off or moved it, or a backup was restored.
+   *  Only the pointer used to be taken over while this store kept its old
+   *  folder, so the next save left the lists out of data.json for good.
+   *  `core` is the data.json that says so. */
+  followPointer(core: Bag): void {
+    const { folder, mirrors } = pointerOf(core);
+    this.configFolder = folder;
+    this.configMirrors = mirrors;
+    for (const file of Object.keys(CONFIG_FILES)) this.unseen.delete(file);
+    if (!folder) this.sync.forget(Object.keys(CONFIG_FILES));
+    this.settledRaw.clear();
+    for (const [file, keys] of Object.entries(CONFIG_FILES)) {
+      if (folder) {
+        // Read from the new place like a file seen for the first time: it wins,
+        // and what was changed here and not saved yet is kept beside it.
+        this.unseen.add(file);
+        this.revs.set(file, 0);
+      } else {
+        // The lists live in data.json again. One that isn't in it (an older
+        // build wrote it) goes in with our next save.
+        for (const k of keys) if (core[k] === undefined) delete this.baseline[k];
+      }
+    }
+  }
+
+  /** 0.653.54: the config folder, or a folder above it, was renamed or moved:
+   *  the files went along, so only the paths change. */
+  setConfigPaths(folder: string, mirrors: readonly string[]): void {
+    this.configFolder = folder || null;
+    this.configMirrors = mirrors.filter((m) => m !== folder);
   }
 
   /** 0.378.0: the split files ACTIVE right now — history.json always, plus the
@@ -184,19 +318,98 @@ export class SettingsStore {
     return this.fileNames().map((f) => this.pathFor(f));
   }
 
-  private async readSplit(file: string): Promise<Bag | null> {
-    try {
-      const p = this.pathFor(file);
-      const adapter = this.plugin.app.vault.adapter;
-      if (!(await adapter.exists(p))) return null;
-      const raw = await adapter.read(p);
-      const parsed: unknown = JSON.parse(raw);
-      return parsed && typeof parsed === "object" ? (parsed as Bag) : null;
-    } catch {
-      // Unreadable/corrupt → treat as absent. The caller falls back to whatever is
-      // already in memory (data.json copy or defaults) and NEVER to empty.
-      return null;
+  /** 0.653.54: config files whose contents we haven't seen since the start
+   *  (not synced yet, damaged, or unreadable), and history.json when it couldn't
+   *  be read. Memory holds defaults for their keys, so nothing here may count as
+   *  the person's edit: see baselineUnseen, takeUnseen and saveSplit. */
+  private unseen = new Set<string>();
+
+  /** Read one file, trying again when it can't be read or parsed: another
+   *  program may hold it, or be halfway through writing it. */
+  private async readFile(path: string, waits: readonly number[] = [0, 60, 240]): Promise<FileRead> {
+    const a = this.plugin.app.vault.adapter;
+    let last: FileRead = { state: "unreadable" };
+    for (const ms of waits) {
+      if (ms) await new Promise<void>((done) => window.setTimeout(done, ms));
+      try {
+        if (!(await a.exists(path))) return { state: "absent" };
+        const raw = await a.read(path);
+        const bag = parseBag(raw);
+        if (bag) return { state: "ok", bag, raw };
+        last = { state: "damaged", raw };
+      } catch { last = { state: "unreadable" }; }
     }
+    return last;
+  }
+
+  /** At start only: a save cut short leaves the target empty or half written and
+   *  the complete text in its .tmp (see place). Use that, and finish the save. */
+  private async readAtStart(path: string): Promise<FileRead> {
+    const r = await this.readFile(path, [0, 60, 240, 700]);
+    if (r.state === "ok" || r.state === "unreadable") return r;
+    const tmp = `${path}.tmp`;
+    const staged = await this.readFile(tmp, [0]);
+    if (staged.state !== "ok") return r;
+    if (r.state === "damaged") await this.keepDamagedCopy(path, r.raw);
+    // NOT atomicWrite: that would stage again, over the only good copy.
+    try { await this.place(path, tmp, staged.raw); } catch (e) { console.warn(`[Stashpad] couldn't finish the interrupted save of ${path}`, e); }
+    return staged;
+  }
+
+  /** Keep a copy of a file that can't be parsed, in the plugin folder. Named by
+   *  its content, so the same damaged file is only copied once. Returns the
+   *  copy's name, or null (nothing in it, or it couldn't be written). */
+  private async keepDamagedCopy(path: string, raw: string): Promise<string | null> {
+    if (!raw.trim()) return null;
+    const name = `${path.split("/").pop()}.corrupt-${SettingsStore.hash(raw)}`;
+    const a = this.plugin.app.vault.adapter;
+    try {
+      const copy = `${this.dir()}/${name}`;
+      if (!(await a.exists(copy))) await a.write(copy, raw);
+      return name;
+    } catch { return null; }
+  }
+
+  /** data.json as it is on disk now, before a save merges with it. Null when
+   *  there is none, or it's damaged (ours replaces it; a copy is kept). Throws
+   *  when it can't be read: saving then could wipe what another device wrote. */
+  async readCoreForSave(): Promise<Bag | null> {
+    const path = this.pathFor("data.json");
+    const r = await this.readFile(path);
+    if (r.state === "ok") return this.take("data.json", r.bag, r.raw);
+    if (r.state === "unreadable") throw new Error("Stashpad couldn't read its settings file, so it didn't save over it.");
+    if (r.state === "damaged") await this.keepDamagedCopy(path, r.raw);
+    return null;
+  }
+
+  private async readSplit(file: string): Promise<Bag | null> {
+    const r = await this.readFile(this.pathFor(file));
+    return r.state === "ok" ? r.bag : null;
+  }
+
+  /** Call once the settings are complete after loadAll: for the files we
+   *  haven't seen, what memory holds now is the starting point, not an edit. */
+  baselineUnseen(settings: Bag): void {
+    for (const [file, keys] of this.activeFiles()) if (this.unseen.has(file)) this.snapshotKeys(settings, keys);
+  }
+
+  /** First sight of a file that was in `unseen`: take it, keeping what the
+   *  person added here meanwhile (those keys stay dirty). Returns the keys that
+   *  changed in memory. */
+  private takeUnseen(file: string, keys: readonly string[], disk: Bag, settings: Bag): string[] {
+    const adopted: string[] = [];
+    for (const k of keys) {
+      if (this.selfMerged.has(k) || disk[k] === undefined) continue;
+      const ours = JSON.stringify(settings[k]);
+      const was = this.baseline[k];
+      const next = ours === was ? disk[k] : keepAdditions(disk[k], settings[k], was === undefined ? undefined : JSON.parse(was));
+      this.baseline[k] = JSON.stringify(disk[k]);
+      if (JSON.stringify(next) === ours) continue;
+      settings[k] = next;
+      adopted.push(k);
+    }
+    this.unseen.delete(file);
+    return adopted;
   }
 
   /** 0.607.0: read the split file that holds `key` right now (null when the key
@@ -211,8 +424,10 @@ export class SettingsStore {
   }
 
   private async writeSplit(file: string, payload: Bag, rev: number): Promise<void> {
-    const body = JSON.stringify({ ...payload, rev }, null, 2);
+    const seen = file in SPLIT_FILES ? null : this.sync.stamp(file);
+    const body = JSON.stringify({ ...payload, rev, ...(seen ? { [SEEN_KEY]: seen } : {}) }, null, 2);
     await this.atomicWrite(this.pathFor(file), body);
+    if (seen) { this.sync.saved(file, seen, JSON.parse(body) as Bag); this.settledRaw.delete(file); }
     // 0.379.0: fan a config-file write out to every mirror folder (best-effort —
     // a mirror failing must never fail the primary write). A mirror without its
     // sentinel is skipped, same guard as the primary.
@@ -226,12 +441,12 @@ export class SettingsStore {
     }
   }
 
-  /** 0.349.0: ATOMIC write — stage into a temp file, verify the bytes landed, then
-   *  rename over the target (a crash/kill/sync mid-write can then only truncate the
-   *  temp, never the live file). This is what stops an interrupted save from zeroing
-   *  data.json — the corruption the loadAll() guard was catching after the fact.
-   *  Mirrors FolderKeyStore.write. Falls back to a direct write only where
-   *  rename-over-existing isn't supported, and reads back to confirm. */
+  /** 0.349.0: stage into a temp file, verify the bytes landed, then put them in
+   *  place. 0.653.54: Obsidian refuses to rename over an existing file, so in
+   *  practice every save but the first writes straight over the target, and being
+   *  killed there leaves it empty. What makes that safe is the temp file: it
+   *  holds the complete text until the target has been read back intact, and
+   *  loading finishes such a save from it (readAtStart). */
   private async atomicWrite(path: string, body: string): Promise<void> {
     const a = this.plugin.app.vault.adapter;
     const tmp = `${path}.tmp`;
@@ -241,21 +456,26 @@ export class SettingsStore {
       try { if (await a.exists(tmp)) await a.remove(tmp); } catch { /* best-effort */ }
       throw new Error(`Couldn't stage ${path} (verify failed).`);
     }
-    let placed = false;
-    try { await a.rename(tmp, path); placed = true; }
-    catch {
-      // rename-over-existing unsupported by this adapter: write straight over the
-      // target (adapter.write truncates+writes in one step) rather than remove-first.
-      try { await a.write(path, body); placed = true; } catch { /* verified below */ }
-      try { if (await a.exists(tmp)) await a.remove(tmp); } catch { /* best-effort */ }
-    }
-    if (!placed || (await a.read(path)) !== body) throw new Error(`Couldn't write ${path} intact.`);
+    await this.place(path, tmp, body);
+  }
+
+  /** Put the staged `body` at `path`. The temp file goes only once the target
+   *  reads back intact: until then it may be the only complete copy. */
+  private async place(path: string, tmp: string, body: string): Promise<void> {
+    const a = this.plugin.app.vault.adapter;
+    try { await a.rename(tmp, path); }
+    catch { try { await a.write(path, body); } catch { /* verified below */ } }
+    let landed = false;
+    try { landed = (await a.read(path)) === body; } catch { /* not landed */ }
+    if (!landed) throw new Error(`Couldn't write ${path} intact.`);
+    try { if (await a.exists(tmp)) await a.remove(tmp); } catch { /* best-effort */ }
   }
 
   /** 0.349.0: atomically write the data.json-owned core (replaces the plugin's
    *  non-atomic saveData for the settings blob). */
   async saveCore(core: Bag): Promise<void> {
-    const body = JSON.stringify(core);
+    const seen = this.sync.stamp("data.json");
+    const body = JSON.stringify({ ...core, [SEEN_KEY]: seen });
     // 0.600.2: remembered BEFORE the write. The vault modify event for this very
     // write fires while atomicWrite is still running, so the sync watcher used to
     // compare the new file against the PREVIOUS text, call our own write
@@ -273,7 +493,12 @@ export class SettingsStore {
     // as saved (coreDirty false, so the next save skipped the file), and the
     // save after it saw the older file as "another device changed it" and put
     // the old value back. Seen live: an encrypted folder's reminder vanished.
-    try { this.markCoreSaved(JSON.parse(body) as Bag); } catch { /* body is our own JSON */ }
+    try {
+      const written = JSON.parse(body) as Bag;
+      this.markCoreSaved(written);
+      this.sync.saved("data.json", seen, written);
+      this.settledRaw.delete("data.json"); // an older file landing again is to be merged again
+    } catch { /* body is our own JSON */ }
   }
 
   /** 0.586.0: the exact data.json text we last wrote, so the sync watcher can
@@ -289,7 +514,8 @@ export class SettingsStore {
     let raw: string;
     try { raw = await this.plugin.app.vault.adapter.read(this.pathFor("data.json")); } catch { return null; }
     if (raw === this.lastCoreText || this.ownCoreTexts.includes(raw)) return null;
-    try { return JSON.parse(raw) as Bag; } catch { return null; }
+    const bag = parseBag(raw);
+    return bag && !this.corruptDataJson ? this.take("data.json", bag, raw) : bag;
   }
 
   /** djb2 hash of a string → short hex, for naming a corrupt backup by CONTENT so an
@@ -324,6 +550,9 @@ export class SettingsStore {
    *  can still recover by hand. Read via `loadFailed()`. */
   private corruptDataJson = false;
   loadFailed(): boolean { return this.corruptDataJson; }
+  /** 0.653.59: this session began without our settings (no file, or it was empty
+   *  or damaged), so "no config folder" in memory isn't anybody's choice. */
+  startedWithout = false;
 
   async loadAll(): ReturnType<Plugin["loadData"]> {
     // 0.209.5 DATA LOSS FIX: distinguish "absent" from "unparseable".
@@ -341,51 +570,43 @@ export class SettingsStore {
     // So: read it ourselves first. If it parses, or is genuinely absent, carry on as
     // before. If it is present but corrupt, preserve a copy, refuse to save for the
     // rest of the session, and tell the user rather than quietly resetting them.
-    const dataPath = this.pathFor("data.json");
-    const adapter = this.plugin.app.vault.adapter;
-    // 0.349.0 (startup): read data.json ONCE here and reuse the parse below,
-    // instead of reading it for the corruption check and then again via loadData()
-    // — one fewer disk round-trip on the launch critical path (matters on a
-    // network/synced vault).
-    let parsedBase: Bag | null = null;
-    try {
-      if (await adapter.exists(dataPath)) {
-        const raw = await adapter.read(dataPath);
-        if (raw.trim() === "") {
-          // 0.349.0: an EMPTY data.json is almost always an interrupted write
-          // (crash/kill/sync mid-save). There is nothing to recover, so treating
-          // it as "corrupt, refuse to save" only strands the user on defaults
-          // forever. Treat it as ABSENT instead: fall through to defaults and let
-          // the next save (now atomic) heal it. Best-effort remove so the empty
-          // file isn't re-read as corrupt next launch.
-          try { await adapter.remove(dataPath); } catch { /* harmless if it lingers */ }
-        } else {
-          try {
-            const p: unknown = JSON.parse(raw);
-            parsedBase = p && typeof p === "object" ? (p as Bag) : null;
-          } catch {
-            this.corruptDataJson = true;
-            // Name the backup by CONTENT hash so re-loading the SAME corrupt file
-            // reuses one backup instead of minting a new `corrupt-<ts>` every launch
-            // (that bug produced dozens of identical copies).
-            const backup = `${dataPath}.corrupt-${SettingsStore.hash(raw)}`;
-            try { if (!(await adapter.exists(backup))) await adapter.write(backup, raw); } catch { /* best effort */ }
-            notify(
-              "Stashpad: your settings file (data.json) is damaged and could not be read.\n"
-              + `A copy was saved as ${backup.split("/").pop()}.\n`
-              + "Settings are showing defaults for now and Stashpad will NOT save over the "
-              + "damaged file this session, so it stays recoverable. Restart after restoring "
-              + "a backup, or reconfigure and restart to start saving again.",
-              0,
-            );
-          }
-        }
-      }
-    } catch { /* adapter unavailable — fall through to the original behaviour */ }
-
-    // Reuse the parse from above (falls back to loadData only if our own read
-    // path was skipped by an adapter error — keeps the original behaviour).
-    const base: Bag = parsedBase ?? (((await this.plugin.loadData()) as Bag | null) ?? {});
+    // 0.653.54: an interrupted save is finished from its .tmp first (readAtStart),
+    // and "can't be read right now" is no longer taken for "no settings".
+    const core = await this.readAtStart(this.pathFor("data.json"));
+    if (core.state === "unreadable") {
+      this.corruptDataJson = true;
+      notify(
+        "Stashpad: your settings file (data.json) couldn't be read just now; another program may be using it.\n"
+        + "Settings are showing defaults, and Stashpad won't save any settings this session, so the file stays as it is. "
+        + "Restart Obsidian to try again.",
+        0,
+      );
+    } else if (core.state === "damaged" && core.raw.trim() === "") {
+      // 0.349.0: EMPTY, and no temp file either: nothing to recover, so start from
+      // defaults and let the next save fill it. 0.653.54: say so.
+      try { await this.plugin.app.vault.adapter.remove(this.pathFor("data.json")); } catch { /* harmless if it lingers */ }
+      notify(
+        "Stashpad: your settings file (data.json) was empty. Stashpad put back what this device remembers; some settings may be back to defaults.\n"
+        + "You can bring back an earlier copy with the command “Restore settings from a backup”.",
+        0,
+      );
+    } else if (core.state === "damaged") {
+      this.corruptDataJson = true;
+      const copy = await this.keepDamagedCopy(this.pathFor("data.json"), core.raw);
+      notify(
+        "Stashpad: your settings file (data.json) is damaged and could not be read.\n"
+        + (copy ? `A copy was saved as ${copy}.\n` : "")
+        + "Settings are showing defaults for now and Stashpad will NOT save over the "
+        + "damaged file this session, so it stays recoverable. Restart after restoring "
+        + "a backup, or reconfigure and restart to start saving again.",
+        0,
+      );
+    }
+    // 0.653.56: another device's copy may have replaced ours while we were closed.
+    const emptied = core.state === "damaged" && !core.raw.trim();
+    if (core.state === "absent") this.sync.forget(["data.json"]);
+    const base: Bag = core.state === "ok" ? this.take("data.json", core.bag, core.raw) : emptied ? this.sync.settle("data.json", {}, true) : {};
+    this.startedWithout = !Object.keys(base).length;
     const merged: Bag = { ...base };
 
     // 0.378.0: resolve the config-folder pointer BEFORE reading split files, so
@@ -393,11 +614,9 @@ export class SettingsStore {
     // folder + sentinel are present (on a device where the folder hasn't synced
     // yet, read what's there and let the values fill in as it arrives — never
     // auto-revert, which would fight the sync).
-    const pointer = typeof base[CONFIG_POINTER_KEY] === "string" ? (base[CONFIG_POINTER_KEY] as string).trim() : "";
-    this.configFolder = pointer || null;
-    this.configMirrors = Array.isArray(base["configMirrors"])
-      ? (base["configMirrors"] as unknown[]).filter((m): m is string => typeof m === "string" && !!m && m !== this.configFolder)
-      : [];
+    const pointer = pointerOf(base);
+    this.configFolder = pointer.folder;
+    this.configMirrors = pointer.mirrors;
     this.configFolderUnavailableAtLoad = false;
     if (this.configFolder && !(await this.sentinelPresent(this.configFolder))) {
       this.configFolderUnavailableAtLoad = true;
@@ -410,21 +629,42 @@ export class SettingsStore {
         `Stashpad: the config folder "${this.configFolder}" isn't available yet.\n`
         + "Snippets, saved views, menus, templates and per-folder appearance are "
         + "showing defaults, and changes to them won't be saved until the folder "
-        + "syncs to this device — or you turn off \"Store config in a vault folder\" "
-        + "in settings to move everything back into data.json.",
+        + "syncs to this device.",
         0,
       );
     }
 
+    if (!this.configFolder) this.sync.forget(Object.keys(CONFIG_FILES));
+    this.unseen.clear();
+    const bad: string[] = [];
     for (const [file, keys] of this.activeFiles()) {
-      const disk = await this.readSplit(file);
-      if (disk) {
-        for (const k of keys) if (disk[k] !== undefined) merged[k] = disk[k];
-        this.revs.set(file, typeof disk.rev === "number" ? disk.rev : 0);
-      } else {
-        this.revs.set(file, 0);
+      const r = await this.readAtStart(this.pathFor(file));
+      this.revs.set(file, r.state === "ok" && typeof r.bag.rev === "number" ? r.bag.rev : 0);
+      if (r.state === "ok") {
+        const bag = this.take(file, r.bag, r.raw);
+        for (const k of keys) if (bag[k] !== undefined) merged[k] = bag[k];
+        continue;
+      }
+      // 0.653.54: nothing seen of this file yet. A config file that's merely
+      // late, or damaged, must not be answered with defaults.
+      const isConfig = file in CONFIG_FILES;
+      if (isConfig || r.state === "unreadable") this.unseen.add(file);
+      const copy = r.state === "damaged" ? await this.keepDamagedCopy(this.pathFor(file), r.raw) : null;
+      if (isConfig && r.state !== "absent") {
+        bad.push(`${file.split("/").pop()} ${r.state === "damaged" ? "is damaged" : "couldn't be read"}${copy ? ` (a copy was saved as ${copy} in the plugin's folder)` : ""}`);
       }
     }
+    if (bad.length) {
+      notify(
+        `Stashpad: in the config folder "${this.configFolder}", ${bad.join("; ")}.\n`
+        + "Those settings are showing defaults, and Stashpad won't write over the file while it's like that. "
+        + "Repair it or let it sync again and Stashpad picks it up. To start over with defaults, delete the file.",
+        0,
+      );
+    }
+    // The menus are showing defaults: the same launch-time skips apply as when
+    // the whole folder is missing.
+    if (this.unseen.has("menus/menus.json")) this.configFolderUnavailableAtLoad = true;
 
     // One-time migration: data.json still carrying HISTORY-split keys means this
     // is a pre-split install (or a partial migration that was interrupted).
@@ -466,6 +706,7 @@ export class SettingsStore {
       const stripped: Bag = {};
       const moved = new Set(MOVED_KEYS);
       for (const [k, v] of Object.entries(base)) if (!moved.has(k)) stripped[k] = v;
+      this.markChosen(stripped); // the same lists, minus the moved keys: not an emptied file
       await this.plugin.saveData(stripped);
       console.debug(`[Stashpad] settings split: moved ${MOVED_KEYS.length} keys out of data.json (backup: ${BACKUP_FILE}).`);
     } catch (e) {
@@ -482,22 +723,40 @@ export class SettingsStore {
     const report: AdoptionReport = { adopted: {}, any: false };
 
     for (const [file, keys] of this.activeFiles()) {
-      const changed = keys.some((k) => JSON.stringify(settings[k]) !== this.baseline[k]);
-      const disk = await this.readSplit(file);
+      const isConfig = file in CONFIG_FILES;
+      const r = await this.readFile(this.pathFor(file));
+      // 0.653.54: can't tell what's in it, so don't write over it. Our change
+      // stays unsaved and goes with the next save.
+      if (r.state === "unreadable") { console.warn(`[Stashpad] ${file} can't be read; not saving it now.`); continue; }
+      if (r.state === "damaged") {
+        // A config file never seen whole is left alone (loadAll said so).
+        // Otherwise memory holds the good contents and ours may replace it.
+        if (isConfig && this.unseen.has(file)) continue;
+        await this.keepDamagedCopy(this.pathFor(file), r.raw);
+      }
 
       // Collision guard: adopt any key WE didn't touch but disk did.
-      if (disk) {
-        const adopted: string[] = [];
-        for (const k of keys) {
+      if (r.state === "ok") {
+        const disk = this.take(file, r.bag, r.raw);
+        let adopted: string[] = [];
+        if (this.unseen.has(file)) adopted = this.takeUnseen(file, keys, disk, settings);
+        else for (const k of keys) {
           if (this.selfMerged.has(k)) continue; // 0.607.0: the plugin merges these itself
-          const ours = JSON.stringify(settings[k]);
-          const theirs = JSON.stringify(disk[k]);
-          const oursChanged = ours !== this.baseline[k];
-          const diskChanged = theirs !== this.baseline[k];
-          if (!oursChanged && diskChanged && disk[k] !== undefined) {
-            settings[k] = disk[k];
+          if (disk[k] === undefined) continue;
+          const theirs = JSON.stringify(disk[k]), was = this.baseline[k];
+          if (theirs === was) continue;
+          if (JSON.stringify(settings[k]) !== was) {
+            // 0.653.56: changed on both sides: item by item.
+            if (!LIST_KEYS.has(k)) continue;
+            const both = mergeSetting(was === undefined ? undefined : JSON.parse(was), settings[k], disk[k], "ours");
+            if (JSON.stringify(both) === JSON.stringify(settings[k])) continue;
+            settings[k] = both;
             adopted.push(k);
+            continue;
           }
+          settings[k] = disk[k];
+          this.baseline[k] = theirs;
+          adopted.push(k);
         }
         if (adopted.length) {
           report.adopted[file] = adopted;
@@ -507,20 +766,26 @@ export class SettingsStore {
         if (diskRev > (this.revs.get(file) ?? 0)) this.revs.set(file, diskRev);
       }
 
-      // Nothing of ours to persist for this domain → don't touch the file at all.
-      if (!changed && !report.adopted[file]) continue;
-
-      const payload = SettingsStore.pick(settings, keys);
-      if (Object.keys(payload).length === 0) continue; // never write an empty domain over a populated one
       // 0.378.0: never scatter config into a folder that isn't ours — the
       // sentinel must be present. If it's gone (folder deleted/renamed), skip
       // the config write this round; the keys stay safe in memory + data.json
       // fallback until the folder returns or the user reverts.
-      if (file in CONFIG_FILES && !(await this.sentinelPresent(this.configFolder))) continue;
+      if (isConfig && !(await this.sentinelPresent(this.configFolder))) continue;
+      // Nothing of ours to persist for this domain → don't touch the file at all.
+      // (After the awaits above, so a change made during them goes along.)
+      if (!this.sync.isBehind(file) && !keys.some((k) => JSON.stringify(settings[k]) !== this.baseline[k])) continue;
+
+      const payload = SettingsStore.pick(settings, keys);
+      if (Object.keys(payload).length === 0) continue; // never write an empty domain over a populated one
       const rev = (this.revs.get(file) ?? 0) + 1;
+      // 0.653.54: baseline from what is WRITTEN, not from the live settings after
+      // the write: a change made meanwhile counted as saved, and the save after
+      // it took the older value back from the file (0.600.3, for these files).
+      const written = keys.map((k) => [k, JSON.stringify(settings[k])] as const);
       await this.writeSplit(file, payload, rev);
       this.revs.set(file, rev);
-      this.snapshotKeys(settings, keys);
+      this.unseen.delete(file);
+      for (const [k, v] of written) this.baseline[k] = v;
     }
 
     return report;
@@ -561,21 +826,31 @@ export class SettingsStore {
   async adoptExternal(settings: Bag): Promise<AdoptionReport> {
     const report: AdoptionReport = { adopted: {}, any: false };
     for (const [file, keys] of this.activeFiles()) {
-      const disk = await this.readSplit(file);
-      if (!disk) continue;
+      const r = await this.readFile(this.pathFor(file));
+      if (r.state !== "ok") continue;
+      let disk = r.bag;
       const diskRev = typeof disk.rev === "number" ? disk.rev : 0;
-      if (diskRev <= (this.revs.get(file) ?? 0)) continue; // our own write, or nothing newer
-      const adopted: string[] = [];
-      for (const k of keys) {
+      const first = this.unseen.has(file);
+      // Our own write, or nothing newer. 0.653.56: two devices saving at once write
+      // the same rev; the counters tell.
+      if (!first && diskRev <= (this.revs.get(file) ?? 0) && (!disk[SEEN_KEY] || this.sync.isOld(file, disk))) continue;
+      disk = this.take(file, disk, r.raw);
+      let adopted: string[] = [];
+      if (first) adopted = this.takeUnseen(file, keys, disk, settings);
+      else for (const k of keys) {
         if (this.selfMerged.has(k)) continue; // 0.607.0: the plugin merges these itself
         if (disk[k] === undefined) continue;
-        if (JSON.stringify(disk[k]) === JSON.stringify(settings[k])) continue;
-        settings[k] = disk[k];
-        adopted.push(k);
+        const theirs = JSON.stringify(disk[k]);
+        const ours = JSON.stringify(settings[k]);
+        if (theirs !== ours) {
+          if (ours !== this.baseline[k]) continue; // 0.653.54: our unsaved edit; the next save settles it
+          settings[k] = disk[k];
+          adopted.push(k);
+        }
+        this.baseline[k] = theirs;
       }
-      this.revs.set(file, diskRev);
+      this.revs.set(file, Math.max(diskRev, this.revs.get(file) ?? 0));
       if (adopted.length) {
-        this.snapshotKeys(settings, keys);
         report.adopted[file] = adopted;
         report.any = true;
       }
@@ -631,9 +906,12 @@ export class SettingsStore {
   private async writeAllConfigFiles(settings: Bag): Promise<void> {
     for (const [file, keys] of Object.entries(CONFIG_FILES)) {
       const payload = SettingsStore.pick(settings, keys);
+      const written = keys.map((k) => [k, JSON.stringify(settings[k])] as const);
       const rev = (this.revs.get(file) ?? 0) + 1;
       await this.writeSplit(file, payload, rev); // atomicWrite verifies the bytes landed
       this.revs.set(file, rev);
+      this.unseen.delete(file);
+      for (const [k, v] of written) this.baseline[k] = v;
     }
   }
 
@@ -647,15 +925,44 @@ export class SettingsStore {
     await this.saveCore(core);
   }
 
+  /** 0.653.54: the folder being switched to may already hold settings: another
+   *  device's, synced here, or our own from before it was turned off. They used
+   *  to be written over with this device's (often empty) lists. Now nothing
+   *  happens unless the caller says to use them; then they replace ours. */
+  private async takeFolder(folder: string, settings: Bag, useExisting: boolean): Promise<ConfigFolderResult> {
+    const there = await this.lookIntoFolder(folder, settings);
+    if (there.bad.length) return { ok: false, error: `${there.bad.join(", ")} in that folder can't be read. Repair or delete it first` };
+    if (there.differs && !useExisting) return { ok: false, found: true, error: "that folder already holds Stashpad settings" };
+    if (there.differs) {
+      // Ours as they are now, so this can be undone by hand.
+      const now = JSON.stringify(SettingsStore.pick(settings, CONFIG_KEYS), null, 2);
+      await this.plugin.app.vault.adapter.write(`${this.dir()}/${CONFIG_BACKUP_FILE}-${SettingsStore.hash(now)}`, now);
+    }
+    if (!this.configFolder) this.sync.forget(Object.keys(CONFIG_FILES));
+    for (const [file, keys] of Object.entries(CONFIG_FILES)) {
+      const bag = there.bags[file];
+      if (!bag) continue;
+      this.sync.adopt(file, bag);
+      for (const k of keys) if (!this.selfMerged.has(k) && bag[k] !== undefined) settings[k] = bag[k];
+      // Above the folder's own count, so other devices see our write as newer.
+      this.revs.set(file, Math.max(this.revs.get(file) ?? 0, typeof bag.rev === "number" ? bag.rev : 0));
+    }
+    return { ok: true };
+  }
+
   /** ENABLE: back up data.json, copy every category out + verify, THEN set the
    *  pointer and strip the moved keys from data.json. Nothing is authoritative
    *  until the pointer write at the end — a failure anywhere leaves data.json
    *  intact and the folder ignored. Reversible via disableConfigFolder. */
-  async enableConfigFolder(folder: string, settings: Bag): Promise<{ ok: boolean; error?: string }> {
+  async enableConfigFolder(folder: string, settings: Bag, useExisting = false): Promise<ConfigFolderResult> {
+    if (this.loadFailed()) return NOT_LOADED;
     const a = this.plugin.app.vault.adapter;
     const clean = folder.trim().replace(/^\/+|\/+$/g, "");
     if (!clean) return { ok: false, error: "empty folder" };
+    const prev = this.configFolder, prevMirrors = this.configMirrors;
     try {
+      const took = await this.takeFolder(clean, settings, useExisting);
+      if (!took.ok) return took;
       await this.ensureConfigFolder(clean);
       if (!(await this.sentinelPresent(clean))) return { ok: false, error: "couldn't create the folder or its sentinel" };
       // One-time backup of data.json (never overwrite an existing backup).
@@ -664,74 +971,83 @@ export class SettingsStore {
         const dataPath = `${this.dir()}/data.json`;
         if (!(await a.exists(backup)) && await a.exists(dataPath)) await a.write(backup, await a.read(dataPath));
       } catch { /* best-effort */ }
-      const prev = this.configFolder;
       this.configFolder = clean; // so pathFor + movedKeys resolve to the folder
       this.configMirrors = []; // fresh enable starts with no mirrors
-      try {
-        await this.writeAllConfigFiles(settings);
-      } catch (e) {
-        this.configFolder = prev; // pointer never got set — full rollback
-        return { ok: false, error: `couldn't write config files: ${(e as Error).message}` };
-      }
-      (settings as Bag)[CONFIG_POINTER_KEY] = clean;
-      (settings as Bag)["configMirrors"] = [];
+      await this.writeAllConfigFiles(settings);
+      settings[CONFIG_POINTER_KEY] = clean;
+      settings["configMirrors"] = [];
       await this.writeCoreWithPointer(settings, clean); // strips moved keys from data.json
-      this.snapshotKeys(settings, Object.keys(settings));
       console.debug(`[Stashpad] config folder enabled → ${clean}`);
       return { ok: true };
     } catch (e) {
-      return { ok: false, error: (e as Error).message };
+      // The pointer isn't on disk: full rollback, and the lists go (back) into
+      // data.json with the next save.
+      this.configFolder = prev; this.configMirrors = prevMirrors;
+      settings[CONFIG_POINTER_KEY] = prev ?? ""; settings["configMirrors"] = [...prevMirrors];
+      this.forgetBaseline(CONFIG_KEYS);
+      return { ok: false, error: `couldn't write the config files: ${(e as Error).message}` };
     }
   }
 
   /** DISABLE: move the config keys back INTO data.json, clear the pointer. The
    *  in-memory `settings` already holds the current values, so we just rewrite
-   *  data.json with them and drop the pointer. Leaves the folder in place. */
-  async disableConfigFolder(settings: Bag): Promise<{ ok: boolean; error?: string }> {
+   *  data.json with them and drop the pointer. Leaves the folder in place.
+   *  0.653.54: not for files this device never read: memory has defaults for
+   *  those, and they would replace every device's lists. `anyway` overrides. */
+  async disableConfigFolder(settings: Bag, anyway = false): Promise<ConfigFolderResult> {
+    if (this.loadFailed()) return NOT_LOADED;
+    const unread = this.unseenConfig();
+    if (unread.length && !anyway) return { ok: false, unread, error: `${unread.join(", ")} can't be read on this device` };
+    const prev = this.configFolder, prevMirrors = this.configMirrors;
     try {
       this.configFolder = null; // movedKeys() now excludes the config keys
       this.configMirrors = []; // 0.379.0: mirrors are meaningless once off
-      (settings as Bag)[CONFIG_POINTER_KEY] = "";
-      (settings as Bag)["configMirrors"] = [];
+      settings[CONFIG_POINTER_KEY] = "";
+      settings["configMirrors"] = [];
       await this.writeCoreWithPointer(settings, ""); // config keys ride back into data.json
-      this.snapshotKeys(settings, Object.keys(settings));
+      for (const file of Object.keys(CONFIG_FILES)) this.unseen.delete(file);
+      this.sync.forget(Object.keys(CONFIG_FILES));
       console.debug("[Stashpad] config folder disabled → back to data.json");
       return { ok: true };
     } catch (e) {
+      this.configFolder = prev; this.configMirrors = prevMirrors;
+      settings[CONFIG_POINTER_KEY] = prev ?? ""; settings["configMirrors"] = [...prevMirrors];
       return { ok: false, error: (e as Error).message };
     }
   }
 
   /** RELOCATE: copy every category into the new folder + verify, then repoint.
    *  Leaves the old folder for the caller to offer to remove. */
-  async relocateConfigFolder(newFolder: string, settings: Bag): Promise<{ ok: boolean; error?: string; oldFolder?: string }> {
+  async relocateConfigFolder(newFolder: string, settings: Bag, useExisting = false): Promise<ConfigFolderResult> {
+    if (this.loadFailed()) return NOT_LOADED;
     const clean = newFolder.trim().replace(/^\/+|\/+$/g, "");
     if (!clean) return { ok: false, error: "empty folder" };
-    if (!this.configFolder) return this.enableConfigFolder(clean, settings);
-    const old = this.configFolder;
+    if (!this.configFolder) return this.enableConfigFolder(clean, settings, useExisting);
+    const old = this.configFolder, oldMirrors = this.configMirrors;
     if (clean === old) return { ok: true };
+    const unread = this.unseenConfig();
+    if (unread.length) return { ok: false, unread, error: `${unread.join(", ")} in the current folder can't be read on this device yet` };
     try {
+      const took = await this.takeFolder(clean, settings, useExisting);
+      if (!took.ok) return took;
       await this.ensureConfigFolder(clean);
       if (!(await this.sentinelPresent(clean))) return { ok: false, error: "couldn't create the new folder" };
       // 0.379.0: keep the OLD folder as a synced mirror rather than orphaning
       // it — writes fan out to it (it already has its sentinel + files), it stays
       // ignored, and it syncs alongside the new one as a redundant backup.
-      const mirrors = [...this.configMirrors.filter((m) => m !== clean && m !== old), old];
+      const mirrors = [...oldMirrors.filter((m) => m !== clean && m !== old), old];
       this.configFolder = clean;
       this.configMirrors = mirrors;
-      try {
-        await this.writeAllConfigFiles(settings); // fans out to the mirror(s) too
-      } catch (e) {
-        this.configFolder = old; this.configMirrors = this.configMirrors.filter((m) => m !== old); // roll back
-        return { ok: false, error: (e as Error).message };
-      }
-      (settings as Bag)[CONFIG_POINTER_KEY] = clean;
-      (settings as Bag)["configMirrors"] = mirrors;
+      await this.writeAllConfigFiles(settings); // fans out to the mirror(s) too
+      settings[CONFIG_POINTER_KEY] = clean;
+      settings["configMirrors"] = mirrors;
       await this.writeCoreWithPointer(settings, clean);
-      this.snapshotKeys(settings, Object.keys(settings));
       console.debug(`[Stashpad] config folder relocated ${old} → ${clean} (old kept as mirror)`);
       return { ok: true, oldFolder: old };
     } catch (e) {
+      this.configFolder = old; this.configMirrors = oldMirrors; // roll back
+      settings[CONFIG_POINTER_KEY] = old; settings["configMirrors"] = [...oldMirrors];
+      this.forgetBaseline(CONFIG_KEYS); // the old folder gets what we hold with the next save
       return { ok: false, error: (e as Error).message };
     }
   }

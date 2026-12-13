@@ -2,7 +2,8 @@ import { App, moment, setIcon, TFile } from "obsidian";
 import { dueDeadlineMs } from "./due-warmth";
 import type StashpadPlugin from "./main";
 import { collectTasks, type TaskItem } from "./task-collect";
-import { applyCompleteFm, applyUncompleteFm, finishCompletion, type CompletionPlan } from "./task-complete";
+import { applyCompleteFm, applyUncompleteFm, finishCompletion, afterUncomplete, sameDue, type CompletionPlan } from "./task-complete";
+import { notify } from "./notify";
 import { formatDateOnly } from "./format";
 
 /** 0.273.1: the task TIMELINE — each task as a horizontal span from its
@@ -150,12 +151,19 @@ export function renderTaskTimeline(
   const setComplete = async (t: TaskItem, on: boolean, atMs?: number): Promise<void> => {
     try {
       let plan = null as CompletionPlan | null;
+      let reopened = false;
+      let stale = false;
       await app.fileManager.processFrontMatter(t.file, (m: Record<string, unknown>) => {
-        if (!on) { applyUncompleteFm(m); return; }
+        // 0.653.17 (review (o) r4 M2): the bar was drawn for the due it shows;
+        // a task that rolled since (another device, another tab) isn't rolled again.
+        if (!sameDue(m.due, t.due) || (m.completed === true) !== !!t.completed) { stale = true; return; }
+        if (!on) { reopened = m.completed === true; applyUncompleteFm(m); return; }
         plan = applyCompleteFm(m);
         if (atMs != null && m.completed === true) m.completedAt = new Date(atMs).toISOString();
       });
-      if (plan) await finishCompletion(app, t.file, plan, () => plugin.mintNoteId());
+      if (stale) notify("That task changed since the timeline was drawn. The timeline is updated.");
+      else if (plan) await finishCompletion(app, t.file, plan, () => plugin.mintNoteId());
+      else if (reopened) await afterUncomplete(app, t.file); // 0.653.10 (review (o) H1)
     } catch (e) { console.warn("[Stashpad] timeline completion write failed", e); }
     // The aggregate view's modify listener refreshes when visible; rerender now
     // for immediacy (the metadata cache catches up within a tick).

@@ -6,6 +6,7 @@
  *  into a real vault, so every file is acknowledged on screen before the button
  *  becomes available. */
 import { App, ItemView, Modal, Setting, WorkspaceLeaf, setIcon } from "obsidian";
+import { notify } from "./notify";
 import {
   buildAppImport, helperToNote, builtInReferenceNotes, looksLikeNotesJson, APP_ROOTS, DEFAULT_APP_IMPORT_OPTIONS,
   type AppImportOptions, type AppImportResult, type AppImportNote, type HelperFile, type HelperNote,
@@ -68,6 +69,7 @@ export interface AppImporterCallbacks {
   onImport: (notes: AppImportNote[], helpers: HelperNote[], destination: string) => void | Promise<void>;
   close: () => void;
   popOut?: (state: AppImporterState) => void;
+  /** Where in the chosen folder the top-level notes go, after "go". */
   destinationLabel: string;
   /** Every folder the import can be sent to, best first. `isStashpad` is false
    *  for an ordinary vault folder - importing into one turns it into a Stashpad
@@ -147,7 +149,7 @@ export class AppImporterUI {
 
     c.createDiv({
       cls: "setting-item-description",
-      text: `Import notes exported from the old Stashpad desktop app. Top-level notes go into ${this.cbs.destinationLabel}.`,
+      text: `Import notes exported from the old Stashpad desktop app. Top-level notes go ${this.cbs.destinationLabel}.`,
     });
 
     // ---- drop zone ---------------------------------------------------------
@@ -521,6 +523,9 @@ export class AppImporterUI {
       }
       await this.cbs.onImport(notes, helpers, this.destination);
       this.lastImported = notes.length;
+    } catch (e) {
+      console.warn("[Stashpad] app import failed", e);
+      notify(`The import stopped: ${(e as Error)?.message ?? String(e)}.`, 10000);
     } finally {
       this.busy = false;
       this.refresh();

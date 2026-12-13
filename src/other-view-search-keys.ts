@@ -20,7 +20,7 @@ import {
   STASHPAD_NOTIFICATIONS_VIEW_TYPE, STASHPAD_PANELS_VIEW_TYPE,
   STASHPAD_FOLDER_PANEL_VIEW_TYPE, STASHPAD_DETAIL_VIEW_TYPE,
 } from "./types";
-import { matchBinding } from "./view-keys";
+import { isTypingKey, matchBinding } from "./view-keys";
 import { isAnyModalOpen } from "./view-helpers";
 import { preferredStashpadLeaf, type LeafRecencyHost } from "./leaf-lookup";
 
@@ -131,6 +131,7 @@ export function installOtherViewSearchKeys(host: OtherViewSearchHost, register: 
   let busyUntil = 0;
   const handler = (leaf: WorkspaceLeaf) => (e: KeyboardEvent): false | undefined => {
     if (isAnyModalOpen(e.target)) return undefined;
+    if (isTypingKey(e)) return undefined; // 0.653.55
     const action = actionFor(e, host.settings.bindings ?? {});
     if (!action) return undefined;
     e.preventDefault();

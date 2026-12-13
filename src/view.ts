@@ -1,8 +1,16 @@
-import { trashVaultFile } from "./trash";
+import { trashVaultFile, linkedFromOutside } from "./trash";
+import { toggleTask } from "./body-tasks";
+import { pairBrackets } from "./emphasis-fix";
+import { beingSynced, savedByThisApp } from "./edit-origin";
+import { prependToBody } from "./note-prepend";
 import { isConverting } from "./convert-busy";
 import { notify } from "./notify";
+import { snapKeys, sameFmValue, restoreKeys, completionKept, TASK_UNDO_KEYS, type FmSnap } from "./fm-undo";
+import { swapLine, putKey } from "./edit-undo";
+import { markMadeHere } from "./local-arrivals";
+import { bulkDuePick, bulkPickIsEmpty, changePeople, changeTags, type BulkListChanges } from "./bulk-due";
 import { FOCUS_DATE_KEY, FOCUS_DONE_KEY, dayKey, normFocusDate } from "./focus-time";
-import { applyCompleteFm, applyUncompleteFm, finishCompletion, type CompletionPlan } from "./task-complete";
+import { applyCompleteFm, applyUncompleteFm, finishCompletion, undoCompletionCopies, afterUncomplete, respawnOccurrences, sameDue, dueMsOf, shownDueMs, STALE_TASK_MESSAGE, type CompletionPlan } from "./task-complete";
 import { openFocusView } from "./focus-view";
 import { addCopyTabLinkItem } from "./tab-link-menu";
 import { DetailPanel } from "./detail-view";
@@ -15,8 +23,8 @@ import {
 import {
   ROOT_ID, STASHPAD_VIEW_TYPE, STASHPAD_HOVER_SOURCE, RESERVED_FRONTMATTER, fmHasTag, fmAddTag, fmRemoveTag, parseAssignees, parseAuthorRef, attachmentLinkPath, toAttachmentLink,
   archiveSubfolderOf, isArchiveSubfolderPath,
-  isReservedSubfolderName,
-  isInReservedSubfolder, writeCompletedFm, yamlQuote,
+  isReservedSubfolderName, RESERVED_SUBFOLDER_NAMES, SUBFOLDER_ONLY_RESERVED_NAMES,
+  isInReservedSubfolder, writeCompletedFm, yamlQuote, yamlScalar,
   type StashpadId, type TimeFilter, type TimeUnit, type TreeNode, type ViewConfigState, type ViewMode, type ScrollPolicy, type ComposerDraft,
   type ListPinEdge, siftMatch,
 } from "./types";
@@ -25,11 +33,11 @@ import { RelinkFolderModal, type MovedFolderGuess } from "./folder-identity";
 import { runSplitOutFlow } from "./folder-split";
 import { fillFolderMenu, moveFolderFlow } from "./folder-menu";
 import { runFoldFlow } from "./folder-fold";
-import { UndoRefused, UNDO_BUSY_MESSAGE } from "./undo-stack";
+import { UndoRefused, UNDO_BUSY_MESSAGE, type UndoAction } from "./undo-stack";
 import { perf } from "./perf";
 import { formatDateTime, formatDateOnly, formatTimeOnly } from "./format";
 import { parseDue, parseDueString, dueTier, dueLabel, dueRelative, nextDueValue, isBareDateDue, type DueInfo } from "./due-warmth";
-import { parseRecurrence, nextDueOnComplete, parseRepeatMode } from "./recurrence";
+import { parseRecurrence, nextDueOnComplete, parseRepeatMode, recurrenceFor, stampRepeatDay, REPEAT_DAY_KEY } from "./recurrence";
 import { spawnNextOccurrence, archiveOccurrenceSnapshot } from "./recurrence-spawn";
 import { OrderStore } from "./order-store";
 import { SortStore, SORT_MODE_LABELS, SORT_MODES_ORDER } from "./sort-store";
@@ -50,13 +58,14 @@ import { StashpadCommandPalette } from "./command-palette";
 import { setActiveView, clearActiveView } from "./active-view";
 import { FloatingCaptureWindow } from "./floating-capture";
 import { BreadcrumbLevelsModal, type BreadcrumbLevel, ColorPickerModal, ConfirmDeleteModal, ConfirmModal, DropzoneModal, DueDatePickerModal, NoteWorkbenchModal, type WorkbenchState , DuplicateIdsModal, type DuplicateIdGroup, LargeTextModal, HistoryModal, FolderSavedByPersonModal, type FolderSavedRow, NestRepliesModal, QuickCaptureNestModal, AttachmentsGridModal, BodySliceModal} from "./modals";
+import { isOpenWindowsDraft, letGoOfDraft, type KeptCopy } from "./kept-text";
 import { TextImportModal } from "./text-import-modal";
 import { AppImportModal } from "./stashpad-app-import-modal";
 import type { AppImportNote, HelperNote } from "./stashpad-app-importer";
 import type { ImportNote } from "./text-importer";
-import { isAllCheckboxLines, hasMixedCheckboxLines, splitCheckboxAware } from "./text-importer";
+import { isAllCheckboxLines, hasMixedCheckboxLines, splitCheckboxAware, CHECKBOX_START } from "./text-importer";
 import { ComposerAutocomplete } from "./composer-autocomplete";
-import { matchBinding, matchBindingWithMods, humanCombo, parseModifierTokens, eventHasMods } from "./view-keys";
+import { isTypingKey, matchBinding, matchBindingWithMods, humanCombo, parseModifierTokens, eventHasMods } from "./view-keys";
 import { renderReactionChips, openReactionPicker, type ReactionMap } from "./reactions";
 // 0.296.0 (perf): per-document SVG sprite for the repeated note-row icons.
 import { rowIcon, refreshIconSprite, ensureIconSprite, type RowIconName } from "./icon-sprite";
@@ -94,7 +103,7 @@ import * as exportDoc from "./commands/export-doc";
 import { readXvPayload, hasXvPayload, writeXvAck, writeClipboardText, type XvMeta } from "./cross-vault-clipboard";
 import { folderTransferAvailable, readXvFolderPointer } from "./cross-vault-folder";
 import { collectDropEntries, readDroppedTree, countTreeFiles, countTreeDirs, type DroppedDir } from "./dropped-folders";
-import { importStashZip } from "./stash-package";
+import { importStashZip, splitFrontmatter, noteEditedSince } from "./stash-package";
 import { MediaViewerModal, mediaItemsFor, viewerHandles, type MediaItem } from "./media-viewer";
 import { openShowcaseAtComment, openShowcaseView, renderFeedbackTargetChip, showcaseLanding, spotCommentsHook } from "./showcase-view";
 import { fileKindFor, isImageExt, pickRailMode, type RailMode } from "./file-kinds";
@@ -106,8 +115,8 @@ import { openSaveRecoveryKey } from "./secure-key-reminder";
 import { inSecureFolder } from "./secure-write-guard";
 import { SecureListView, type SecureListRoute } from "./secure-view";
 import { setIconSafe, isAnyModalOpen, properCaseFolderPath, computeReorder, arraysEqual, splitIntoChunks, SPLIT_MODE_LABELS, settleNewTab, buildHomeFilename, type SplitMode, rankTags, TAG_FILTER_TAGGED, TAG_FILTER_UNTAGGED } from "./view-helpers";
-import { dedupeDrafts, draftHasContent, draftDedupKey } from "./drafts";
-import { normalizeForMatch, isLeftoverNormalized } from "./draft-match";
+import { dedupeDrafts, draftHasContent, draftDedupKey, withLinks } from "./drafts";
+import { normalizeForMatch, isLeftoverNormalized, withoutSend } from "./draft-match";
 import { fixDuplicatedEmphasisOpeners, straightenCurlyQuotes } from "./markdown-input";
 import { paintKeyboardLockButton, renderFormattingToolbar, resolveToolbarButtons, showsOnThisDevice } from "./formatting-toolbar";
 import { clipboardToMarkdownTable } from "./excel-paste";
@@ -325,6 +334,13 @@ const LINK_RAIL_SPLIT_AT = 5;
  *  id; cross-folder hits carry the other folder + file so a click can open it
  *  in a new tab (the reply-jump reveal pattern). */
 type DupHit = { id: string; title: string; folder: string; crossFolder: boolean; file?: TFile };
+
+/** 0.653.16: a folder-relative path inside a reserved subfolder (archive,
+ *  trash, _attachments, …) — not part of the live tree. */
+function inReservedSubdir(rel: string): boolean {
+  const segs = rel.split("/").slice(0, -1);
+  return segs.some((seg) => RESERVED_SUBFOLDER_NAMES.has(seg) || SUBFOLDER_ONLY_RESERVED_NAMES.has(seg));
+}
 
 export class StashpadView extends ItemView {
   /** public: read by AuthorshipTracker (the host interface). */
@@ -547,13 +563,22 @@ export class StashpadView extends ItemView {
    *  instead of creating a note. Cleared after one send (see the note on
    *  openAppendPicker for why it is deliberately not sticky). */
   private appendTarget: AppendTarget | null = null;
+  /** 0.653.23 (review (m) r5 M4): the composer's own send, so the full-screen
+   *  window's Save can go where a Send would (append target, picked
+   *  destination, reply). Set by renderComposer. */
+  private composerSubmitFn: (() => Promise<void>) | null = null;
   /** 0.281.0 (teams): the note the composer is currently replying to (one-shot). */
   private replyTarget: { id: StashpadId; title: string; path: string } | null = null;
   private replyChipHost: HTMLElement | null = null;
   /** 0.319.0: composer drafts — the id of the draft this view's composer is
    *  bound to (per folder; remembered per device in local storage), and the
    *  host of the "N drafts" / "Editing: …" chip. */
-  private activeDraftId: string | null = null;
+  private boundDraftId: string | null = null;
+  private get activeDraftId(): string | null { return this.boundDraftId; }
+  private set activeDraftId(id: string | null) {
+    this.boundDraftId = id;
+    if (id) letGoOfDraft(id); // 0.653.59: an edit window's copy until now
+  }
   /** 0.586.0: the bound draft's text as last SAVED (composerDraft follows every
    *  keystroke). Lets the settings listener tell "the box still shows exactly
    *  the draft that was just deleted elsewhere" from "the user typed more". */
@@ -988,12 +1013,7 @@ export class StashpadView extends ItemView {
     //     parent's children according to the chosen mode.
     // Either way the tree's rebuild handles the actual array reordering;
     // the provider just supplies the canonical id list.
-    this.tree.setOrderProvider((parentId) => {
-      const folder = this.noteFolder;
-      const mode = this.sortStore.getMode(folder, parentId);
-      const base = mode === "manual" ? this.order.getOrder(folder, parentId) : computeSortedIds(this, parentId, mode);
-      return this.hoistListPinned(parentId, base);
-    });
+    this.tree.setOrderProvider(this.siblingOrder);
     // 0.190.0: adaptive — 80ms when a human is driving, stretched to a quiet-period
     // wait during a sync storm so the list settles once instead of thrashing.
     const scheduleRender = (): void => {
@@ -1450,7 +1470,7 @@ export class StashpadView extends ItemView {
       if (this.plugin.settings.enableNoteHistory && file.path.endsWith(".md")) {
         const hid = parseIdFromFilename(file.name.replace(/\.md$/, "")); // parseIdFromFilename wants the basename
         const hfolder = file.path.slice(0, file.path.lastIndexOf("/"));
-        if (hid && hfolder) void this.plugin.history.trashHistory(hfolder, hid);
+        if (hid && hfolder) this.plugin.trashHistorySoon(hfolder, hid);
       }
       // Refresh the list when a note in THIS folder is deleted on the filesystem
       // (sync client, another device, OS-level delete) — the map cleanup above
@@ -1530,7 +1550,21 @@ export class StashpadView extends ItemView {
         }
         this.boundDraftText = null;
       } else if (this.activeDraftId) {
-        this.boundDraftText = this.activeDraft()?.text ?? this.boundDraftText;
+        // 0.653.23 (review (m) r5 M1): the bound draft changed elsewhere (a
+        // newer copy synced in, or edited in another tab). If the box still
+        // holds exactly what we last saved, show the newer text: the next blur
+        // otherwise saved the old text over it as the newest copy everywhere.
+        // Text typed here since stays (it's newer than our last save).
+        const incoming = this.activeDraft()?.text;
+        const live = this.composerInputEl?.value ?? this.composerDraft;
+        if (incoming !== undefined && this.boundDraftText !== null && incoming !== this.boundDraftText
+            && live === this.boundDraftText) {
+          this.debouncedSaveDraft?.cancel();
+          this.composerDraft = incoming;
+          if (this.composerInputEl) this.composerInputEl.value = incoming;
+          touched = true;
+        }
+        this.boundDraftText = incoming ?? this.boundDraftText;
       }
       const persisted = this.activeDraft()?.text ?? "";
       this.refreshDraftsChip();
@@ -1608,11 +1642,11 @@ export class StashpadView extends ItemView {
         // The first paint happened against a not-yet-bootstrapped folder, so
         // pick up the Home note this just created.
         if (!this.viewRoot?.isConnected) return;
-        this.tree.rebuild(this.noteFolder);
+        this.tree.rebuild(this.treeFolder);
         this.render();
       })();
     }, 0);
-    this.tree.rebuild(this.noteFolder);
+    this.tree.rebuild(this.treeFolder);
     this.healTreeAfterIndex(); // 0.537.0: slow-drive safety net
     // Subscribe the persistent "updating recovery metadata…" notice
     // to the fmSync queue's activity events. Done BEFORE the backfill
@@ -1700,6 +1734,10 @@ export class StashpadView extends ItemView {
     // hasn't fired.
     this.registerDomEvent(window, "beforeunload", () => { void this.flushDrafts(); this.stampSelectedCursor(true); });
     this.registerDomEvent(window, "blur", () => { void this.flushDrafts(); this.stampSelectedCursor(true); });
+    // 0.653.62 (review (m) r24 M1): the app going to the background (a phone
+    // switching apps, which may then close it) saves the unsent text, the way
+    // the edit and capture windows do (watchText).
+    this.registerDomEvent(document, "visibilitychange", () => { if (document.visibilityState === "hidden") void this.flushDrafts(); });
     this.installObscureReblurActivity();
     // 0.278.2: mobile — the focused composer <textarea>'s NATIVE caret paints
     // above overlays (the webview draws it on the top layer regardless of z-index),
@@ -1782,7 +1820,7 @@ export class StashpadView extends ItemView {
     this.plugin.trace("render:flush-deferred", { folder: this.noteFolder });
     // The tree may have moved on while this view was not rendering, so rebuild
     // rather than repainting a stale model — the deferral is longer now.
-    this.tree.rebuild(this.noteFolder);
+    this.tree.rebuild(this.treeFolder);
     this.render();
   }
 
@@ -1804,7 +1842,7 @@ export class StashpadView extends ItemView {
     if (!this.deleteRebuildOwed) return;
     this.deleteRebuildOwed = false;
     try {
-      this.tree.rebuild(this.noteFolder);
+      this.tree.rebuild(this.treeFolder);
     } catch (e) {
       console.warn("[Stashpad] deferred delete rebuild failed", e);
     }
@@ -1895,7 +1933,7 @@ export class StashpadView extends ItemView {
       // pure no-op costing ~1s at 400 notes.
       const owed = this.bulkSuppressedRenders;
       const sigBefore = this.treeSignature();
-      this.tree.rebuild(this.noteFolder);
+      this.tree.rebuild(this.treeFolder);
       const sigAfter = this.treeSignature();
       this.bulkSuppressedRenders = 0;
       if (owed > 0 || sigBefore !== sigAfter) {
@@ -2011,7 +2049,7 @@ export class StashpadView extends ItemView {
    *  clears `rebootstrapInProgress` to repaint the (suppressed) view once. */
   forceReconcileRender(): void {
     if (!this.viewRoot?.isConnected) return;
-    this.tree.rebuild(this.noteFolder);
+    this.tree.rebuild(this.treeFolder);
     this.render();
   }
 
@@ -2244,6 +2282,7 @@ export class StashpadView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this.viewClosed = true;      // Phase 2 (l) round 5, 0.653.5: see runUndoStep
     this.secureView?.detach();   // 0.620.4: let go of the secure session and tree source
     this.hideInstantTooltip();
     this.obscureReblur.clear(); // 0.587.0: no re-blur firing into a closed view
@@ -2466,7 +2505,7 @@ export class StashpadView extends ItemView {
     if (this.viewRoot) {
       this.loadConfig();
       await this.bootstrapFolder();
-      this.tree.rebuild(this.noteFolder);
+      this.tree.rebuild(this.treeFolder);
       this.healTreeAfterIndex(); // 0.537.0
       this.backfillFrontmatterSync();
       this.defaultCursorToLast();
@@ -2583,7 +2622,7 @@ export class StashpadView extends ItemView {
     const folder = overrideFolder || settingsFolder || "Stashpad";
     if (folder !== this.noteFolder) {
       this.noteFolder = folder;
-      this.tree.rebuild(this.noteFolder);
+      this.tree.rebuild(this.treeFolder);
     } else {
       this.noteFolder = folder;
     }
@@ -2653,7 +2692,7 @@ export class StashpadView extends ItemView {
       const msg = (e as Error)?.message ?? "";
       if (!/already exists/i.test(msg)) console.warn("[Stashpad] bootstrapFolder failed:", e);
     }
-    this.tree.rebuild(this.noteFolder);
+    this.tree.rebuild(this.treeFolder);
     this.healTreeAfterIndex(); // 0.537.0
     this.backfillFrontmatterSync();
     // Integrity sweep is owned by the plugin (runs once at startup), not
@@ -2961,9 +3000,9 @@ export class StashpadView extends ItemView {
     if (includeAttachments) {
       const seenAtt = new Set<string>();
       const attFiles: TFile[] = [];
-      for (const md of contents) {
+      for (const [i, md] of contents.entries()) {
         for (const ref of this.extractAttachments(this.stripFrontmatter(md))) {
-          const f = this.app.metadataCache.getFirstLinkpathDest(ref, "");
+          const f = this.app.metadataCache.getFirstLinkpathDest(ref, uniqueFiles[i].path);
           if (f && !seenAtt.has(f.path)) {
             seenAtt.add(f.path);
             attFiles.push(f);
@@ -3010,10 +3049,10 @@ export class StashpadView extends ItemView {
    *  references an attachment ONLY from its frontmatter list won't register as a
    *  sharer. Strictly better than the previous no-check behaviour; noted rather than
    *  papered over. */
-  private async attachmentsSafeToDelete(refs: string[], deletingNotePaths: Set<string>): Promise<{ files: TFile[]; sharedSkipped: number }> {
+  private async attachmentsSafeToDelete(refs: readonly { ref: string; from: string }[], deletingNotePaths: Set<string>): Promise<{ files: TFile[]; sharedSkipped: number }> {
     const byPath = new Map<string, TFile>();
-    for (const ref of refs) {
-      const f = this.app.metadataCache.getFirstLinkpathDest(ref, "");
+    for (const { ref, from } of refs) {
+      const f = this.app.metadataCache.getFirstLinkpathDest(ref, from); // 0.653.58: from its note, so never a namesake elsewhere
       if (f) byPath.set(f.path, f);
     }
     const total = byPath.size;
@@ -3031,9 +3070,110 @@ export class StashpadView extends ItemView {
    *  path-only lookup silently returns null → the undo no-ops while the stack
    *  advances. The id is stable, so `tree.get(id)?.file` finds the note at its
    *  current path; the path fallback covers notes not (yet) in the tree. 0.140.10 */
+  /** Phase 2 (l) round 5, 0.653.5: the folder an Undo / Redo step that this
+   *  tab pushed is running for, while the tab shows another folder or was
+   *  closed (see runUndoStep). Null otherwise. */
+  private undoParkedFolder: string | null = null;
+  /** onClose has run. */
+  private viewClosed = false;
+  /** The tree's sibling order (manual order or sort mode, list pins hoisted),
+   *  for the folder the tree is built for (treeFolder). 0.653.5: a named
+   *  provider, so the tree runUndoStep builds orders siblings the same way. */
+  private siblingOrder = (parentId: StashpadId): StashpadId[] => {
+    const folder = this.treeFolder;
+    const mode = this.sortStore.getMode(folder, parentId);
+    const base = mode === "manual" ? this.order.getOrder(folder, parentId) : computeSortedIds(this, parentId, mode);
+    return this.hoistListPinned(parentId, base);
+  };
+  /** The folder `this.tree` is built for: the tab's folder, or, while an
+   *  Undo / Redo step from this tab runs for a folder it has left, that
+   *  folder. Every `this.tree.rebuild(…)` meaning "this tab's folder" uses it,
+   *  so the tree and its folder never part. */
+  private get treeFolder(): string { return this.undoParkedFolder ?? this.noteFolder; }
+
+  /** Phase 2 (l) round 5, 0.653.5: push onto `folder`'s undo list. Every tab
+   *  on a folder shares that list, but an entry's steps run through the tab
+   *  that made the change (`this` in their closures: its tree, its drawing).
+   *  After that tab moved to another folder (or was closed), an Undo pressed
+   *  in another tab looked the notes up in a tree of the wrong folder: a note
+   *  renamed since counted as gone, so the step did nothing and still said
+   *  "Undid", and a merge Undo skipped its edit check; and its rebuild
+   *  pointed the first tab's tree at the undo's folder, so that tab drew the
+   *  other folder's notes under its own header. The steps now run through
+   *  runUndoStep. The entry object is kept as it was passed. */
+  private pushUndo(folder: string, action: UndoAction): void {
+    const { undo, redo } = action;
+    action.undo = () => this.runUndoStep(folder, undo);
+    if (redo) action.redo = () => this.runUndoStep(folder, redo);
+    this.plugin.getUndoStack(folder).push(action);
+  }
+
+  /** Run one Undo / Redo step of an entry this tab pushed for `folder`. When
+   *  the tab still shows `folder`, as it always did. Otherwise against a tree
+   *  built for `folder` just now, with this tab's drawing and input held and
+   *  its selection kept; afterwards its own tree is rebuilt and drawn, and
+   *  the tabs on `folder` are refreshed. One such step at a time per tab. */
+  private async runUndoStep(folder: string, step: () => Promise<void>): Promise<void> {
+    const clean = (f: string) => f.replace(/\/+$/, "");
+    if (!this.viewClosed && clean(this.noteFolder) === clean(folder)) return step();
+    if (this.undoParkedFolder !== null) throw new UndoRefused(UNDO_BUSY_MESSAGE, true, true);
+    const own = this.tree;
+    const parked = new TreeIndex(this.app);
+    this.undoParkedFolder = folder;          // first: the order provider reads treeFolder
+    parked.setOrderProvider(this.siblingOrder);
+    try { parked.rebuild(folder); } catch (e) { this.undoParkedFolder = null; throw e; }
+    const selection = [...this.selection];
+    const lastSelected = this.lastSelected;
+    const pendingFocusIds = this.pendingFocusIds;
+    const ta = this.composerInputEl;
+    const taReadOnly = ta?.readOnly ?? false;
+    this.tree = parked;
+    this.containerEl.addClass("stashpad-undo-running");
+    if (ta) ta.readOnly = true;
+    try {
+      await step();
+    } finally {
+      this.undoParkedFolder = null;
+      this.tree = own;
+      this.containerEl.removeClass("stashpad-undo-running");
+      if (ta) ta.readOnly = taReadOnly;
+      this.selection.clear();
+      for (const id of selection) this.selection.add(id);
+      this.lastSelected = lastSelected;
+      this.pendingFocusIds = pendingFocusIds;
+      if (!this.viewClosed) {
+        try { own.rebuild(); this.render(); } catch (e) { console.warn("[Stashpad] redraw after an undo from another tab failed", e); }
+      }
+      this.plugin.refreshOpenViewsForFolder(folder);
+    }
+  }
+
   private fileForNote(id: StashpadId | null | undefined, path: string): TFile | null {
     const byId = id ? this.tree.get(id)?.file : null;
     return (byId ?? this.app.vault.getAbstractFileByPath(path)) as TFile | null;
+  }
+
+  /** Phase 2 (l), 0.653.0: how many of these notes the person changed since
+   *  `content` (their copy as the merge / split / its Undo left them), found
+   *  by id first (a note re-slugs when its first line changes). A Merge or
+   *  Split Undo / Redo wrote the other copy back over the note, or trashed it,
+   *  without asking, so a later edit was lost. A note that is gone doesn't
+   *  count: those steps skip a missing file. An unreadable one does. */
+  private async notesChangedSince(notes: { id?: StashpadId | null; path: string; content: string }[]): Promise<number> {
+    let n = 0;
+    for (const s of notes) {
+      const id = s.id ?? readId(splitFrontmatter(s.content).fm.id);
+      const f = this.fileForNote(id, s.path);
+      if (!(f instanceof TFile)) continue;
+      try { if (noteEditedSince(await this.app.vault.read(f), s.content)) n++; } catch { n++; }
+    }
+    return n;
+  }
+
+  /** Says why an Undo / Redo did nothing, once (UndoRefused: the entry stays). */
+  private refuseUndo(msg: string): never {
+    notify(msg);
+    throw new UndoRefused(msg);
   }
 
   /** Recreate notes/attachments from a snapshot (skip ones that already exist). */
@@ -3073,6 +3213,7 @@ export class StashpadView extends ItemView {
         const nid = idm?.[1] as StashpadId | undefined;
         if (nid && this.tree.get(nid)?.file) continue;
         if (!(await this.app.vault.adapter.exists(n.path))) {
+          markMadeHere(n.path);
           restoredNotes.push(await this.app.vault.create(n.path, n.content));
         }
       } catch { /* ignore */ }
@@ -3092,10 +3233,10 @@ export class StashpadView extends ItemView {
       }
     };
     tryFocus();
-    this.tree.rebuild(this.noteFolder);
+    this.tree.rebuild(this.treeFolder);
     this.render({ kind: "follow-cursor" });
-    window.setTimeout(() => { tryFocus(); this.tree.rebuild(this.noteFolder); this.render({ kind: "follow-cursor" }); }, 100);
-    window.setTimeout(() => { tryFocus(); this.tree.rebuild(this.noteFolder); this.render({ kind: "follow-cursor" }); }, 400);
+    window.setTimeout(() => { tryFocus(); this.tree.rebuild(this.treeFolder); this.render({ kind: "follow-cursor" }); }, 100);
+    window.setTimeout(() => { tryFocus(); this.tree.rebuild(this.treeFolder); this.render({ kind: "follow-cursor" }); }, 400);
     // Restored notes carry their pre-delete frontmatter — which may
     // include stale parentLink / children from before the tree
     // evolved. Schedule the restored ids (and any parent they now
@@ -3125,11 +3266,18 @@ export class StashpadView extends ItemView {
       const f = this.app.vault.getAbstractFileByPath(n.path) as TFile | null;
       if (f) { try { await trashVaultFile(this.app, f); } catch { /* ignore */ } }
     }
+    // Phase 2 (l) round 2, 0.653.1: not an attachment another note links to
+    // now. A delete's Redo passed every attachment its notes embedded, so one
+    // the delete had kept because another note shared it went to the trash
+    // on the Redo, breaking that note's embed. Asked again here, at Redo time
+    // (a note may have embedded it since).
+    const shared = linkedFromOutside(this.app.metadataCache.resolvedLinks ?? {}, snap.attachments.map((a) => a.path), new Set(snap.notes.map((n) => n.path)));
     for (const a of snap.attachments) {
+      if (shared.has(a.path)) continue;
       const f = this.app.vault.getAbstractFileByPath(a.path) as TFile | null;
       if (f) { try { await trashVaultFile(this.app, f); } catch { /* ignore */ } }
     }
-    this.tree.rebuild(this.noteFolder);
+    this.tree.rebuild(this.treeFolder);
     this.render();
     for (const pid of orphanedParents) this.fmSync.scheduleParentOfDeleted(pid);
   }
@@ -3227,8 +3375,13 @@ export class StashpadView extends ItemView {
     // drafts are still saved (typing here mints one) and reached via the Drafts
     // manager / the composer's Drafts button. (Edit-in-composer sets activeDraftId
     // itself, via its command, so it's unaffected.)
-    id = null;
+    // 0.653.39 (review (m) r12 M1): except the one open here when this folder
+    // was renamed: the box is still on screen, so its text stays in it.
+    const kept = this.draftKeptThroughRename;
+    this.draftKeptThroughRename = null;
+    id = kept && all[kept]?.folder === this.noteFolder ? kept : null;
     this.activeDraftId = id;
+    this.boundDraftText = id ? all[id].text : this.boundDraftText;
     this.setDraftPointer(id);
     // 0.340.0: clean up exact-duplicate drafts accumulated across sessions/devices.
     if (this.pruneDuplicateDrafts(this.noteFolder)) void this.plugin.persistSettingsQuiet("draft-prune");
@@ -3264,6 +3417,18 @@ export class StashpadView extends ItemView {
     return this.app.vault.getAbstractFileByPath(r.path) instanceof TFile ? { id: r.id as StashpadId, title: r.title, path: r.path } : null;
   }
 
+  /** 0.653.53 (review (m) r19 M1): another tab saved newer text of the draft
+   *  that's open here. Typing saves quietly, so nothing else says so, and a
+   *  Cancel, Pop out, Send or a keystroke here would act on the old text. Text
+   *  typed here since the last load or save stays. */
+  private showNewerDraftText(id: string, text: string): void {
+    if (this.activeDraftId !== id || this.boundDraftText === null || text === this.boundDraftText) return;
+    if ((this.composerInputEl?.value ?? this.composerDraft) !== this.boundDraftText) return;
+    this.composerDraft = text;
+    this.boundDraftText = text;
+    if (this.composerInputEl) this.composerInputEl.value = text;
+  }
+
   private async saveDraft(text: string): Promise<void> {
     // 0.292.0 (perf): every caller of saveDraft is authoritative about what the
     // draft should now be (submit clears it, blur/flush passes the live value,
@@ -3291,6 +3456,17 @@ export class StashpadView extends ItemView {
       // looping through saveSettings → broadcast → render → blur and
       // producing a visible focus-border flicker on the new composer.
       if (existing === text) return;
+      // 0.653.51 (review (m) r18 M1): the draft is open in another tab too, and
+      // was typed in there. Nothing was typed here since this tab last loaded or
+      // saved it, so its text is only older: show the newer one, don't save over
+      // it. (Typing saves quietly, so no other tab hears of it; leaving the app
+      // flushes them all, and the last one to save won.)
+      if (cur && this.boundDraftText !== null && text === this.boundDraftText) {
+        this.composerDraft = existing;
+        this.boundDraftText = existing;
+        if (this.composerInputEl?.value === text) this.composerInputEl.value = existing;
+        return;
+      }
       const next = { ...all };
       const now = Date.now();
       // 0.345.4: treat "effectively empty" text (an empty [[]] link, bare **, a
@@ -3310,14 +3486,14 @@ export class StashpadView extends ItemView {
         if (!cur) return;
         // Cleared: a NEW draft disappears; an EDIT draft keeps its identity with
         // empty text (the edit itself is still in progress until saved/cancelled).
-        if (cur.kind === "edit") next[cur.id] = { ...cur, text, modified: now };
+        if (cur.kind === "edit") { next[cur.id] = { ...cur, text, modified: now }; this.boundDraftText = text; }
         else { delete next[cur.id]; this.activeDraftId = null; this.setDraftPointer(null); }
       } else {
         // Reuse an existing same-folder draft with identical (whitespace-normalized)
         // content instead of minting a new id — otherwise a post-send composer,
         // left unbound, spawns a fresh draft on every keystroke/insertion.
         const wantKey = draftDedupKey({ folder, text, kind: cur?.kind ?? "new", edit: cur?.edit, id: cur?.id ?? "" });
-        const twin = cur ? undefined : Object.values(all).find((d) => draftDedupKey(d) === wantKey);
+        const twin = cur ? undefined : Object.values(all).find((d) => draftDedupKey(d) === wantKey && !isOpenWindowsDraft(d.id));
         const id = cur?.id ?? twin?.id ?? this.newDraftId();
         next[id] = {
           id, folder, text, modified: now,
@@ -3336,6 +3512,11 @@ export class StashpadView extends ItemView {
         this.boundDraftText = text;
       }
       this.plugin.settings.composerDrafts = next;
+      if (!empty && this.activeDraftId) {
+        for (const { view } of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
+          if (view !== this && view instanceof StashpadView) view.showNewerDraftText(this.activeDraftId, text);
+        }
+      }
       // Cleared drafts (post-submit) broadcast via saveSettings so OTHER
       // Stashpad tabs viewing the same folder drop their stale in-memory
       // composerDraft and don't write it back on the next blur. Mid-typing
@@ -3535,7 +3716,7 @@ export class StashpadView extends ItemView {
     this.replyTarget = null;
     this.refreshReplyChip();
     await this.rebindToNextDraft();
-    await this.cmdSplit(node, "edit", undefined, "modal", live);
+    await this.cmdSplit(node, "edit", undefined, "modal", live, cur.edit.openMd);
   }
 
   /** Send while an EDIT draft is bound = save the note's body through the same
@@ -3638,10 +3819,10 @@ export class StashpadView extends ItemView {
   /** Record a send/edit so a later draft of the same text is discarded. An empty
    *  `text` CLEARS the folder's history — the edit cancel/restore paths pass ""
    *  precisely so a just-restored draft isn't then discarded by draftMatchesRecent. */
-  private async recordLastSubmitted(text: string): Promise<void> {
+  private async recordLastSubmitted(text: string, inFolder?: string): Promise<void> {
     if (this.draftsRefusedHere()) return;   // 0.620.1: synced settings, plain text
     try {
-      const folder = this.noteFolder;
+      const folder = inFolder ?? this.noteFolder;
       const all = { ...(this.plugin.settings.lastSubmitted ?? {}) };
       const t = text.trim();
       if (!t) { delete all[folder]; }
@@ -3654,10 +3835,188 @@ export class StashpadView extends ItemView {
     } catch { /* ignore */ }
   }
 
+  /** Phase 2 (m) round 1, 0.653.8: a composer send that wrote nothing, or only
+   *  some of its parts, puts the unsent text back. The send clears the
+   *  composer and its draft and records the text as sent BEFORE writing (so a
+   *  second press can't send it twice and a reload can't bring the draft
+   *  back); when the write was refused or failed, that text was gone, and
+   *  typing it again counted as already sent, so it wasn't saved as a draft
+   *  either. `sent` is the text the send recorded, `unsent` what to put back,
+   *  `folder` the folder it was typed in. Back into this composer when the tab
+   *  still shows that folder (in front of anything typed since); otherwise
+   *  kept as a new draft of that folder. */
+  private async putBackUnsent(folder: string, sent: string, unsent: string, message: string): Promise<void> {
+    if (!unsent.trim()) return;
+    // Forget the send first: saveDraft drops text that matches a recent send.
+    const all = { ...(this.plugin.settings.lastSubmitted ?? {}) };
+    const left = this.recentSubmittedFor(folder).filter((x) => x.trim() !== sent.trim());
+    if (left.length) all[folder] = left; else delete all[folder];
+    this.plugin.settings.lastSubmitted = all;
+    const clean = (f: string) => f.replace(/\/+$/, "");
+    const ta = this.composerInputEl;
+    if (ta && !this.viewClosed && clean(this.noteFolder) === clean(folder) && this.activeDraft()?.kind !== "edit") {
+      const typed = ta.value;
+      ta.value = typed.trim() ? `${unsent}\n\n${typed}` : unsent;
+      this.composerDraft = ta.value;
+      await this.saveDraft(ta.value);
+      notify(message);
+      try { await this.plugin.persistSettingsQuiet("draft-put-back"); } catch { /* ignore */ }
+    } else {
+      await this.keepAsDraft(folder, unsent, message.replace(/ is back in the composer\.?$/, ""));
+    }
+  }
+
+  /** 0.653.8: keep `text` as a new draft of `folder` (it shows in the drafts
+   *  list there), for text typed somewhere that can't hold it any more: a send
+   *  that failed after its tab moved on, or the floating capture window closed
+   *  with text in it. `lead` starts the notice ("Your text"). Not in a secure
+   *  folder (drafts are synced settings, in plain text). */
+  /** 0.653.23 (review (m) r5 M5): keep an edit of `target` as an (unbound)
+   *  edit draft — resumed from the Drafts list, it saves to the note. */
+  async keepEditAsDraft(target: TreeNode, file: TFile, openMd: string, text: string, copy?: KeptCopy, openedIn?: string): Promise<void> {
+    if (!text.trim()) return;
+    // 0.653.57: the note's own folder. The tab's may have moved on, and a
+    // secure folder's text would have gone into the next folder's drafts.
+    const folder = file.parent?.path ?? openedIn ?? this.noteFolder;
+    const name = folder.split("/").pop() || folder;
+    if (this.plugin.secureFolderOf(folder)) { if (!copy?.quiet) notify(`The edit can't be kept as a draft, because “${name}” is a secure folder.`, 7000); return; }
+    const id = this.keptDraftId(text, copy);
+    const now = Date.now();
+    const title = this.titleForNode(target).trim() || "(untitled)";
+    this.plugin.settings.composerDrafts = {
+      ...(this.plugin.settings.composerDrafts ?? {}),
+      [id]: { id, folder, text, created: now, modified: now, device: this.plugin.deviceId(), kind: "edit", edit: { id: target.id, path: file.path, title, openMd }, replyTo: null },
+    };
+    if (!this.viewClosed) this.refreshDraftsChip();
+    if (!copy?.quiet) notify(`Closed the editor with unsaved changes: your edit of “${title}” is kept as a draft in “${name}” (Drafts).`, 8000);
+    try { await this.plugin.persistSettingsQuiet("draft-kept"); } catch { /* ignore */ }
+  }
+
+  /** 0.653.37: what the composer belongs to right now, for work that finishes
+   *  after the tab may have moved on. */
+  private composerPlace(): { folder: string; focus: StashpadId | null; draftId: string | null } {
+    return { folder: this.noteFolder, focus: this.focusId, draftId: this.activeDraftId };
+  }
+
+  /** 0.653.37 (review (m) r11 M2): put attached files' links into the draft they
+   *  were dropped on, in a folder this tab has left. `text` = what that box held
+   *  (finds a draft first saved by the switch itself). No such draft any more
+   *  (sent, deleted): the links become a draft of their own. */
+  private async addToDraftElsewhere(at: { folder: string; draftId: string | null }, text: string, links: readonly string[]): Promise<void> {
+    const all = this.plugin.settings.composerDrafts ?? {};
+    const own = at.draftId ? all[at.draftId] : undefined;
+    const d = own?.folder === at.folder ? own
+      : Object.values(all).find((x) => x.folder === at.folder && x.kind !== "edit" && text.trim() !== "" && x.text === text);
+    if (!d) { await this.keepAsDraft(at.folder, withLinks("", links), "The attached files' text"); return; }
+    this.plugin.settings.composerDrafts = { ...all, [d.id]: { ...d, text: withLinks(d.text, links), modified: Date.now() } };
+    const name = at.folder.split("/").pop() || at.folder;
+    notify(`${links.length === 1 ? "The attached file was" : `${links.length} attached files were`} added to your draft in “${name}”.`, 7000);
+    // Full save: a tab on that folder drops its older copy of the draft.
+    try { await this.plugin.saveSettings(); } catch { /* ignore */ }
+  }
+
+  /** The draft an open window's text goes in: its own, unless that one is gone or
+   *  holds something else by now (edited from the Drafts list, or elsewhere). */
+  private keptDraftId(text: string, copy?: KeptCopy): string {
+    const own = copy?.id && this.plugin.settings.composerDrafts?.[copy.id]?.text === copy.wrote ? copy.id : null;
+    const id = own ?? this.newDraftId();
+    if (copy) { copy.id = id; copy.wrote = text; }
+    return id;
+  }
+
+  /** 0.653.57: an edit window was saved or discarded: the copy of its text it
+   *  kept meanwhile goes, unless it was changed in the drafts since. */
+  dropKeptCopy(id: string, text: string): void {
+    const all = this.plugin.settings.composerDrafts ?? {};
+    if (all[id]?.text !== text) return;
+    const { [id]: _gone, ...rest } = all;
+    this.plugin.settings.composerDrafts = rest;
+    if (!this.viewClosed) this.refreshDraftsChip();
+    void this.plugin.persistSettingsQuiet("draft-copy-dropped").catch(() => { /* goes with the next save */ });
+  }
+
+  async keepAsDraft(folder: string, text: string, lead: string, copy?: KeptCopy): Promise<void> {
+    if (!text.trim()) return;
+    const name = folder.split("/").pop() || folder;
+    if (this.plugin.secureFolderOf(folder)) { if (!copy?.quiet) notify(`${lead} can't be kept as a draft, because “${name}” is a secure folder.`); return; }
+    const id = this.keptDraftId(text, copy);
+    const now = Date.now();
+    this.plugin.settings.composerDrafts = {
+      ...(this.plugin.settings.composerDrafts ?? {}),
+      [id]: { id, folder, text, created: now, modified: now, device: this.plugin.deviceId(), kind: "new", origin: null, replyTo: null },
+    };
+    if (!this.viewClosed) this.refreshDraftsChip();
+    if (!copy?.quiet) notify(`${lead} is kept as a draft in “${name}”.`);
+    try { await this.plugin.persistSettingsQuiet("draft-kept"); } catch { /* ignore */ }
+  }
+
+  /** 0.653.41 (review (m) r13 M1): `text` was sent from `folder`, and the send
+   *  was undone: it no longer counts as sent, nor as a note of the folder.
+   *  Without this the draft it is given back as was dropped by the next send. */
+  private forgetSend(folder: string, text: string): void {
+    const recent = this.recentSubmittedFor(folder), left = withoutSend(recent, text);
+    if (left.length !== recent.length) {
+      const all = { ...(this.plugin.settings.lastSubmitted ?? {}) };
+      if (left.length) all[folder] = left; else delete all[folder];
+      this.plugin.settings.lastSubmitted = all;
+    }
+    const notes = this.folderNoteBlurbs;
+    if (notes?.folder === folder) {
+      const d = normalizeForMatch(text);
+      notes.blurbs = notes.blurbs.filter((b) => !isLeftoverNormalized(d, b));
+    }
+  }
+
+  /** Phase 2 (m) round 2, 0.653.11: undoing a send gives its text back. Into
+   *  this composer only when it still shows `folder` and is empty; otherwise
+   *  kept as a draft of `folder` — it never replaces text typed since. */
+  private async giveBackUndoneText(folder: string, text: string): Promise<void> {
+    if (!text.trim()) return;
+    this.forgetSend(folder, text);
+    const clean = (f: string) => f.replace(/\/+$/, "");
+    const ta = this.composerInputEl;
+    const cur = ta?.value ?? this.composerDraft;
+    if (!this.viewClosed && clean(this.noteFolder) === clean(folder) && this.activeDraft()?.kind !== "edit" && !cur.trim()) {
+      this.composerDraft = text;
+      void this.saveDraft(text);
+      if (ta) {
+        ta.value = text;
+        ta.setSelectionRange(text.length, text.length);
+        ta.focus();
+      }
+      return;
+    }
+    await this.keepAsDraft(folder, text, "The undone note's text");
+  }
+
+  /** Phase 2 (m) round 2, 0.653.11: redoing a send takes its text back out of
+   *  the composer only when the composer still holds exactly that text (what
+   *  the undo put there); text typed since, and its draft, stay. */
+  private takeBackRedoneText(folder: string, text: string): void {
+    const clean = (f: string) => f.replace(/\/+$/, "");
+    const ta = this.composerInputEl;
+    const cur = ta?.value ?? this.composerDraft;
+    void this.recordLastSubmitted(text);
+    if (this.viewClosed || clean(this.noteFolder) !== clean(folder) || cur.trim() !== text.trim()) return;
+    this.composerDraft = "";
+    void this.saveDraft("");
+    if (ta) ta.value = "";
+  }
+
   /** Kept as a no-op (called from old call sites). The per-folder draft doesn't change with focus. */
   private syncComposerDraftForFocus(): void { /* per-folder, not per-focus anymore */ }
-  /** Kept as alias for backwards compat with old call sites. */
-  private async flushDrafts(): Promise<void> {
+  /** 0.653.39 (review (m) r12 M1): this tab's folder is being renamed or moved.
+   *  Saves the unsent text under the old path (before the first await, so the
+   *  remap that follows carries it) and keeps it in the box afterwards. */
+  beforeFolderRename(): void {
+    void this.flushDrafts();
+    this.draftKeptThroughRename = this.activeDraftId;
+  }
+  private draftKeptThroughRename: string | null = null;
+
+  /** Saves the composer's unsent text now (the typing save waits for a pause).
+   *  public: the plugin's quit hook waits for it (0.653.62, review (m) r24 M1). */
+  async flushDrafts(): Promise<void> {
     if (this.composerInputEl) await this.saveDraft(this.composerInputEl.value);
     else await this.saveDraft(this.composerDraft);
   }
@@ -3987,7 +4346,7 @@ export class StashpadView extends ItemView {
     // correctly on first open, not just on a later refresh.
     if (this.contextView) {
       if (!this.tree.get(this.contextView.id)) { this.contextView = null; }
-      else { this.currentChildren = this.contextViewItems(); this.populateContextBody(list); return; }
+      else { this.showRows(this.contextViewItems()); this.populateContextBody(list); return; }
     }
     // 0.76.7: capture the list width ONCE per paint as the key for the
     // per-row overflow memo (see getOrComputeRender). One layout read
@@ -4242,7 +4601,7 @@ export class StashpadView extends ItemView {
           const undoFolder = this.noteFolder;
           let curBlob = lk.blob;
           let curRoot: StashpadId = rootId;
-          this.plugin.getUndoStack(undoFolder).push({
+          this.pushUndo(undoFolder, {
             label: "Unlock note",
             undo: async () => { const rr = await this.plugin.lockNoteSubtree(undoFolder, curRoot, prevSibling, { silent: true }); if (rr) curBlob = rr.blobPath; this.render(); },
             // 0.642.0: a redo can rename the root again (another note took its
@@ -4291,6 +4650,49 @@ export class StashpadView extends ItemView {
     row.setAttr("aria-label", `${hideTitle ? "Locked note" : `Locked: ${lk.title}`}. Use the Unlock button to decrypt.`);
   }
 
+  /** 0.653.60 (review (r) r2 M4): `cursorIdx` is a position in
+   *  `currentChildren`. When the rows change, the cursor stays on its NOTE: a
+   *  row added above it (a sync, a capture) used to leave the same number on
+   *  another note, and the next key acted on that one. The target of an open
+   *  "pick a note" step follows its note the same way. A cursor whose note is
+   *  gone keeps its place in the list. Another level's list starts over: what
+   *  opened it has set the cursor for it already. */
+  private rowsLevel = "";
+  private showRows(next: TreeNode[]): void {
+    const level = `${this.noteFolder}\n${this.focusId}\n${this.contextView?.id ?? ""}`;
+    const old = level === this.rowsLevel ? this.currentChildren : [];
+    this.rowsLevel = level;
+    const follow = (idx: number): number => {
+      const id = old[idx]?.id;
+      const at = id === undefined || next[idx]?.id === id ? -1 : next.findIndex((n) => n.id === id);
+      return at >= 0 ? at : Math.min(idx, next.length - 1);
+    };
+    this.currentChildren = next;
+    if (this.cursorIdx >= 0) this.cursorIdx = follow(this.cursorIdx);
+    if (this.inListPicker && this.inListPicker.activeIdx >= 0) this.inListPicker.activeIdx = follow(this.inListPicker.activeIdx);
+  }
+
+  /** 0.653.60 (review (r) r2 M5): a selected note the list no longer shows
+   *  (Find in list, the day filter, hide completed, any other filter) leaves
+   *  the selection, whichever way the list was redrawn: actions go to what is
+   *  selected, so it was still moved, completed or deleted out of sight. Only
+   *  notes of this level that are hidden: one that isn't in the tree yet, or
+   *  sits elsewhere, was put there by what is being done right now. */
+  private dropHiddenSelection(): void {
+    if (!this.selection.size) return;
+    const shown = new Set(this.currentChildren.map((n) => n.id));
+    const gone = [...this.selection].filter((id) => !shown.has(id) && id !== this.focusId && this.tree.get(id) && (this.focusId === ROOT_ID || this.isDescendant(id, this.focusId)));
+    if (!gone.length) return;
+    const cursorGone = this.cursorIdx >= 0 && !this.selection.has(this.currentChildren[this.cursorIdx]?.id);
+    for (const id of gone) this.selection.delete(id);
+    if (this.firstSelectedId && !this.selection.has(this.firstSelectedId)) this.firstSelectedId = null;
+    if (this.lastSelected && gone.includes(this.lastSelected)) this.lastSelected = null;
+    if (cursorGone && this.selection.size) {
+      const at = this.currentChildren.findIndex((n) => this.selection.has(n.id));
+      if (at >= 0) this.cursorIdx = at;
+    }
+  }
+
   /** Re-paint just the list. Used after a filter / view-toggle setting
    *  changes — the header bar, focused header, and composer don't need
    *  to be rebuilt, and rebuilding them caused the visible flicker /
@@ -4304,8 +4706,7 @@ export class StashpadView extends ItemView {
     // back to the normal list.
     if (this.contextView && !this.tree.get(this.contextView.id)) this.contextView = null;
     if (this.contextView) {
-      this.currentChildren = this.contextViewItems();
-      if (this.cursorIdx >= this.currentChildren.length) this.cursorIdx = this.currentChildren.length - 1;
+      this.showRows(this.contextViewItems());
       const prevScroll = this.listEl.scrollTop;
       this.listEl.empty();
       this.populateContextBody(this.listEl);
@@ -4313,11 +4714,8 @@ export class StashpadView extends ItemView {
       return;
     }
     const focused = this.tree.get(this.focusId) ?? this.tree.getRoot();
-    this.currentChildren = this.filterChildren(this.collectViewItems(focused.id));
-    // Clamp cursor to new length so arrow-key nav doesn't land out-of-bounds.
-    if (this.cursorIdx >= this.currentChildren.length) {
-      this.cursorIdx = this.currentChildren.length - 1;
-    }
+    this.showRows(this.filterChildren(this.collectViewItems(focused.id)));
+    this.dropHiddenSelection();
     // Preserve scroll. emptying + repopulating the list resets scrollTop
     // to 0; re-apply afterward so a toggle (like Calendar mode) doesn't
     // jump the user to the top of the list. Falls back to "bottom" when
@@ -4963,6 +5361,7 @@ export class StashpadView extends ItemView {
   private defaultCursorToLast(): void {
     const focused = this.tree.get(this.focusId) ?? this.tree.getRoot();
     const kids = this.filterChildren(this.collectViewItems(focused.id));
+    this.rowsLevel = ""; // a position in THESE rows, not in the ones still shown
     this.cursorIdx = kids.length - 1;
     this.selection.clear();
     if (kids.length > 0) {
@@ -5066,6 +5465,10 @@ export class StashpadView extends ItemView {
   private _renderT0: number | null = null;
   /** public: called by extracted command modules (commands/*.ts). */
   render(policy?: ScrollPolicy): void {
+    // Phase 2 (l) round 5, 0.653.5: an Undo / Redo step from this tab is
+    // running for a folder the tab has left, with `this.tree` built for that
+    // folder: nothing is drawn until it ends (runUndoStep draws after).
+    if (this.undoParkedFolder !== null) return;
     // 0.519.3 (perf): a direct render inside the debounce window (keyboard
     // action, own-operation render) must draw from the rebuilt tree too, not
     // only the timer's render — see settleOwedDeleteRebuild.
@@ -5354,7 +5757,7 @@ export class StashpadView extends ItemView {
     // one thing the cursor and selection can address rather than a second
     // structure living outside the list model. See renderHeadingRow.
 
-    this.currentChildren = this.filterChildren(this.collectViewItems(focused.id));
+    this.showRows(this.contextView && this.tree.get(this.contextView.id) ? this.contextViewItems() : this.filterChildren(this.collectViewItems(focused.id)));
     let selectionMovedByRender = false;
     if (this.autoSelectNewest && this.currentChildren.length > 0) {
       const last = this.currentChildren[this.currentChildren.length - 1];
@@ -5381,9 +5784,7 @@ export class StashpadView extends ItemView {
       }
       this.cursorIdx = firstIdx;
       if (firstIdx >= 0) this.lastSelected = ids.find((id) => this.currentChildren.some((n) => n.id === id)) ?? null;
-    } else if (this.cursorIdx >= this.currentChildren.length) {
-      this.cursorIdx = this.currentChildren.length - 1;
-    }
+    } else if (!this.contextView) this.dropHiddenSelection();
 
     const list = chrome.createDiv({ cls: "stashpad-list" });
     this.listEl = list;
@@ -7357,7 +7758,6 @@ export class StashpadView extends ItemView {
       if (e.target !== impCheck) { e.preventDefault(); impCheck.checked = !impCheck.checked; }
       this.importedOnly = impCheck.checked;
       this.saveFolderChips(); // 0.335.0
-      this.reconcileSelectionAfterFilter();
       this.refreshList();
     };
 
@@ -7391,7 +7791,6 @@ export class StashpadView extends ItemView {
     authSel.onchange = () => {
       this.authorFilter = authSel.value || null;
       this.saveFolderChips(); // 0.335.0
-      this.reconcileSelectionAfterFilter();
       this.refreshList();
     };
     authRow.createDiv({ cls: "stashpad-view-popover-desc", text: authors.size ? "Show only notes the chosen person created or edited." : "No authored notes in this folder yet." });
@@ -7400,7 +7799,6 @@ export class StashpadView extends ItemView {
   private setTagFilter(raw: string | null): void {
     if ((this.tagFilter ?? null) === (raw ?? null)) return;
     this.tagFilter = raw;
-    this.reconcileSelectionAfterFilter();
     this.persistFocus(); // queue a workspace.json save so reload restores it
     this.render();
   }
@@ -7779,7 +8177,6 @@ export class StashpadView extends ItemView {
     // 0.56.9: preserve any selected ids that still pass the new filter
     // instead of wiping selection wholesale. Drop the ones that no longer
     // match; recompute cursorIdx against the surviving selection.
-    this.reconcileSelectionAfterFilter();
     this.persistFocus();
     this.render();
   }
@@ -7794,7 +8191,6 @@ export class StashpadView extends ItemView {
     this.timeFilterUnit = unit;
     if (n <= 0) this.timeFilterAnchor = null;
     else if (this.timeFilterAnchor !== null) this.timeFilterAnchor = this.computeRelativeCutoff();
-    this.reconcileSelectionAfterFilter();
     this.persistFocus(); // queue a workspace.json save so reload restores it
     if (opts.rerender === false) this.refreshList(); else this.render();
   }
@@ -7804,7 +8200,6 @@ export class StashpadView extends ItemView {
     if (this.timeFilterCalendar === on) return;
     this.timeFilterCalendar = on;
     if (this.timeFilterAnchor !== null) this.timeFilterAnchor = this.computeRelativeCutoff();
-    this.reconcileSelectionAfterFilter();
     this.persistFocus();
     // rerender:false keeps an open popover/accordion alive (a full render()
     // rebuilds the bar and detaches it mid-interaction).
@@ -7831,35 +8226,8 @@ export class StashpadView extends ItemView {
     const next = on && this.timeFilterCount > 0 ? this.computeRelativeCutoff() : null;
     if (next === this.timeFilterAnchor) return;
     this.timeFilterAnchor = next;
-    this.reconcileSelectionAfterFilter();
     this.persistFocus();
     if (opts.rerender === false) this.refreshList(); else this.render();
-  }
-
-  /** After a filter change, drop selected ids that no longer pass the
-   *  filter, then re-index cursorIdx against the new currentChildren.
-   *  Wins back the "stay-put after toggling time/color/tag" UX without
-   *  letting stale selection point at filtered-out rows. */
-  private reconcileSelectionAfterFilter(): void {
-    const next = this.filterChildren(this.collectViewItems(this.focusId));
-    const visibleIds = new Set(next.map((n) => n.id));
-    for (const id of [...this.selection]) {
-      if (!visibleIds.has(id)) this.selection.delete(id);
-    }
-    if (this.firstSelectedId && !visibleIds.has(this.firstSelectedId)) {
-      this.firstSelectedId = null;
-    }
-    if (this.lastSelected && !visibleIds.has(this.lastSelected)) {
-      this.lastSelected = null;
-    }
-    // Recompute cursorIdx to the first surviving selection's position,
-    // falling back to clamping into the new list bounds.
-    if (this.selection.size > 0) {
-      const firstIdx = next.findIndex((n) => this.selection.has(n.id));
-      this.cursorIdx = firstIdx >= 0 ? firstIdx : Math.min(this.cursorIdx, next.length - 1);
-    } else if (this.cursorIdx >= next.length) {
-      this.cursorIdx = next.length - 1;
-    }
   }
 
   /** Slim header strip rendered in tiny mode — folder/focus title +
@@ -8177,6 +8545,12 @@ export class StashpadView extends ItemView {
     try { (this.app.workspace as any).requestSaveLayout?.(); } catch { /* ignore */ }
   }
 
+  /** 0.653.61 (review (r) r3 M1): a breadcrumb names a covered note
+   *  "Hidden note", in the crumbs, their tooltips and the levels list. */
+  private crumbTitle(n: TreeNode): string {
+    return n.id !== ROOT_ID && this.isObscured(n) ? "Hidden note" : this.titleForNode(n);
+  }
+
   private renderBreadcrumb(parent: HTMLElement): void {
     const bar = parent.createDiv({ cls: "stashpad-breadcrumb" });
     // Action cluster (select-mode toggle + ⋯ menu) sits at the START of
@@ -8229,7 +8603,7 @@ export class StashpadView extends ItemView {
     // note's first line, not its filename slug (repaints once when ready).
     this.warmCrumbTitles(path);
     const crumbs: Crumb[] = path.map((n) => {
-      const raw = this.titleForNode(n);
+      const raw = this.crumbTitle(n);
       const label = raw.length > PER_CRUMB_MAX ? raw.slice(0, PER_CRUMB_MAX - 1) + "…" : raw;
       return { id: n.id, label };
     });
@@ -8248,7 +8622,7 @@ export class StashpadView extends ItemView {
       bar.createSpan({ cls: "stashpad-crumb-sep", text: sepText });
       if (c.isEllipsis) {
         bar.createSpan({ cls: "stashpad-crumb stashpad-crumb-ellipsis", text: c.label }).title =
-          path.map((n) => this.titleForNode(n)).join(" / ");
+          path.map((n) => this.crumbTitle(n)).join(" / ");
       } else {
         const id = c.id;
         const el = bar.createSpan({ cls: "stashpad-crumb", text: c.label });
@@ -8326,7 +8700,7 @@ export class StashpadView extends ItemView {
     path.forEach((n, i) => {
       levels.push({
         id: n.id,
-        label: this.titleForNode(n),
+        label: this.crumbTitle(n),
         level: i + 1,
         isCurrent: n.id === this.focusId,
       });
@@ -8707,8 +9081,8 @@ export class StashpadView extends ItemView {
 
     const bc = parent.createDiv({ cls: "stashpad-row-breadcrumb" });
     ancestors.forEach((a, i) => {
-      const seg = bc.createSpan({ cls: "stashpad-row-breadcrumb-seg", text: this.titleForNode(a) });
-      seg.title = `Focus into "${this.titleForNode(a)}"`;
+      const seg = bc.createSpan({ cls: "stashpad-row-breadcrumb-seg", text: this.crumbTitle(a) });
+      seg.title = `Focus into "${this.crumbTitle(a)}"`;
       seg.onclick = (e) => { e.stopPropagation(); this.crumbActivate(e, a.id); };
       if (i < ancestors.length - 1) {
         bc.createSpan({ cls: "stashpad-row-breadcrumb-sep", text: " / " });
@@ -9662,7 +10036,7 @@ export class StashpadView extends ItemView {
     // so a frontmatter-only write (color / task / due) doesn't flash the filename
     // placeholder — then recompute now; if the body actually changed it repaints.
     const cached = this.bodyRenderer.peekCache(node.file);
-    if (cached) {
+    if (cached && (cached.html || !cached.text.trim())) {
       this.prepaintCachedBody(container, node, cached, opts);
       this.renderNoteBodyNow(container, node, opts);
       return;
@@ -10057,23 +10431,33 @@ export class StashpadView extends ItemView {
   quickCaptureUnder(parentId: StashpadId): void {
     const parentNode = this.tree.get(parentId);
     const label = parentNode && parentId !== ROOT_ID ? (this.titleForNode(parentNode).trim() || "this note") : "Home";
+    // 0.653.41 (review (m) r13 M2): the window is gone by the time the note is
+    // written, so text that ends up in no note is kept as a draft.
+    const folder = this.plugin.followingFolder(this.noteFolder);
+    const write = async (body: string, parent: StashpadId, target: string): Promise<void> => {
+      let made: StashpadId | null = null;
+      try { made = await this.createNoteUnder(body, parent, { targetFolder: target }); }
+      catch (e) { console.error("[Stashpad] quick capture failed", e); }
+      if (made === null) await this.keepAsDraft(folder(), body, "Your capture text");
+      else this.render();
+    };
     new QuickCaptureNestModal(this.app, {
       defaultLabel: label,
       onSave: (text, nestHere) => {
         const body = text.trim();
         if (!body) return;
-        if (nestHere) { void this.createNoteUnder(body, parentId).then(() => this.render()); return; }
+        if (nestHere) { void write(body, parentId, folder()); return; }
+        let picked = false;
         // Off: pick a destination with the SAME note picker the composer uses.
         new StashpadSuggest(this.app, this.tree, (n) => this.titleForNode(n), {
           mode: "pick", placeholder: "Nest the new note under which note?", allowCreate: false,
           onPick: (item) => {
-            if (item.crossFolder) {
-              const tid = (item.crossId ?? item.id.replace(/^cross:/, "")) as StashpadId;
-              void this.createNoteUnder(body, tid, { targetFolder: item.crossFolder }).then(() => this.render());
-            } else {
-              void this.createNoteUnder(body, item.id as StashpadId).then(() => this.render());
-            }
+            picked = true;
+            if (item.crossFolder) void write(body, (item.crossId ?? item.id.replace(/^cross:/, "")) as StashpadId, item.crossFolder);
+            else void write(body, item.id as StashpadId, folder());
           },
+          // The picker closes BEFORE it reports a pick, so look a moment later.
+          onClose: () => { window.setTimeout(() => { if (!picked) void this.keepAsDraft(folder(), body, "Your capture text"); }, 200); },
         }).open();
       },
     }).open();
@@ -10100,7 +10484,8 @@ export class StashpadView extends ItemView {
         const key = file?.path ?? linktext;
         if (seen.has(key)) continue;
         seen.add(key);
-        items.push({ path: linktext, file, node, title: this.titleForNode(node) });
+        // 0.653.62 (review (r) r4 M2): a covered note's card doesn't name it.
+        items.push({ path: linktext, file, node, title: this.isObscured(node) ? "Hidden note" : this.titleForNode(node) });
       }
     }
     if (items.length === 0) { notify("No attachments in this folder's notes yet."); return; }
@@ -10123,9 +10508,18 @@ export class StashpadView extends ItemView {
     const parentId = (target?.id ?? this.focusId ?? ROOT_ID) as StashpadId;
     const label = target && parentId !== ROOT_ID ? (this.titleForNode(target).trim() || "this note") : "Home";
     if (!this.floatingCapture) this.floatingCapture = new FloatingCaptureWindow(this.app);
+    // 0.653.8: report whether the note was written (the null used to be
+    // dropped, so a refused write cleared the window and said "Added"), and
+    // keep text the window is closed with as a draft of this folder.
+    const captureFolder = this.plugin.followingFolder(this.noteFolder); // 0.653.41: through a rename
     this.floatingCapture.openFor(label, {
-      createNote: (text) => this.createNoteUnder(text, parentId).then(() => undefined),
+      // 0.653.15 (review (m) r4 M3): into the folder the window was opened
+      // on — the tab may have switched folders since, and the parent id only
+      // exists there.
+      createNote: async (text) => (await this.createNoteUnder(text, parentId, { record: true, targetFolder: captureFolder() })) !== null,
       onAfter: () => this.render(),
+      keepOnClose: (text, copy) => this.keepAsDraft(captureFolder(), text, "Your capture text", copy),
+      dropKept: (id, text) => this.dropKeptCopy(id, text),
     });
   }
 
@@ -10478,8 +10872,11 @@ export class StashpadView extends ItemView {
       };
     }
 
+    // 0.653.58 (review (r) r1 M6): looked up from the note, like the links in its
+    // text. Without it a same-named file elsewhere in the vault could be picked.
+    const from = node?.file?.path ?? "";
     for (const p of paths) {
-      const file = this.app.metadataCache.getFirstLinkpathDest(p, "");
+      const file = this.app.metadataCache.getFirstLinkpathDest(p, from);
       const ext = (p.split(".").pop() ?? "").toLowerCase();
       const kind = fileKindFor(ext);
       const baseName = p.split("/").pop() ?? p;
@@ -10533,7 +10930,7 @@ export class StashpadView extends ItemView {
           // the note node isn't available (defensive), fall back to the old
           // attachments-only viewer.
           if (node?.file) { void this.openNotePreview(node, p); return; }
-          new MediaViewerModal(this.app, mediaItemsFor(this.app, paths), paths.indexOf(p), (f) => {
+          new MediaViewerModal(this.app, mediaItemsFor(this.app, paths, from), paths.indexOf(p), (f) => {
             this.openAttachmentInTab(f);
           }).open();
         };
@@ -11694,7 +12091,7 @@ export class StashpadView extends ItemView {
     catch (e) { notify(`Couldn't update the reply link: ${(e as Error).message}`); return undefined; }
     void this.log.append({ type: "reply_link", id, payload: { path, replyTo: next?.link ?? null, was: prev.link } });
     notify(next ? `Now a reply to "${target!.title}".` : "Reply link removed.");
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: next ? (prev.link ? "Change reply link" : "Make reply") : "Remove reply link",
       undo: () => apply(prev),
       redo: () => apply(next ?? cleared),
@@ -11815,7 +12212,7 @@ export class StashpadView extends ItemView {
       if (editingId && n.id === editingId) continue; // 0.472.0: don't match the note being edited
       const title = this.titleForNode(n).trim();
       if (!title || !siftMatch(q, title)) continue;
-      out.push({ id: n.id, title, folder: this.noteFolder, crossFolder: false, file: n.file, score: rank(title), len: title.length });
+      out.push({ id: n.id, title: this.isObscured(n) ? "Hidden note" : title, folder: this.noteFolder, crossFolder: false, file: n.file, score: rank(title), len: title.length });
     }
     // 0.299.0: OTHER Stashpad folders (searchableFolders honours muted/excluded
     // ones). +0.5 to the score so a same-folder match wins a tie — "you may
@@ -11823,7 +12220,7 @@ export class StashpadView extends ItemView {
     for (const cf of this.dupCrossNotes()) {
       const title = cf.title.trim();
       if (!title || !siftMatch(q, title)) continue;
-      out.push({ id: cf.id, title, folder: cf.folder, crossFolder: true, file: cf.file, score: rank(title) + 0.5, len: title.length });
+      out.push({ id: cf.id, title: cf.file && this.plugin.isFileObscured(cf.file) ? "Hidden note" : title, folder: cf.folder, crossFolder: true, file: cf.file, score: rank(title) + 0.5, len: title.length });
     }
     out.sort((a, b) => a.score - b.score || a.len - b.len);
     return out.slice(0, 5).map(({ score: _s, len: _l, ...h }) => h);
@@ -12188,7 +12585,7 @@ export class StashpadView extends ItemView {
     // button uses), so each dropped/pasted file is copied into
     // <stashpad>/_attachments and an ![[wikilink]] is appended to the
     // textarea body.
-    const importAndAppend = async (files: File[]): Promise<void> => {
+    const importAndAppend = async (files: File[], at = this.composerPlace()): Promise<void> => {
       // 0.519.2 (perf): one folder-check Set for THIS drop/paste only (see
       // importAttachment). collectAttachments stays undefined, so each file still
       // gets its own "Attached …" notice exactly as before.
@@ -12197,14 +12594,8 @@ export class StashpadView extends ItemView {
       // the import service's job, since it already owns the encrypted queue and
       // the "waiting" notification; this only lays out what comes back.
       const routed = await this.plugin.importService.routeDroppedFiles(
-        files, this.noteFolder, (f) => this.importAttachment(f, undefined, ensuredDirs),
+        files, at.folder, (f) => this.importAttachment(f, undefined, ensuredDirs, at.folder),
       );
-      let appended = "";
-      for (const link of routed.links) {
-        const cur = ta.value + appended;
-        const sep = cur && !cur.endsWith("\n") ? "\n" : "";
-        appended += `${sep}${link}\n`;
-      }
       // ONE summary, never one notice per file. A five-file drop that imported
       // two bundles, parked an encrypted one and attached the rest should read
       // as a single sentence.
@@ -12227,13 +12618,23 @@ export class StashpadView extends ItemView {
           notify(msg, 6000);
         }
       }
-      if (appended) {
-        ta.value = ta.value + appended;
-        this.composerDraft = ta.value;
-        void this.saveDraft(ta.value);
-        const caret = ta.value.length;
-        ta.focus();
-        ta.setSelectionRange(caret, caret);
+      if (!routed.links.length) return;
+      // 0.653.37 (review (m) r11 M2): a slow import can outlast this box. It went
+      // on to write the old box's text over whatever the tab holds by now: in
+      // another folder, that folder's draft was lost. Same folder: the box on
+      // screen. Another folder, or a closed tab: the draft this started in.
+      if (this.viewClosed || this.noteFolder !== at.folder) {
+        await this.addToDraftElsewhere(at, ta.value, routed.links);
+        return;
+      }
+      {
+        const box = this.composerInputEl ?? ta;
+        box.value = withLinks(box.value, routed.links);
+        this.composerDraft = box.value;
+        void this.saveDraft(box.value);
+        const caret = box.value.length;
+        box.focus();
+        box.setSelectionRange(caret, caret);
         // 0.212.2: the focus above is not enough on its own. importAttachment
         // writes the file into <stashpad>/_attachments, and that vault create
         // event drives a re-render which REBUILDS the composer textarea — so
@@ -12277,10 +12678,11 @@ export class StashpadView extends ItemView {
       // loose files dropped alongside to the composer as before.
       e.preventDefault();
       e.stopPropagation();
+      const at = this.composerPlace();
       void (async () => {
         const tree = await readDroppedTree(entries);
-        if (tree.dirs.length) await this.importDroppedFolders(tree.dirs, this.focusId);
-        if (tree.looseFiles.length) await importAndAppend(tree.looseFiles);
+        if (tree.dirs.length) await this.importDroppedFolders(tree.dirs, at.focus, at.folder);
+        if (tree.looseFiles.length) await importAndAppend(tree.looseFiles, at);
       })();
     });
     ta.addEventListener("paste", (e) => {
@@ -12526,8 +12928,9 @@ export class StashpadView extends ItemView {
         this.app,
         (files) => void importAndAppend(files),
         (tree) => void (async () => {
-          if (tree.dirs.length) await this.importDroppedFolders(tree.dirs, this.focusId);
-          if (tree.looseFiles.length) await importAndAppend(tree.looseFiles);
+          const at = this.composerPlace();
+          if (tree.dirs.length) await this.importDroppedFolders(tree.dirs, at.focus, at.folder);
+          if (tree.looseFiles.length) await importAndAppend(tree.looseFiles, at);
         })(),
       ).open();
     };
@@ -12545,10 +12948,11 @@ export class StashpadView extends ItemView {
       const files = Array.from(e.dataTransfer?.files ?? []);
       if (hasDirectory) {
         e.preventDefault(); e.stopPropagation();
+        const at = this.composerPlace();
         void (async () => {
           const tree = await readDroppedTree(entries);
-          if (tree.dirs.length) await this.importDroppedFolders(tree.dirs, this.focusId);
-          if (tree.looseFiles.length) await importAndAppend(tree.looseFiles);
+          if (tree.dirs.length) await this.importDroppedFolders(tree.dirs, at.focus, at.folder);
+          if (tree.looseFiles.length) await importAndAppend(tree.looseFiles, at);
         })();
         return;
       }
@@ -12693,7 +13097,10 @@ export class StashpadView extends ItemView {
       const bound = this.activeDraft();
       if (bound?.kind === "edit") {
         this.debouncedSaveDraft?.cancel();
-        const ok = await this.submitComposerEdit(bound, text);
+        // 0.653.25 (review (m) r6 M3): an edit saves the note's WHOLE body — the
+        // send clean-ups (curly quotes, doubled openers) would rewrite text the
+        // user never touched, and the edit window doesn't apply them either.
+        const ok = await this.submitComposerEdit(bound, raw);
         if (ok && this.refocusComposerAfterSend()) this.composerInputEl?.focus();
         return;
       }
@@ -12708,136 +13115,180 @@ export class StashpadView extends ItemView {
         notify(`“${secureDest.split("/").pop() || secureDest}” is a secure folder. Notes can't be sent to it until a later version of Stashpad. Pick another destination.`, 6000);
         return;
       }
-      ta.value = "";
-      this.composerDraft = "";
-      // 0.298.0: a trailing dup-search debounce armed by the last keystroke
-      // would otherwise fire ~350ms AFTER send and re-show the "Similar notes"
-      // panel for the note you just created. Cancel it and clear the panel now.
-      this.debouncedDupSearch?.cancel();
-      this.refreshDupPanel("");
-      // Clear the persisted draft IMMEDIATELY and AWAIT both writes so a
-      // reload (or beforeunload race) right after Enter can't see a stale
-      // draft on disk. Earlier this was fire-and-forget, which let the
-      // draft re-appear on reload if writes were still in flight.
-      try { await this.saveDraft(""); } catch { /* ignore */ }
-      try { await this.recordLastSubmitted(text); } catch { /* ignore */ }
-      // 0.573.1: sweep on send. saveDraft("") only removes the draft bound to
-      // this composer; an older copy of the same text (a flush race, or one
-      // synced in from another device) would survive as a "draft" of a note
-      // that now exists. The just-recorded send makes it match, so prune now.
+      // Phase 2 (m) round 1, 0.653.8: everything below writes the note after
+      // the composer was cleared. Until a write is known to have landed, the
+      // text is `unsent`, and a refused or failed send (createNoteUnder null,
+      // appendToTarget false, a throw) puts it back (putBackUnsent).
+      const submitFolder = this.noteFolder;
+      let unsent: string | null = raw;
+      let unsentMessage = "Nothing was saved, so your text is back in the composer.";
+      // Phase 2 (m) round 2, 0.653.11 (M1): where the text was going, so a send
+      // that doesn't land puts it back WITH its destination (append target,
+      // picked destination, reply) — re-sending made a plain local note — and
+      // with the attachment links a cross-folder send already moved (`rehomed`).
+      const going = { append: this.appendTarget, dest: this.nextDestination, destFolder: this.nextDestinationFolder, destLabel: this.nextDestinationLabel, reply: this.replyTarget };
+      // Phase 2 (m) round 3, 0.653.13 (M3): where the note goes is fixed NOW,
+      // before the awaited settings writes below (slow on mobile / a network
+      // share): drilling in or switching the tab's folder right after Enter
+      // put the note under the new level or in the other folder.
+      const focusAtSend = this.focusId;
+      let rehomed: string | null = null;
       try {
-        if (this.pruneDuplicateDrafts(this.noteFolder)) {
-          await this.plugin.persistSettingsQuiet("draft-sweep-on-send");
-          this.refreshDraftsChip();
+        ta.value = "";
+        this.composerDraft = "";
+        // 0.298.0: a trailing dup-search debounce armed by the last keystroke
+        // would otherwise fire ~350ms AFTER send and re-show the "Similar notes"
+        // panel for the note you just created. Cancel it and clear the panel now.
+        this.debouncedDupSearch?.cancel();
+        this.refreshDupPanel("");
+        // Clear the persisted draft IMMEDIATELY and AWAIT both writes so a
+        // reload (or beforeunload race) right after Enter can't see a stale
+        // draft on disk. Earlier this was fire-and-forget, which let the
+        // draft re-appear on reload if writes were still in flight.
+        try { await this.saveDraft(""); } catch { /* ignore */ }
+        try { await this.recordLastSubmitted(text, submitFolder); } catch { /* ignore */ }
+        // 0.573.1: sweep on send. saveDraft("") only removes the draft bound to
+        // this composer; an older copy of the same text (a flush race, or one
+        // synced in from another device) would survive as a "draft" of a note
+        // that now exists. The just-recorded send makes it match, so prune now.
+        try {
+          if (this.pruneDuplicateDrafts(submitFolder)) {
+            await this.plugin.persistSettingsQuiet("draft-sweep-on-send");
+            this.refreshDraftsChip();
+          }
+        } catch { /* ignore */ }
+        // 0.193.0: a block where EVERY line is a checkbox is a task LIST — split it
+        // into one task per line even when split-on-newlines is off, since a single
+        // note full of checkbox text is almost never the intent (setting-gated).
+        // 0.222.0: append mode short-circuits creation entirely — no split, no
+        // destination, no attachment rehoming (the target already lives here).
+        const append = going.append;
+        if (append) {
+          this.setAppendTarget(null);
+          // 0.225.0: an attachment staged in THIS composer lives in THIS folder's
+          // _attachments, but a cross-folder target lives elsewhere — the link
+          // would resolve to a file the target's folder doesn't own, which is the
+          // stranding bug 0.213.0 fixed for new notes. Rehome first, exactly as
+          // the remote-send path does.
+          const outText = append.folder && append.folder !== submitFolder
+            ? await this.rehomeComposerAttachments(text, append.folder, submitFolder)
+            : text;
+          if (outText !== text) rehomed = outText;
+          if (await this.appendToTarget(append, outText)) unsent = null;
+          // Same reasoning as the create path below: whatever this compose staged
+          // now belongs to the note we just wrote into. Leaving the set populated
+          // would let a later send rehome those attachments out from under it.
+          // (0.653.11: only once it landed.)
+          if (unsent === null) this.composerCreatedAttachments.clear();
+          if (this.refocusComposerAfterSend()) this.composerInputEl?.focus();
+          return;
         }
-      } catch { /* ignore */ }
-      // 0.193.0: a block where EVERY line is a checkbox is a task LIST — split it
-      // into one task per line even when split-on-newlines is off, since a single
-      // note full of checkbox text is almost never the intent (setting-gated).
-      // 0.222.0: append mode short-circuits creation entirely — no split, no
-      // destination, no attachment rehoming (the target already lives here).
-      const append = this.appendTarget;
-      if (append) {
-        this.setAppendTarget(null);
-        // 0.225.0: an attachment staged in THIS composer lives in THIS folder's
-        // _attachments, but a cross-folder target lives elsewhere — the link
-        // would resolve to a file the target's folder doesn't own, which is the
-        // stranding bug 0.213.0 fixed for new notes. Rehome first, exactly as
-        // the remote-send path does.
-        const outText = append.folder && append.folder !== this.noteFolder
-          ? await this.rehomeComposerAttachments(text, append.folder)
+        const lineSplit = this.modeSplit ?? getSettings().splitOnLines;
+        const checkboxSplit = getSettings().splitCheckboxLines;
+        const allChecks = checkboxSplit && isAllCheckboxLines(text);
+        // 0.464.0 (/dump, user's call "split only the checkbox lines"): a note that
+        // MIXES prose and checkbox lines peels each checkbox out as its own task
+        // while consecutive prose lines stay grouped as one note. Only when
+        // line-splitting is OFF (with it on, every line already splits) and it isn't
+        // an all-checkbox block (that path splits per line as before).
+        const mixedChecks = checkboxSplit && !allChecks && !lineSplit && hasMixedCheckboxLines(text);
+        const split = lineSplit || allChecks || mixedChecks;
+        const dest = going.dest;
+        // 0.76.15: capture the cross-folder target (if any) before
+        // resetting. A remote destination creates the note in that
+        // folder without moving this view. 0.653.13: a local send whose tab
+        // moved to another folder meanwhile still goes to the folder it was
+        // typed in.
+        const destFolder = going.destFolder ?? (this.noteFolder !== submitFolder ? submitFolder : null);
+        const remote = !!destFolder && destFolder !== this.noteFolder;
+        const rehomeTo = going.destFolder && going.destFolder !== submitFolder ? going.destFolder : null;
+        this.nextDestination = null;
+        this.nextDestinationFolder = null;
+        this.nextDestinationLabel = null;
+        // autoSelectNewest only makes sense for LOCAL creates (the new
+        // row is in this view). Remote sends leave the local list alone.
+        this.autoSelectNewest = !remote;
+        this.scrollToBottomOnNextRender = !remote;
+        // 0.281.0 / 0.288.0 (teams): carry a reply link onto the new note. The
+        // payload is a `[[path|Title]]` wikilink plus a cached content blurb.
+        const replyPayload = going.reply ? this.buildReplyPayload(going.reply) : null;
+        const createOpts: { targetFolder: string; replyTo?: { link: string; blurb: string } } =
+          // 0.653.47 (review (m) r16 M1): always named, so a tab that switches folder mid-send can't take the rest along.
+          { targetFolder: destFolder ?? submitFolder, ...(replyPayload ? { replyTo: replyPayload } : {}) };
+        // 0.213.0: an attachment added from THIS folder's composer was already
+        // written to <this.noteFolder>/_attachments by importAttachment — that
+        // happens at drop/paste time, before the destination is known. If the
+        // send then goes somewhere else, the note lands in destFolder while its
+        // attachment stays behind, and deleting this folder breaks the note.
+        //
+        // Fix it HERE, at creation, because this is the one moment where the
+        // ownership question has an unambiguous answer: the attachment was just
+        // created for a note that does not exist yet, so it has exactly ONE
+        // referent and there is no competing claim to weigh. (The general
+        // shared-attachment case is genuinely unresolvable by rule and is
+        // handled by reporting, not moving — see rehomeStrayAttachments.)
+        const sendText = rehomeTo
+          ? await this.rehomeComposerAttachments(text, rehomeTo, submitFolder)
           : text;
-        await this.appendToTarget(append, outText);
-        // Same reasoning as the create path below: whatever this compose staged
-        // now belongs to the note we just wrote into. Leaving the set populated
-        // would let a later send rehome those attachments out from under it.
-        this.composerCreatedAttachments.clear();
-        if (this.refocusComposerAfterSend()) this.composerInputEl?.focus();
-        return;
-      }
-      const lineSplit = this.modeSplit ?? getSettings().splitOnLines;
-      const checkboxSplit = getSettings().splitCheckboxLines;
-      const allChecks = checkboxSplit && isAllCheckboxLines(text);
-      // 0.464.0 (/dump, user's call "split only the checkbox lines"): a note that
-      // MIXES prose and checkbox lines peels each checkbox out as its own task
-      // while consecutive prose lines stay grouped as one note. Only when
-      // line-splitting is OFF (with it on, every line already splits) and it isn't
-      // an all-checkbox block (that path splits per line as before).
-      const mixedChecks = checkboxSplit && !allChecks && !lineSplit && hasMixedCheckboxLines(text);
-      const split = lineSplit || allChecks || mixedChecks;
-      const dest = this.nextDestination;
-      // 0.76.15: capture the cross-folder target (if any) before
-      // resetting. A remote destination creates the note in that
-      // folder without moving this view.
-      const destFolder = this.nextDestinationFolder;
-      const remote = !!destFolder && destFolder !== this.noteFolder;
-      this.nextDestination = null;
-      this.nextDestinationFolder = null;
-      this.nextDestinationLabel = null;
-      // autoSelectNewest only makes sense for LOCAL creates (the new
-      // row is in this view). Remote sends leave the local list alone.
-      this.autoSelectNewest = !remote;
-      this.scrollToBottomOnNextRender = !remote;
-      // 0.281.0 / 0.288.0 (teams): carry a reply link onto the new note. The
-      // payload is a `[[path|Title]]` wikilink plus a cached content blurb.
-      const replyPayload = this.replyTarget ? this.buildReplyPayload(this.replyTarget) : null;
-      const createOpts: { targetFolder?: string; replyTo?: { link: string; blurb: string } } | undefined =
-        (remote || replyPayload)
-          ? { ...(remote ? { targetFolder: destFolder } : {}), ...(replyPayload ? { replyTo: replyPayload } : {}) }
-          : undefined;
-      // 0.213.0: an attachment added from THIS folder's composer was already
-      // written to <this.noteFolder>/_attachments by importAttachment — that
-      // happens at drop/paste time, before the destination is known. If the
-      // send then goes somewhere else, the note lands in destFolder while its
-      // attachment stays behind, and deleting this folder breaks the note.
-      //
-      // Fix it HERE, at creation, because this is the one moment where the
-      // ownership question has an unambiguous answer: the attachment was just
-      // created for a note that does not exist yet, so it has exactly ONE
-      // referent and there is no competing claim to weigh. (The general
-      // shared-attachment case is genuinely unresolvable by rule and is
-      // handled by reporting, not moving — see rehomeStrayAttachments.)
-      const sendText = remote && destFolder
-        ? await this.rehomeComposerAttachments(text, destFolder)
-        : text;
-      // Bind the parent ONCE, here at submit time. A split otherwise reads
-      // this.focusId on each per-note await, so navigating mid-paste reparents
-      // the remaining notes into whatever level you moved to (the "looks
-      // broken" bug). dest covers explicit/remote destinations; otherwise it's
-      // the level we're submitting from.
-      const parent = dest ?? this.focusId;
-      // 0.279.0: sending a fresh note from the composer ends any prior
-      // multi-selection — leaving N unrelated rows selected after creating a new
-      // note is stale context (createNoteUnder's render below paints the cleared
-      // state). (User: "select multiple notes and create a new note → deselect".)
-      if (this.selection.size) this.selection.clear();
-      if (split) {
-        const lines = mixedChecks ? splitCheckboxAware(sendText) : splitIntoChunks(sendText, getSettings().splitMode);
-        if (lines.length === 1) {
-          const nid = await this.createNoteUnder(lines[0], parent, createOpts);
+        if (sendText !== text) rehomed = sendText;
+        // Bind the parent ONCE, here at submit time. A split otherwise reads
+        // this.focusId on each per-note await, so navigating mid-paste reparents
+        // the remaining notes into whatever level you moved to (the "looks
+        // broken" bug). dest covers explicit/remote destinations; otherwise it's
+        // the level we're submitting from.
+        const parent = dest ?? focusAtSend;
+        // 0.279.0: sending a fresh note from the composer ends any prior
+        // multi-selection — leaving N unrelated rows selected after creating a new
+        // note is stale context (createNoteUnder's render below paints the cleared
+        // state). (User: "select multiple notes and create a new note → deselect".)
+        if (this.selection.size) this.selection.clear();
+        if (split) {
+          const lines = mixedChecks ? splitCheckboxAware(sendText) : splitIntoChunks(sendText, getSettings().splitMode);
+          if (lines.length === 1) {
+            const nid = await this.createNoteUnder(lines[0], parent, createOpts);
+            this.applyPendingBotToNoteId(nid);
+            if (nid !== null) unsent = null;
+          } else if (lines.length > 1) {
+            const failed = await this.createNotesBatch(lines, parent, createOpts, sendText, destFolder ?? submitFolder);
+            if (failed.length === 0) unsent = null;
+            else if (failed.length < lines.length) {
+              unsent = failed.join("\n\n");
+              unsentMessage = `${failed.length} of ${lines.length} notes weren't saved, so their text is back in the composer.`;
+            }
+          } else unsent = null;
+        } else {
+          const nid = await this.createNoteUnder(sendText, parent, createOpts);
           this.applyPendingBotToNoteId(nid);
-        } else if (lines.length > 1) {
-          await this.createNotesBatch(lines, parent, createOpts, sendText, remote ? destFolder : this.noteFolder);
+          if (nid !== null) unsent = null;
         }
-      } else {
-        const nid = await this.createNoteUnder(sendText, parent, createOpts);
-        this.applyPendingBotToNoteId(nid);
-      }
-      // 0.281.0 (teams): a reply is a one-shot — clear the reply target and its chip.
-      if (this.replyTarget) { this.replyTarget = null; this.refreshReplyChip(); }
-      // 0.213.0: this compose is over — whatever it staged now belongs to the
-      // note that was just created. Not clearing would let a stale path be
-      // treated as "staged by this composer" on a later send and get moved out
-      // from under the note now using it.
-      this.composerCreatedAttachments.clear();
-      this.refreshDupPanel(""); // 0.282.0 (teams): the composer emptied
-      // Keep focus in the composer so the user can keep typing without
-      // re-clicking — unless the user disabled this in settings.
-      if (this.refocusComposerAfterSend()) {
-        this.focusComposerOnNextRender = true;
-        // 0.76.15: remote sends already rendered inside createNoteUnder
-        // (before this flag was set), so restore focus directly.
-        if (remote) this.composerInputEl?.focus();
+        // 0.281.0 (teams): a reply is a one-shot — clear the reply target and its chip.
+        if (this.replyTarget) { this.replyTarget = null; this.refreshReplyChip(); }
+        // 0.213.0: this compose is over — whatever it staged now belongs to the
+        // note that was just created. Not clearing would let a stale path be
+        // treated as "staged by this composer" on a later send and get moved out
+        // from under the note now using it. (0.653.11: unless nothing was
+        // written — the staged files are still this composer's.)
+        if (unsent !== raw) this.composerCreatedAttachments.clear();
+        this.refreshDupPanel(""); // 0.282.0 (teams): the composer emptied
+        // Keep focus in the composer so the user can keep typing without
+        // re-clicking — unless the user disabled this in settings.
+        if (this.refocusComposerAfterSend()) {
+          this.focusComposerOnNextRender = true;
+          // 0.76.15: remote sends already rendered inside createNoteUnder
+          // (before this flag was set), so restore focus directly.
+          if (remote) this.composerInputEl?.focus();
+        }
+      } catch (e) {
+        console.error("[Stashpad] send failed", e);
+        notify(`Stashpad: the note couldn't be saved (${(e as Error).message}).`);
+      } finally {
+        if (unsent !== null) {
+          // 0.653.11 (M1): the attachments a cross-folder send moved are at
+          // their new paths now; put back text that links THERE.
+          if (rehomed !== null && unsent === raw) { const r = rehomed; unsent = raw.replace(text, () => r); }
+          this.restoreSendDestination(submitFolder, going);
+          await this.putBackUnsent(submitFolder, text, unsent, unsentMessage);
+        }
       }
     };
     // 0.267.10: on mobile, act on touchend rather than waiting for the click.
@@ -12868,6 +13319,7 @@ export class StashpadView extends ItemView {
     // with the menu still open). Cleared by the next press on the button; the
     // time cap covers a release that landed on the menu instead of the button.
     let holdFiredAt = 0;
+    this.composerSubmitFn = submit;
     sendBtn.onclick = (e) => {
       // Also keep the release click from bubbling: the menu reads a click that
       // reaches the document as "clicked outside" and closes itself.
@@ -12992,7 +13444,9 @@ export class StashpadView extends ItemView {
         }
         return;
       }
-      if (e.key === "Enter" && !e.isComposing) {
+      // 0.653.15 (review (m) r4 M4): WebKit (iPhone/iPad) sends the Enter
+      // that confirms an IME conversion with isComposing false, keyCode 229.
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
         const send = submitsOnEnter ? !e.shiftKey : e.shiftKey;
         if (send) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void submit(); }
       }
@@ -13352,18 +13806,21 @@ export class StashpadView extends ItemView {
     // so multiple rows' checkboxes never cross-map.
     const bodyEl = cb.closest(".stashpad-note-text") as HTMLElement | null;
     if (!bodyEl) return false;
-    const all = Array.from(bodyEl.querySelectorAll(".task-list-item-checkbox"));
+    // 0.653.58: an embedded note's checkboxes aren't lines of this one. A body
+    // put back from its HTML has that note's content NEXT to `.internal-embed`
+    // (a <div> can't be inside the <p>), so its own wrapper counts too.
+    const all = Array.from(bodyEl.querySelectorAll(".task-list-item-checkbox")).filter((x) => !x.closest(".internal-embed, .markdown-embed-content"));
     const ordinal = all.indexOf(cb);
-    if (ordinal < 0) return false;
     e.preventDefault();
     e.stopPropagation();
+    if (ordinal < 0) { notify("That checkbox is in an embedded note. Open that note to tick it."); return true; }
     // Optimistic flip (preventDefault cancelled the browser's own toggle) so the
     // check appears immediately; the async write reconciles to source truth.
     const optimistic = !cb.checked;
     cb.checked = optimistic;
     const li = cb.closest(".task-list-item") as HTMLElement | null;
     li?.toggleClass("is-checked", optimistic);
-    void this.writeBodyCheckboxToggle(node, ordinal, cb);
+    void this.writeBodyCheckboxToggle(node, ordinal, all.length, cb);
     return true;
   }
 
@@ -13371,38 +13828,21 @@ export class StashpadView extends ItemView {
    *  among the note body's task-list checkboxes (source order matches render
    *  order). Source is authoritative — the optimistic DOM flip is reconciled to
    *  whatever the file actually held. */
-  private async writeBodyCheckboxToggle(node: TreeNode, ordinal: number, cb: HTMLInputElement): Promise<void> {
+  private async writeBodyCheckboxToggle(node: TreeNode, ordinal: number, drawn: number, cb: HTMLInputElement): Promise<void> {
     const file = node.file;
     if (!file) return;
     const current = await this.app.vault.read(file);
     const split = this.splitFrontmatterForWrite(current, file.path);
     if (!split) return;
     const lines = split.body.split(/\r?\n/);
-    // A markdown task item: a list bullet (-, *, + or `1.`) then `[ ]`/`[x]`.
-    const re = /^(\s*(?:[-*+]|\d+[.)])\s+)\[([ xX])\](.*)$/;
-    // A `- [ ]` INSIDE a fenced code block renders as plain text (no checkbox
-    // input), so counting it here would make the ordinal drift from the DOM's.
-    // Track fences and skip their contents.
-    const fenceRe = /^\s*(```|~~~)/;
-    let inFence = false;
-    let seen = -1;
-    let lineIdx = -1;
-    let wasChecked = false;
-    for (let i = 0; i < lines.length; i++) {
-      if (fenceRe.test(lines[i])) { inFence = !inFence; continue; }
-      if (inFence) continue;
-      const m = re.exec(lines[i]);
-      if (!m) continue;
-      seen++;
-      if (seen === ordinal) {
-        lineIdx = i;
-        wasChecked = m[2].toLowerCase() === "x";
-        lines[i] = `${m[1]}[${wasChecked ? " " : "x"}]${m[3]}`;
-        break;
-      }
+    const hit = toggleTask(lines, ordinal, drawn);
+    if (!hit) { // couldn't map: leave the file alone, and the box as it was
+      if (cb.isConnected) { cb.checked = !cb.checked; (cb.closest(".task-list-item") as HTMLElement | null)?.toggleClass("is-checked", cb.checked); }
+      notify("Can't tell which line that checkbox is, so nothing was changed. Edit the note to tick it.");
+      return;
     }
-    if (lineIdx < 0) return; // couldn't map — leave the file untouched
-    const finalChecked = !wasChecked;
+    const lineIdx = hit.index, lineWas = lines[lineIdx], finalChecked = hit.checked;
+    lines[lineIdx] = hit.line;
     const newContent = split.fm + lines.join("\n");
     if (newContent === current) return;
     this.markBodySelfWrite(file.path);
@@ -13420,20 +13860,29 @@ export class StashpadView extends ItemView {
       li?.toggleClass("is-checked", finalChecked);
     }
     const folder = this.noteFolder;
-    const before = current;
-    const after = newContent;
-    const applyContent = async (content: string): Promise<void> => {
+    const lineNow = lines[lineIdx];
+    // 0.653.38 (review (p) r1 H1): only this line goes back. It used to write the
+    // whole note as it was before the tick, so a paragraph a teammate (or
+    // another tab) added since was gone, and so was any property changed since.
+    const swap = async (now: string, to: string, what: "undone" | "redone"): Promise<void> => {
       const f = this.fileForNote(node.id, file.path);
       if (!f) { notify("Can't undo — that note was moved or deleted."); return; }
+      let found = false;
       this.markBodySelfWrite(f.path);
-      await this.app.vault.modify(f, content);
+      await this.app.vault.process(f, (cur) => {
+        const s = this.splitFrontmatterForWrite(cur, f.path);
+        const body = s ? swapLine(s.body, lineIdx, now, to) : null;
+        found = body !== null;
+        return s && body !== null ? s.fm + body : cur;
+      });
+      if (!found) this.refuseUndo(`Nothing was ${what}: that checkbox's line has changed since.`);
       this.bodyRenderer.evict(f);
       this.debouncedRender();
     };
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: "Toggle checkbox",
-      undo: () => applyContent(before),
-      redo: () => applyContent(after),
+      undo: () => swap(lineNow, lineWas, "undone"),
+      redo: () => swap(lineWas, lineNow, "redone"),
     });
   }
 
@@ -14174,6 +14623,9 @@ export class StashpadView extends ItemView {
   private railModeOverride: RailMode | null = null;
   private onDocKeyDown = (e: KeyboardEvent): void => {
     if (!this.viewRoot.isConnected) return;
+    // Phase 2 (l) round 5, 0.653.5: the tree is another folder's for a moment
+    // (runUndoStep): no shortcut may act on it.
+    if (this.undoParkedFolder !== null) return;
     // Run when our Stashpad leaf is the active one, regardless of where focus
     // happens to live (chrome, viewRoot, an inner button, etc). This is what lets
     // space work right after tab activation, before the user has clicked in.
@@ -14207,24 +14659,29 @@ export class StashpadView extends ItemView {
     // VIEW-LEVEL global shortcuts (fire even from within the composer textarea):
     //   - toggleSplit / pickDestination / search affect view state, not list data,
     //     and users expect them to work while composing too.
-    if (matchBinding(e, b.toggleSplit)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.toggleSplit(); return; }
-    if (matchBinding(e, b.pickDestination)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.openDestinationPicker(); return; }
-    if (matchBinding(e, b.search)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.openSearchModal(); return; }
-    if (matchBinding(e, b.commandPalette)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.openStashpadCommandPalette(); return; }
-    if (matchBinding(e, b.lockSelection)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdLockSelection(); return; }
-    if (matchBinding(e, b.unlockAll)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdUnlockAll(); return; }
-    if (matchBinding(e, b.moveToArchive)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdMoveToArchive(); return; }
-    if (matchBinding(e, b.encryptDelete)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdEncryptDelete(); return; }
-    if (matchBinding(e, b.searchInParent)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.openSearchInParentModal(); return; }
-    if (matchBinding(e, b.findInList)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.toggleFindInList(); return; }
-    // Folder switch / .stash import-export bindings — fire from anywhere
-    // in the view (composer or list). Default chord is empty; user binds
-    // explicitly via settings. Listed here so a keybind set to
-    // exportStash etc. actually fires.
-    if (matchBinding(e, b.exportStash)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdExportStash(); return; }
-    if (matchBinding(e, b.importStash)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdImportStash(); return; }
-    if (matchBinding(e, b.pickFolder)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.cmdOpenFolderPicker(); return; }
-    if (matchBinding(e, b.cloneStashpadTab)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.cmdCloneStashpadTab(); return; }
+    // 0.653.55: except keys that type there: with one of these on X, or Shift+A,
+    // typing that letter ran it and the letter never arrived.
+    const typing = isTypingKey(e);
+    if (!typing) {
+      if (matchBinding(e, b.toggleSplit)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.toggleSplit(); return; }
+      if (matchBinding(e, b.pickDestination)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.openDestinationPicker(); return; }
+      if (matchBinding(e, b.search)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.openSearchModal(); return; }
+      if (matchBinding(e, b.commandPalette)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.openStashpadCommandPalette(); return; }
+      if (matchBinding(e, b.lockSelection)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdLockSelection(); return; }
+      if (matchBinding(e, b.unlockAll)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdUnlockAll(); return; }
+      if (matchBinding(e, b.moveToArchive)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdMoveToArchive(); return; }
+      if (matchBinding(e, b.encryptDelete)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdEncryptDelete(); return; }
+      if (matchBinding(e, b.searchInParent)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.openSearchInParentModal(); return; }
+      if (matchBinding(e, b.findInList)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.toggleFindInList(); return; }
+      // Folder switch / .stash import-export bindings — fire from anywhere
+      // in the view (composer or list). Default chord is empty; user binds
+      // explicitly via settings. Listed here so a keybind set to
+      // exportStash etc. actually fires.
+      if (matchBinding(e, b.exportStash)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdExportStash(); return; }
+      if (matchBinding(e, b.importStash)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); void this.cmdImportStash(); return; }
+      if (matchBinding(e, b.pickFolder)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.cmdOpenFolderPicker(); return; }
+      if (matchBinding(e, b.cloneStashpadTab)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.cmdCloneStashpadTab(); return; }
+    }
 
     const target = e.target as HTMLElement | null;
     const inTextInput = !!target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA");
@@ -14361,7 +14818,7 @@ export class StashpadView extends ItemView {
     // below it with the list-mutating shortcuts. It sat below, which meant the
     // one situation it exists for was the one situation it was discarded in.
     // Safe here because it only moves focus; it mutates nothing.
-    if (matchBinding(e, b.focusList)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.cmdFocusList(); return; }
+    if (!typing && matchBinding(e, b.focusList)) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); this.cmdFocusList(); return; }
 
     if (inInput) return;
 
@@ -15187,7 +15644,7 @@ export class StashpadView extends ItemView {
       // Undo = unlock (decrypt) the just-locked bundles; redo = re-lock. A
       // re-lock mints a NEW blob path, so update each item's blob for the next undo.
       const folder = this.noteFolder;
-      this.plugin.getUndoStack(folder).push({
+      this.pushUndo(folder, {
         label: `Lock ${locked} stash${locked === 1 ? "" : "es"}`,
         undo: async () => { for (const it of lockedItems) { try { await this.plugin.unlockBundleAt(it.blob, { silent: true }); } catch { /* leave the rest */ } } this.render(); },
         redo: async () => { for (const it of lockedItems) { const rr = await this.plugin.lockNoteSubtree(folder, it.rootId, it.prevSibling, { silent: true, hideTitle: opts.hideName }); if (rr) it.blob = rr.blobPath; } this.render(); },
@@ -15251,7 +15708,7 @@ export class StashpadView extends ItemView {
       if (moves.length > 0) for (const rt of roots0) await this.log.append({ type: "archive", id: rt.id, payload: { to: cleanDest, encrypted: false } });
       const nm = cleanDest.split("/").pop() || cleanDest;
       this.plugin.notifications.show({ message: `Moved ${moves.length} note${moves.length === 1 ? "" : "s"} → plaintext archive “${nm}” (de-indexed, not encrypted). Undo to bring ${moves.length === 1 ? "it" : "them"} back.`, kind: "success", category: "system", folder: src, actions: [{ label: "All archived", onClick: () => void openAggregateView(this.plugin, "archived") }] });
-      this.plugin.getUndoStack(src).push({
+      this.pushUndo(src, {
         label: `Archive (plaintext, ${roots0.length})`,
         undo: async () => { for (const m of moves) { const fl = this.app.vault.getAbstractFileByPath(m.to); if (fl instanceof TFile) { try { await this.app.fileManager.renameFile(fl, m.from); } catch (e) { console.warn("[Stashpad] plaintext archive undo failed", m.to, e); } } } this.tree.rebuild(src); this.render(); },
         // 0.140.9: re-apply the archive move on redo. Without a redo the entry
@@ -15290,7 +15747,7 @@ export class StashpadView extends ItemView {
     this.selection.clear(); this.lastSelected = null; this.tree.rebuild(src); this.render();
     const name = dest.split("/").pop() || dest;
     this.plugin.notifications.show({ message: `Archived ${blobs.length} note${blobs.length === 1 ? "" : "s"} → “${name}”. Undo to bring ${blobs.length === 1 ? "it" : "them"} back.`, kind: "success", category: "system", folder: src, actions: [{ label: "All archived", onClick: () => void openAggregateView(this.plugin, "archived") }] });
-    this.plugin.getUndoStack(src).push({
+    this.pushUndo(src, {
       label: `Archive (${blobs.length})`,
       undo: async () => {
         // Restore the blobs back to the SOURCE folder (not the archive folder).
@@ -15389,7 +15846,7 @@ export class StashpadView extends ItemView {
     if (blobs.length === 0) return;
     this.selection.clear(); this.lastSelected = null; this.tree.rebuild(folder); this.render();
     this.plugin.notifications.show({ message: `Securely deleted ${this.deletedCountPhrase(blobs.length, noteTotal)} → encrypted trash. Undo to bring ${noteTotal === 1 ? "it" : "them"} back.`, kind: "success", category: "system", folder, actions: [{ label: "Open Trash", onClick: () => this.plugin.openEncryptedTrash() }] });
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Secure delete (${noteTotal})`,
       undo: async () => {
         // 0.140.2: keep the ones that failed to restore so undo is retryable.
@@ -15455,7 +15912,7 @@ export class StashpadView extends ItemView {
     if (blobs.length === 0) return;
     this.selection.clear(); this.lastSelected = null; this.tree.rebuild(folder); this.render();
     this.plugin.notifications.show({ message: `Deleted ${this.deletedCountPhrase(blobs.length, noteTotal)} → Trash. Undo to bring ${noteTotal === 1 ? "it" : "them"} back.`, kind: "success", category: "system", folder, actions: [{ label: "Open Trash", onClick: () => this.plugin.openEncryptedTrash() }] });
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Delete (${noteTotal})`,
       undo: async () => {
         const failed: string[] = [];
@@ -15583,6 +16040,22 @@ export class StashpadView extends ItemView {
 
   /** Single writer for the append target so the persisted copy can never drift
    *  from the in-memory one. */
+  /** Phase 2 (m) round 2, 0.653.11 (M1): a send that didn't (fully) land
+   *  gets its destination back, while this tab still shows the folder it was
+   *  typed in and nothing new was picked meanwhile. */
+  private restoreSendDestination(folder: string, g: { append: AppendTarget | null; dest: StashpadId | null; destFolder: string | null; destLabel: string | null; reply: { id: StashpadId; title: string; path: string } | null }): void {
+    const clean = (f: string) => f.replace(/\/+$/, "");
+    if (this.viewClosed || clean(this.noteFolder) !== clean(folder)) return;
+    if (g.append && !this.appendTarget && !this.nextDestination) this.setAppendTarget(g.append);
+    else if (g.dest && !this.nextDestination && !this.appendTarget) {
+      this.nextDestination = g.dest;
+      this.nextDestinationFolder = g.destFolder;
+      this.nextDestinationLabel = g.destLabel;
+      this.refreshDestButton();
+    }
+    if (g.reply && !this.replyTarget) { this.replyTarget = g.reply; this.refreshReplyChip(); }
+  }
+
   private setAppendTarget(t: AppendTarget | null): void {
     this.appendTarget = t;
     const all = { ...(this.plugin.settings.draftAppendTargets ?? {}) };
@@ -15693,35 +16166,27 @@ export class StashpadView extends ItemView {
       });
       return false;
     }
-    const before = await this.app.vault.read(file);
-    let after: string;
-    if (target.mode === "prepend") {
-      // Insert AFTER the frontmatter block, never before it — a note whose file
-      // starts with anything but `---` loses its frontmatter entirely. Measured
-      // from the metadata cache when available, with a conservative regex
-      // fallback; if neither finds a block, treat the whole file as body.
-      const fmPos = this.app.metadataCache.getFileCache(file)?.frontmatterPosition;
-      let cut = 0;
-      if (fmPos) cut = fmPos.end.offset + 1;
-      else {
-        const m = /^---\r?\n[\s\S]*?\r?\n---\r?\n/.exec(before);
-        if (m) cut = m[0].length;
-      }
-      const head = before.slice(0, cut);
-      const body = before.slice(cut).replace(/^\r?\n+/, "");
-      after = `${head}${text}\n\n${body}`;
-    } else {
-      const sep = before.endsWith("\n") ? "" : "\n";
-      after = `${before}${sep}\n${text}\n`;
+    // 0.653.43 (review (m) r14 M2): prepending goes AFTER the frontmatter block,
+    // found in the text being written (see prependToBody), in one read + write.
+    let before = "", after: string | null = "";
+    await this.app.vault.process(file, (raw) => {
+      before = raw;
+      after = target.mode === "prepend" ? prependToBody(raw, text)
+        : `${raw}${raw.endsWith("\n") ? "" : "\n"}\n${text}\n`;
+      return after ?? raw;
+    });
+    const written = after as string | null; // set inside the callback, which TypeScript can't see
+    if (written === null) {
+      notify(`Nothing was added to “${target.label}”: its properties block has no closing "---". Fix it in Obsidian's editor first. Your text is still here.`, 10000);
+      return false;
     }
-    await this.app.vault.modify(file, after);
     // 0.226.0: re-slug here rather than relying on onFileModify. That handler
     // early-returns for paths outside THIS view's noteFolder, so a cross-folder
     // write never got slug handling and left the filename describing a first
     // line that had been replaced. Doing it inline also covers the same-folder
     // case immediately instead of on the 30s debounce. No-ops when the name
     // already matches, which is every ordinary append.
-    await this.reslugFile(file, this.stripFrontmatter(after));
+    await this.reslugFile(file, this.stripFrontmatter(written));
     // 0.523.1: where the note sits NOW, as far as this undo entry knows. The
     // write above and every undo/redo below re-slug the filename when the first
     // line changes, so each step records where it left the file for the next.
@@ -15751,7 +16216,7 @@ export class StashpadView extends ItemView {
         kind: "success", category: "system", folder: this.noteFolder,
       });
     }
-    this.plugin.getUndoStack(this.noteFolder).push({
+    this.pushUndo(this.noteFolder, {
       label: `${verb} to "${where}"`,
       // Undo/redo re-slug too, or the filename keeps describing the reverted
       // first line. Then record the file's new path for the next step:
@@ -15760,9 +16225,15 @@ export class StashpadView extends ItemView {
       // path when the rename was skipped or failed.
       // (Before 0.523.1 these also tried an id lookup first, but with its
       // arguments swapped it never matched anything, so it was dropped.)
+      // 0.653.30 (review (m) r8 M2): both replace the whole file, so they
+      // refuse when the note changed since (an edit in another folder, the
+      // editor, sync) — that edit and its frontmatter were silently lost.
       undo: async () => {
         const f = resolve();
         if (f) {
+          if (noteEditedSince(await this.app.vault.read(f), written)) {
+            this.refuseUndo(`Nothing was undone: “${where}” has changed since the ${verb.toLowerCase()}, and undoing would put its older text back over the change.`);
+          }
           await this.app.vault.modify(f, before);
           await this.reslugFile(f, this.stripFrontmatter(before));
           curPath = f.path;
@@ -15771,8 +16242,11 @@ export class StashpadView extends ItemView {
       redo: async () => {
         const f = resolve();
         if (f) {
-          await this.app.vault.modify(f, after);
-          await this.reslugFile(f, this.stripFrontmatter(after));
+          if (noteEditedSince(await this.app.vault.read(f), before)) {
+            this.refuseUndo(`Nothing was redone: “${where}” has changed since, and redoing would put the earlier text back over the change.`);
+          }
+          await this.app.vault.modify(f, written);
+          await this.reslugFile(f, this.stripFrontmatter(written));
           curPath = f.path;
         }
       },
@@ -16381,7 +16855,7 @@ export class StashpadView extends ItemView {
       return;
     }
     const outdentFolder = this.noteFolder;
-    this.plugin.getUndoStack(outdentFolder).push({
+    this.pushUndo(outdentFolder, {
       label: `Outdent (${moved.length})`,
       undo: async () => {
         for (const p of priorParents) {
@@ -16517,7 +16991,7 @@ export class StashpadView extends ItemView {
           // above refreshes the model the repaint reads from.
           this.repaintRowColors();
         };
-        this.plugin.getUndoStack(undoFolder).push({
+        this.pushUndo(undoFolder, {
           label: priors.length === 1 ? "Color change" : `Color change (${priors.length})`,
           undo: () => applyColors(priors.map((p) => ({ id: p.id, path: p.path, col: p.was }))),
           redo: () => applyColors(priors.map((p) => ({ id: p.id, path: p.path, col: newColor }))),
@@ -16692,17 +17166,14 @@ export class StashpadView extends ItemView {
     // for this; replicate by creating intermediates if missing).
     await this.ensureFolder(targetDir);
 
+    // Version history follows each file by itself (main.ts's rename handler,
+    // 0.653.48), on Undo and Redo as well.
     // Execute plan: renameFile + frontmatter update for roots.
     for (const p of plan) {
       try {
         await this.app.fileManager.renameFile(p.file, p.newPath);
         if (p.isRoot) {
           await this.app.fileManager.processFrontMatter(p.file, (fm) => { fm.parent = newParentId; });
-        }
-        // 0.339.0: carry the note's version history to the new folder.
-        if (this.plugin.settings.enableNoteHistory) {
-          const fromFolder = p.oldPath.slice(0, p.oldPath.lastIndexOf("/"));
-          void this.plugin.history.moveTo(fromFolder, targetDir, p.id);
         }
         await this.log.append({
           type: "parent_change", id: p.id,
@@ -16755,7 +17226,7 @@ export class StashpadView extends ItemView {
     // original TreeNodes, still resolvable for titles.
     const titleSummary = this.titleList(sources);
     // Source view loses these notes; rebuild + render.
-    this.tree.rebuild(this.noteFolder);
+    this.tree.rebuild(this.treeFolder);
     // 0.59.0: cross-folder move notice gets a Jump-to-destination action
     // (intra-folder moves already had one). Action switches THIS view
     // to the target folder + navigates to the new parent (or Home when
@@ -16790,37 +17261,84 @@ export class StashpadView extends ItemView {
     const intoSecure = (paths: string[]): void => {
       if (paths.some((x) => this.plugin.secureFolderOf(x))) throw new Error("The folder these notes would go into is a secure folder now, and they would be plain notes in it, so nothing was changed.");
     };
-    this.plugin.getUndoStack(this.noteFolder).push({
+    // Phase 2 (l) round 2, 0.653.1: Undo and Redo found each note by the path
+    // the move gave it and skipped one that wasn't there. Editing a moved
+    // note's first line renames its file, so that note stayed put while its
+    // children moved back without it (and a note added under a moved one was
+    // left behind with a parent in the other folder). Now each note is found
+    // by its id in the folder it was moved to, and the step is refused,
+    // changing nothing, when one can't be found, a note was added under them,
+    // or a file name it goes back to is taken. A root's parent is put back
+    // only if it is still the one the move gave it.
+    const dirOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+    const parentIs = (v: unknown, want: StashpadId | null): boolean => (readId(v) ?? ROOT_ID) === (want ?? ROOT_ID);
+    const planIds = new Set(plan.map((p) => String(p.id)));
+    const locate = (verb: string, side: "old" | "new"): { p: Plan; f: TFile; to: string }[] => {
+      // Where each note should be now; a file at exactly that path wins over
+      // another file in the same folder carrying the same id.
+      const expectAt = new Map(plan.map((p) => [String(p.id), side === "new" ? p.newPath : p.oldPath]));
+      const dirs = new Set([...expectAt.values()].map(dirOf));
+      const byId = new Map<string, TFile>();
+      let added = 0;
+      for (const f of this.app.vault.getMarkdownFiles()) {
+        if (!dirs.has(dirOf(f.path))) continue;
+        const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
+        const id = readId(fm?.id);
+        if (!id) continue;
+        if (planIds.has(id)) {
+          if (!byId.has(id) || f.path === expectAt.get(id)) byId.set(id, f);
+        } else {
+          const par = readId(fm?.parent);
+          if (par && planIds.has(par)) added++;
+        }
+      }
+      const out: { p: Plan; f: TFile; to: string }[] = [];
+      let missing = 0, taken = 0;
+      for (const p of plan) {
+        const f = byId.get(String(p.id));
+        if (!f) { missing++; continue; }
+        const to = side === "new" ? p.oldPath : p.newPath;
+        const there = this.app.vault.getAbstractFileByPath(to);
+        if (there && there !== f) taken++;
+        out.push({ p, f, to });
+      }
+      const where = (side === "new" ? targetDir : sourceFolder).split("/").pop() || "the folder";
+      const reasons: string[] = [];
+      if (missing) reasons.push(`${missing} of the moved note${missing === 1 ? " isn't" : "s aren't"} in "${where}" any more`);
+      if (added) reasons.push(`${added} note${added === 1 ? " was" : "s were"} added under them in "${where}"`);
+      if (taken) reasons.push(`${taken} file name${taken === 1 ? " they'd" : "s they'd"} go back to ${taken === 1 ? "is" : "are"} taken`);
+      if (reasons.length) this.refuseUndo(`Nothing was ${verb}: ${reasons.join(", ")}.`);
+      return out;
+    };
+    this.pushUndo(this.noteFolder, {
       label: `Cross-Stashpad move (${plan.length})`,
       undo: async () => {
         intoSecure(plan.map((p) => p.oldPath));
-        for (const p of plan) {
-          const f = this.app.vault.getAbstractFileByPath(p.newPath) as TFile | null;
-          if (!f) continue;
+        const moves = locate("undone", "new");
+        for (const { p, f, to } of moves) {
           try {
-            await this.app.fileManager.renameFile(f, p.oldPath);
+            await this.app.fileManager.renameFile(f, to);
             if (p.isRoot) {
-              await this.app.fileManager.processFrontMatter(f, (fm) => { fm.parent = p.oldParent; });
+              await this.app.fileManager.processFrontMatter(f, (fm) => { if (parentIs(fm.parent, newParentId)) fm.parent = p.oldParent; });
             }
-          } catch { /* ignore */ }
+          } catch (e) { console.warn("[Stashpad] cross-folder move undo: couldn't move back", f.path, e); }
         }
-        this.tree.rebuild(this.noteFolder);
+        this.tree.rebuild(this.treeFolder);
         this.render();
         repairMovedLinks();
       },
       redo: async () => {
         intoSecure(plan.map((p) => p.newPath));
-        for (const p of plan) {
-          const f = this.app.vault.getAbstractFileByPath(p.oldPath) as TFile | null;
-          if (!f) continue;
+        const moves = locate("redone", "old");
+        for (const { p, f, to } of moves) {
           try {
-            await this.app.fileManager.renameFile(f, p.newPath);
+            await this.app.fileManager.renameFile(f, to);
             if (p.isRoot) {
-              await this.app.fileManager.processFrontMatter(f, (fm) => { fm.parent = newParentId; });
+              await this.app.fileManager.processFrontMatter(f, (fm) => { if (parentIs(fm.parent, p.oldParent)) fm.parent = newParentId; });
             }
-          } catch { /* ignore */ }
+          } catch (e) { console.warn("[Stashpad] cross-folder move redo: couldn't move", f.path, e); }
         }
-        this.tree.rebuild(this.noteFolder);
+        this.tree.rebuild(this.treeFolder);
         this.render();
         repairMovedLinks();
       },
@@ -17052,6 +17570,9 @@ export class StashpadView extends ItemView {
     const deletedSnap = await this.snapshotNotes(targets.slice(1), false);
     // Capture parent reassignments so we can undo them.
     const reassignments: { childId: StashpadId; childPath: string; oldParent: StashpadId | null; newParent: StashpadId }[] = [];
+    // Phase 2 (l), 0.653.0: a child's parent as the Undo / Redo finds it (a
+    // missing or null parent and ROOT_ID both mean Home, as in changeParent).
+    const parentIs = (v: unknown, want: StashpadId | null): boolean => (readId(v) ?? ROOT_ID) === (want ?? ROOT_ID);
     // 0.435.0: notes that REPLY to a merged-away note would be orphaned (their
     // replyTo points at a trashed note). Re-point them at the kept note instead,
     // so the conversation survives the merge. Built vault-wide (a reply can live
@@ -17096,9 +17617,15 @@ export class StashpadView extends ItemView {
     // that still exist, so one entry is correct whether the loop finishes or stops
     // halfway.
     const folder = this.noteFolder;
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Merge ${targets.length} notes`,
       undo: async () => {
+        // Phase 2 (l), 0.653.0: asked before any step. The kept note's
+        // pre-merge text went back over it whatever happened since, so an
+        // edit made to the merged note (or synced in) was lost.
+        if (await this.notesChangedSince([{ id: oldest.id, path: oldestPath, content: newOldestContent }])) {
+          this.refuseUndo(`Nothing was undone: the merged note "${this.titleForNode(oldest)}" has changed since the merge, and undoing would put its older text back over the change. Copy the change somewhere first if you still want to undo the merge.`);
+        }
         // Restore the deleted siblings first (children may need to be re-parented to them).
         // 0.56.9: pass the full set of merged ids so restoreSnapshots
         // selects + scrolls to all of them (cursor lands on the topmost
@@ -17107,10 +17634,11 @@ export class StashpadView extends ItemView {
         // Revert the kept (oldest) note's body.
         const f = this.fileForNote(oldest.id, oldestPath);
         if (f) await this.app.vault.modify(f, oldestOriginal);
-        // Restore each child's parent.
+        // Restore each child's parent. Phase 2 (l), 0.653.0: only where the
+        // merge's own move still holds, not over a move made since.
         for (const r of reassignments) {
           const cf = this.fileForNote(r.childId, r.childPath);
-          if (cf) await this.app.fileManager.processFrontMatter(cf, (fm) => { fm.parent = r.oldParent; });
+          if (cf) await this.app.fileManager.processFrontMatter(cf, (fm) => { if (parentIs(fm.parent, r.newParent)) fm.parent = r.oldParent; });
         }
         // 0.435.0: restore the inbound replies' original reply targets.
         for (const rp of replyRepoints) {
@@ -17125,6 +17653,25 @@ export class StashpadView extends ItemView {
         this.render({ kind: "follow-cursor" });
       },
       redo: async () => {
+        // Phase 2 (l), 0.653.0: the Undo put the kept note's old text and the
+        // merged-away notes back; a Redo writes over the first and trashes the
+        // rest, so a change made to any of them since is asked about first.
+        const changed = await this.notesChangedSince([{ id: oldest.id, path: oldestPath, content: oldestOriginal }, ...deletedSnap.notes]);
+        if (changed) {
+          this.refuseUndo(`Nothing was redone: ${changed === 1 ? "a note the merge" : `${changed} notes the merge`} would write over or trash again ${changed === 1 ? "has" : "have"} changed since the Undo.`);
+        }
+        // Phase 2 (l) round 4, 0.653.3: notesChangedSince ignores Stashpad's
+        // background keys (`children` among them), and the Redo re-applies
+        // only the recorded child moves, so a note put under a merged-away
+        // note after the Undo was left pointing at a trashed parent. Count
+        // the merged-away notes' children that the merge didn't move (and
+        // that aren't themselves merged away) and refuse on any.
+        {
+          const awayIds = new Set(targets.slice(1).map((t) => t.id));
+          const moved = new Set(reassignments.map((r) => r.childId));
+          const added = [...awayIds].reduce((n, id) => n + this.tree.getChildren(id).filter((c) => !moved.has(c.id) && !awayIds.has(c.id)).length, 0);
+          if (added) this.refuseUndo(`Nothing was redone: ${added === 1 ? "a note was" : `${added} notes were`} put under the merged notes since the Undo, and redoing would trash ${added === 1 ? "its" : "their"} parent. Move ${added === 1 ? "it" : "them"} first.`);
+        }
         // Re-trash the merged-away notes.
         await this.trashNotesAndAttachments(deletedSnap);
         // Re-write the kept note.
@@ -17136,7 +17683,7 @@ export class StashpadView extends ItemView {
           // Use the recorded destination, NOT oldest.id — the kept note (if it
           // was a child of a merged-away target) was reparented to that target's
           // parent, so replaying oldest.id here would write parent:<self>. 0.140.9
-          if (cf) await this.app.fileManager.processFrontMatter(cf, (fm) => { fm.parent = r.newParent; });
+          if (cf) await this.app.fileManager.processFrontMatter(cf, (fm) => { if (parentIs(fm.parent, r.oldParent)) fm.parent = r.newParent; });
         }
         // 0.435.0: re-apply the inbound-reply repoints to the kept note.
         for (const rp of replyRepoints) {
@@ -17154,6 +17701,16 @@ export class StashpadView extends ItemView {
     if (targets.length >= OPTIMISTIC_ROWS && this.listEl) {
       for (let i = 1; i < targets.length; i++) this.listEl.querySelector<HTMLElement>(`.stashpad-note[data-id="${targets[i].id}"]`)?.addClass("is-vanishing");
     }
+    // Phase 2 (l) round 2, 0.653.1: where a child moves when it can't go under
+    // the kept note: the merged-away note's nearest ancestor that isn't itself
+    // being merged away (its own parent may be trashed in this same merge).
+    const mergedAwayIds = new Set(targets.slice(1).map((x) => x.id));
+    const upFrom = (n: TreeNode): StashpadId => {
+      let p: StashpadId = n.parent ?? ROOT_ID;
+      const seen = new Set<StashpadId>();
+      while (p !== ROOT_ID && mergedAwayIds.has(p) && !seen.has(p)) { seen.add(p); p = this.tree.get(p)?.parent ?? ROOT_ID; }
+      return p;
+    };
     try {
     for (let i = 1; i < targets.length; i++) {
       const t = targets[i];
@@ -17164,9 +17721,17 @@ export class StashpadView extends ItemView {
         // be re-parented to itself (changeParent refuses) — move it up to the
         // merged-away note's own parent instead. Record ONLY moves that actually
         // happened, else redo would replay a refused move as parent:<self>. 0.140.9
-        const dest = c.id === oldest.id ? (t.parent ?? ROOT_ID) : oldest.id;
-        const moved = await this.changeParent(c, dest, { record: false });
-        if (moved && c.file) reassignments.push({ childId: c.id, childPath: c.file.path, oldParent, newParent: dest });
+        // Phase 2 (l) round 2, 0.653.1: the same when the kept note is further
+        // down this child's subtree (A → X → B, merging A into B): X under B
+        // would be a loop, so changeParent refused it, showed its swap offer,
+        // and A was trashed anyway, leaving X (and B under it) with a parent
+        // that no longer existed.
+        const dest = (c.id === oldest.id || this.isDescendant(oldest.id, c.id)) ? upFrom(t) : oldest.id;
+        const moved = await this.changeParent(c, dest, { record: false, quiet: true });
+        // A child that didn't move would be orphaned by trashing t: stop here
+        // (the catch below says so; the undo entry backs out what happened).
+        if (!moved) throw new Error(`"${this.titleForNode(c)}" couldn't be moved out of "${this.titleForNode(t)}", so "${this.titleForNode(t)}" wasn't deleted`);
+        if (c.file) reassignments.push({ childId: c.id, childPath: c.file.path, oldParent, newParent: dest });
       }
       // 0.435.0: re-point inbound replies from this merged-away note to the kept note.
       for (const r of replyIdx.get(t.file.path) ?? []) {
@@ -17210,7 +17775,7 @@ export class StashpadView extends ItemView {
       affectedIds: targets.map((t) => t.id),
       folder: this.noteFolder,
     });
-    this.tree.rebuild(this.noteFolder);
+    this.tree.rebuild(this.treeFolder);
     this.render({ kind: "follow-cursor" });
     {
       const keptId = oldest.id;
@@ -17316,77 +17881,75 @@ export class StashpadView extends ItemView {
   async cmdSkipOccurrence(node?: TreeNode): Promise<void> {
     const targets = node ? [node] : this.getActionTargets();
     const skipped: Array<{ title: string; when: number }> = [];
-    // 0.474.3: capture EVERY field the skip mutates — not just `due` — so undo is
-    // exact. Skipping a task that was already `missed`/`completed` clears those
-    // flags; a partial undo (due only) would silently drop them.
-    const prior: Array<{ path: string; due: unknown; completed: unknown; missed: unknown; missedAt: unknown }> = [];
+    // 0.653.20 (review (o) r6 M1): undo / redo put back only keys still as the
+    // skip left them (restoreKeys), read inside the write, and find the note by
+    // id (it may have re-slugged). Redo writes the exact due the skip wrote, so
+    // a date-only due stays date-only.
+    const KEYS = ["due", "completed", "completedAt", "missed", "missedAt", REPEAT_DAY_KEY];
+    const prior: Array<{ id: StashpadId; path: string; before: FmSnap; wrote: FmSnap }> = [];
+    let finished = 0;
     for (const t of targets) {
       if (!t.file) continue;
       const fm = this.app.metadataCache.getFileCache(t.file)?.frontmatter;
-      const rec = parseRecurrence(fm?.repeat as string | undefined);
-      if (!rec) continue;
       const oldDue = fm?.due != null ? parseDueString(String(fm.due)) : NaN;
-      const next = nextDueOnComplete(rec, Number.isFinite(oldDue) ? oldDue : null, Date.now());
-      prior.push({ path: t.file.path, due: fm?.due, completed: fm?.completed, missed: fm?.missed, missedAt: fm?.missedAt });
+      const { rec } = recurrenceFor(fm?.repeat as string | undefined, fm, Number.isFinite(oldDue) ? oldDue : null);
+      if (!rec) continue;
+      let before: FmSnap = {}, wrote: FmSnap = {}, done = false, next = NaN;
       this.markFmSelfWrite(t.file.path);
       await this.app.fileManager.processFrontMatter(t.file, (m) => {
-        m.due = nextDueValue(fm?.due, next); // 0.546.2: date-only stays date-only
+        // 0.653.20 (review (o) r6 M1): a finished or missed occurrence is left
+        // alone. Skipping it reopened it at its successor's due, next to the
+        // successor its completion had already made (two open copies).
+        if (m.completed === true) { done = true; return; }
+        const cur = m.due != null ? parseDueString(String(m.due)) : NaN;
+        const r2 = recurrenceFor(m.repeat as string | undefined, m, Number.isFinite(cur) ? cur : null);
+        if (!r2.rec) return;
+        before = snapKeys(m, KEYS);
+        next = nextDueOnComplete(r2.rec, Number.isFinite(cur) ? cur : null, Date.now());
+        m.due = nextDueValue(m.due, next, r2.rec.timed); // 0.546.2: date-only stays date-only
+        stampRepeatDay(m, r2.anchorDay, next); // 0.653.12: month-end anchor
         // Skipping is not completing, and not a miss — it's a deliberate pass.
-        delete m.completed;
         delete m.missed;
         delete m.missedAt;
+        wrote = snapKeys(m, KEYS);
       });
+      if (done) { finished++; continue; }
+      if (!Number.isFinite(next)) continue;
+      prior.push({ id: t.id, path: t.file.path, before, wrote });
       skipped.push({ title: this.titleForNode(t), when: next });
     }
-    if (!skipped.length) { notify("Nothing to skip — select a repeating task."); return; }
-    this.tree.rebuild(this.noteFolder);
+    if (!skipped.length) {
+      notify(finished ? "Nothing to skip: a finished or missed occurrence isn't skipped (its next one is already there)." : "Nothing to skip — select a repeating task.");
+      return;
+    }
+    this.tree.rebuild(this.treeFolder);
     this.render();
     this.plugin.notifications.show({
-      message: skipped.length === 1
+      message: (skipped.length === 1
         ? `⏭️ Skipped “${skipped[0].title}” → next on ${formatDateTime(skipped[0].when, this.plugin.settings)}.`
-        : `⏭️ Skipped ${skipped.length} repeating tasks to their next occurrence.`,
+        : `⏭️ Skipped ${skipped.length} repeating tasks to their next occurrence.`)
+        + (finished ? ` ${finished} finished or missed ${finished === 1 ? "one was" : "ones were"} left as ${finished === 1 ? "it is" : "they are"}.` : ""),
       kind: "success", category: "system", folder: this.noteFolder,
     });
     const folder = this.noteFolder;
-    this.plugin.getUndoStack(folder).push({
+    const run = async (back: boolean): Promise<void> => {
+      let kept = 0;
+      for (const p of prior) {
+        const f = this.fileForNote(p.id, p.path);
+        if (!f) continue;
+        this.markFmSelfWrite(f.path);
+        await this.app.fileManager.processFrontMatter(f, (m) => {
+          if (restoreKeys(m, KEYS, back ? p.before : p.wrote, back ? p.wrote : p.before).length) kept++;
+        });
+      }
+      if (kept) notify(`${back ? "Undo" : "Redo"} kept ${kept === 1 ? "a change" : `${kept} changes`} made since.`);
+      this.tree.rebuild(folder);
+      this.render();
+    };
+    this.pushUndo(folder, {
       label: `Skip occurrence (${skipped.length})`,
-      undo: async () => {
-        const restore = (m: Record<string, unknown>, key: string, val: unknown): void => {
-          if (val === undefined) delete m[key]; else m[key] = val;
-        };
-        for (const p of prior) {
-          const f = this.app.vault.getAbstractFileByPath(p.path) as TFile | null;
-          if (!f) continue;
-          this.markFmSelfWrite(p.path);
-          await this.app.fileManager.processFrontMatter(f, (m) => {
-            // Restore EVERY field the skip touched to exactly its pre-skip value.
-            restore(m, "due", p.due);
-            restore(m, "completed", p.completed);
-            restore(m, "missed", p.missed);
-            restore(m, "missedAt", p.missedAt);
-          });
-        }
-        this.tree.rebuild(folder);
-        this.render();
-      },
-      // 0.474.1: redo re-applies the skip (undo/redo parity — the command had
-      // only an undo before). `prior` and `skipped` are pushed in lockstep, so
-      // prior[i].path ↔ skipped[i].when.
-      redo: async () => {
-        for (let i = 0; i < prior.length; i++) {
-          const f = this.app.vault.getAbstractFileByPath(prior[i].path) as TFile | null;
-          if (!f) continue;
-          this.markFmSelfWrite(prior[i].path);
-          await this.app.fileManager.processFrontMatter(f, (m) => {
-            m.due = new Date(skipped[i].when).toISOString();
-            delete m.completed;
-            delete m.missed;
-            delete m.missedAt;
-          });
-        }
-        this.tree.rebuild(folder);
-        this.render();
-      },
+      undo: () => run(true),
+      redo: () => run(false),
     });
   }
 
@@ -17396,7 +17959,18 @@ export class StashpadView extends ItemView {
   cmdImportText(): void {
     const focus = this.focusId && this.focusId !== ROOT_ID ? this.tree.get(this.focusId) : null;
     const dest = focus ? `“${this.titleForNode(focus)}”` : `“${this.noteFolder}” (home)`;
-    const run = (notes: ImportNote[]) => this.runTextImport(notes);
+    // 0.653.37 (review (n) r10 M2): the place named above, however long the
+    // importer stays open and wherever this tab goes meanwhile. Files and
+    // folders keep their object through a rename, so a renamed one still counts.
+    const folder = this.noteFolder;
+    const dir = this.app.vault.getAbstractFileByPath(folder);
+    const under = focus?.file ?? null;
+    const run = async (notes: ImportNote[]): Promise<number> => {
+      const at = dir ? dir.path : folder;
+      if (dir && this.app.vault.getAbstractFileByPath(at) !== dir) throw new Error(`“${folder}” isn't there any more`);
+      if (under && (this.app.vault.getAbstractFileByPath(under.path) !== under || under.parent?.path !== at)) throw new Error(`${dest} isn't in “${at}” any more`);
+      return this.runTextImport(notes, at, focus?.id ?? ROOT_ID);
+    };
     new TextImportModal(
       this.app, dest, run,
       // Pop out into a full tab, carrying the typed text + options across.
@@ -17407,10 +17981,11 @@ export class StashpadView extends ItemView {
   /** Create the parsed notes in order: each note's parent is resolved from the
    *  already-created note at its parentIndex, colors are stamped after creation,
    *  and the whole batch is ONE undo entry. */
-  private async runTextImport(notes: ImportNote[]): Promise<void> {
-    if (!notes.length) return;
-    const folder = this.noteFolder;
-    const rootParent: StashpadId = this.focusId ?? ROOT_ID;
+  /** `folder` / `rootParent`: where the importer said the notes go. 0.653.37
+   *  (review (n) r10 M2): fixed for the whole run; every note used to read the
+   *  tab's folder again, so switching it part-way sent the rest there. */
+  private async runTextImport(notes: ImportNote[], folder: string, rootParent: StashpadId): Promise<number> {
+    if (!notes.length) return 0;
     const collected: Array<{ path: string; content: string }> = [];
     const createdIds: Array<StashpadId | null> = [];
     const base = Date.now();
@@ -17430,6 +18005,7 @@ export class StashpadView extends ItemView {
           createdOverride: new Date(base + i).toISOString(),
           deferRender: true,
           collectInto: collected,
+          targetFolder: folder, noSentNotice: true,
         });
         createdIds.push(id);
         if (!id) { failed++; continue; }
@@ -17458,7 +18034,7 @@ export class StashpadView extends ItemView {
       this.endBulkRender();
     }
 
-    this.tree.rebuild(folder);
+    this.tree.rebuild(this.treeFolder); // 0.653.37: the tab may show another folder by now
     this.render();
     const made = collected.length;
     const importedIds = createdIds.filter((x): x is StashpadId => !!x);
@@ -17503,17 +18079,23 @@ export class StashpadView extends ItemView {
     });
 
     const created = collected.slice();
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Import ${made} note${made === 1 ? "" : "s"}`,
       undo: async () => {
+        // 0.653.32 (review (n) r8 M2): as the drop and app imports — an imported
+        // note someone has put notes under since (and those above it) stays.
+        const keep = this.plugin.importService.importedNotesToKeep(created.map((c) => c.path));
         for (const { path } of created) {
+          if (keep.has(path)) continue;
           const nf = this.app.vault.getAbstractFileByPath(path) as TFile | null;
           if (nf) { try { await trashVaultFile(this.app, nf); } catch { /* ignore */ } }
         }
+        if (keep.size) notify(`${keep.size} imported note${keep.size === 1 ? " has" : "s have"} notes you added under ${keep.size === 1 ? "it" : "them"} since, so ${keep.size === 1 ? "it was" : "they were"} kept.`);
         this.tree.rebuild(folder);
         this.render();
       },
     });
+    return made;
   }
 
   /** 0.216.0: open the importer for data extracted from the dead Stashpad DESKTOP
@@ -17522,7 +18104,13 @@ export class StashpadView extends ItemView {
    *  docs/stashpad-app-import-plan.md. */
   cmdImportStashpadApp(): void {
     const focus = this.focusId && this.focusId !== ROOT_ID ? this.tree.get(this.focusId) : null;
-    const dest = focus ? `“${this.titleForNode(focus)}”` : `“${this.noteFolder}” (home)`;
+    // 0.653.39 (review (n) r11 M3): under the note open here only when THIS
+    // folder is chosen, and said so. It used to be whatever note the chosen
+    // folder's tab had open, which the importer never mentioned.
+    const openedOn = this.noteFolder, under = focus?.file ?? null;
+    const dest = focus
+      ? `under “${this.titleForNode(focus)}” if you choose “${openedOn}”, or at the top of any other folder you choose`
+      : "at the top of the folder you choose";
     // Ids written during THIS importer session. The metadata cache hasn't
     // parsed the files we just created by the time the importer re-parses, so a
     // cache-only lookup would still miss them and let a second press duplicate
@@ -17551,17 +18139,20 @@ export class StashpadView extends ItemView {
     // path for the riskiest operation in the plugin.
     const run = async (notes: AppImportNote[], helpers: HelperNote[], destination: string) => {
       let target: StashpadView = this;
+      const parent = focus && destination === openedOn ? focus.id : ROOT_ID;
+      if (parent !== ROOT_ID && (!under || this.app.vault.getAbstractFileByPath(under.path) !== under || under.parent?.path !== openedOn)) {
+        throw new Error(`“${this.titleForNode(focus!)}” isn't in “${openedOn}” any more, so nothing was imported`);
+      }
       if (destination && destination !== this.noteFolder) {
         await this.plugin.openFolderInStashpad(destination);
         const found = preferredStashpadLeafOnFolder(this.app, this.plugin, destination)?.view as StashpadView | undefined;
         // 0.522.0: a tab already open on a refused folder counts as "couldn't open".
         if (!found || found.writesBlockedHere()) {
-          notify(`Could not open "${destination}" - nothing was imported.`);
-          return;
+          throw new Error(`“${destination}” couldn't be opened, so nothing was imported`);
         }
         target = found;
       }
-      await target.runAppImport(notes, helpers);
+      await target.runAppImport(notes, helpers, parent);
       for (const n of notes) if (!n.synthetic && n.sourceId) session.add(n.sourceId);
       // The import just made `destination` a Stashpad; re-take the snapshot so
       // the next pick in this still-open importer is judged against it.
@@ -17629,6 +18220,20 @@ export class StashpadView extends ItemView {
    *  records point at images that no longer exist anywhere. */
   /** Every Stashpad-app id already present in `folder`, read from frontmatter.
    *  Cheap: the metadata cache already holds it, so no file reads. */
+  /** 0.653.16 (review (n) r2 H2): app id → live vault id in `folder`, so a
+   *  delta import can put a new child under the note an earlier run made. */
+  private liveAppIdMap(folder: string): Map<string, StashpadId> {
+    const out = new Map<string, StashpadId>();
+    const prefix = `${folder.replace(/\/+$/, "")}/`;
+    for (const f of this.app.vault.getMarkdownFiles()) {
+      if (!f.path.startsWith(prefix) || inReservedSubdir(f.path.slice(prefix.length))) continue;
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
+      const app = fm?.stashpadAppId, id = fm?.id;
+      if (typeof app === "string" && app && typeof id === "string" && id && !out.has(app)) out.set(app, id as StashpadId);
+    }
+    return out;
+  }
+
   private importedAppIds(folder: string): Set<string> {
     const out = new Set<string>();
     const prefix = `${folder.replace(/\/+$/, "")}/`;
@@ -17653,6 +18258,9 @@ export class StashpadView extends ItemView {
     const prefix = `${folder.replace(/\/+$/, "")}/`;
     for (const f of this.app.vault.getMarkdownFiles()) {
       if (!f.path.startsWith(prefix)) continue;
+      // 0.653.16 (review (n) r2 M1): never an archived / trashed copy — its
+      // id is not in the live tree, so its new children were parked at Home.
+      if (inReservedSubdir(f.path.slice(prefix.length))) continue;
       const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
       const root = fm?.stashpadAppSectionRoot;
       const id = fm?.id;
@@ -17683,25 +18291,25 @@ export class StashpadView extends ItemView {
     return false;
   }
 
-  private async runAppImport(notes: AppImportNote[], helpers: HelperNote[]): Promise<void> {
+  private async runAppImport(notes: AppImportNote[], helpers: HelperNote[], rootParent: StashpadId): Promise<void> {
     if (!notes.length && !helpers.length) return;
     // Disarm the drop-watcher for the duration. It listens for files appearing
     // in a Stashpad folder, and this is about to create thousands of them - each
     // one adopted, which mints a FRESH id over a note that already has one and
     // orphans its children. Restored in a finally inside suspendFor, so a failed
     // import cannot leave auto-import switched off.
-    return this.plugin.importService.suspendFor(() => this.runAppImportInner(notes, helpers));
+    return this.plugin.importService.suspendFor(() => this.runAppImportInner(notes, helpers, rootParent));
   }
 
-  private async runAppImportInner(notes: AppImportNote[], helpers: HelperNote[]): Promise<void> {
+  private async runAppImportInner(notes: AppImportNote[], helpers: HelperNote[], rootParent: StashpadId): Promise<void> {
     const folder = this.noteFolder;
-    const rootParent: StashpadId = this.focusId ?? ROOT_ID;
     const collected: Array<{ path: string; content: string }> = [];
     const createdIds: Array<StashpadId | null> = [];
     const base = Date.now();
     let failed = 0;
 
     const sectionParents = this.existingSectionParents(folder);
+    const appIdMap = notes.some((n) => n.existingParentSourceId) ? this.liveAppIdMap(folder) : new Map<string, StashpadId>();
 
     // A full archive is tens of thousands of file writes on the main thread. It
     // used to run with no feedback at all: the window looked idle, so the
@@ -17737,13 +18345,15 @@ export class StashpadView extends ItemView {
           const existingId = sectionParents.get(String(n.sectionRoot));
           if (existingId) { createdIds.push(existingId); continue; }
         }
-        const parentId = n.parentIndex == null ? rootParent : (createdIds[n.parentIndex] ?? rootParent);
+        const parentId = n.existingParentSourceId
+          ? (appIdMap.get(n.existingParentSourceId) ?? rootParent)
+          : n.parentIndex == null ? rootParent : (createdIds[n.parentIndex] ?? rootParent);
         const before = collected.length;
         // A task arrives as a normalised "[x] " prefix, which createNoteUnder's
         // existing parser turns into task frontmatter.
         // Guard the prefix: a handful of notes already start with their own
         // checkbox, and "[x] [x] foo" would be visible nonsense.
-        const alreadyChecked = /^\s*(?:[-*+]\s*)?\[[ xX]\]/.test(n.body);
+        const alreadyChecked = /^\s*(?:[-*+]\s*)?\[[ xX]\](?![([:])/.test(n.body);
         const body = n.task === "done" && !alreadyChecked ? `[x] ${n.body}` : n.body;
         const id = await this.createNoteUnder(body, parentId, {
           record: false,
@@ -17752,6 +18362,8 @@ export class StashpadView extends ItemView {
           createdOverride: n.createdAt ?? new Date(base + i).toISOString(),
           deferRender: true,
           collectInto: collected,
+          // 0.653.37 (review (n) r10 M2): the tab may move on during a long import.
+          targetFolder: folder, noSentNotice: true,
         });
         createdIds.push(id);
         if (!id) { failed++; continue; }
@@ -17814,7 +18426,7 @@ export class StashpadView extends ItemView {
           `${APP_REFERENCE_TITLE}\n\nHow the old desktop app was set up, what was pinned, what was done, `
           + "and what could not be carried across. Kept together so it never mixes with your actual notes.",
           rootParent, {
-          record: false, deferRender: true, collectInto: collected,
+          record: false, deferRender: true, collectInto: collected, targetFolder: folder, noSentNotice: true,
         });
         if (hostId) {
           // Mark it, so a later run can recognise it without relying on the
@@ -17828,7 +18440,7 @@ export class StashpadView extends ItemView {
           }
           for (const h of helpers) {
             await this.createNoteUnder(`# ${h.title}\n\n${h.body}`, hostId, {
-              record: false, deferRender: true, collectInto: collected,
+              record: false, deferRender: true, collectInto: collected, targetFolder: folder, noSentNotice: true,
             });
           }
         }
@@ -17853,7 +18465,7 @@ export class StashpadView extends ItemView {
       this.endBulkRender();
     }
 
-    this.tree.rebuild(folder);
+    this.tree.rebuild(this.treeFolder);
     this.render();
     progress?.hide();
     const made = collected.length;
@@ -17892,13 +18504,18 @@ export class StashpadView extends ItemView {
     });
 
     const createdPaths = collected.slice();
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Import ${made} note${made === 1 ? "" : "s"} from the Stashpad app`,
       undo: async () => {
+        // Phase 2 review (n) round 3 M4: imported notes someone has put notes
+        // under since (and the imported notes above them) stay.
+        const keep = this.plugin.importService.importedNotesToKeep(createdPaths.map((c) => c.path));
         for (const { path } of createdPaths) {
+          if (keep.has(path)) continue;
           const nf = this.app.vault.getAbstractFileByPath(path) as TFile | null;
           if (nf) { try { await trashVaultFile(this.app, nf); } catch { /* ignore */ } }
         }
+        if (keep.size) notify(`${keep.size} imported note${keep.size === 1 ? " has" : "s have"} notes you added under ${keep.size === 1 ? "it" : "them"} since, so ${keep.size === 1 ? "it was" : "they were"} kept.`);
         this.tree.rebuild(folder);
         this.render();
       },
@@ -18045,7 +18662,9 @@ export class StashpadView extends ItemView {
     // Minimal initial file — just enough to be a valid Stashpad note. The
     // rest of the source frontmatter is layered on with processFrontMatter
     // so we don't have to hand-write a YAML serializer.
-    const fmInit = ["---", `id: ${cloneId}`, `parent: ${newParent}`, `created: ${created}`];
+    // Phase 2 (k), 0.653.0: yamlScalar (a hand-edited `created` a fork keeps, a
+    // hand-written parent id) instead of bare text.
+    const fmInit = ["---", `id: ${yamlScalar(String(cloneId))}`, `parent: ${yamlScalar(String(newParent))}`, `created: ${yamlScalar(String(created))}`];
     if (attachments.length > 0) {
       fmInit.push("attachments:");
       for (const a of attachments) fmInit.push(`  - ${yamlQuote(a)}`); // 0.532.0: shared escape (was quote-only)
@@ -18156,7 +18775,7 @@ export class StashpadView extends ItemView {
       .map((file) => ({ id: parseIdFromFilename(file.basename) ?? file.basename, parent: null, children: [], file, created: new Date().toISOString() }));
     const snap = await this.snapshotNotes(snapNodes, false);
 
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Clone ${newRootIds.length} note${newRootIds.length === 1 ? "" : "s"}`,
       undo: async () => {
         // Trash children-first ordering: createdPaths was filled
@@ -18245,7 +18864,7 @@ export class StashpadView extends ItemView {
       .filter((f): f is TFile => !!f && (f as any).extension === "md")
       .map((file) => ({ id: parseIdFromFilename(file.basename) ?? file.basename, parent: null, children: [], file, created: new Date().toISOString() }));
     const snap = await this.snapshotNotes(snapNodes, false);
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: "Fork note",
       undo: async () => {
         for (const p of [...createdPaths].reverse()) {
@@ -18377,7 +18996,7 @@ export class StashpadView extends ItemView {
     const newRootFile = this.app.vault.getAbstractFileByPath(createdPaths[0]) as TFile | null;
     await this.syncForkSiblings(this.forkFamilyFiles({ gid, include: [src.file, newRootFile] }));
 
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: "Fork version",
       undo: async () => {
         for (const p of [...createdPaths].reverse()) {
@@ -18721,7 +19340,7 @@ export class StashpadView extends ItemView {
         .filter((f): f is TFile => !!f && (f as TFile).extension === "md")
         .map((file) => ({ id: parseIdFromFilename(file.basename) ?? file.basename, parent: null, children: [], file, created: new Date().toISOString() }));
       const snap = await this.snapshotNotes(snapNodes, false);
-      this.plugin.getUndoStack(folder).push({
+      this.pushUndo(folder, {
         label: `Paste ${xv.meta.parents} note${xv.meta.parents === 1 ? "" : "s"} from vault ${xv.meta.sourceVault}`,
         undo: async () => {
           for (const p of [...createdPaths].reverse()) {
@@ -18846,11 +19465,18 @@ export class StashpadView extends ItemView {
               if (this.viewRoot?.isConnected) { this.tree.rebuild(folder); this.render(); }
             } finally { settling.hide(); }
           }
+          // Phase 2 (l) round 2, 0.653.1: an incomplete cut paste isn't acked
+          // (see crossVaultPasteFolder), so the source vault won't offer to
+          // delete the originals: say so instead of "switch back to finish".
+          const partial = res.complete === false;
+          const skipped = res.warnings ? ` ${res.warnings} entr${res.warnings === 1 ? "y was" : "ies were"} skipped (see console).` : "";
           this.plugin.notifications.show({
-            message: res.cut
+            message: res.cut && partial
+              ? `⚠️ Only ${res.count} of ${res.expected} cut notes from "${fptr.meta.sourceVault}" arrived, so that vault will not offer to delete the originals — they're your only copy of what's missing. Check what landed here before removing anything there.${skipped}`
+              : res.cut
               ? `Received ${res.count} cut note${res.count === 1 ? "" : "s"} from "${fptr.meta.sourceVault}". Switch back to that vault to finish the move (delete the originals there).`
-              : `Pasted (copied) ${res.count} note${res.count === 1 ? "" : "s"} from "${fptr.meta.sourceVault}" into this folder.`,
-            kind: "success", category: res.cut ? "move" : "clone", folder, duration: 0,
+              : `Pasted (copied) ${res.count} note${res.count === 1 ? "" : "s"} from "${fptr.meta.sourceVault}" into this folder.${skipped}`,
+            kind: res.cut && partial ? "warning" : "success", category: res.cut ? "move" : "clone", folder, duration: 0,
           });
           return;
         }
@@ -18884,7 +19510,7 @@ export class StashpadView extends ItemView {
       // Undo/redo: the engine returns reversible file-level closures; we wrap them
       // with a rebuild + render of THIS folder and a refresh of the source folder.
       const refreshBoth = () => { this.tree.rebuild(folder); this.render(); this.plugin.refreshOpenViewsForFolder(srcFolder); };
-      this.plugin.getUndoStack(folder).push({
+      this.pushUndo(folder, {
         label: `${mode === "cut" ? "Move" : "Paste"} ${n} note${n === 1 ? "" : "s"} from ${srcLabel}`,
         undo: async () => { await result.undo(); refreshBoth(); },
         redo: async () => { await result.redo(); refreshBoth(); },
@@ -18937,7 +19563,7 @@ export class StashpadView extends ItemView {
       .filter((f): f is TFile => !!f && (f as any).extension === "md")
       .map((file) => ({ id: parseIdFromFilename(file.basename) ?? file.basename, parent: null, children: [], file, created: new Date().toISOString() }));
     const snap = await this.snapshotNotes(snapNodes, false);
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Paste ${newRootIds.length} note${newRootIds.length === 1 ? "" : "s"}`,
       undo: async () => {
         for (const p of [...createdPaths].reverse()) {
@@ -18988,15 +19614,30 @@ export class StashpadView extends ItemView {
       }
       this.insertIntoComposer(outline.length ? outline.join("\n") : (clip.text ?? ""));
       // Snapshot the source BEFORE trashing so undo can restore it.
-      const snapPaths = await this.plugin.subtreeFilePaths(srcFolder, rootIds);
+      // Phase 2 (l) round 2, 0.653.1: notes only, and the attachments stay: the
+      // text just put in the composer still embeds them (the same-folder path
+      // below never trashed attachments). The Redo re-collects the subtree, so
+      // it first checks nothing was edited or added under it since.
+      const snapPaths = (await this.plugin.subtreeFilePaths(srcFolder, rootIds)).filter((p) => p.endsWith(".md"));
       const snap = await this.plugin.snapshotPaths(snapPaths);
-      const trashed = await this.plugin.trashSubtrees(srcFolder, rootIds);
+      const cutNotes = await this.plugin.subtreeNoteTexts(srcFolder, rootIds);
+      const trashed = await this.plugin.trashSubtrees(srcFolder, rootIds, { keepAttachments: true });
       this.plugin.refreshOpenViewsForFolder(srcFolder);
       const noteN = trashed.filter((f) => f.extension === "md").length;
-      this.plugin.getUndoStack(srcFolder).push({
+      this.pushUndo(srcFolder, {
         label: `Cut ${rootIds.length} note${rootIds.length === 1 ? "" : "s"} into composer (from ${srcFolder.split("/").pop()})`,
         undo: async () => { await this.plugin.restoreSnapshot(snap); this.plugin.refreshOpenViewsForFolder(srcFolder); },
-        redo: async () => { await this.plugin.trashSubtrees(srcFolder, rootIds); this.plugin.refreshOpenViewsForFolder(srcFolder); },
+        redo: async () => {
+          const d = await this.plugin.cutSubtreeChangedSince(srcFolder, rootIds, cutNotes);
+          if (d.added || d.edited) {
+            const parts: string[] = [];
+            if (d.edited) parts.push(`${d.edited} of the note${d.edited === 1 ? " was" : "s were"} edited`);
+            if (d.added) parts.push(`${d.added} note${d.added === 1 ? " was" : "s were"} added under them`);
+            this.refuseUndo(`Nothing was redone: since the Undo, ${parts.join(" and ")} in "${srcFolder.split("/").pop()}", and the Redo would delete ${d.edited + d.added === 1 ? "it" : "them"}.`);
+          }
+          await this.plugin.trashSubtrees(srcFolder, rootIds, { keepAttachments: true });
+          this.plugin.refreshOpenViewsForFolder(srcFolder);
+        },
       });
       this.plugin.notifications.show({
         message: `Pasted the text of ${rootIds.length} cut note${rootIds.length === 1 ? "" : "s"} from "${srcFolder.split("/").pop()}" into the composer and removed the original${noteN === 1 ? "" : "s"} (${noteN} note${noteN === 1 ? "" : "s"}). Undo restores them.`,
@@ -19039,6 +19680,8 @@ export class StashpadView extends ItemView {
     this.insertIntoComposer(lines.join("\n"));
     const allNotes = pre.map((x) => x.node);
     const snap = await this.snapshotNotes(allNotes, false);
+    // Phase 2 (l) round 3, 0.653.2: the cut notes as they were, for the Redo.
+    const cutNotes = await this.plugin.readNoteTexts(allNotes.filter((n): n is TreeNode & { file: TFile } => !!n.file).map((n) => ({ id: n.id, file: n.file })));
     for (const n of [...allNotes].reverse()) {
       if (!n.file) continue;
       try { await trashVaultFile(this.app, n.file); } catch (e) { console.warn("[Stashpad] cut-paste delete failed", n.file.path, e); }
@@ -19047,14 +19690,26 @@ export class StashpadView extends ItemView {
     this.tree.rebuild(folder);
     this.render();
     const rootIds = roots.map((r) => r.id);
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Cut ${roots.length} note${roots.length === 1 ? "" : "s"} into composer`,
       undo: async () => { await this.restoreSnapshots(snap, rootIds); },
+      // Phase 2 (l) round 3, 0.653.2: the Redo trashed the snapshot's paths
+      // with no look at the notes, unlike the cross-folder branch above since
+      // 0.653.1. An edit made after the Undo went to the trash (the next Undo
+      // put the cut-time text back), a note added under a cut note lost its
+      // parent, and a cut note renamed since was skipped while its children
+      // were trashed. Now it asks cutSubtreeChangedSince first, then trashes
+      // the subtrees found by id (attachments stay: the composer text embeds
+      // them, as on the first run).
       redo: async () => {
-        for (const sn of [...snap.notes]) {
-          const f = this.app.vault.getAbstractFileByPath(sn.path) as TFile | null;
-          if (f) { try { await trashVaultFile(this.app, f); } catch { /* ignore */ } }
+        const d = await this.plugin.cutSubtreeChangedSince(folder, rootIds, cutNotes);
+        if (d.added || d.edited) {
+          const parts: string[] = [];
+          if (d.edited) parts.push(`${d.edited} of the note${d.edited === 1 ? " was" : "s were"} edited`);
+          if (d.added) parts.push(`${d.added} note${d.added === 1 ? " was" : "s were"} added under them`);
+          this.refuseUndo(`Nothing was redone: since the Undo, ${parts.join(" and ")}, and the Redo would delete ${d.edited + d.added === 1 ? "it" : "them"}.`);
         }
+        await this.plugin.trashSubtrees(folder, rootIds, { keepAttachments: true });
         this.tree.rebuild(folder);
         this.render();
       },
@@ -19096,7 +19751,7 @@ export class StashpadView extends ItemView {
           .filter((f): f is TFile => !!f && (f as any).extension === "md")
           .map((file) => ({ id: parseIdFromFilename(file.basename) ?? file.basename, parent: null, children: [], file, created: new Date().toISOString() }));
         const snap = await this.snapshotNotes(snapNodes, false);
-        this.plugin.getUndoStack(folder).push({
+        this.pushUndo(folder, {
           label: "Insert template",
           undo: async () => {
             for (const p of [...createdPaths].reverse()) {
@@ -19486,9 +20141,10 @@ export class StashpadView extends ItemView {
     const tgt = e.target as HTMLElement | null;
     if (tgt && (tgt.tagName === "BUTTON" || tgt.tagName === "A" || tgt.tagName === "SELECT")
         && (e.key === "Enter" || e.key === " ") && !e.metaKey && !e.ctrlKey && !e.altKey) return;
-    if (matchBinding(e, b.pickFolder)) { stop(); this.cmdOpenFolderPicker(); return; }
-    if (matchBinding(e, b.cloneStashpadTab)) { stop(); this.cmdCloneStashpadTab(); return; }
-    if (matchBinding(e, b.lockSecureFolder)) { stop(); void this.cmdLockSecureFolder(); return; }
+    const typing = isTypingKey(e); // 0.653.55
+    if (!typing && matchBinding(e, b.pickFolder)) { stop(); this.cmdOpenFolderPicker(); return; }
+    if (!typing && matchBinding(e, b.cloneStashpadTab)) { stop(); this.cmdCloneStashpadTab(); return; }
+    if (!typing && matchBinding(e, b.lockSecureFolder)) { stop(); void this.cmdLockSecureFolder(); return; }
     if (open?.handleKey(e, b)) { stop(); return; }
     const t = e.target as HTMLElement | null;
     const inText = !!t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" || t.isContentEditable);
@@ -19497,6 +20153,7 @@ export class StashpadView extends ItemView {
     // were caught as list shortcuts). Only the shortcuts that the normal view
     // runs even from its composer, all acting on plain notes or files, are
     // stopped there.
+    if (typing) return;
     const fromComposer = new Set<string>(VIEW_GLOBAL_COMMANDS);
     // In the list, Mod+C on highlighted note text is a plain copy.
     const hasTextSelection = (t?.ownerDocument.getSelection()?.toString() ?? "") !== "";
@@ -19677,9 +20334,9 @@ export class StashpadView extends ItemView {
         if (!done) return;
         // The same as a folder coming back: rebuild the tree, run the bootstrap
         // the hold skipped (Home, subfolders, stores), then paint.
-        this.tree.rebuild(this.noteFolder);
+        this.tree.rebuild(this.treeFolder);
         await this.bootstrapFolder();
-        this.tree.rebuild(this.noteFolder);
+        this.tree.rebuild(this.treeFolder);
         this.render();
       }));
     }
@@ -19780,7 +20437,7 @@ export class StashpadView extends ItemView {
     if (!m.shell && this.app.vault.getAbstractFileByPath(m.folder) instanceof TFolder) {
       // It came back (sync restored it, or someone renamed it back).
       this.missingFolder = null;
-      void this.bootstrapFolder().then(() => { this.tree.rebuild(this.noteFolder); this.render(); });
+      void this.bootstrapFolder().then(() => { this.tree.rebuild(this.treeFolder); this.render(); });
       return;
     }
     const guess = this.plugin.guessMovedFolder(m.folder);
@@ -19852,7 +20509,7 @@ export class StashpadView extends ItemView {
         this.plugin.allowRecreate(m.folder);
         this.missingFolder = null;
         await this.bootstrapFolder();
-        this.tree.rebuild(this.noteFolder);
+        this.tree.rebuild(this.treeFolder);
         this.render();
       })();
     });
@@ -19908,7 +20565,7 @@ export class StashpadView extends ItemView {
         try {
           const { created } = await seedDemoContent(this.app, this.plugin, this.noteFolder);
           notify(`Stashpad: added ${created} example note${created === 1 ? "" : "s"}.`, 6000);
-          this.tree.rebuild(this.noteFolder);
+          this.tree.rebuild(this.treeFolder);
           this.render();
         } catch (e) {
           demoBtn.disabled = false;
@@ -20829,7 +21486,7 @@ export class StashpadView extends ItemView {
       message: anyUnpinned ? `Pinned ${changed.length} to ${edge} of list` : `Unpinned ${changed.length} from list`,
       kind: "success", category: "edit", affectedIds: changed, folder,
     });
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: anyUnpinned ? `Pin to ${edge} (${changed.length})` : `Unpin from ${edge} (${changed.length})`,
       undo: async () => {
         for (const p of prior) {
@@ -20866,7 +21523,10 @@ export class StashpadView extends ItemView {
     const newState = anyIncomplete; // true means "mark complete"
     // 0.140.1: capture the pre-toggle due + whether it rolled, so undo/redo can
     // reverse a recurrence roll (not just the `completed` flag).
-    const priorStates: { id: StashpadId; path: string; was: boolean; dueBefore: string | null; rolledTo: string | null; focusDoneBefore: unknown; focusDoneAfter: unknown; completedRaw: unknown }[] = [];
+    // 0.653.10 (review (o) H1): + the completion plan (so undo can take back
+    // the spawned occurrence / archive snapshot, and redo re-make them) and the
+    // dues an un-complete took back (so ITS undo can re-spawn them).
+    const priorStates: { id: StashpadId; path: string; was: boolean; dueBefore: string | null; rolledTo: string | null; focusDoneBefore: unknown; focusDoneAfter: unknown; completedRaw: unknown; plan: CompletionPlan | null; respawn: string[]; before: FmSnap; wrote: FmSnap }[] = [];
 
     const changedIds: StashpadId[] = [];
     const rolled: Array<{ title: string; when: number }> = []; // recurring tasks rescheduled
@@ -20874,12 +21534,13 @@ export class StashpadView extends ItemView {
     // should also be filed into archive/ (repeatMode "archive").
     let spawned = 0;
     const archivedSnapshots: Array<{ file: TFile; dueIso: string | null }> = [];
+    let staleTasks = 0; // 0.653.34: refused — the task moved on since it was shown
     for (const t of targets) {
       if (!t.file) continue;
       const was = this.isCompleted(t);
       const rec0 = this.app.metadataCache.getFileCache(t.file)?.frontmatter;
       const dueBefore = rec0?.due != null ? String(rec0.due) : null;
-      const ps = { id: t.id, path: t.file.path, was, dueBefore, rolledTo: null as string | null, focusDoneBefore: rec0?.[FOCUS_DONE_KEY] as unknown, focusDoneAfter: rec0?.[FOCUS_DONE_KEY] as unknown, completedRaw: rec0?.completed as unknown };
+      const ps = { id: t.id, path: t.file.path, was, dueBefore, rolledTo: null as string | null, focusDoneBefore: rec0?.[FOCUS_DONE_KEY] as unknown, focusDoneAfter: rec0?.[FOCUS_DONE_KEY] as unknown, completedRaw: rec0?.completed as unknown, plan: null as CompletionPlan | null, respawn: [] as string[], before: {} as FmSnap, wrote: {} as FmSnap };
       priorStates.push(ps);
       if (was === newState) continue;
       let didRoll = false;
@@ -20887,7 +21548,7 @@ export class StashpadView extends ItemView {
       // MODE. rollForward re-dates this note (historic behaviour, no history);
       // complete/interval leave this occurrence done and spawn the next one;
       // archive re-dates the live note but files a completed copy in archive/.
-      let spawnNextIso: string | null = null;
+      let spawnNextIso: string | null = null; let spawnFixed: { id: string; createdMs: number } | undefined;
       let archiveThis = false;
       // 0.224.0: `repainted: true`. This path updates the affected rows itself
       // (repaintCompletedState below) or does its own full render when the
@@ -20899,17 +21560,37 @@ export class StashpadView extends ItemView {
       // (applyCompleteFm) so the Focus view, Tasks panel and kanban do exactly
       // what this does. Behaviour here is unchanged, plus the Focus "done
       // today" stamp on a rolled task that's on today's Focus list.
+      // 0.653.34 (review (o) r10 M1/L2): the due the row shows; a task rolled
+      // since (a repeated keypress before the cache caught up, another
+      // surface) isn't rolled a second time — and the archive snapshot below,
+      // dated from the cache's due, can't be filed under the wrong day.
+      const shown = rec0 ? dueMsOf(rec0.due) : undefined;
+      let stale = false;
       await this.app.fileManager.processFrontMatter(t.file, (fm) => {
-        if (!newState) { applyUncompleteFm(fm); ps.focusDoneAfter = undefined; return; }
+        if (newState && shown !== undefined && !sameDue(fm.due, shown)) { stale = true; return; }
+        // 0.653.10 (review (o) M5 / L6): the undo's snapshot, read from the
+        // file inside the write (not the lagging cache), and what this wrote.
+        ps.before = snapKeys(fm, TASK_UNDO_KEYS);
+        if (!newState) { applyUncompleteFm(fm); ps.focusDoneAfter = undefined; ps.wrote = snapKeys(fm, TASK_UNDO_KEYS); return; }
         const plan = applyCompleteFm(fm);
+        ps.wrote = snapKeys(fm, TASK_UNDO_KEYS);
+        ps.plan = plan;
         ps.focusDoneAfter = fm[FOCUS_DONE_KEY];
-        if (plan.spawnNextIso) spawnNextIso = plan.spawnNextIso;
+        if (plan.spawnNextIso) { spawnNextIso = plan.spawnNextIso; spawnFixed = plan.spawnFixed; }
         if (plan.rolledTo != null) { ps.rolledTo = plan.rolledTo; didRoll = true; archiveThis = plan.archive; }
         if (plan.nextWhen != null) rolled.push({ title: (titleFromBasename(t.file!.basename).trim()) || "task", when: plan.nextWhen });
       });
+      if (stale) { this.clearFmSelfWrite(t.file.path); priorStates.pop(); staleTasks++; continue; }
       if (spawnNextIso) {
-        const made = await spawnNextOccurrence(this.app, t.file, spawnNextIso, () => this.plugin.mintNoteId());
+        const fx: { id: string; createdMs: number } | undefined = spawnFixed;
+        const made = await spawnNextOccurrence(this.app, t.file, spawnNextIso, fx ? () => fx.id : () => this.plugin.mintNoteId(), fx ? { createdMs: fx.createdMs } : undefined);
         if (made) spawned++;
+      }
+      // 0.653.10 (review (o) H1): un-completing takes back the next occurrence
+      // that completing it spawned (untouched ones only).
+      if (!newState && was) {
+        ps.respawn = (await afterUncomplete(this.app, t.file, new Set(targets.flatMap((x) => (x.file ? [x.file.path] : []))))).removedDues;
+        if (ps.respawn.length > 0) spawned++; // structural: a row left
       }
       if (archiveThis) archivedSnapshots.push({ file: t.file, dueIso: ps.dueBefore });
       // A rolled task is NOT completed — reflect its real (incomplete) state.
@@ -20934,6 +21615,8 @@ export class StashpadView extends ItemView {
       || rolled.length > 0 || spawned > 0 || archivedSnapshots.length > 0;
     if (structural || !this.repaintCompletedState(changedIds)) this.render();
     else for (const id of changedIds) { const n = this.tree.get(id); if (n) this.refreshParentProgress(n); } // 0.325.0
+    if (staleTasks > 0) notify(STALE_TASK_MESSAGE);
+    if (priorStates.length === 0) return; // 0.653.36: every one refused, so nothing to undo
     for (const r of rolled) {
       const verb = spawned > 0 ? "Next up" : "Rescheduled";
       this.plugin.notifications.show({ message: `🔁 ${verb}: “${r.title}” → ${formatDateTime(r.when, this.plugin.settings)}.`, kind: "success", category: "system", folder: this.noteFolder });
@@ -20958,27 +21641,30 @@ export class StashpadView extends ItemView {
     }
 
     const folder = this.noteFolder;
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `${newState ? "Mark complete" : "Unmark complete"} (${targets.length})`,
       undo: async () => {
         const reverted: StashpadId[] = [];
+        let keptLater = 0;
         for (const p of priorStates) {
-          const f = this.app.vault.getAbstractFileByPath(p.path) as TFile | null;
+          if (!changedIds.includes(p.id)) continue;
+          const f = this.fileForNote(p.id, p.path); // 0.653.10 (review (o) M5): by id — the note may have re-slugged
           if (!f) continue;
-          await this.processOwnFrontMatter(f, (fm) => {
-            if (p.rolledTo != null) {
-              // 0.140.1: reverse a recurrence roll — restore the old due, keep
-              // it an active (incomplete) task.
-              if (p.dueBefore != null) fm.due = p.dueBefore; else delete fm.due;
-              // 0.578.0: restore the raw value (a to-do's completed:false stays).
-              if (p.completedRaw === undefined || p.completedRaw === true) delete fm.completed; else fm.completed = p.completedRaw;
-            } else if (p.was) fm.completed = true;
-            else delete fm.completed;
-            // 0.578.0: and the Focus "done today" stamp (set by a roll, cleared by un-complete).
-            if (p.focusDoneBefore === undefined) delete fm[FOCUS_DONE_KEY]; else fm[FOCUS_DONE_KEY] = p.focusDoneBefore;
-          });
-          if (changedIds.includes(p.id)) reverted.push(p.id);
+          // 0.653.10 (review (o) M5): only keys still as this toggle left them
+          // go back — a snooze or a completion made since stays.
+          let keptKeys: string[] = [];
+          await this.processOwnFrontMatter(f, (fm) => { keptKeys = restoreKeys(fm, TASK_UNDO_KEYS, p.before, p.wrote); });
+          if (keptKeys.length) keptLater++;
+          reverted.push(p.id);
+          // 0.653.19 (review (o) r5 M1): a completion changed since stays, and
+          // so do the copies (they may be the later completion's).
+          if (completionKept(keptKeys, p.plan?.rolledTo != null)) continue;
+          // 0.653.10 (review (o) H1): take back what the completion made, or
+          // re-make what the un-complete took back.
+          if (newState) await undoCompletionCopies(this.app, f, p.plan);
+          else await respawnOccurrences(this.app, f, p.respawn, () => this.plugin.mintNoteId());
         }
+        if (keptLater > 0) notify(`Undo kept ${keptLater === 1 ? "a change" : `${keptLater} changes`} made since.`);
         if (reverted.length > 0) {
           await this.log.append({
             type: newState ? "uncomplete" : "complete",
@@ -20991,15 +21677,19 @@ export class StashpadView extends ItemView {
       },
       redo: async () => {
         for (const p of priorStates) {
-          const f = this.app.vault.getAbstractFileByPath(p.path) as TFile | null;
+          if (!changedIds.includes(p.id)) continue;
+          const f = this.fileForNote(p.id, p.path);
           if (!f) continue;
-          await this.processOwnFrontMatter(f, (fm) => {
-            if (p.rolledTo != null) { fm.due = p.rolledTo; if (fm.completed !== false) delete fm.completed; } // re-roll (keeps a to-do's completed:false, like applyCompleteFm)
-            else if (newState) fm.completed = true;
-            else delete fm.completed;
-            // 0.578.0: re-apply the Focus "done today" stamp exactly as the first time.
-            if (p.focusDoneAfter === undefined) delete fm[FOCUS_DONE_KEY]; else fm[FOCUS_DONE_KEY] = p.focusDoneAfter;
-          });
+          let keptKeys: string[] = [];
+          await this.processOwnFrontMatter(f, (fm) => { keptKeys = restoreKeys(fm, TASK_UNDO_KEYS, p.wrote, p.before); });
+          // 0.653.24 (review (o) r7 M1): a completion changed since keeps its
+          // copies — the redo of an un-complete trashed the next occurrence a
+          // later tick made, leaving the task done with nothing open.
+          if (completionKept(keptKeys, p.plan?.rolledTo != null)) continue;
+          // 0.653.10 (review (o) H1): the undo took the copies back — re-make
+          // them (both idempotent), or take back again what was re-spawned.
+          if (newState && p.plan) await finishCompletion(this.app, f, p.plan, () => this.plugin.mintNoteId());
+          else if (!newState && p.was) p.respawn = (await afterUncomplete(this.app, f, new Set(priorStates.flatMap((x) => this.fileForNote(x.id, x.path)?.path ?? [])))).removedDues;
         }
         if (changedIds.length > 0) {
           await this.log.append({
@@ -21132,10 +21822,10 @@ export class StashpadView extends ItemView {
     const dueColors = new Set(targets.map((n) => this.colorForNode(n) ?? ""));
     const seedColor = dueColors.size === 1 ? (Array.from(dueColors)[0] || null) : null;
     new DueDatePickerModal(this.app, current, (result) => {
-      void this.applyDue(targets, result.iso, result.assignees, false, {
-        repeat: result.repeat, autoDoneAfter: result.autoDoneAfter, remindEvery: result.remindEvery, repeatMode: result.repeatMode, failIfOverdue: result.failIfOverdue,
-      }, result.tags, result.color);
-    }, { knownAuthors, currentAssignees, quickAdjusts: this.plugin.settings.dueQuickAdjusts, timePresets: this.plugin.settings.dueTimePresets,
+      const b = bulkDuePick(targets.length, result, currentTags, currentAssignees, seedColor);
+      if (bulkPickIsEmpty(b)) { notify("Nothing changed."); return; }
+      void this.applyDue(targets, b.iso, b.assignees, false, b.recur, b.tags, b.color, b.changes);
+    }, { noteCount: targets.length, knownAuthors, currentAssignees, quickAdjusts: this.plugin.settings.dueQuickAdjusts, timePresets: this.plugin.settings.dueTimePresets,
       showTags: true, currentTags, tagChips: this.plugin.settings.taskTagChips, tagSuggestions: this.plugin.settings.taskTagSuggestions,
       showColor: true, currentColor: seedColor, customPalette: this.plugin.settings.customPalette ?? [],
       // 0.140.1: recurrence is a per-note concept — only show/write it for a
@@ -21162,11 +21852,16 @@ export class StashpadView extends ItemView {
   /** Write the chosen due value (or clear it) across `targets`, with
    *  undo. Setting a date also flips `task: true`; clearing leaves the
    *  task flag intact (clearing a due ≠ "no longer a task"). */
-  private async applyDue(targets: TreeNode[], iso: string | null, assignees: Array<{ id: string; name: string }> = [], dueOnly = false, recur?: { repeat?: string; autoDoneAfter?: string; remindEvery?: string; repeatMode?: string; failIfOverdue?: boolean }, tags?: string[], color?: string | null): Promise<void> {
+  private async applyDue(targets: TreeNode[], iso: string | null | undefined, assignees: Array<{ id: string; name: string }> | null = [], dueOnly = false, recur?: { repeat?: string; autoDoneAfter?: string; remindEvery?: string; repeatMode?: string; failIfOverdue?: boolean }, tags?: string[], color?: string | null, changes?: BulkListChanges): Promise<void> {
+    // 0.653.42 (review (o) r14 M1): `changes` (several notes) = what to add to / take off each note's own tags and people.
     // 0.276.0: `tags` undefined = picker didn't show the tags section → leave
     // tags untouched. An array (possibly empty) REPLACES the note's tag list.
     const normTags = tags === undefined ? undefined : [...new Set(tags.map((t) => t.trim().replace(/^#+/, "")).filter(Boolean))];
-    const prior: { id: StashpadId; path: string; due: unknown; task: unknown; assignedTo: unknown; assignedBy: unknown; wasTagged: boolean; repeat: unknown; autoDoneAfter: unknown; remindEvery: unknown; repeatMode: unknown; failIfOverdue: unknown; tags: unknown; color: unknown }[] = [];
+    const prior: { id: StashpadId; path: string; due: unknown; task: unknown; assignedTo: unknown; assignedBy: unknown; wasTagged: boolean; repeat: unknown; autoDoneAfter: unknown; remindEvery: unknown; repeatMode: unknown; failIfOverdue: unknown; tags: unknown; color: unknown; before: FmSnap; wrote: FmSnap }[] = [];
+    // 0.653.10 (review (o) M5): the keys this can write; undo puts back only
+    // those still as it left them (a snooze or completion since stays).
+    const dueKeys = ["due", "task", "assignedTo", "assignedBy", "repeat", "repeatMode", "autoDoneAfter", "remindEvery", "failIfOverdue",
+      ...(normTags !== undefined || changes?.tags ? ["tags"] : []), ...(color !== undefined ? ["color"] : [])];
     const changedIds: StashpadId[] = [];
     // 0.78.1: who is doing the assigning (the local user) — stamped as
     // assignedBy so the "assigned by me" filter works. Null if the user
@@ -21174,18 +21869,28 @@ export class StashpadView extends ItemView {
     const me = this.authorship.currentAuthorLink();
     // Ensure an author stub exists in THIS folder for each assignee so
     // their wikilink resolves (free-entry names mint a fresh stub).
-    for (const a of assignees) {
+    for (const a of [...(assignees ?? []), ...(changes?.people?.add ?? [])]) {
       await this.plugin.ensureAuthorStubFor(this.noteFolder, a.id, a.name);
     }
-    const assignLinks = assignees.map((a) => this.plugin.authorRefFor(this.noteFolder, a.id, a.name));
+    // 0.653.20 (review (o) r6 H1): null = each note keeps its own assignees.
+    const assignLinks = assignees === null ? null : assignees.map((a) => this.plugin.authorRefFor(this.noteFolder, a.id, a.name));
+    const linkOf = (a: { id: string; name: string }): string => this.plugin.authorRefFor(this.noteFolder, a.id, a.name);
     for (const t of targets) {
       if (!t.file) continue;
       const fm = this.app.metadataCache.getFileCache(t.file)?.frontmatter as any;
       const wasTagged = this.isTaskTagged(t);
-      prior.push({ id: t.id, path: t.file.path, due: fm?.due, task: fm?.task, assignedTo: fm?.assignedTo, assignedBy: fm?.assignedBy, wasTagged, repeat: fm?.repeat, autoDoneAfter: fm?.autoDoneAfter, remindEvery: fm?.remindEvery, repeatMode: fm?.repeatMode, failIfOverdue: fm?.failIfOverdue, tags: fm?.tags, color: fm?.color });
+      prior.push({ id: t.id, path: t.file.path, due: fm?.due, task: fm?.task, assignedTo: fm?.assignedTo, assignedBy: fm?.assignedBy, wasTagged, repeat: fm?.repeat, autoDoneAfter: fm?.autoDoneAfter, remindEvery: fm?.remindEvery, repeatMode: fm?.repeatMode, failIfOverdue: fm?.failIfOverdue, tags: fm?.tags, color: fm?.color, before: {}, wrote: {} });
+      const pr = prior[prior.length - 1];
       this.markFmSelfWrite(t.file.path); // body unchanged → no placeholder flash
       await this.app.fileManager.processFrontMatter(t.file, (m) => {
-        if (iso === null) delete m.due;
+        pr.before = snapKeys(m, dueKeys);
+        applyDueFm(m);
+        pr.wrote = snapKeys(m, dueKeys);
+      });
+      // The writer itself (unchanged), so the write can be snapshotted around it.
+      function applyDueFm(m: Record<string, unknown>): void {
+        if (iso === undefined) { /* 0.653.40: each note keeps its own */ }
+        else if (iso === null) delete m.due;
         else { m.due = iso; m.task = true; }
         // 0.140.0: recurrence + reminder fields — an empty string clears the
         // field; a non-empty one sets it (and implies task-ness).
@@ -21208,13 +21913,29 @@ export class StashpadView extends ItemView {
         if (dueOnly) return;
         // Assignment: empty list clears it; any assignment also flips the
         // task flag (assigning makes it a task even without a due date).
-        if (assignLinks.length > 0) {
+        if (assignLinks === null) { /* untouched */ }
+        else if (assignLinks.length > 0) {
           m.assignedTo = assignLinks;
           if (me) m.assignedBy = me.link;
           m.task = true;
         } else {
           delete m.assignedTo;
           delete m.assignedBy;
+        }
+        if (changes?.people) {
+          const had = new Set(parseAssignees(m).map((a) => a.id));
+          const next = changePeople(m.assignedTo, changes.people, linkOf);
+          if (next.length) m.assignedTo = next;
+          else { delete m.assignedTo; delete m.assignedBy; }
+          if (changes.people.add.length) {
+            m.task = true;
+            if (me && changes.people.add.some((a) => !had.has(a.id))) m.assignedBy = me.link;
+          }
+        }
+        if (changes?.tags) {
+          const next = changeTags(m.tags, changes.tags);
+          if (next.length) m.tags = next;
+          else delete m.tags;
         }
         // 0.276.0: write the chosen tags (replace the list). Empty → clear.
         if (normTags !== undefined) {
@@ -21227,10 +21948,10 @@ export class StashpadView extends ItemView {
           if (color) m.color = color;
           else delete m.color;
         }
-      });
+      }
       // 0.85.1: a due date or an assignment makes it a task; clearing leaves
       // task-ness unchanged. Set the override so the checkbox shows now, not n+1.
-      const becomesTask = iso !== null || assignLinks.length > 0;
+      const becomesTask = !!iso || (assignLinks?.length ?? 0) > 0 || (changes?.people?.add.length ?? 0) > 0;
       this.taskTaggedState.set(t.file.path, becomesTask || wasTagged);
       changedIds.push(t.id);
     }
@@ -21239,7 +21960,7 @@ export class StashpadView extends ItemView {
       const nodes = changedIds.map((id) => this.tree.get(id)).filter((n): n is TreeNode => !!n);
       this.plugin.notifications.show({
         message: this.bulkActionMessage({
-          verb: iso === null ? "Cleared due date" : (isBareDateDue(iso) ? `Due ${formatDateOnly(parseDueString(iso), this.plugin.settings)}` : `Due ${formatDateTime(parseDueString(iso), this.plugin.settings)}`),
+          verb: iso === undefined ? "Updated" : iso === null ? "Cleared due date" : (isBareDateDue(iso) ? `Due ${formatDateOnly(parseDueString(iso), this.plugin.settings)}` : `Due ${formatDateTime(parseDueString(iso), this.plugin.settings)}`),
           nodes,
         }),
         kind: "success",
@@ -21249,36 +21970,22 @@ export class StashpadView extends ItemView {
       });
     }
     const folder = this.noteFolder;
-    this.plugin.getUndoStack(folder).push({
-      label: iso === null ? `Clear due date (${targets.length})` : `Set due date (${targets.length})`,
+    this.pushUndo(folder, {
+      label: iso === undefined ? `Assign / tag (${targets.length})` : iso === null ? `Clear due date (${targets.length})` : `Set due date (${targets.length})`,
       undo: async () => {
+        let keptLater = 0;
         for (const p of prior) {
-          const f = this.app.vault.getAbstractFileByPath(p.path) as TFile | null;
+          const f = this.fileForNote(p.id, p.path); // 0.653.10 (review (o) M5): by id
           if (!f) continue;
-          await this.processOwnFrontMatter(f, (m) => {
-            if (p.due === undefined) delete m.due; else m.due = p.due;
-            if (p.task === undefined) delete m.task; else m.task = p.task;
-            if (p.assignedTo === undefined) delete m.assignedTo; else m.assignedTo = p.assignedTo;
-            if (p.assignedBy === undefined) delete m.assignedBy; else m.assignedBy = p.assignedBy;
-            // 0.140.1: restore recurrence/reminder fields too (else undo left them).
-            if (p.repeat === undefined) delete m.repeat; else m.repeat = p.repeat;
-            if (p.repeatMode === undefined) delete m.repeatMode; else m.repeatMode = p.repeatMode;
-            if (p.autoDoneAfter === undefined) delete m.autoDoneAfter; else m.autoDoneAfter = p.autoDoneAfter;
-            if (p.remindEvery === undefined) delete m.remindEvery; else m.remindEvery = p.remindEvery;
-            if (p.failIfOverdue === undefined) delete m.failIfOverdue; else m.failIfOverdue = p.failIfOverdue;
-            // 0.276.0: restore tags only if we changed them (normTags set).
-            if (normTags !== undefined) { if (p.tags === undefined) delete m.tags; else m.tags = p.tags; }
-            // 0.327.0: restore color only if we changed it (color param set).
-            if (color !== undefined) { if (p.color === undefined) delete m.color; else m.color = p.color; }
-          });
-          this.taskTaggedState.set(p.path, p.wasTagged); // 0.85.1
+          await this.processOwnFrontMatter(f, (m) => { if (restoreKeys(m, dueKeys, p.before, p.wrote).length) keptLater++; });
+          this.taskTaggedState.set(f.path, p.wasTagged); // 0.85.1
         }
+        if (keptLater > 0) notify(`Undo kept ${keptLater === 1 ? "a change" : `${keptLater} changes`} made since.`);
         this.tree.rebuild(folder);
         this.render();
       },
     });
   }
-
   /** 0.104.x: "Assign to" opens the SAME unified modal as "Set due date"
    *  (date+time picker + assignee picker). Both commands now share one
    *  modal — only the title differs. Pre-fills the first target's current
@@ -21308,10 +22015,10 @@ export class StashpadView extends ItemView {
     const currentTags = Array.isArray(rawTags) ? rawTags.map(String)
       : typeof rawTags === "string" ? rawTags.split(/[,\s]+/).filter(Boolean) : [];
     new DueDatePickerModal(this.app, current, (result) => {
-      void this.applyDue(targets, result.iso, result.assignees, false, {
-        repeat: result.repeat, autoDoneAfter: result.autoDoneAfter, remindEvery: result.remindEvery, repeatMode: result.repeatMode, failIfOverdue: result.failIfOverdue,
-      }, result.tags);
-    }, { knownAuthors, currentAssignees, title: "Assign / schedule task", currentFailIfOverdue: curFm?.failIfOverdue === true,
+      const b = bulkDuePick(targets.length, result, currentTags, currentAssignees, undefined);
+      if (bulkPickIsEmpty(b)) { notify("Nothing changed."); return; }
+      void this.applyDue(targets, b.iso, b.assignees, false, b.recur, b.tags, undefined, b.changes);
+    }, { noteCount: targets.length, knownAuthors, currentAssignees, title: "Assign / schedule task", currentFailIfOverdue: curFm?.failIfOverdue === true,
       showTags: true, currentTags, tagChips: this.plugin.settings.taskTagChips, tagSuggestions: this.plugin.settings.taskTagSuggestions,
       // 0.155.0: Assign opens the SAME picker as "Set due date" with the full
       // control set — the quick +/- adjust row (was silently missing here) plus
@@ -21403,30 +22110,34 @@ export class StashpadView extends ItemView {
     const makeTask = targets.some((t) => !this.isTaskTagged(t));
     // Snapshot the full prior frontmatter shape we touch (tags +
     // completed + legacy task) so undo restores exactly.
-    const prior: { id: StashpadId; path: string; tags: unknown; completed: unknown; task: unknown; wasTagged: boolean }[] = [];
+    // 0.653.38 (review (o) r12 M1): read inside the write, only for the notes it
+    // changes; a tag, a completion or another change made since stays.
+    const KEYS = ["completed", "completedAt", "task"];
+    const prior: { id: StashpadId; path: string; tags: unknown; wroteTags: unknown; before: FmSnap; wrote: FmSnap }[] = [];
+    const write = (m: any, p: typeof prior[number]): void => {
+      p.before = snapKeys(m, KEYS);
+      p.tags = snapKeys(m, ["tags"]).tags;
+      if (makeTask) {
+        fmAddTag(m, "task");
+        if (m.completed === undefined) m.completed = false; // unfilled checkbox
+      } else {
+        fmRemoveTag(m, "task");
+        delete m.completed;
+      }
+      delete m.task; // the legacy 0.76.1 boolean
+      p.wrote = snapKeys(m, KEYS);
+      p.wroteTags = snapKeys(m, ["tags"]).tags;
+    };
     const changedIds: StashpadId[] = [];
     for (const t of targets) {
       if (!t.file) continue;
       const wasTagged = this.isTaskTagged(t);
-      const fmNow = this.app.metadataCache.getFileCache(t.file)?.frontmatter as any;
-      prior.push({ id: t.id, path: t.file.path, tags: fmNow?.tags, completed: fmNow?.completed, task: fmNow?.task, wasTagged });
       if (wasTagged === makeTask) continue;
-      let nowCompleted = false;
+      const p = { id: t.id, path: t.file.path, tags: undefined as unknown, wroteTags: undefined as unknown, before: {} as FmSnap, wrote: {} as FmSnap };
       this.markFmSelfWrite(t.file.path); // body unchanged → no placeholder flash
-      await this.app.fileManager.processFrontMatter(t.file, (m: any) => {
-        if (makeTask) {
-          fmAddTag(m, "task");
-          if (m.completed === undefined) m.completed = false; // unfilled checkbox
-          nowCompleted = m.completed === true;
-          delete m.task; // drop the legacy 0.76.1 boolean
-        } else {
-          fmRemoveTag(m, "task");
-          delete m.completed;
-          delete m.task;
-          nowCompleted = false;
-        }
-      });
-      this.completedState.set(t.file.path, nowCompleted); // 0.76.11
+      await this.app.fileManager.processFrontMatter(t.file, (m: any) => write(m, p));
+      prior.push(p);
+      this.completedState.set(t.file.path, p.wrote.completed === true); // 0.76.11
       this.taskTaggedState.set(t.file.path, makeTask);           // 0.85.1
       changedIds.push(t.id);
     }
@@ -21459,49 +22170,35 @@ export class StashpadView extends ItemView {
       });
     }
 
+    if (prior.length === 0) return;
     const folder = this.noteFolder;
-    const restore = async () => {
+    const each = async (fn: (m: any, p: typeof prior[number]) => void): Promise<void> => {
       for (const p of prior) {
-        const f = this.app.vault.getAbstractFileByPath(p.path) as TFile | null;
+        const f = this.fileForNote(p.id, p.path); // by id: the note may have re-slugged
         if (!f) continue;
         await this.processOwnFrontMatter(f, (m: any) => {
-          if (p.tags === undefined) delete m.tags; else m.tags = p.tags;
-          if (p.completed === undefined) delete m.completed; else m.completed = p.completed;
-          if (p.task === undefined) delete m.task; else m.task = p.task;
+          fn(m, p);
+          this.completedState.set(f.path, m.completed === true); // 0.85.1: pre-cache-event
+          this.taskTaggedState.set(f.path, this.taggedFromFm(m));
         });
-        this.completedState.set(p.path, !!p.completed); // 0.85.1: pre-cache-event
-        this.taskTaggedState.set(p.path, p.wasTagged);
       }
       this.tree.rebuild(folder);
       this.render();
     };
-    this.plugin.getUndoStack(folder).push({
-      label: `${makeTask ? "Mark task" : "Unmark task"} (${targets.length})`,
-      undo: restore,
-      redo: async () => {
-        for (const p of prior) {
-          const f = this.app.vault.getAbstractFileByPath(p.path) as TFile | null;
-          if (!f) continue;
-          let nowCompleted = false;
-          await this.processOwnFrontMatter(f, (m: any) => {
-            if (makeTask) {
-              fmAddTag(m, "task");
-              if (m.completed === undefined) m.completed = false;
-              nowCompleted = m.completed === true;
-              delete m.task;
-            } else {
-              fmRemoveTag(m, "task");
-              delete m.completed;
-              delete m.task;
-              nowCompleted = false;
-            }
-          });
-          this.completedState.set(p.path, nowCompleted); // 0.85.1
-          this.taskTaggedState.set(p.path, makeTask);
-        }
-        this.tree.rebuild(folder);
-        this.render();
+    this.pushUndo(folder, {
+      label: `${makeTask ? "Mark task" : "Unmark task"} (${prior.length})`,
+      undo: async () => {
+        let kept = 0;
+        await each((m, p) => {
+          // Completed (or reopened) since: it's in use as a task, so it stays one.
+          if (restoreKeys(m, KEYS, p.before, p.wrote).length > 0) { kept++; if (makeTask) return; }
+          if (sameFmValue(m.tags, p.wroteTags)) putKey(m, "tags", p.tags);
+          else if (makeTask) fmRemoveTag(m, "task");
+          else if (fmHasTag({ tags: p.tags }, "task")) fmAddTag(m, "task");
+        });
+        if (kept > 0) notify(`Undo kept ${kept === 1 ? "a change" : `${kept} changes`} made since.`);
       },
+      redo: () => each(write),
     });
   }
 
@@ -21521,20 +22218,31 @@ export class StashpadView extends ItemView {
      *  EXACTLY — including the real `completedAt` (0.273.1: re-completing via
      *  undo mustn't falsify WHEN the task was finished) and, since 0.578.0, the
      *  due / to-do marker / Focus stamp a repeating task's roll changes. */
-    const SNAP_KEYS = ["completed", "completedAt", "due", "missed", FOCUS_DONE_KEY] as const;
-    const before: Record<string, unknown> = {};
+    const SNAP_KEYS = TASK_UNDO_KEYS;
+    let before: FmSnap = {};
+    let wrote: FmSnap = {};
     // 0.578.0: the row / detail-panel / showcase checkbox goes through the shared
     // repeat-aware rule (task-complete.ts) like Toggle complete — before this,
     // ticking a daily task's CHECKBOX left it done forever with no next one.
     let plan = null as CompletionPlan | null;
+    // 0.653.34 (review (o) r10 M1): the due the row shows; a roll since (a
+    // double click, another surface or device) isn't rolled again.
+    const shown = shownDueMs(this.app, node.file);
+    let stale = false;
     await this.app.fileManager.processFrontMatter(node.file, (m: any) => {
-      for (const k of SNAP_KEYS) before[k] = k in m ? m[k] : undefined;
+      if (!was && shown !== undefined && !sameDue(m.due, shown)) { stale = true; return; }
+      before = snapKeys(m, SNAP_KEYS);
       if (was) applyUncompleteFm(m); else plan = applyCompleteFm(m);
+      wrote = snapKeys(m, SNAP_KEYS); // 0.653.10 (review (o) M5)
     });
+    if (stale) { this.clearFmSelfWrite(path); notify(STALE_TASK_MESSAGE); this.render(); return; }
     const rolled = plan?.rolledTo != null;
     this.completedState.set(path, was ? false : !rolled); // authoritative, pre-cache-event
     let spawned: TFile | null = null;
     if (plan && (plan.spawnNextIso || plan.archive)) spawned = await finishCompletion(this.app, node.file, plan, () => this.plugin.mintNoteId());
+    // 0.653.10 (review (o) H1): un-ticking takes back the occurrence the tick
+    // spawned; the dues go with the undo so it can re-spawn them.
+    let respawn: string[] = was ? (await afterUncomplete(this.app, node.file)).removedDues : [];
     await this.log.append({ type: was ? "uncomplete" : "complete", id: node.id });
     if (plan?.nextWhen != null) {
       const title = titleFromBasename(node.file.basename).trim() || "task";
@@ -21546,23 +22254,50 @@ export class StashpadView extends ItemView {
     // fast path can't see (row scrolled out of the rendered set, no checkbox).
     // A repeat that rolled (new due) or spawned / archived a copy is structural.
     this.traceScroll("completed");
-    if (rolled || spawned || plan?.archive || !this.repaintCompletedState([node.id])) this.render();
+    if (rolled || spawned || plan?.archive || respawn.length > 0 || !this.repaintCompletedState([node.id])) this.render();
     else this.refreshParentProgress(node); // 0.325.0: tick the parent's done/total in place
     const folder = this.noteFolder;
-    this.plugin.getUndoStack(folder).push({
+    const planDone = plan as CompletionPlan | null;
+    this.pushUndo(folder, {
       label: was ? "Mark incomplete" : "Mark complete",
       undo: async () => {
-        const f = this.app.vault.getAbstractFileByPath(path) as TFile | null;
+        // 0.653.10 (review (o) M5): by id — a slug rename since mustn't make the undo a no-op.
+        const f = this.fileForNote(node.id, path);
         if (!f) return;
-        this.markFmSelfWrite(path, true);
-        await this.app.fileManager.processFrontMatter(f, (m: any) => {
-          for (const k of SNAP_KEYS) { if (before[k] === undefined) delete m[k]; else m[k] = before[k]; }
-        });
-        this.completedState.set(path, was);
+        this.markFmSelfWrite(f.path, true);
+        // 0.653.10 (review (o) M5): a change made since (a snooze, a
+        // completion on another device) stays.
+        let kept: string[] = [];
+        await this.app.fileManager.processFrontMatter(f, (m: any) => { kept = restoreKeys(m, SNAP_KEYS, before, wrote); });
+        if (kept.length > 0) notify("Undo kept a change made since.");
+        // 0.653.10 (review (o) H1): take back the copies the tick made, or
+        // re-make the occurrence the untick took back — 0.653.19 (review (o)
+        // r5 M1): not when the completion was changed since.
+        if (completionKept(kept, planDone?.rolledTo != null)) { /* the later completion's copies stay */ }
+        else if (planDone) await undoCompletionCopies(this.app, f, planDone);
+        else await respawnOccurrences(this.app, f, respawn, () => this.plugin.mintNoteId());
+        this.completedState.set(f.path, was);
         this.tree.rebuild(folder);
         // A rolled due coming back is structural (the row's due changes), like the forward roll.
-        if (rolled || !this.repaintCompletedState([node.id])) this.render();
+        if (rolled || planDone || respawn.length > 0 || !this.repaintCompletedState([node.id])) this.render();
         else this.refreshParentProgress(this.tree.get(node.id) ?? node); // 0.523.7: same as the forward toggle
+      },
+      // 0.653.10 (review (o) H1): a redo (there was none: a redo after this
+      // undo did nothing) re-applies the toggle and re-makes / re-takes the copies.
+      redo: async () => {
+        const f = this.fileForNote(node.id, path);
+        if (!f) return;
+        this.markFmSelfWrite(f.path, true);
+        let kept: string[] = [];
+        await this.app.fileManager.processFrontMatter(f, (m: any) => { kept = restoreKeys(m, SNAP_KEYS, wrote, before); });
+        if (kept.length > 0) notify("Redo kept a change made since.");
+        // 0.653.24 (review (o) r7 M1): not over a completion changed since.
+        if (completionKept(kept, planDone?.rolledTo != null)) { /* its copies stay */ }
+        else if (planDone) { if (planDone.spawnNextIso || planDone.archive) await finishCompletion(this.app, f, planDone, () => this.plugin.mintNoteId()); }
+        else respawn = (await afterUncomplete(this.app, f)).removedDues;
+        this.completedState.set(f.path, was ? false : !rolled);
+        this.tree.rebuild(folder);
+        this.render();
       },
     });
   }
@@ -22052,10 +22787,10 @@ export class StashpadView extends ItemView {
         this.obscuredState.set(f.path,
           r.was === true ? true : r.was === false ? false : "absent");
       }
-      this.tree.rebuild(this.noteFolder);
+      this.tree.rebuild(this.treeFolder);
       this.render();
     };
-    this.plugin.getUndoStack(this.noteFolder).push({
+    this.pushUndo(this.noteFolder, {
       label: makeObscured
         ? (prior.length === 1 ? "Obscure note" : `Obscure ${prior.length} notes`)
         : (prior.length === 1 ? "Unobscure note" : `Unobscure ${prior.length} notes`),
@@ -22267,7 +23002,7 @@ export class StashpadView extends ItemView {
     void this.openParentInBackgroundTab(targetParentId);
 
     // Undo: revert each parent change AND restore the order snapshots for every affected parent.
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Move + reorder (${sourceIds.length})`,
       undo: async () => {
         for (const p of priorParents) {
@@ -22284,9 +23019,7 @@ export class StashpadView extends ItemView {
         }
         for (const [pid, ord] of Object.entries(orderSnapshot)) {
           if (ord.length === 0) {
-            const map = (this.order as any).cache.get(folder) ?? {};
-            delete map[pid];
-            (this.order as any).cache.set(folder, map);
+            this.order.clearOrder(folder, pid);   // 0.653.3: marked, so the write removes it from disk
           } else {
             this.order.setOrder(folder, pid, ord);
           }
@@ -22444,13 +23177,11 @@ export class StashpadView extends ItemView {
       folder,
     });
 
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Reorder (drag, ${validSources.length})`,
       undo: async () => {
         if (prev.length === 0) {
-          const map = (this.order as any).cache.get(folder) ?? {};
-          delete map[parentId];
-          (this.order as any).cache.set(folder, map);
+          this.order.clearOrder(folder, parentId);   // 0.653.3: marked, so the write removes it from disk
         } else {
           this.order.setOrder(folder, parentId, prev);
         }
@@ -22560,13 +23291,11 @@ export class StashpadView extends ItemView {
     });
 
     // Undo support.
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Reorder (${dir})`,
       undo: async () => {
         if (prev.length === 0) {
-          const map = (this.order as any).cache.get(folder) ?? {};
-          delete map[parentId];
-          (this.order as any).cache.set(folder, map);
+          this.order.clearOrder(folder, parentId);   // 0.653.3: marked, so the write removes it from disk
         } else {
           this.order.setOrder(folder, parentId, prev);
         }
@@ -22626,7 +23355,7 @@ export class StashpadView extends ItemView {
     // 0.321.3 (user): cursor/select the NEW PARENT so you see where the note
     // went — even with the background-tab setting on. Same reselect-guard as the
     // in-list picker (the list shifts as the moved note leaves this level).
-    this.tree.rebuild(this.noteFolder);
+    this.tree.rebuild(this.treeFolder);
     this.selection.clear();
     this.cursorIdx = -1;
     this.pendingFocusIds = [parent.id];
@@ -22736,7 +23465,7 @@ export class StashpadView extends ItemView {
     // N serial round-trips before the modal could even open.
     const attNotes = allNotes.filter((n): n is TreeNode & { file: TFile } => !!n.file);
     const rawBodies = await Promise.all(attNotes.map((n) => this.app.vault.read(n.file)));
-    const attachments: string[] = [];
+    const attachments: string[] = [], attFrom: string[] = []; // the note each one is from
     for (let i = 0; i < attNotes.length; i++) {
       const n = attNotes[i];
       attachments.push(...this.extractAttachments(this.stripFrontmatter(rawBodies[i])));
@@ -22747,8 +23476,10 @@ export class StashpadView extends ItemView {
           if (typeof a === "string" && a.trim()) attachments.push(attachmentLinkPath(a));
         }
       }
+      while (attFrom.length < attachments.length) attFrom.push(n.file.path);
     }
     const uniqueAtts = [...new Set(attachments)];
+    const attRefs = attachments.map((ref, i) => ({ ref, from: attFrom[i] }));
     const descCount = allNotes.length - targets.length;
 
     // The actual delete pipeline is hoisted into a closure so we can
@@ -22772,7 +23503,7 @@ export class StashpadView extends ItemView {
           // 0.211.5 (M7/M8): trash only attachments no surviving note references, and
           // make sure every file we trash is in the snapshot undo restores from.
           const deletingPaths = new Set(allNotes.map((n) => n.file?.path).filter((p): p is string => !!p));
-          const { files: attFiles, sharedSkipped } = await this.attachmentsSafeToDelete(uniqueAtts, deletingPaths);
+          const { files: attFiles, sharedSkipped } = await this.attachmentsSafeToDelete(attRefs, deletingPaths);
           const inSnap = new Set(snap.attachments.map((a) => a.path));
           for (const f of attFiles) {
             if (inSnap.has(f.path)) continue;
@@ -22786,10 +23517,12 @@ export class StashpadView extends ItemView {
             });
           }
           await warnAboutOtherCopies(this.plugin, attFiles.filter((f) => inSnap.has(f.path))); // 0.605.0
+          const attTrashed = new Set<string>();
           for (const f of attFiles.filter((f) => inSnap.has(f.path))) {
             {
               try {
                 await trashVaultFile(this.app, f);
+                attTrashed.add(f.path);
                 await this.log.append({ type: "attachment_remove", id: ROOT_ID, payload: { path: f.path } });
                 // Route through plugin.notifications so this matches the
                 // parent delete's styled toast (left-border accent,
@@ -22806,6 +23539,10 @@ export class StashpadView extends ItemView {
               } catch { /* ignore */ }
             }
           }
+          // Phase 2 (l) round 2, 0.653.1: the Redo trashes the snapshot's
+          // attachments, so it holds only the ones this delete trashed (not
+          // one kept because another note still uses it).
+          snap.attachments = snap.attachments.filter((a) => attTrashed.has(a.path));
         }
         // Capture surviving parent ids BEFORE we delete, so the
         // post-delete sync can update their children lists.
@@ -22847,7 +23584,7 @@ export class StashpadView extends ItemView {
         this.selection.clear();
         this.cursorIdx = -1;
         if (neighbourId) this.pendingFocusIds = [neighbourId];
-        this.tree.rebuild(this.noteFolder);
+        this.tree.rebuild(this.treeFolder);
         for (const pid of orphanedParents) {
           if (allNotes.some((n) => n.id === pid)) continue;
           this.fmSync.scheduleParentOfDeleted(pid);
@@ -22892,7 +23629,7 @@ export class StashpadView extends ItemView {
           folder: this.noteFolder,
           actions: [{ label: "Undo delete", onClick: () => { handledOutOfBand = true; void doRestore(); } }],
         });
-        this.plugin.getUndoStack(folder).push({
+        this.pushUndo(folder, {
           label: `Delete ${targets.length} note${targets.length === 1 ? "" : "s"}`,
           undo: async () => { if (handledOutOfBand) return; await doRestore(); },
           redo: async () => {
@@ -22905,9 +23642,14 @@ export class StashpadView extends ItemView {
               if (!f) continue;
               let cur: string | null = null;
               try { cur = await this.app.vault.read(f); } catch { cur = null; }
-              if (cur !== null && cur !== n.content) {
-                notify("Didn't redo the delete — one of those notes has been edited since. Delete it again if you meant to.", 8000);
-                return;
+              // Phase 2 (l) round 2, 0.653.1 (found by its live test): compare
+              // as noteEditedSince does. The exact text differed whenever
+              // Stashpad wrote a background key into a restored note (its
+              // recovery `parentLink`, the attachments list), so Redo almost
+              // never ran; and it returned instead of refusing, which used the
+              // Redo up. Now the step stays on the stack.
+              if (cur !== null && noteEditedSince(cur, n.content)) {
+                this.refuseUndo("Didn't redo the delete — one of those notes has been edited since. Delete it again if you meant to.");
               }
             }
             this.selection.clear();
@@ -23086,35 +23828,105 @@ export class StashpadView extends ItemView {
    *  creates the note(s) under the current focus (a split creates several) and
    *  clears the composer — a roomier way to compose than the 2-row textarea. */
   cmdComposerFullscreen(): void {
+    // Phase 2 (m) round 3, 0.653.13 (M1): with an edit bound, the full-screen
+    // window is the edit window (it made a NEW note with the edited text and
+    // left the note and an empty "Editing" draft behind).
+    if (this.activeDraft()?.kind === "edit") { void this.popOutComposerEditToModal(); return; }
     const seed = this.composerInputEl?.value ?? this.composerDraft ?? "";
+    const seedFolderNow = this.plugin.followingFolder(this.noteFolder); // 0.653.41: through a rename
+    // Phase 2 (m) round 1, 0.653.8: clear the composer only while it still
+    // holds the text that was popped out. It used to be cleared after any
+    // save, so text typed into the composer while the window was open was
+    // thrown away.
+    const seedFocus = this.focusId;
     const clearComposer = async (): Promise<void> => {
+      const seedFolder = seedFolderNow();
+      if (this.noteFolder !== seedFolder) {
+        // 0.653.11 (review (m) r2 M4): the tab moved on (the window was
+        // opened as a tab); the popped-out text stayed behind as a draft of
+        // its folder. Drop that draft — it's a note now.
+        const drafts = { ...(this.plugin.settings.composerDrafts ?? {}) };
+        let dropped = false;
+        for (const [k, d] of Object.entries(drafts)) {
+          if (d && d.folder === seedFolder && d.kind !== "edit" && (d.text ?? "").trim() === seed.trim()) { delete drafts[k]; dropped = true; }
+        }
+        if (dropped) {
+          this.plugin.settings.composerDrafts = drafts;
+          if (!this.viewClosed) this.refreshDraftsChip();
+          try { await this.plugin.persistSettingsQuiet("draft-sent-from-window"); } catch { /* ignore */ }
+        }
+        return;
+      }
+      const now = this.composerInputEl?.value ?? this.composerDraft ?? "";
+      if (now.trim() !== seed.trim()) return;
       if (this.composerInputEl) this.composerInputEl.value = "";
       this.composerDraft = "";
       try { await this.saveDraft(""); } catch { /* ignore */ }
     };
-    const createParts = async (parts: string[]): Promise<void> => {
+    // 0.653.8: resolves false (the window stays open with its text) when no
+    // note was written; the composer is cleared only after a save that wrote
+    // everything. Parts that failed in a split are kept as a draft.
+    const createParts = async (parts: string[]): Promise<boolean> => {
       const clean = parts.map((p) => p.trim()).filter((p) => p.length > 0);
-      if (clean.length === 0) { notify("Nothing to save."); return; }
-      const parent = this.focusId;
-      this.autoSelectNewest = true;
-      this.scrollToBottomOnNextRender = true;
-      if (clean.length === 1) await this.createNoteUnder(clean[0], parent);
-      else await this.createNotesBatch(clean, parent, undefined, clean.join("\n\n"), this.noteFolder);
+      if (clean.length === 0) { notify("Nothing to save."); return false; }
+      // 0.653.11 (review (m) r2 M4): into the folder and level the window
+      // was opened from, even if this tab has moved on since.
+      const seedFolder = seedFolderNow();
+      const moved = this.noteFolder !== seedFolder;
+      // 0.653.23 (review (m) r5 M4): with an append target, a picked
+      // destination or a reply bound, Save sends the way the composer would
+      // (it made a plain local note, and the next Send went to the target).
+      if (!moved && (this.appendTarget || this.nextDestinationFolder || this.nextDestination || this.replyTarget)) {
+        if (clean.length > 1) {
+          notify("A split can't go to the chosen destination, append target or reply. Save it whole, or clear that in the composer first.", 7000);
+          return false;
+        }
+        const live = (this.composerInputEl?.value ?? this.composerDraft ?? "").trim();
+        if (live !== "" && live !== seed.trim()) {
+          notify("The composer has text typed since this window opened. Send or clear it first, then save here.", 7000);
+          return false;
+        }
+        const send = this.composerSubmitFn;
+        if (!send || !this.composerInputEl) { notify("Stashpad: the composer isn't ready, so nothing was saved."); return false; }
+        this.composerInputEl.value = clean[0];
+        this.composerDraft = clean[0];
+        try { await send(); } catch (e) { console.error("[Stashpad] full-screen send failed", e); }
+        // A send that didn't land puts the text back (putBackUnsent).
+        return (this.composerInputEl?.value ?? "").trim() !== clean[0];
+      }
+      const parent = moved ? (seedFocus ?? ROOT_ID) : this.focusId;
+      const opts = { targetFolder: seedFolder };
+      this.autoSelectNewest = !moved;
+      this.scrollToBottomOnNextRender = !moved;
+      let failed: string[];
+      try {
+        failed = clean.length === 1
+          ? ((await this.createNoteUnder(clean[0], parent, opts)) === null ? clean : [])
+          : await this.createNotesBatch(clean, parent, opts, clean.join("\n\n"), seedFolder);
+      } catch (e) {
+        console.error("[Stashpad] saving the composer window failed", e);
+        notify(`Stashpad: the note couldn't be saved (${(e as Error).message}).`);
+        failed = clean;
+      }
+      if (failed.length === clean.length) { this.render(); return false; }
+      if (failed.length) await this.keepAsDraft(seedFolder, failed.join("\n\n"), `${failed.length} of ${clean.length} parts weren't saved; their text`);
       await clearComposer();
       this.render();
+      return true;
     };
     const splitCore = {
-      onSplitAtLine: async (idx: number): Promise<void> => {
+      onSplitAtLine: async (idx: number): Promise<boolean> => {
         const lines = seed.replace(/\r\n/g, "\n").split("\n");
-        await createParts([lines.slice(0, idx).join("\n"), lines.slice(idx).join("\n")]);
+        return createParts([lines.slice(0, idx).join("\n"), lines.slice(idx).join("\n")]);
       },
-      onSplitAtChar: async (text: string, ch: number): Promise<void> => {
-        await createParts([text.slice(0, ch), text.slice(ch)]);
-      },
-      onSplitMany: async (chunks: string[]): Promise<void> => { await createParts(chunks); },
-      onSave: async (body: string): Promise<void> => { await createParts([body]); },
+      onSplitAtChar: async (text: string, ch: number): Promise<boolean> => createParts([text.slice(0, ch), text.slice(ch)]),
+      onSplitMany: async (chunks: string[]): Promise<boolean> => createParts(chunks),
+      onSave: async (body: string): Promise<boolean> => createParts([body]),
+      // 0.653.23 (review (m) r5 M5): a native close of the tab keeps the text.
+      keepOnClose: (text: string, copy?: KeptCopy) => this.keepAsDraft(seedFolderNow(), text, "The closed window's text", copy),
+      dropKept: (id: string, text: string) => this.dropKeptCopy(id, text),
       onOpenExternal: undefined,
-      onImportFile: (f: File): Promise<string | null> => this.importAttachment(f),
+      onImportFile: (f: File): Promise<string | null> => this.importAttachment(f, undefined, undefined, seedFolderNow()),
     };
     new NoteWorkbenchModal(
       this.app,
@@ -23141,7 +23953,6 @@ export class StashpadView extends ItemView {
   async writeEditedBody(target: TreeNode, openMd: string, newBody: string): Promise<boolean> {
     const file = target.file!;
     const originalPath = file.path;
-    const originalContent = openMd;
     const _editT0 = performance.now(); // 0.279.29 diag (perf flag)
     const nb = newBody.replace(/\s+$/, "");
     if (!nb.trim()) { notify("Can't save an empty note."); return false; }
@@ -23279,7 +24090,7 @@ export class StashpadView extends ItemView {
       // stamps after this write — position can move on ANY edit.
       || sortMode === "modified-asc" || sortMode === "modified-desc";
     if (orderMayChange) {
-      this.tree.rebuild(this.noteFolder);
+      this.tree.rebuild(this.treeFolder);
       this.render();
     } else if (!this.repaintRowBody(file)) {
       // off-screen, or the row isn't repaintable → full render, debounced.
@@ -23291,7 +24102,7 @@ export class StashpadView extends ItemView {
       affectedIds: [target.id], folder: this.noteFolder,
     });
     const folder = this.noteFolder;
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: "Edit note",
       // 0.211.4: same stale-path class as H6. A save can trigger an auto-reslug, so
       // by the time undo runs the note may sit at neither finalPath nor originalPath;
@@ -23300,12 +24111,24 @@ export class StashpadView extends ItemView {
       undo: async () => {
         const f = this.fileForNote(target.id, finalPath) ?? this.fileForNote(target.id, originalPath);
         if (!f) { notify("Can't undo the edit — that note was moved or deleted."); return; }
+        // Phase 2 (l), 0.653.0: not over a change made since the save (another
+        // edit, a sync); the older text went back over it unasked.
+        if (await this.notesChangedSince([{ id: target.id, path: f.path, content: newContent }])) {
+          this.refuseUndo(`Nothing was undone: "${this.titleForNode(target)}" has changed since that edit, and undoing would put the older text back over the change.`);
+        }
         if (f.path !== originalPath) { try { await this.app.fileManager.renameFile(f, originalPath); } catch { /* ignore */ } }
-        await this.app.vault.modify(f, originalContent);
+        // 0.653.33 (review (m) r9 M1): back to what the save REPLACED (`current`,
+        // read fresh), not the note as the edit window opened with it — a
+        // colour set from the edit window, a draft resumed days later, or the
+        // other device's version an "Overwrite" replaced came back wrong.
+        await this.app.vault.modify(f, current);
         this.tree.rebuild(folder); this.render();
       },
       redo: async () => {
         const f = this.fileForNote(target.id, originalPath);
+        if (f && await this.notesChangedSince([{ id: target.id, path: f.path, content: current }])) {
+          this.refuseUndo(`Nothing was redone: "${this.titleForNode(target)}" has changed since the Undo, and redoing would write over the change.`);
+        }
         if (f) { await this.app.vault.modify(f, newContent); if (f.path !== finalPath) { try { await this.app.fileManager.renameFile(f, finalPath); } catch { /* ignore */ } } }
         this.tree.rebuild(folder); this.render();
       },
@@ -23313,11 +24136,15 @@ export class StashpadView extends ItemView {
     return true;
   }
 
-  async cmdSplit(node?: TreeNode, surface: "edit" | "split" = "split", onClosed?: () => void, host: "modal" | "tab" = "modal", seedText?: string): Promise<void> {
+  async cmdSplit(node?: TreeNode, surface: "edit" | "split" = "split", onClosed?: () => void, host: "modal" | "tab" = "modal", seedText?: string, baseMd?: string): Promise<void> {
     const target = node ?? this.resolveActionTarget();
     if (!target?.file) { notify(surface === "edit" ? "Pick a note to edit." : "Pick a note to split."); onClosed?.(); return; }
     const file = target.file;
-    const md = await this.app.vault.read(file);
+    // Phase 2 (m) round 3, 0.653.13 (M2): an edit popped out of the composer
+    // keeps the note as it was when that edit began, so a change made since
+    // (another window, a synced device) still gets the "changed while you were
+    // editing" check, and the Original tab shows what the edit started from.
+    const md = baseMd ?? await this.app.vault.read(file);
     const body = this.stripFrontmatter(md).replace(/\s+$/, "");
     const lines = body.split(/\r?\n/);
     // Split needs ≥2 chars to be meaningful; editing has no such floor.
@@ -23330,6 +24157,7 @@ export class StashpadView extends ItemView {
     // — a path-only lookup returns null after the reslug, and the undo then trashed
     // the split-off half while never restoring the original's pre-split body.
     const originalId = target.id;
+    const homeFolder = this.plugin.followingFolder(this.noteFolder); // 0.653.45: through a rename
     // 0.170.0 / 0.319.0: Edit-surface Save → the shared writeEditedBody chokepoint.
     const performEdit = (newBody: string): Promise<boolean> => this.writeEditedBody(target, md, newBody);
     // 0.509.0: the single split engine for every mode (line / cursor / preset /
@@ -23353,11 +24181,38 @@ export class StashpadView extends ItemView {
     //  • nest OFF → each part stays one note (its full body intact), as siblings.
     //
     // One bulk-render window + one grouped undo for the whole operation.
-    const performMultiSplit = async (parts: string[], nest = false): Promise<void> => {
+    const performMultiSplit = async (parts: string[], nest = false): Promise<void | false> => {
       if (parts.length < 2) return;
+      // 0.653.45 (review (m) r15 M1): a split window in a tab outlives its
+      // Stashpad tab's folder. With another folder showing there, the note kept
+      // only its first part and the rest were made in that other folder.
+      const clean = (f: string): string => f.replace(/\/+$/, "");
+      if (clean(homeFolder()) !== clean(this.noteFolder)) {
+        const name = clean(homeFolder()).split("/").pop() || "its folder";
+        notify(`Nothing was split: this note is in “${name}”, and the Stashpad tab it was opened from shows another folder now. Switch that tab back to “${name}” and press Split again. Your text is still here.`, 12000);
+        return false;
+      }
       try {
-        const split = this.splitFrontmatterForWrite(md, originalPath);
-      if (!split) return;   // truncated frontmatter — refuse rather than orphan the note
+        // Phase 2 (l) round 3, 0.653.2: work from the note as it is NOW. The
+        // split took the frontmatter (and, for line / preset splits, the body)
+        // from `md`, read when the window opened, and never looked again: the
+        // window's own Color chip writes `color` at once and the split wiped
+        // it; a workbench tab left open undid a move made since (putting the
+        // old parent back could make a parent loop), a done toggle, or a body
+        // edit made in another window or synced in; and the Undo then wrote
+        // the window-open text back. Now the frontmatter comes from a fresh
+        // read (like writeEditedBody), the parts' parent from the live tree,
+        // and a body changed since the window opened refuses the split (the
+        // parts were cut from the old text), keeping the window open.
+        const curFile = this.fileForNote(originalId, originalPath);
+        if (!curFile) { notify(`Nothing was split: “${this.titleForNode(target)}” was moved to another folder or deleted after this window opened.`); return false; }
+        const before = await this.app.vault.read(curFile);
+        if (this.stripFrontmatter(before).replace(/\s+$/, "") !== body) {
+          notify(`Nothing was split: “${this.titleForNode(target)}” was changed somewhere else after this window opened (another window, a synced device, or a collaborator), and splitting would put the older text back. Copy anything you typed here, then close this window and split the note again.`, 12000);
+          return false;
+        }
+        const split = this.splitFrontmatterForWrite(before, curFile.path);
+      if (!split) return false;   // truncated frontmatter — refuse rather than orphan the note (0.653.8: false keeps the window)
       const fm = split.fm;
         // Decompose a part into first-line-parent + children-lines ONLY for a
         // multi-part nested split. A single nested split (2 parts) and every
@@ -23370,12 +24225,13 @@ export class StashpadView extends ItemView {
           decompose ? splitIntoChunks(seg, "lines") : [seg.replace(/\s+$/, "")].filter((s) => s.trim());
         const firstChunks = chunksOf(parts[0]);
         const firstBody = (firstChunks[0] ?? "").replace(/\s+$/, "");
-        if (!firstBody.trim()) { notify("Split would leave the first part empty."); return; }
+        if (!firstBody.trim()) { notify("Split would leave the first part empty."); return false; }
         const newOriginal = fm + (fm ? "\n" : "") + firstBody + "\n";
-        await this.app.vault.modify(file, newOriginal);
+        await this.app.vault.modify(curFile, newOriginal);
         // Where parts 2..N go: under the original for a single nested split, else
-        // as siblings (under the original's own parent).
-        const siblingParent = target.parent ?? ROOT_ID;
+        // as siblings (under the original's own parent — where it is NOW).
+        const liveNode = this.tree.get(originalId);
+        const siblingParent = (liveNode ? liveNode.parent : target.parent) ?? ROOT_ID;
         const partParentId = singleNest ? target.id : siblingParent;
         const baseTime = Date.parse(target.created || "");
         const base = Number.isFinite(baseTime) ? baseTime : Date.now();
@@ -23385,43 +24241,63 @@ export class StashpadView extends ItemView {
         let seq = 0;
         const stamp = (): string => new Date(base + (++seq)).toISOString();
         const collected: Array<{ path: string; content: string }> = [];
+        // Phase 2 (m) round 2, 0.653.11 (H2): all or nothing. A part that
+        // wasn't created (refused, failed or threw) was skipped and the split
+        // still reported success and closed the window, with that part's text
+        // gone from the note; a throw after the first write left no Undo at
+        // all. Now any failure puts the note back as it was, removes the parts
+        // already made, and keeps the window open with the text in it.
+        let failedPart = false;
+        const make = async (text: string, parent: StashpadId): Promise<StashpadId | null> => {
+          if (failedPart) return null;
+          let id: StashpadId | null = null;
+          try { id = await this.createNoteUnder(text, parent, { record: false, createdOverride: stamp(), deferRender: true, collectInto: collected, targetFolder: homeFolder(), noSentNotice: true, asWritten: true }); }
+          catch (e) { console.warn("[Stashpad] creating one part of a split failed", e); }
+          if (!id) failedPart = true;
+          return id;
+        };
         this.beginBulkRender();
         try {
           // Part 1's extra lines become children of the ORIGINAL note.
-          for (let j = 1; j < firstChunks.length; j++) {
-            await this.createNoteUnder(firstChunks[j], target.id, {
-              record: false, createdOverride: stamp(), deferRender: true, collectInto: collected,
-            });
-          }
+          for (let j = 1; j < firstChunks.length && !failedPart; j++) await make(firstChunks[j], target.id);
           // Parts 2..N: a new sibling note per part, then its own children.
-          for (let i = 1; i < parts.length; i++) {
+          for (let i = 1; i < parts.length && !failedPart; i++) {
             const chunks = chunksOf(parts[i]);
             const head = (chunks[0] ?? "").trim();
             if (!head) continue; // an all-whitespace part contributes nothing
-            const partParent = await this.createNoteUnder(chunks[0], partParentId, {
-              record: false, createdOverride: stamp(), deferRender: true, collectInto: collected,
-            });
-            if (!partParent) continue; // creation failed — don't orphan its children under root
-            for (let j = 1; j < chunks.length; j++) {
-              await this.createNoteUnder(chunks[j], partParent, {
-                record: false, createdOverride: stamp(), deferRender: true, collectInto: collected,
-              });
-            }
+            const partParent = await make(chunks[0], partParentId);
+            if (!partParent) break;
+            for (let j = 1; j < chunks.length && !failedPart; j++) await make(chunks[j], partParent);
           }
         } finally {
           try { await this.fmSync.flush(); } catch { /* best effort */ }
           this.endBulkRender();
         }
-        await this.log.append({ type: "rename", id: target.id, payload: { action: "split-many", parts: parts.length, nest, created: collected.length } });
+        if (failedPart) {
+          for (const { path } of collected) {
+            const nf = this.fileForNote(parseIdFromFilename(path.split("/").pop()!.replace(/\.md$/, "")), path);
+            if (nf) { try { await trashVaultFile(this.app, nf); } catch { /* ignore */ } }
+          }
+          const of = this.fileForNote(originalId, originalPath);
+          let restored = false;
+          if (of) { try { await this.app.vault.modify(of, before); restored = true; } catch (e) { console.error("[Stashpad] putting the note back after a failed split failed", e); } }
+          this.tree.rebuild(this.treeFolder);
+          this.render();
+          notify(restored
+            ? `Nothing was split: a part of “${this.titleForNode(target)}” couldn't be saved, so the note is as it was. The split is still in this window.`
+            : `The split of “${this.titleForNode(target)}” failed part way and the note couldn't be put back. Its full text is still in this window: copy it before closing.`, 12000);
+          return false;
+        }
+        try { await this.log.append({ type: "rename", id: target.id, payload: { action: "split-many", parts: parts.length, nest, created: collected.length } }); } catch { /* the log is a record, not the change */ }
         this.suppressComposerFocusUntil = Date.now() + 500;
         this.viewRoot?.focus({ preventScroll: true });
         this.plugin.notifications.show({
           message: `Split "${this.titleForNode(target)}" into ${parts.length}`,
-          kind: "success", category: "split", affectedIds: [target.id], folder: this.noteFolder,
+          kind: "success", category: "split", affectedIds: [target.id], folder: homeFolder(),
         });
         const created = collected.slice();
-        const folder = this.noteFolder;
-        this.plugin.getUndoStack(folder).push({
+        const folder = homeFolder(); // 0.653.47: not the folder this tab shows by now
+        this.pushUndo(folder, {
           label: `Split note into ${parts.length}`,
           undo: async () => {
             // 0.211.4 (H6): fail closed — resolve the original before trashing any of
@@ -23430,16 +24306,30 @@ export class StashpadView extends ItemView {
             // (id parsed from the filename), since they reslug on their own first line.
             const of = this.fileForNote(originalId, originalPath);
             if (!of) { notify("Can't undo the split — the original note was moved or deleted. The split-off notes were left in place."); return; }
+            // Phase 2 (l), 0.653.0: asked before any step. The Undo wrote the
+            // pre-split text over the original and trashed the parts, so an
+            // edit to either since was lost, and a note put under a part since
+            // was left without its parent.
+            const partIds = new Set(created.map(({ path }) => parseIdFromFilename(path.split("/").pop()!.replace(/\.md$/, ""))).filter((x): x is StashpadId => !!x));
+            const changed = await this.notesChangedSince([{ id: originalId, path: originalPath, content: newOriginal }, ...created.map((c) => ({ path: c.path, content: c.content }))]);
+            if (changed) this.refuseUndo(`Nothing was undone: ${changed === 1 ? "a note from the split has" : `${changed} notes from the split have`} changed since, and undoing would put the older text back over ${changed === 1 ? "it" : "them"} (or trash ${changed === 1 ? "it" : "them"}).`);
+            const added = [...partIds].reduce((n, id) => n + this.tree.getChildren(id).filter((c) => !partIds.has(c.id)).length, 0);
+            if (added) this.refuseUndo(`Nothing was undone: ${added === 1 ? "a note was" : `${added} notes were`} put under the split-off notes since, and undoing would leave ${added === 1 ? "it" : "them"} without ${added === 1 ? "its" : "their"} parent. Move ${added === 1 ? "it" : "them"} first.`);
             for (const { path } of created) {
               const nf = this.fileForNote(parseIdFromFilename(path.split("/").pop()!.replace(/\.md$/, "")), path);
               if (nf) { try { await trashVaultFile(this.app, nf); } catch { /* ignore */ } }
             }
-            await this.app.vault.modify(of, originalContent);
+            await this.app.vault.modify(of, before);   // 0.653.2: the text the split started from
             this.tree.rebuild(folder);
             this.render();
           },
           redo: async () => {
             const of = this.fileForNote(originalId, originalPath);
+            // Phase 2 (l), 0.653.0: the Undo put the original's text back;
+            // the Redo writes the split's first part over it.
+            if (await this.notesChangedSince([{ id: originalId, path: originalPath, content: before }])) {
+              this.refuseUndo("Nothing was redone: the note has changed since the Undo, and redoing the split would write over the change.");
+            }
             if (of) await this.app.vault.modify(of, newOriginal);
             // 0.211.6 (L4): id-first check, same reasoning as the single-split redo —
             // a part that reslugged is alive at a different path, and a path-only test
@@ -23456,9 +24346,11 @@ export class StashpadView extends ItemView {
       } catch (e) {
         notify(`Stashpad: split failed (${(e as Error).message})`);
         console.error(e);
+        return false; // 0.653.11: keep the window (and its text) open
       }
     };
 
+    const openedIn = file.parent?.path;
     let replyTitle: string | null = this.replyLinkTitleForNode(target);
     // 0.355.0: tracked locally (like replyTitle) so the Color chip repaints from
     // the just-applied value instead of the metadata cache, which lags the write.
@@ -23472,24 +24364,32 @@ export class StashpadView extends ItemView {
       onSplitAtLine: async (lineIdx: number, nest: boolean) => {
         const firstBody = lines.slice(0, lineIdx).join("\n").replace(/\s+$/, "");
         const secondBody = lines.slice(lineIdx).join("\n").replace(/^\s+|\s+$/g, "");
-        await performMultiSplit([firstBody, secondBody], nest);
+        return performMultiSplit([firstBody, secondBody], nest);
       },
       onSplitAtChar: async (text: string, charIdx: number, nest: boolean) => {
         // 0.168.0: split the (possibly edited) text from the modal, not the
         // original body — so edits made in the cursor textarea are honored.
         const firstBody = text.slice(0, charIdx).replace(/\s+$/, "");
         const secondBody = text.slice(charIdx).replace(/^\s+|\s+$/g, "");
-        await performMultiSplit([firstBody, secondBody], nest);
+        return performMultiSplit([firstBody, secondBody], nest);
       },
-      onSplitMany: async (parts: string[], nest: boolean) => { await performMultiSplit(parts, nest); },
+      // 0.653.2: `false` (refused) keeps the window open.
+      onSplitMany: async (parts: string[], nest: boolean) => performMultiSplit(parts, nest),
       // 0.317.1: the body write first; the surface's pending reply-link change
       // (if any) only after a save that was not refused. Two undo entries.
+      // 0.653.8: `false` (the save was refused) keeps the window open with
+      // the typed text; it used to close it regardless.
       onSave: async (text: string, reply?: { id: StashpadId; title: string; path: string } | null) => {
         const ok = await performEdit(text);
         if (ok && reply !== undefined) { const r = await this.setReplyLink(target, reply); if (r !== undefined) replyTitle = r; }
+        return ok;
       },
       onOpenExternal: () => { void this.openFileAtEnd(file); },
-      onImportFile: (f: File): Promise<string | null> => this.importAttachment(f),
+      onImportFile: (f: File): Promise<string | null> => this.importAttachment(f, undefined, undefined, file.parent?.path ?? this.noteFolder),
+      // 0.653.23 (review (m) r5 M5): a native close of the edit tab keeps the
+      // edited text as an edit draft of this note (resume it from Drafts).
+      keepOnClose: (text: string, copy?: KeptCopy) => this.keepEditAsDraft(target, file, md, text, copy, openedIn),
+      dropKept: (id: string, text: string) => this.dropKeptCopy(id, text),
       // 0.317.0: the edit surface's "Reply to …" chip. `replyTitle` is tracked
       // here rather than re-read from the metadata cache, which can lag a
       // processFrontMatter write by a tick and would repaint the chip stale.
@@ -23648,7 +24548,7 @@ export class StashpadView extends ItemView {
 
   // 0.530.0: public so the Showcase view creates feedback notes through this
   // same bottleneck (templates, authorship, synthetic insert, undo).
-  async createNoteUnder(body: string, parentOverride: StashpadId | null, opts: { record?: boolean; createdOverride?: string; targetFolder?: string; deferRender?: boolean; deferUndo?: boolean; replyTo?: { link: string; blurb: string }; collectInto?: Array<{ path: string; content: string }>; extraFm?: Record<string, string | boolean>; skipTemplate?: boolean; keepComposer?: boolean; noSentNotice?: boolean } = { record: true }): Promise<StashpadId | null> {
+  async createNoteUnder(body: string, parentOverride: StashpadId | null, opts: { record?: boolean; createdOverride?: string; targetFolder?: string; deferRender?: boolean; deferUndo?: boolean; replyTo?: { link: string; blurb: string }; collectInto?: Array<{ path: string; content: string }>; extraFm?: Record<string, string | boolean>; skipTemplate?: boolean; keepComposer?: boolean; noSentNotice?: boolean; /** Text of a saved note (a split): not tidied. */ asWritten?: boolean } = { record: true }): Promise<StashpadId | null> {
     // 0.530.2 (Showcase): `extraFm` = extra scalar keys written in the SAME
     // create (one write, so no follow-up processFrontMatter that the modify
     // handler would misread as a coworker's edit). `skipTemplate` = don't fold
@@ -23668,7 +24568,7 @@ export class StashpadView extends ItemView {
       notify("This Stashpad's folder was moved, renamed or deleted. Re-link it first (see the list).", 6000);
       return null;
     }
-    const remote = folder !== this.noteFolder;
+    let remote = folder !== this.noteFolder;
     // 0.522.0: the single note-creation bottleneck refuses a folder this view
     // was blocked on — one note there would make it a Stashpad. Covers paste,
     // quick capture, floating capture and the importers in one place.
@@ -23684,7 +24584,7 @@ export class StashpadView extends ItemView {
     // 0.201.2 → 0.201.3: heal ANY run of 3+ consecutive brackets down to a
     // pair (per user: nothing beyond [[ ]] is ever intentional). Creation-time
     // only — never rewrites already-saved notes.
-    body = body.replace(/\[{3,}/g, "[[").replace(/\]{3,}/g, "]]");
+    if (!opts.asWritten) body = pairBrackets(body);
     await this.ensureFolder(folder);
     const id = this.plugin.mintNoteId();
 
@@ -23708,7 +24608,12 @@ export class StashpadView extends ItemView {
             //   - else if user body is empty → use template body.
             //   - else → user body first, then template body (newline-separated).
             if (tplBody.includes("{{body}}")) {
-              body = tplBody.replace(/\{\{body\}\}/g, body);
+              // Phase 2 (k) round 2, 0.653.1: a function, so the typed text is
+              // used as it is. As a replacement STRING, "$$" became "$", "$&"
+              // became "{{body}}" and "$'" / "$`" pulled template text into the
+              // note (every OKF folder's default template has the token).
+              const typed = body;
+              body = tplBody.replace(/\{\{body\}\}/g, () => typed);
             } else if (!body.trim()) {
               body = tplBody;
             } else if (tplBody.trim()) {
@@ -23730,7 +24635,7 @@ export class StashpadView extends ItemView {
     // Requires actual content after the bracket, so a bare "[]" isn't swallowed.
     let taskPrefix: { completed: boolean } | null = null;
     {
-      const m = body.match(/^\s*(?:[-*+]\s+)?\[([ xX]?)\]\s*(?=\S)/);
+      const m = body.match(CHECKBOX_START);
       if (m) {
         taskPrefix = { completed: /[xX]/.test(m[1]) };
         body = body.slice(m[0].length);
@@ -23763,8 +24668,10 @@ export class StashpadView extends ItemView {
     // used to turn the closing quote into \\" and break the frontmatter).
     const yq = yamlQuote;
     const fmLines = [
-      "---", `id: ${id}`, `parent: ${parentId}`, `created: ${created}`,
-      `modified: ${created}`,
+      // Phase 2 (k), 0.653.0: yamlScalar, not bare text (a parent id like
+      // `@smith2020` broke this note's frontmatter; an imported createdAt too).
+      "---", `id: ${yamlScalar(String(id))}`, `parent: ${yamlScalar(String(parentId))}`, `created: ${yamlScalar(String(created))}`,
+      `modified: ${yamlScalar(String(created))}`,
     ];
     if (author) fmLines.push(`author: ${yq(author.link)}`);
     if (opts.replyTo) {
@@ -23818,6 +24725,7 @@ export class StashpadView extends ItemView {
         throw e;
       }
       opts.collectInto?.push({ path, content: fullContent });
+      remote ||= folder !== this.noteFolder; // 0.653.47: switched while it was written, so not this tab's tree
       try {
         const f = this.app.vault.getAbstractFileByPath(path);
         if (f && (f as any).extension === "md") {
@@ -23845,8 +24753,8 @@ export class StashpadView extends ItemView {
               // Use the KNOWN id/folder — the metadataCache hasn't parsed the
               // just-written frontmatter yet, so a cache lookup would find no id.
               const ha = this.authorship.currentAuthorLink();
-              void this.plugin.history.capture(this.noteFolder, id, body, ha ? { id: ha.id, name: ha.name } : null);
-              this.authorship.seedKnownBody((f as TFile).path, body);
+              void this.plugin.history.capture(folder, id, body, ha ? { id: ha.id, name: ha.name } : null);
+              this.authorship.seedKnownBody((f as TFile).path, body, String(created));
             }
             // Batched splits defer the render to a single pass at the end
             // (see createNotesBatch) so a long paste doesn't repaint per note.
@@ -23935,7 +24843,8 @@ export class StashpadView extends ItemView {
         // mustn't repoint this.tree at the remote folder. (deferUndo:
         // batched splits push ONE grouped undo in createNotesBatch.)
         const originalBody = body;
-        this.plugin.getUndoStack(folder).push({
+        const sentFrom = this.noteFolder; // the composer's folder (folder may be remote)
+        this.pushUndo(folder, {
           label: remote ? "Send note" : "Create note",
           undo: async () => {
             // id-first: the just-created note may have been slug-renamed before
@@ -23946,33 +24855,19 @@ export class StashpadView extends ItemView {
             // re-typed. (For remote sends the destination is gone after
             // submit, but the text returning is still the useful part.)
             // 0.140.9: only if the composer is empty — don't destroy a draft the
-            // user started typing after submitting.
-            const curDraft = this.composerInputEl?.value ?? this.composerDraft;
-            if (!opts.keepComposer && !curDraft.trim()) {
-              this.composerDraft = originalBody;
-              void this.saveDraft(originalBody);
-              void this.recordLastSubmitted("");
-              if (this.composerInputEl) {
-                this.composerInputEl.value = originalBody;
-                const end = originalBody.length;
-                this.composerInputEl.setSelectionRange(end, end);
-                this.composerInputEl.focus();
-              }
-            }
-            if (!remote) this.tree.rebuild(this.noteFolder);
+            // user started typing after submitting. 0.653.11 (review (m) r2 H1):
+            // otherwise the text is kept as a draft rather than lost.
+            if (!opts.keepComposer) await this.giveBackUndoneText(sentFrom, originalBody);
+            if (!remote) this.tree.rebuild(this.treeFolder);
             this.render();
           },
           redo: async () => {
             if (!(await this.app.vault.adapter.exists(path))) {
               await this.app.vault.create(path, fullContent);
             }
-            if (!opts.keepComposer) {
-              this.composerDraft = "";
-              void this.saveDraft("");
-              void this.recordLastSubmitted(originalBody);
-              if (this.composerInputEl) this.composerInputEl.value = "";
-            }
-            if (!remote) this.tree.rebuild(this.noteFolder);
+            // 0.653.11 (review (m) r2 H1): never clears text typed since.
+            if (!opts.keepComposer) this.takeBackRedoneText(sentFrom, originalBody);
+            if (!remote) this.tree.rebuild(this.treeFolder);
             this.render();
           },
         });
@@ -23994,11 +24889,17 @@ export class StashpadView extends ItemView {
     parent: StashpadId | null,
     createOpts: { targetFolder?: string } | undefined,
     originalText: string,
+    /** Where every note goes, whatever this tab shows by then. */
     folder: string,
-  ): Promise<void> {
+  ): Promise<string[]> {
     const total = lines.length;
+    // Phase 2 (m) round 1, 0.653.8: the parts that weren't created (refused,
+    // failed or threw), returned so a send can put their text back.
+    const failed: string[] = [];
     const collected: Array<{ path: string; content: string }> = [];
-    const remote = !!createOpts?.targetFolder && createOpts.targetFolder !== this.noteFolder;
+    const at = this.plugin.followingFolder(folder); // 0.653.47: through a rename, but never to another folder this tab shows
+    const away = (): boolean => at() !== this.noteFolder;
+    const sentFrom = this.noteFolder; // the composer's folder (folder may be remote)
 
     // Progress bar only for long pastes — short ones finish before it'd register.
     const SHOW_BAR_AT = 8;
@@ -24017,12 +24918,17 @@ export class StashpadView extends ItemView {
     this.beginBulkRender();
     try {
       for (let i = 0; i < total; i++) {
-        await this.createNoteUnder(lines[i], parent, {
-          ...(createOpts ?? {}),
-          deferRender: true,
-          deferUndo: true,
-          collectInto: collected,
-        });
+        let made: StashpadId | null = null;
+        try {
+          made = await this.createNoteUnder(lines[i], parent, {
+            ...(createOpts ?? {}),
+            targetFolder: at(),
+            deferRender: true,
+            deferUndo: true,
+            collectInto: collected,
+          });
+        } catch (e) { console.warn("[Stashpad] creating one note of a split failed", e); }
+        if (made === null) failed.push(lines[i]);
         if (bar) {
           const done = i + 1;
           bar.label.setText(`${done} / ${total}`);
@@ -24043,23 +24949,19 @@ export class StashpadView extends ItemView {
     // Single grouped undo for the whole paste.
     if (collected.length) {
       const created = collected.slice();
-      this.plugin.getUndoStack(folder).push({
+      // 0.653.11: the undo gives back only the parts it undoes — the failed
+      // ones were already put back when the send finished.
+      const madeText = lines.filter((l) => !failed.includes(l)).join("\n\n") || originalText;
+      this.pushUndo(at(), {
         label: `Create ${created.length} notes`,
         undo: async () => {
           for (const { path } of created) {
             const f = this.app.vault.getAbstractFileByPath(path) as TFile | null;
             if (f) { try { await trashVaultFile(this.app, f); } catch { /* ignore */ } }
           }
-          this.composerDraft = originalText;
-          void this.saveDraft(originalText);
-          void this.recordLastSubmitted("");
-          if (this.composerInputEl) {
-            this.composerInputEl.value = originalText;
-            const end = originalText.length;
-            this.composerInputEl.setSelectionRange(end, end);
-            this.composerInputEl.focus();
-          }
-          if (!remote) this.tree.rebuild(this.noteFolder);
+          // 0.653.11 (review (m) r2 H1): never over text typed since.
+          await this.giveBackUndoneText(sentFrom, madeText);
+          if (!away()) this.tree.rebuild(this.treeFolder);
           this.render();
         },
         redo: async () => {
@@ -24068,10 +24970,8 @@ export class StashpadView extends ItemView {
               await this.app.vault.create(path, content);
             }
           }
-          this.composerDraft = "";
-          void this.saveDraft("");
-          if (this.composerInputEl) this.composerInputEl.value = "";
-          if (!remote) this.tree.rebuild(this.noteFolder);
+          this.takeBackRedoneText(sentFrom, madeText);
+          if (!away()) this.tree.rebuild(this.treeFolder);
           this.render();
         },
       });
@@ -24079,11 +24979,12 @@ export class StashpadView extends ItemView {
 
     if (total >= SHOW_BAR_AT) {
       this.plugin.notifications.show({
-        message: `Created ${collected.length} notes${remote ? ` in \`${folder.split("/").pop()}\`` : ""}.`,
+        message: `Created ${collected.length} notes${away() ? ` in \`${at().split("/").pop()}\`` : ""}.`,
         kind: "success",
         category: "create",
       });
     }
+    return failed;
   }
 
   private extractAttachments(body: string): string[] {
@@ -24146,8 +25047,10 @@ export class StashpadView extends ItemView {
    *
    *  Never throws — an attachment that can't be moved falls back to its
    *  original link, which is exactly today's behaviour. */
-  private async rehomeComposerAttachments(body: string, destFolder: string): Promise<string> {
-    const srcDir = `${this.noteFolder.replace(/\/+$/, "")}/_attachments`;
+  private async rehomeComposerAttachments(body: string, destFolder: string, fromFolder?: string): Promise<string> {
+    // 0.653.15 (review (m) r4 L2): the folder the text was typed in, not the
+    // tab's folder now (it may have moved while the send awaited).
+    const srcDir = `${(fromFolder ?? this.noteFolder).replace(/\/+$/, "")}/_attachments`;
     const destDir = `${destFolder.replace(/\/+$/, "")}/_attachments`;
     if (srcDir === destDir) return body;
     // Only the embeds that point into THIS folder's _attachments are candidates.
@@ -24253,8 +25156,8 @@ export class StashpadView extends ItemView {
    *
    *  Falls back to per-folder whenever the configured destination is unusable,
    *  rather than failing the attach. */
-  private attachmentDirFor(): string {
-    const perFolder = `${this.noteFolder}/_attachments`;
+  private attachmentDirFor(noteFolder = this.noteFolder): string {
+    const perFolder = `${noteFolder}/_attachments`;
     const s = getSettings();
     if (s.attachmentLocation === "universal") {
       const dir = (s.attachmentUniversalFolder ?? "").trim().replace(/^\/+|\/+$/g, "");
@@ -24279,11 +25182,11 @@ export class StashpadView extends ItemView {
    *  noteFolder is the chosen Stashpad, so creation + attachment import reuse the
    *  exact same tested paths as the composer (createNoteUnder / importAttachment)
    *  — no divergent headless writer. Note lands at the folder root (ROOT_ID). */
-  async captureNote(text: string): Promise<StashpadId | null> {
-    return this.createNoteUnder(text, ROOT_ID, { record: true });
+  async captureNote(text: string, folder = this.noteFolder): Promise<StashpadId | null> {
+    return this.createNoteUnder(text, ROOT_ID, { record: true, targetFolder: folder });
   }
-  async captureImport(file: File): Promise<string | null> {
-    return this.importAttachment(file);
+  async captureImport(file: File, folder = this.noteFolder): Promise<string | null> {
+    return this.importAttachment(file, undefined, undefined, folder);
   }
 
   /** 0.371.0: open an attachment (from the media viewer's "Open in a new tab")
@@ -24359,6 +25262,10 @@ export class StashpadView extends ItemView {
       .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")                         // md image/link → text
       .replace(/^#+\s*/, "").replace(/[*_`>]/g, "").trim()
       || node.file.basename).slice(0, 80) || "Note";
+    // 0.653.62 (review (r) r4 M2): a covered note whose text the user hasn't
+    // revealed in the list shows neither its title nor its text here.
+    const local = this.tree.get(node.id) === node;
+    const covered = local ? this.isObscured(node) && !this.revealedObscured.has(node.id) : this.plugin.isFileObscured(node.file);
     const parentId = node.parent && node.parent !== ROOT_ID ? node.parent : null;
     // 0.386.0 (user): actions invoked from inside the preview modal — Edit
     // (which routes to the composer / edit modal / tab), Move, Reply, etc. —
@@ -24371,13 +25278,14 @@ export class StashpadView extends ItemView {
     const noteItem: MediaItem = {
       path: node.file.path, file: node.file,
       note: {
-        id: node.id, title, body,
+        id: node.id, title: covered ? "Hidden note" : title,
+        body: covered ? "*This note is covered. Reveal it in the list to read it.*" : body,
         actions: (host) => this.renderPreviewActions(host, node, dismiss),
         onJumpToParent: parentId ? () => void this.openInNewStashpadTab(parentId) : undefined,
-        onLargeText: () => this.cmdRevealLargeText(node), // 0.444.0
+        onLargeText: covered ? undefined : () => this.cmdRevealLargeText(node), // 0.444.0
       },
     };
-    const attachItems = mediaItemsFor(this.app, this.extractAttachments(body));
+    const attachItems = mediaItemsFor(this.app, this.extractAttachments(body), node.file.path);
     // Slide 0 is the note; attachments follow. An attachment-click entry point
     // passes its path so the viewer OPENS on that attachment, not the note.
     let startIndex = 0;
@@ -24460,7 +25368,7 @@ export class StashpadView extends ItemView {
    *  File System entry API). Mirrors createNotesBatch: deferred render, drained
    *  fmSync, a progress bar for large trees, and ONE grouped undo for the whole
    *  import (which also trashes the imported attachments). */
-  async importDroppedFolders(dirs: DroppedDir[], destParent: StashpadId | null): Promise<{ folders: number; files: number }> {
+  async importDroppedFolders(dirs: DroppedDir[], destParent: StashpadId | null, folder = this.noteFolder): Promise<{ folders: number; files: number }> {
     const totalFiles = countTreeFiles(dirs);
     const totalDirs = countTreeDirs(dirs);
     const totalUnits = totalFiles + totalDirs;
@@ -24499,16 +25407,16 @@ export class StashpadView extends ItemView {
       const walk = async (list: DroppedDir[], under: StashpadId | null): Promise<void> => {
         for (const dir of list) {
           const folderNoteId = await this.createNoteUnder(dir.name, under, {
-            deferRender: true, deferUndo: true, collectInto: collected,
+            deferRender: true, deferUndo: true, collectInto: collected, targetFolder: folder,
           });
           madeFolders++;
           await tick();
           if (!folderNoteId) continue; // creation failed — skip its contents
           for (const file of dir.files) {
-            const link = await this.importAttachment(file, attachments, ensuredDirs);
+            const link = await this.importAttachment(file, attachments, ensuredDirs, folder);
             if (!link) continue;
             await this.createNoteUnder(link, folderNoteId, {
-              deferRender: true, deferUndo: true, collectInto: collected,
+              deferRender: true, deferUndo: true, collectInto: collected, targetFolder: folder,
             });
             madeFiles++;
             await tick();
@@ -24529,8 +25437,7 @@ export class StashpadView extends ItemView {
     if (collected.length) {
       const createdNotes = collected.slice();
       const createdFiles = attachments.slice();
-      const folder = this.noteFolder;
-      this.plugin.getUndoStack(folder).push({
+      this.pushUndo(folder, {
         label: `Import ${madeFolders} folder${madeFolders === 1 ? "" : "s"}`,
         undo: async () => {
           for (const { path } of createdNotes) {
@@ -24541,7 +25448,7 @@ export class StashpadView extends ItemView {
             const f = this.app.vault.getAbstractFileByPath(path) as TFile | null;
             if (f) { try { await trashVaultFile(this.app, f); } catch { /* ignore */ } }
           }
-          this.tree.rebuild(this.noteFolder);
+          this.tree.rebuild(this.treeFolder);
           this.render();
         },
         redo: async () => {
@@ -24555,7 +25462,7 @@ export class StashpadView extends ItemView {
               try { await this.app.vault.create(path, content); } catch { /* ignore */ }
             }
           }
-          this.tree.rebuild(this.noteFolder);
+          this.tree.rebuild(this.treeFolder);
           this.render();
         },
       });
@@ -24568,16 +25475,16 @@ export class StashpadView extends ItemView {
         message: `Imported ${fBit} (${nBit}) as notes.`,
         kind: "success",
         category: "create",
-        folder: this.noteFolder,
+        folder,
       });
     }
     return { folders: madeFolders, files: madeFiles };
   }
 
-  private async importAttachment(file: File, collectAttachments?: Array<{ path: string; data: ArrayBuffer }>, ensuredDirs?: Set<string>): Promise<string | null> {
+  private async importAttachment(file: File, collectAttachments?: Array<{ path: string; data: ArrayBuffer }>, ensuredDirs?: Set<string>, noteFolder = this.noteFolder): Promise<string | null> {
     try {
       const buf = await file.arrayBuffer();
-      const folder = this.attachmentDirFor();
+      const folder = this.attachmentDirFor(noteFolder);
       // "" is the vault ROOT (Obsidian's attachment setting allows it). Don't
       // ensureFolder it, and don't join with a slash — `/name.png` is not a
       // valid vault path.
@@ -24620,7 +25527,7 @@ export class StashpadView extends ItemView {
         kind: "success",
         category: "attachment",
         affectedPaths: [path],
-        folder: this.noteFolder,
+        folder: noteFolder,
       });
       // 0.268.2: name first, then the file, separated by a SPACE.
       //
@@ -24793,7 +25700,7 @@ export class StashpadView extends ItemView {
    *  with an external editor when it wasn't" the log showed. Consulted (and
    *  cleared) in onFileModify to suppress that one log entry; the rest of the
    *  modify handling (render/slug/attachments/authorship) still runs. */
-  private recentBodySelfWrites = new Map<string, { at: number; owned: boolean }>();
+  private recentBodySelfWrites = new Map<string, { at: number; owned: boolean; props?: boolean }>(); // props: only the properties (processOwnFrontMatter)
   /** 0.291.0 (perf): `owned` means the caller already evicted the render cache,
    *  already made the slug decision and already repainted (or fully rendered) the
    *  row — onFileModify then skips all three instead of doing them a second time.
@@ -24811,14 +25718,14 @@ export class StashpadView extends ItemView {
    *  for notes in this tab's folder, never when a pending fmSync / own-frontmatter
    *  marker would make onFileModify return before consuming it, and never over a
    *  fresh marker of this tab's own. */
-  acceptPeerSelfWrite(path: string): void {
+  acceptPeerSelfWrite(path: string, props = false): void {
     if (!path.startsWith(this.noteFolder + "/")) return;
     if (this.fmSync.hasRecentSelfWrite(path)) return;
     const fmSelf = this.recentFmSelfWrites.get(path);
     if (fmSelf && Date.now() - fmSelf.at < 2500) return;
     const own = this.recentBodySelfWrites.get(path);
     if (own && Date.now() - own.at < 2500) return;
-    this.recentBodySelfWrites.set(path, { at: Date.now(), owned: false });
+    this.recentBodySelfWrites.set(path, { at: Date.now(), owned: false, props });
   }
   /** 0.599.3: a peer tab's save re-slugged the file before its modify event
    *  arrived; move this tab's unconsumed peer marker along with it. */
@@ -24828,12 +25735,12 @@ export class StashpadView extends ItemView {
     this.recentBodySelfWrites.delete(oldPath);
     this.recentBodySelfWrites.set(newPath, m);
   }
-  private tellPeersSelfWrite(path: string, drop = false): void {
+  private tellPeersSelfWrite(path: string, drop = false, props = false): void {
     for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
-      const v = leaf.view as unknown as { acceptPeerSelfWrite?: (p: string) => void; dropPeerSelfWrite?: (p: string) => void } | undefined;
+      const v = leaf.view as unknown as { acceptPeerSelfWrite?: (p: string, props?: boolean) => void; dropPeerSelfWrite?: (p: string) => void } | undefined;
       if (!v || v === (this as unknown)) continue;
       if (drop) { if (typeof v.dropPeerSelfWrite === "function") v.dropPeerSelfWrite(path); }
-      else if (typeof v.acceptPeerSelfWrite === "function") v.acceptPeerSelfWrite(path);
+      else if (typeof v.acceptPeerSelfWrite === "function") v.acceptPeerSelfWrite(path, props);
     }
   }
   /** 0.599.3 (review): the peer's write failed, so no modify event will consume
@@ -24843,12 +25750,12 @@ export class StashpadView extends ItemView {
     const m = this.recentBodySelfWrites.get(path);
     if (m && !m.owned && Date.now() - m.at < 2500) this.recentBodySelfWrites.delete(path);
   }
-  private wasRecentBodySelfWrite(path: string): { hit: boolean; owned: boolean } {
+  private wasRecentBodySelfWrite(path: string): { hit: boolean; owned: boolean; props: boolean } {
     const e = this.recentBodySelfWrites.get(path);
-    if (!e) return { hit: false, owned: false };
+    if (!e) return { hit: false, owned: false, props: false };
     this.recentBodySelfWrites.delete(path); // one-shot
     const hit = Date.now() - e.at < 2500;
-    return { hit, owned: hit && e.owned };
+    return { hit, owned: hit && e.owned, props: hit && !!e.props };
   }
 
   /** 0.523.9: Stashpad's own STRUCTURAL frontmatter write (parent / listPinned, and
@@ -24867,7 +25774,7 @@ export class StashpadView extends ItemView {
    *  0.523.6 live test found). It also never replaces a fresh owned=true marker
    *  from an in-flight edit-modal save. */
   private async processOwnFrontMatter(file: TFile, fn: (fm: Record<string, unknown>) => void): Promise<void> {
-    const mark = { at: 0, owned: false }; // identity lets the catch drop only OUR marker
+    const mark = { at: 0, owned: false, props: true }; // identity lets the catch drop only OUR marker
     try {
       await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
         let before: string | null = null;
@@ -24878,7 +25785,7 @@ export class StashpadView extends ItemView {
         try { after = JSON.stringify(fm); } catch { return; }
         if (after === before) return;
         const path = file.path;
-        if (file.extension !== "md" || !path.startsWith(this.noteFolder + "/")) return;
+        if (file.extension !== "md" || !path.startsWith(this.treeFolder + "/")) return;
         if (this.fmSync.hasRecentSelfWrite(path)) return;
         const fmSelf = this.recentFmSelfWrites.get(path);
         if (fmSelf && Date.now() - fmSelf.at < 2500) return;
@@ -24886,7 +25793,7 @@ export class StashpadView extends ItemView {
         if (body && body.owned && Date.now() - body.at < 2500) return;
         mark.at = Date.now();
         this.recentBodySelfWrites.set(path, mark);
-        this.tellPeersSelfWrite(path); // 0.599.3: other tabs on this folder too
+        this.tellPeersSelfWrite(path, false, true); // 0.599.3: other tabs on this folder too
       });
     } catch (e) {
       // The write failed, so no modify event will consume our marker. Drop it
@@ -24894,6 +25801,18 @@ export class StashpadView extends ItemView {
       if (this.recentBodySelfWrites.get(file.path) === mark) { this.recentBodySelfWrites.delete(file.path); this.tellPeersSelfWrite(file.path, true); }
       throw e;
     }
+  }
+
+  /** 0.653.40 (phase 2 review (p) r2 M4): keep the row's render after our own
+   *  frontmatter write, then check it. The write keeps whatever text is on disk,
+   *  which can be a teammate's edit this computer hasn't noticed yet (a shared
+   *  drive): the old render was marked current, so the row went on showing the
+   *  old text, after a restart too. */
+  private retagBody(file: TFile): void {
+    this.bodyRenderer.retagMtime(file.path, file.stat.mtime);
+    void this.bodyRenderer.dropIfOutdated(file).then((dropped) => {
+      if (dropped && !this.repaintRowBody(file)) this.debouncedRender();
+    });
   }
 
   private onFileModify = (file: TFile): void => {
@@ -24914,7 +25833,8 @@ export class StashpadView extends ItemView {
     // (none apply to a frontmatter-only write). One-shot per write, so a genuine
     // later body edit is still handled below.
     if (this.fmSync.wasRecentSelfWrite(file.path)) {
-      this.bodyRenderer.retagMtime(file.path, file.stat.mtime);
+      this.authorship.sawPropsWrite(file);
+      this.retagBody(file);
       return;
     }
     // 0.180.0: our OWN frontmatter-only command write (color / task / complete /
@@ -24924,7 +25844,8 @@ export class StashpadView extends ItemView {
     // visible chip / checkbox / due badge updates.
     const fmSelf = this.wasRecentFmSelfWrite(file.path);
     if (fmSelf.hit) {
-      this.bodyRenderer.retagMtime(file.path, file.stat.mtime);
+      this.authorship.sawPropsWrite(file);
+      this.retagBody(file);
       // 0.218.0: when the caller already repainted the row in place, this
       // render has nothing left to do — and doing it anyway is what moved the
       // list. Measured: color change repainted in place held at 0px until this
@@ -24965,7 +25886,9 @@ export class StashpadView extends ItemView {
     // debounced (1.5s) so it costs nothing at save time.
     this.scheduleAttachmentSync(file);
     // 0.72.4: classify self vs external and queue the contributor stamp.
-    this.authorship.noteModify(file);
+    // 0.653.42 (review (p) r3 M2, M3): say whether it was made in this app, and
+    // whether it's Obsidian rewriting a link to a renamed note.
+    this.authorship.noteModify(file, bodySelf.hit || (savedByThisApp(file) && !beingSynced(this.app, file.path)), !bodySelf.hit && this.plugin.isLinkRewrite(file), bodySelf.props);
     // 0.291.0 (perf): the caller owns the paint for its own write (it repainted the
     // row, or fully rendered when the row could move). Painting again here is what
     // made an edit-modal save cost TWO renders.
@@ -25361,6 +26284,27 @@ export class StashpadView extends ItemView {
     return true;
   }
 
+  private isFocusOrAbove(id: StashpadId): boolean {
+    const seen = new Set<StashpadId>();
+    for (let at: StashpadId | null | undefined = this.focusId; at && !seen.has(at); at = this.tree.get(at)?.parent) {
+      if (at === id) return true;
+      seen.add(at);
+    }
+    return false;
+  }
+
+  /** 0.653.58: notes here that embed a note which changed (main.ts embeddedChanged). */
+  repaintEmbedHosts(paths: readonly string[]): void {
+    const mine = paths.filter((p) => p.startsWith(this.noteFolder + "/"));
+    if (!mine.length || this.writesBlockedHere() || this.deferDuringSyncBurst()) return;
+    let full = false;
+    for (const p of mine) {
+      const f = this.app.vault.getAbstractFileByPath(p);
+      if (f instanceof TFile && !this.repaintRowBody(f)) full = true;
+    }
+    if (full) this.debouncedRender();
+  }
+
   private repaintRowBody(file: TFile): boolean {
     const fmId = this.app.metadataCache.getFileCache(file)?.frontmatter?.id;
     const id = typeof fmId === "string" ? fmId : null;
@@ -25371,7 +26315,9 @@ export class StashpadView extends ItemView {
     // Not on screen. Unvirtualized: a full render paints it (legacy path).
     // 0.295.0 virtualized: the row will be BUILT fresh when it scrolls in (the
     // cache was already evicted by the caller), so there is nothing to repaint.
-    if (!row) return !!this.virt;
+    // 0.653.58 (review (r) r1 M2): the note you're inside, and the ones above it,
+    // aren't rows: the heading and the breadcrumbs need the full render.
+    if (!row) return !!this.virt && !this.isFocusOrAbove(id);
     const bodyContent = row.querySelector<HTMLElement>(".stashpad-note-body-content");
     const actions = row.querySelector<HTMLElement>(".stashpad-note-actions");
     if (!bodyContent || !actions) return false;
@@ -26524,7 +27470,7 @@ export class StashpadView extends ItemView {
     // network drive and N serial awaits add up for a deep subtree delete.
     const attNotes = all.filter((n): n is TreeNode & { file: TFile } => !!n.file);
     const rawBodies = await Promise.all(attNotes.map((n) => this.app.vault.cachedRead(n.file)));
-    const attachments: string[] = [];
+    const attachments: string[] = [], attFrom: string[] = []; // the note each one is from
     for (let i = 0; i < attNotes.length; i++) {
       const n = attNotes[i];
       attachments.push(...this.extractAttachments(this.stripFrontmatter(rawBodies[i])));
@@ -26535,8 +27481,10 @@ export class StashpadView extends ItemView {
           if (typeof a === "string" && a.trim()) attachments.push(attachmentLinkPath(a));
         }
       }
+      while (attFrom.length < attachments.length) attFrom.push(n.file.path);
     }
     const uniqueAtts = [...new Set(attachments)];
+    const attRefs = attachments.map((ref, i) => ({ ref, from: attFrom[i] }));
 
     // Captured BEFORE deletion so cross-author filtering works after files are gone.
     const deletedAuthorIds = this.authorship.collectAuthorIds(all);
@@ -26548,7 +27496,7 @@ export class StashpadView extends ItemView {
         // see attachmentsSafeToDelete. Don't trash an attachment a surviving note still
         // uses, and never trash one the undo snapshot doesn't hold.
         const deletingPaths = new Set(all.map((n) => n.file?.path).filter((p): p is string => !!p));
-        const { files: attFiles, sharedSkipped } = await this.attachmentsSafeToDelete(uniqueAtts, deletingPaths);
+        const { files: attFiles, sharedSkipped } = await this.attachmentsSafeToDelete(attRefs, deletingPaths);
         const inSnap = new Set(snap.attachments.map((a) => a.path));
         for (const f of attFiles) {
           if (inSnap.has(f.path)) continue;
@@ -26562,10 +27510,12 @@ export class StashpadView extends ItemView {
             });
         }
         await warnAboutOtherCopies(this.plugin, attFiles.filter((f) => inSnap.has(f.path))); // 0.605.0
+        const attTrashed = new Set<string>();
         for (const f of attFiles.filter((f) => inSnap.has(f.path))) {
           {
             try {
               await trashVaultFile(this.app, f);
+              attTrashed.add(f.path);
               await this.log.append({ type: "attachment_remove", id: ROOT_ID, payload: { path: f.path } });
               // Per-attachment toast so the user has visible confirmation
               // for every external file that disappeared. Routed via
@@ -26582,6 +27532,9 @@ export class StashpadView extends ItemView {
             } catch { /* ignore */ }
           }
         }
+        // Phase 2 (l) round 2, 0.653.1: the Redo trashes only what this
+        // delete trashed (see cmdDelete).
+        snap.attachments = snap.attachments.filter((a) => attTrashed.has(a.path));
       }
       // Capture parents of every deleted note BEFORE we trash them, so
       // the post-delete recovery-fields sync can update those parents'
@@ -26618,7 +27571,7 @@ export class StashpadView extends ItemView {
       this.selection.clear();
       this.cursorIdx = -1;
       if (neighbourId) this.pendingFocusIds = [neighbourId];
-      this.tree.rebuild(this.noteFolder);
+      this.tree.rebuild(this.treeFolder);
       this.render({ kind: "follow-cursor" });
       // Now that the tree reflects the deletions, schedule the surviving
       // parents so their children lists drop the trashed entries.
@@ -26656,7 +27609,7 @@ export class StashpadView extends ItemView {
         folder: this.noteFolder,
         actions: [{ label: "Undo delete", onClick: () => { handledOutOfBand = true; void doRestore(); } }],
       });
-      this.plugin.getUndoStack(folder).push({
+      this.pushUndo(folder, {
         label,
         undo: async () => { if (handledOutOfBand) return; await doRestore(); },
         redo: async () => {
@@ -26666,9 +27619,9 @@ export class StashpadView extends ItemView {
             if (!f) continue;
             let cur: string | null = null;
             try { cur = await this.app.vault.read(f); } catch { cur = null; }
-            if (cur !== null && cur !== n.content) {
-              notify("Didn't redo the delete — that note has been edited since. Delete it again if you meant to.", 8000);
-              return;
+            // Phase 2 (l) round 2, 0.653.1: as in cmdDelete's Redo.
+            if (cur !== null && noteEditedSince(cur, n.content)) {
+              this.refuseUndo("Didn't redo the delete — that note has been edited since. Delete it again if you meant to.");
             }
           }
           this.selection.clear();
@@ -26817,7 +27770,7 @@ export class StashpadView extends ItemView {
       notify("Swap aborted: parent/child relationship changed.");
       return;
     }
-    const folder = this.noteFolder;
+    const folder = this.treeFolder;
     const priorParentParent = parent.parent;
     // Capture parent's OTHER children (siblings of `child`) BEFORE
     // any mutations — they'll all be re-parented to `child` so they
@@ -26892,7 +27845,7 @@ export class StashpadView extends ItemView {
     // still child.id, the tree has a 2-node cycle for the duration of
     // the next render and tree.rebuild recurses forever → freeze. So
     // restore parent.parent FIRST, then child.parent, then siblings.
-    this.plugin.getUndoStack(folder).push({
+    this.pushUndo(folder, {
       label: `Swap "${this.titleForNode(child)}" ↔ parent`,
       undo: async () => {
         const p = this.tree.get(parent.id);
@@ -27027,7 +27980,7 @@ export class StashpadView extends ItemView {
       const folder = this.noteFolder;
       const filePath = file.path;
       const movedId = node.id;
-      this.plugin.getUndoStack(folder).push({
+      this.pushUndo(folder, {
         label: "Move note",
         undo: async () => {
           const f = this.fileForNote(movedId, filePath);

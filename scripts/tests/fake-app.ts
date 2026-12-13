@@ -104,6 +104,7 @@ export function fakeApp() {
     },
     async createFolder(p: string): Promise<void> { if (dirs.has(p)) throw new Error("Folder already exists."); mkdirs(p); },
     async delete(f: TFile): Promise<void> { await adapter.remove(f.path); },
+    async copy(f: TFile, p: string): Promise<TFile> { return vault.create(p, await adapter.read(f.path)); },
   };
 
   const metadataCache = {
@@ -112,7 +113,9 @@ export function fakeApp() {
     getFirstLinkpathDest: (): null => null,
   };
 
+  const trashed: string[] = [];
   const fileManager = {
+    async trashFile(f: TFile): Promise<void> { await adapter.remove(f.path); trashed.push(f.path); },
     async processFrontMatter(f: TFile, fn: (fm: Record<string, unknown>) => void): Promise<void> {
       const text = await adapter.read(f.path);
       const { fm, body } = splitFrontmatter(text);
@@ -125,7 +128,7 @@ export function fakeApp() {
   const app = { vault, metadataCache, fileManager };
   return {
     app: app as unknown as import("obsidian").App,
-    files, dirs, hooks,
+    files, dirs, hooks, trashed,
     text: (p: string): string | null => (files.has(p) ? td.decode(files.get(p)!) : null),
     fm: (p: string): Record<string, unknown> => splitFrontmatter(td.decode(files.get(p)!)).fm,
     mkdirs,

@@ -2217,6 +2217,19 @@ function makeStashpadSubPage(title: string, renderFn: (el: HTMLElement) => void)
 }
 
 export class StashpadSettingTab extends PluginSettingTab {
+  /** 0.653.54: the chosen config folder already holds settings. */
+  private askUseFolderSettings(folder: string, use: () => Promise<{ ok: boolean; error?: string }>, done: (r: { ok: boolean; error?: string }) => void): void {
+    new ConfirmModal(
+      this.app,
+      "Use the settings in that folder?",
+      `**${folder}/** already holds Stashpad settings that differ from this device's, probably from another device.\nUse them here? They replace this device's snippets, saved views, menus, templates and per-folder appearance. A copy of this device's is saved in the plugin's folder first.\nTo keep this device's settings instead, cancel and choose another folder.`,
+      "Use that folder's settings",
+      (yes) => { if (yes) void use().then(done); },
+      "Cancel",
+      true,
+    ).open();
+  }
+
   constructor(app: App, private plugin: StashpadPlugin) { super(app, plugin); }
 
   /** 0.94.0: declarative settings (Obsidian 1.13.0+). The base
@@ -2267,6 +2280,14 @@ export class StashpadSettingTab extends PluginSettingTab {
         this.renderTabContent(containerEl, t.id);
       }
     }
+  }
+
+  /** 0.653.60 (review (q) r3 L5): redraw what's open after a change. On 1.13+
+   *  that is update(): display() drew the old one-page layout into the hidden
+   *  front page and left the open page as it was (choosing "Single folder" for
+   *  the JD Index didn't show the folder field). */
+  private refresh(): void {
+    if (SettingPage) this.update(); else this.display();
   }
 
   getSettingDefinitions(): SettingDefinitionItem[] {
@@ -3191,7 +3212,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         //    restyle themselves rather than lean on it.
         let refreshDesc: () => void = () => { /* set once the mode row exists */ };
         const applied = (): void => { void this.plugin.saveSettings(); refreshDesc(); };
-        const restructured = (): void => { void this.plugin.saveSettings().then(() => this.display()); };
+        const restructured = (): void => { void this.plugin.saveSettings().then(() => this.refresh()); };
 
         new Setting(host).setName("Background maintenance window").setHeading();
         host.createEl("p", {
@@ -3341,7 +3362,7 @@ export class StashpadSettingTab extends PluginSettingTab {
             if (v) next[meta.id] = true; else delete next[meta.id];
             s.maintenanceWindowSweeps = next;
             await this.plugin.saveSettings();
-            this.display();
+            this.refresh();
           }));
         }
 
@@ -3358,7 +3379,7 @@ export class StashpadSettingTab extends PluginSettingTab {
               await this.plugin.drainDeferredMaintenance(true);
             } finally {
               // The tab may have been closed mid-run; guard the re-render.
-              if (host.isConnected) this.display();
+              if (host.isConnected) this.refresh();
             }
           }));
       },
@@ -4941,9 +4962,13 @@ export class StashpadSettingTab extends PluginSettingTab {
               "Enable",
               async (confirmed) => {
                 if (!confirmed) return;
+                const done = (r: { ok: boolean; error?: string }): void => {
+                  if (r.ok) { new Notice(`Config folder enabled → ${clean}`); this.refresh(); }
+                  else notify(`Couldn't enable the config folder: ${r.error}`);
+                };
                 const r = await this.plugin.enableConfigFolder(clean);
-                if (r.ok) { new Notice(`Config folder enabled → ${clean}`); this.display(); }
-                else notify(`Couldn't enable the config folder: ${r.error}`);
+                if (r.found) this.askUseFolderSettings(clean, () => this.plugin.enableConfigFolder(clean, true), done);
+                else done(r);
               },
             ).open();
           }));
@@ -4968,9 +4993,13 @@ export class StashpadSettingTab extends PluginSettingTab {
               "Move",
               async (confirmed) => {
                 if (!confirmed) return;
+                const done = (r: { ok: boolean; error?: string }): void => {
+                  if (r.ok) { new Notice(`Config folder moved → ${clean}`); this.refresh(); }
+                  else notify(`Couldn't move the config folder: ${r.error}`);
+                };
                 const r = await this.plugin.relocateConfigFolder(clean);
-                if (r.ok) { new Notice(`Config folder moved → ${clean}`); this.display(); }
-                else notify(`Couldn't move the config folder: ${r.error}`);
+                if (r.found) this.askUseFolderSettings(clean, () => this.plugin.relocateConfigFolder(clean, true), done);
+                else done(r);
               },
             ).open();
           }));
@@ -4980,7 +5009,7 @@ export class StashpadSettingTab extends PluginSettingTab {
             const v = isValidConfigFolder(clean, reserved);
             if (!v.ok) { new Notice(`Can't use “${clean}” (${v.reason}).`); return; }
             const r = await this.plugin.addConfigMirror(clean);
-            if (r.ok) { new Notice(`Now mirroring config to ${clean}`); this.display(); }
+            if (r.ok) { new Notice(`Now mirroring config to ${clean}`); this.refresh(); }
             else notify(`Couldn't add the mirror: ${r.error}`);
           }));
           s.addExtraButton((b) => b.setIcon("panel-left").setTooltip("Show in Obsidian's file explorer").onClick(() => {
@@ -4999,7 +5028,7 @@ export class StashpadSettingTab extends PluginSettingTab {
                   if (!confirmed) return;
                   for (const m of mirrors) await this.plugin.removeConfigMirror(m);
                   new Notice("Stopped mirroring.");
-                  this.display();
+                  this.refresh();
                 },
               ).open();
             }));
@@ -5012,9 +5041,21 @@ export class StashpadSettingTab extends PluginSettingTab {
               "Turn off",
               async (confirmed) => {
                 if (!confirmed) return;
+                const done = (r: { ok: boolean; error?: string }): void => {
+                  if (r.ok) { new Notice("Settings moved back into data.json."); this.refresh(); }
+                  else notify(`Couldn't turn off the config folder: ${r.error}`);
+                };
                 const r = await this.plugin.disableConfigFolder();
-                if (r.ok) { new Notice("Settings moved back into data.json."); this.display(); }
-                else notify(`Couldn't turn off the config folder: ${r.error}`);
+                if (!r.unread?.length) { done(r); return; }
+                new ConfirmModal(
+                  this.app,
+                  "Turn off without those settings?",
+                  `${r.unread.join(", ")} in **${cur}/** can't be read on this device: not synced yet, or damaged.\nIf you turn the folder off now, those lists start over with defaults, here and on your other devices. The folder itself isn't changed.\nIf it's still syncing, cancel and try again later.`,
+                  "Turn off anyway",
+                  (yes) => { if (yes) void this.plugin.disableConfigFolder(true).then(done); },
+                  "Cancel",
+                  true,
+                ).open();
               },
             ).open();
           }));
@@ -5449,7 +5490,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         this.plugin.settings.noteFontScalePct = 100;
         this.plugin.applyNoteFontScale();
         await this.plugin.saveSettings();
-        this.display();                              // reflect 100% on the slider
+        this.refresh();                              // reflect 100% on the slider
       }));
     }, ["font", "size", "text", "scale", "bigger", "smaller", "zoom", "accessibility", "readability", "large text"]));
 
@@ -5513,7 +5554,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         this.plugin.settings.obscureScheduleTimezoneHistory = [...new Set(next)].slice(0, 6);
         this.plugin.settings.obscureScheduleTimezone = tz;
         applied();
-        this.display();
+        this.refresh();
       };
       const tzSetting = new Setting(host)
         .setName("Home timezone")
@@ -5525,7 +5566,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         tzSetting.addButton((b) => b.setButtonText("Follow device").onClick(() => {
           this.plugin.settings.obscureScheduleTimezone = "";
           applied();
-          this.display();
+          this.refresh();
         }));
       }
       // Chips: recently-used zones (and ones the device has been in), so hitting
@@ -6670,7 +6711,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         d.onChange(async (v) => {
           this.plugin.settings.jdIndexScope = (v === "folder" ? "folder" : "vault");
           await this.plugin.saveSettings();
-          this.display();
+          this.refresh();
         });
       });
 
@@ -6697,7 +6738,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         t.onChange(async (v) => {
           this.plugin.settings.jdIndexIncludeStashpadFolders = v;
           await this.plugin.saveSettings();
-          this.display(); // refresh preview counts
+          this.refresh(); // refresh preview counts
         });
       });
 
@@ -6761,7 +6802,7 @@ export class StashpadSettingTab extends PluginSettingTab {
               return;
             }
             buildJdPreviewNotice(this.app, result);
-            this.display();
+            this.refresh();
           } catch (err) {
             console.error("[stashpad] preview failed", err);
             notify(`Preview failed: ${String((err as Error)?.message ?? err)}`, 8000);
@@ -6806,7 +6847,7 @@ export class StashpadSettingTab extends PluginSettingTab {
                   `Built: ${result.created} created, ${result.updated} updated, ${result.skipped} skipped → ${result.destFolder}`,
                   6000,
                 );
-                this.display();
+                this.refresh();
               } catch (err) {
                 console.error("[stashpad] build failed", err);
                 notify(`Build failed: ${String((err as Error)?.message ?? err)}`, 8000);
@@ -6981,8 +7022,8 @@ export class StashpadSettingTab extends PluginSettingTab {
     items.push(this.renderDef("Switch identity",
       "Editing the name above RENAMES you (keeps your id, updates your notes). To become a DIFFERENT author instead — e.g. after cloning a coworker's config folder — use these. Neither rewrites existing notes; they only change who you're stamped as going forward.",
       (s) => {
-        s.addButton((b) => b.setButtonText("New identity…").onClick(() => this.plugin.promptNewIdentity(() => this.display())));
-        s.addButton((b) => b.setButtonText("Adopt existing…").onClick(() => this.plugin.promptAdoptIdentity(() => this.display())));
+        s.addButton((b) => b.setButtonText("New identity…").onClick(() => this.plugin.promptNewIdentity(() => this.refresh())));
+        s.addButton((b) => b.setButtonText("Adopt existing…").onClick(() => this.plugin.promptAdoptIdentity(() => this.refresh())));
       }, ["identity", "switch", "new", "adopt", "author", "clone", "coworker"]));
     items.push(this.renderDef("Title / role",
       "Optional. Shown on your author page (e.g. \"Engineer\", \"PM\", \"Designer\").",
@@ -7306,7 +7347,7 @@ export class StashpadSettingTab extends PluginSettingTab {
           new Notice(`Author registry rebuilt: ${r.total} author(s).`);
         } catch (e) { notify(`Rebuild failed: ${(e as Error).message}`); }
         b.setDisabled(false).setButtonText("Rebuild");
-        this.display();
+        this.refresh();
       }))
       .addButton((b) => b.setButtonText("Restore missing pages").onClick(async () => {
         b.setDisabled(true).setButtonText("Restoring…");
@@ -7350,13 +7391,13 @@ export class StashpadSettingTab extends PluginSettingTab {
       };
       const isMe = a.id === (this.plugin.settings.authorId ?? "").trim();
       mkBtn("Merge…", "Reassign this author's note references onto another author",
-        () => this.plugin.promptMergeAuthor(a.id, () => this.display()));
+        () => this.plugin.promptMergeAuthor(a.id, () => this.refresh()));
       if (!isMe) mkBtn("Set as me", "Adopt this identity for yourself going forward",
-        () => this.plugin.promptAdoptAuthor(a.id, a.name, () => this.display()));
+        () => this.plugin.promptAdoptAuthor(a.id, a.name, () => this.refresh()));
       if (a.renames && a.renames.length > 0) mkBtn("Clear history", "Forget this author's rename history",
-        () => this.plugin.clearAuthorRenameHistory(a.id, () => this.display()));
+        () => this.plugin.clearAuthorRenameHistory(a.id, () => this.refresh()));
       mkBtn("Forget", "Remove this author from the rebuildable registry (notes untouched)",
-        () => this.plugin.promptDeleteAuthor(a.id, () => this.display()), true);
+        () => this.plugin.promptDeleteAuthor(a.id, () => this.refresh()), true);
     }
   }
 

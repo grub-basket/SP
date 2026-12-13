@@ -1,3 +1,5 @@
+import { putKey, undoListEdit, undoValueEdit } from "./edit-undo";
+import { onlyLinksDiffer } from "./edit-origin";
 import { App, TFile } from "obsidian";
 import { notify } from "./notify";
 import { ConfirmModal } from "./modals";
@@ -30,11 +32,14 @@ export interface AuthorshipHost {
  *  (one per Stashpad tab) so one edit gets one stamp. Entries age out in
  *  pruneContribMaps. */
 const stampedBodies = new Map<string, { body: string; at: number }>();
-/** 0.597.2: the `modified` value this device last saw (or wrote) per note, also
- *  shared by every tracker so all tabs agree. An edit that shows up with a
- *  DIFFERENT value was stamped where it was made (another device), so it isn't
- *  stamped again here. Aged out in pruneContribMaps. */
-const seenModified = new Map<string, { mod: string; at: number }>();
+/** 0.653.40 (phase 2 review (p) r2 M1/M2): the `modified` value this device last
+ *  WROTE per note, shared by every tracker: a tab that didn't see the stamp
+ *  itself must not take it for another computer's. What each tab last SAW is
+ *  kept next to the body it belongs to (`knownMods`). It was one shared map that
+ *  also aged out after an hour, so a teammate's edit arriving later, or after
+ *  another tab had looked at it first, was credited to this user. Short strings,
+ *  one per note edited this session, so never pruned. */
+const ourModified = new Map<string, string>();
 
 /**
  * 0.624.0: the body this computer last actually STAMPED as its own edit, per
@@ -63,6 +68,9 @@ export class AuthorshipTracker {
    *  Stashpad's internal writes don't add the local user as a
    *  contributor on every color change. */
   private knownBodies = new Map<string, string>();
+  /** 0.653.40: the note's `modified` when `knownBodies` was last set. Always set
+   *  and dropped together with it. undefined = not known. */
+  private knownMods = new Map<string, string | undefined>();
   /** Per-path debouncers for the contributor-stamping pass. We batch
    *  modify events so a continuous edit session ("user types for 30
    *  seconds") produces ONE contribution write at the end, instead of
@@ -81,6 +89,46 @@ export class AuthorshipTracker {
    *  them; we keep the contribution parked and retry. */
   private lastExternalModify = new Map<string, number>();
 
+  /** 0.653.42 (review (p) r3 M3): notes with an edit made in this app that isn't
+   *  stamped yet. An edit that only arrived (Obsidian Sync, another program) is
+   *  never put under this user's name. */
+  private madeHere = new Set<string>();
+  /** 0.653.44 (review (p) r4 M2): the body at the last modify event, until the
+   *  stamp runs (`knownBodies` takes over then). A write in this app that only
+   *  changed properties is no edit of the text: an edit that had just arrived
+   *  was credited to this user when Stashpad then updated the note's
+   *  attachments, pin or due date. */
+  private seenBodies = new Map<string, string>();
+  private seeing = new Map<string, Promise<void>>();
+
+  /** Look at the body after a modify event; a change made in this app marks the
+   *  note `madeHere`. */
+  private seeBody(file: TFile, local: boolean): void {
+    this.inLine(file.path, async () => {
+      let body: string;
+      try { body = this.host.stripFrontmatter(await this.host.app.vault.cachedRead(file)); }
+      catch { if (local) this.madeHere.add(file.path); return; }
+      const prev = this.seenBodies.get(file.path) ?? this.knownBodies.get(file.path);
+      this.seenBodies.set(file.path, body);
+      if (local && prev !== body) this.madeHere.add(file.path);
+    });
+  }
+
+  /** 0.653.46 (review (p) r5 M1): this app wrote only the note's properties. The
+   *  text that went back with them is whatever was on disk, which can be a
+   *  teammate's edit this computer hadn't noticed: known from now on, and not
+   *  this user's. Nothing to do for a note whose text isn't known yet. */
+  sawPropsWrite(file: TFile): void {
+    if (this.knownBodies.has(file.path)) this.seeBody(file, false);
+  }
+
+  /** One look at a note at a time, so each event is judged against the one before it. */
+  private inLine(path: string, look: () => Promise<void>): void {
+    const p = (this.seeing.get(path) ?? Promise.resolve()).then(look).catch(() => { /* the next one looks again */ });
+    this.seeing.set(path, p);
+    void p.then(() => { if (this.seeing.get(path) === p) this.seeing.delete(path); });
+  }
+
   /** 0.211.6 (L9): re-key every path-keyed map when a note's file is renamed.
    *
    *  All four maps below are keyed by vault path, and Stashpad renames a note itself
@@ -97,28 +145,33 @@ export class AuthorshipTracker {
    *  registers as a real change (prev !== body) instead of a "first sighting"
    *  that would be skipped. Without this the first edit after creation recorded
    *  neither a contribution stamp reliably nor a history version. */
-  seedKnownBody(path: string, body: string): void {
-    if (!this.knownBodies.has(path)) this.knownBodies.set(path, body);
-    // 0.599.3 (review): seed the `modified` this device has seen too. Without it
-    // the "already stamped on another device" check (seenModified) has nothing to
-    // compare against for a note seeded on file-open, so a synced edit arriving
-    // while the note sat open in the editor got stamped a second time here.
-    if (!seenModified.has(path)) {
+  seedKnownBody(path: string, body: string, modified?: string): void {
+    if (this.knownBodies.has(path)) return;
+    this.knownBodies.set(path, body);
+    // 0.599.3 (review): the `modified` that goes with it too. Without it the
+    // "already stamped on another device" check has nothing to compare against
+    // for a note seeded on file-open, so a synced edit arriving while the note
+    // sat open in the editor got stamped a second time here. 0.653.40: a note
+    // just created passes its own (the cache hasn't parsed it yet).
+    let mod = modified;
+    if (mod === undefined) {
       const f = this.host.app.vault.getAbstractFileByPath(path);
-      const mod = f instanceof TFile ? this.host.app.metadataCache.getFileCache(f)?.frontmatter?.modified : undefined;
-      seenModified.set(path, { mod: typeof mod === "string" ? mod : "", at: Date.now() });
+      const fm = f instanceof TFile ? this.host.app.metadataCache.getFileCache(f)?.frontmatter : undefined;
+      if (fm) mod = typeof fm.modified === "string" ? fm.modified : "";
     }
+    this.knownMods.set(path, mod);
   }
 
   handleRename(oldPath: string, newPath: string): void {
     if (oldPath === newPath) return;
     const t = this.contribTimers.get(oldPath);
     if (t !== undefined) { this.contribTimers.set(newPath, t); this.contribTimers.delete(oldPath); }
+    if (this.madeHere.delete(oldPath)) this.madeHere.add(newPath);
     // 0.597.2: the two shared maps too (the first tracker to see the rename moves
     // them; the rest find nothing to move). A save re-slugs the file right after
     // writing it, so without this the stamp would look the note up by its new
     // name and find no history.
-    for (const map of [this.knownBodies, this.recentSelfWrites, this.lastExternalModify, stampedBodies, stampedHere, seenModified] as Map<string, unknown>[]) {
+    for (const map of [this.knownBodies, this.knownMods, this.seenBodies, this.recentSelfWrites, this.lastExternalModify, stampedBodies, stampedHere, ourModified] as Map<string, unknown>[]) {
       if (map.has(oldPath)) { map.set(newPath, map.get(oldPath)!); map.delete(oldPath); }
     }
   }
@@ -144,8 +197,11 @@ export class AuthorshipTracker {
     for (const t of this.contribTimers.values()) window.clearTimeout(t);
     this.contribTimers.clear();
     this.knownBodies.clear();
+    this.knownMods.clear();
+    this.seenBodies.clear();
     this.recentSelfWrites.clear();
     this.lastExternalModify.clear();
+    this.madeHere.clear();
   }
 
   /** The local user's author wikilink + resolved stub path for THIS view's
@@ -207,24 +263,22 @@ export class AuthorshipTracker {
     const idTag = `-${bot.id}`;
     await this.ensureBotStub(link);
 
-    // Capture before-state for a faithful undo.
-    const before = new Map<string, { author: any; contributors: any }>();
-    for (const f of files) {
-      const fm = this.host.app.metadataCache.getFileCache(f)?.frontmatter as any;
-      before.set(f.path, {
-        author: fm?.author,
-        contributors: Array.isArray(fm?.contributors) ? [...fm.contributors] : fm?.contributors,
-      });
-    }
-
-    const paths = files.map((f) => f.path);
+    // 0.653.38 (review (p) r1 M6): what each write changed, read inside it, so
+    // the undo takes back only that: it put both whole lists back, on notes it
+    // never changed too, and people credited since were dropped. Keyed by the
+    // file object, which follows a rename.
+    type Credit = { author: unknown; contributors: unknown };
+    const credit = (m: any): Credit => ({ author: m.author, contributors: Array.isArray(m.contributors) ? [...m.contributors] : m.contributors });
+    const done = new Map<TFile, { before: Credit; after: Credit }>();
+    const here = (f: TFile): boolean => this.host.app.vault.getAbstractFileByPath(f.path) === f;
     let changed = 0;
     const apply = async () => {
       changed = 0;
-      for (const p of paths) {
-        const f = this.host.app.vault.getAbstractFileByPath(p);
-        if (!(f instanceof TFile)) continue;
+      done.clear();
+      for (const f of files) {
+        if (!here(f)) continue;
         await this.host.app.fileManager.processFrontMatter(f, (m: any) => {
+          const before = credit(m);
           const contribs: string[] = Array.isArray(m.contributors)
             ? m.contributors.filter((c: any) => typeof c === "string") : [];
           if (opts.asAuthor) {
@@ -240,6 +294,7 @@ export class AuthorshipTracker {
             contribs.push(link.link);
             m.contributors = contribs;
           }
+          done.set(f, { before, after: credit(m) });
           changed++;
         });
       }
@@ -250,15 +305,14 @@ export class AuthorshipTracker {
     this.host.plugin.getUndoStack(this.host.noteFolder).push({
       label: `Attribute to ${link.name} (${changed} note${changed === 1 ? "" : "s"})`,
       undo: async () => {
-        for (const [p, snap] of before) {
-          const f = this.host.app.vault.getAbstractFileByPath(p);
-          if (!(f instanceof TFile)) continue;
+        for (const [f, d] of done) {
+          if (!here(f)) continue;
           try {
             await this.host.app.fileManager.processFrontMatter(f, (m: any) => {
-              if (snap.author === undefined) delete m.author; else m.author = snap.author;
-              if (snap.contributors === undefined) delete m.contributors; else m.contributors = snap.contributors;
+              putKey(m, "author", undoValueEdit(m.author, d.before.author, d.after.author));
+              putKey(m, "contributors", undoListEdit(m.contributors, d.before.contributors, d.after.contributors));
             });
-          } catch (e) { console.warn("[Stashpad] attributeToBot undo failed", p, e); }
+          } catch (e) { console.warn("[Stashpad] attributeToBot undo failed", f.path, e); }
         }
         this.host.debouncedRender();
       },
@@ -503,14 +557,9 @@ export class AuthorshipTracker {
     for (const [path, e] of stampedBodies) {
       if (now - e.at > 5 * 60_000) stampedBodies.delete(path);
     }
-    // Small strings; keep longer so a note edited now and again later in the
-    // session still knows its last value (an aged-out entry just means stamp).
-    for (const [path, e] of seenModified) {
-      if (now - e.at > 60 * 60_000) seenModified.delete(path);
-    }
     if (this.knownBodies.size > 64) {
       for (const path of this.knownBodies.keys()) {
-        if (!this.host.tree.idForPath(path)) this.knownBodies.delete(path);
+        if (!this.host.tree.idForPath(path)) { this.knownBodies.delete(path); this.knownMods.delete(path); this.seenBodies.delete(path); }
       }
     }
   }
@@ -520,7 +569,12 @@ export class AuthorshipTracker {
    *  filtered to in-folder .md files. Returns nothing — the non-authorship
    *  side effects (slug rename, attachment sync, re-render) stay in the
    *  view. */
-  noteModify(file: TFile): void {
+  noteModify(file: TFile, local: boolean, linkRewrite: boolean, propsOnly = false): void {
+    // 0.653.42 (review (p) r3 M2): Obsidian rewriting a link to a note that was
+    // renamed. Decided now, not at flush time: the stamp could run after the
+    // quiet window and credit this user with a teammate's note.
+    if (linkRewrite) { this.inLine(file.path, () => this.absorbLinkRewrite(file, local)); return; }
+    this.seeBody(file, local && !propsOnly);
     // 0.72.4: classify the modify before any downstream handler reads
     // it. If the modify arrived within the grace window after our own
     // processFrontMatter, treat it as self; otherwise stamp it as
@@ -530,6 +584,23 @@ export class AuthorshipTracker {
     const isSelf = self !== undefined && (now - self) < AuthorshipTracker.EXTERNAL_WRITE_GRACE_MS;
     if (!isSelf) this.lastExternalModify.set(file.path, now);
     this.scheduleContribution(file);
+  }
+
+  /** Take a link rewrite as the note's known text, with no stamp. A stamp already
+   *  waiting for a real edit stays. Anything but links changed = a real edit. */
+  private async absorbLinkRewrite(file: TFile, local: boolean): Promise<void> {
+    let raw = "";
+    try { raw = await this.host.app.vault.cachedRead(file); } catch { return; }
+    const body = this.host.stripFrontmatter(raw), prev = this.knownBodies.get(file.path);
+    if (this.contribTimers.has(file.path)) { this.seenBodies.set(file.path, body); return; }
+    if (prev !== undefined && !onlyLinksDiffer(prev, body)) {
+      if (local) this.madeHere.add(file.path);
+      this.scheduleContribution(file);
+      return;
+    }
+    this.knownBodies.set(file.path, body);
+    const mod = this.host.app.metadataCache.getFileCache(file)?.frontmatter?.modified;
+    this.knownMods.set(file.path, typeof mod === "string" ? mod : "");
   }
 
   /** Queue (or re-queue) a contributor stamp for `file`, flushing
@@ -610,16 +681,19 @@ export class AuthorshipTracker {
    *  processFrontMatter calls (color tweaks, attachment sync, even
    *  this very contribution write) from spuriously self-stamping. */
   private async maybeRecordContribution(file: TFile): Promise<void> {
+    await this.seeing.get(file.path);
     let raw = "";
     try { raw = await this.host.app.vault.cachedRead(file); } catch { return; }
+    const here = this.madeHere.delete(file.path);
     const body = this.host.stripFrontmatter(raw);
+    this.seenBodies.delete(file.path);
     const prev = this.knownBodies.get(file.path);
     this.knownBodies.set(file.path, body);
     // 0.597.2: the `modified` this device last saw on the note (see below).
     const fmMod = this.host.app.metadataCache.getFileCache(file)?.frontmatter?.modified;
     const curMod = typeof fmMod === "string" ? fmMod : "";
-    const prevMod = seenModified.get(file.path)?.mod;
-    seenModified.set(file.path, { mod: curMod, at: Date.now() });
+    const prevMod = this.knownMods.get(file.path);
+    this.knownMods.set(file.path, curMod);
     if (prev === undefined) return;       // first sighting — no contribution
     if (prev === body) return;            // frontmatter-only write — skip
     // 0.624.0: made on another computer and picked up by live refresh before
@@ -633,7 +707,7 @@ export class AuthorshipTracker {
     if (this.host.plugin.rebootstrapInProgress) return;
     // 0.580.0: same for the link rewrites of the add/remove-dates sweep — only
     // on the notes it is rewriting, so real edits elsewhere still count.
-    if ((this.host.plugin.linkRewriteQuiet.get(file) ?? 0) > Date.now()) return;
+    if (!here && (this.host.plugin.linkRewriteQuiet.get(file) ?? 0) > Date.now()) return;
     // 0.597.2: every Stashpad tab has its own tracker, and each one sees the
     // same edit, so two tabs on a folder stamped the note twice (and each saw
     // the other's stamp as a fresh edit). The first tracker to act on a given
@@ -646,7 +720,13 @@ export class AuthorshipTracker {
     // 0.337.0: capture a history version on a genuine body change. Done here (not
     // gated on `author`) so history works even when the user hasn't set a name —
     // the entry just records an empty author then. Best-effort inside.
-    try { this.host.plugin.captureNoteHistory(file, body, author ? { id: author.id, name: author.name } : null); } catch { /* never block */ }
+    // 0.653.38 (review (p) r1 M5): an edit stamped where it was made (below) isn't
+    // this user's: the version is kept, but not under their name.
+    const stampedElsewhere = prevMod !== undefined && curMod !== prevMod && curMod !== ourModified.get(file.path);
+    // 0.653.42 (review (p) r3 M3): nor one that only arrived, before its own stamp
+    // did. With no name set there is nobody to credit, so the edit time still moves.
+    const notMine = stampedElsewhere || (!here && !!author);
+    try { this.host.plugin.captureNoteHistory(file, body, author && !notMine ? { id: author.id, name: author.name } : null); } catch { /* never block */ }
     // 0.597.2: an edit that arrives with its `modified` ALREADY moved was stamped
     // where it was made — another synced device, or Stashpad elsewhere on a
     // shared drive. Stamping it again here would add a second frontmatter write
@@ -654,7 +734,7 @@ export class AuthorshipTracker {
     // would be when it ARRIVED, not when it was made). Edits made on this device
     // (Stashpad's own saves, Obsidian's editor) leave `modified` alone, so they
     // still get stamped. Unknown previous value → stamp, as before.
-    if (prevMod !== undefined && curMod !== prevMod) return;
+    if (notMine) return;
     // 0.591.0: `modified` is stamped on every real body edit, name or not. It
     // used to sit behind the author check, so anyone who never set a name (most
     // solo users) got an edit time that never moved: the row's "edited" label
@@ -698,14 +778,15 @@ export class AuthorshipTracker {
         const a = typeof m.author === "string" ? m.author : "";
         const contributors: string[] = Array.isArray(m.contributors)
           ? m.contributors.filter((c: unknown): c is string => typeof c === "string")
-          : [];
+          : typeof m.contributors === "string" && m.contributors.trim() ? [m.contributors] : []; // 0.653.42: one name as plain text stays
         const idTag = `-${who.id}`;
         const isAuthor = a.includes(idTag);
         const already = contributors.some((c) => c.includes(idTag));
         if (!isAuthor && !already) contributors.push(who.link);
         m.contributors = contributors;
       });
-      seenModified.set(path, { mod: now, at: Date.now() }); // ours, so the next local edit still stamps
+      ourModified.set(path, now); // ours, so the next local edit still stamps
+      if (this.knownBodies.has(path)) this.knownMods.set(path, now);
       stampedHere.set(path, { body, at: Date.now() }); // 0.624.0: see bodyStampedHere
     } catch (e) {
       for (const v of views()) v.clearFmSelfWrite?.(path);

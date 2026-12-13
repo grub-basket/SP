@@ -1,13 +1,19 @@
 import { App, setIcon } from "obsidian";
+import { KeptText, watchText, type KeepTarget, type KeptCopy } from "./kept-text";
 
 /** What the floating capture window writes to. Bound at open time to a specific
  *  note (the parent to nest under) so you keep capturing to the note you chose
  *  even while you scroll/read something else behind the window. */
-export interface FloatingCaptureHost {
-  /** Create one note from `text`, nested under the bound parent. */
-  createNote: (text: string) => Promise<void>;
+export interface FloatingCaptureHost extends KeepTarget {
+  /** Create one note from `text`, nested under the bound parent. Resolves
+   *  true when the note was written; false when it was refused or failed
+   *  (the host has said why). Phase 2 (m) round 1, 0.653.8. */
+  createNote: (text: string) => Promise<boolean>;
   /** Called after a successful capture (the view repaints). */
   onAfter: () => void;
+  /** Keep its text as a draft: what it's closed with (0.653.8), and while it's
+   *  open (`copy.quiet`, 0.653.60), into the same draft each time. */
+  keepOnClose: (text: string, copy?: KeptCopy) => void | Promise<void>;
 }
 
 const POS_KEY = "stashpad-floatcap-pos";
@@ -23,12 +29,22 @@ export class FloatingCaptureWindow {
   private host: FloatingCaptureHost | null = null;
   private flashTimer: number | null = null;
   private docCleanup: (() => void) | null = null;
+  /** A send is writing (0.653.8): a second Enter / click waits for it. */
+  private sending = false;
+  /** 0.653.11 (review (m) r2 M2): the window's text when the running send
+   *  started. Closing meanwhile keeps only what was typed beyond it; the
+   *  send keeps it as a draft itself if the write then fails. */
+  private inFlight: string | null = null;
+  /** 0.653.60 (review (m) r22 M1): the copy of its text while it's open. */
+  private kept = new KeptText();
 
   constructor(private app: App) {}
 
   openFor(label: string, host: FloatingCaptureHost): void {
+    if (this.host) this.kept.drop(this.host); // its copy moves to the new note's folder
     this.host = host;
     if (!this.root) this.build();
+    else void this.keepText(true);
     this.setLabel(label);
     this.root?.removeClass("is-hidden");
     // Defer focus so it lands after the element is laid out (mobile keyboards).
@@ -55,7 +71,7 @@ export class FloatingCaptureWindow {
     const ta = root.createEl("textarea", { cls: "stashpad-floatcap-input", attr: { rows: "3", placeholder: "Write a note… Enter to add, Esc to close" } });
     this.ta = ta;
     ta.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void this.send(); }
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); void this.send(); }
       else if (e.key === "Escape") { e.preventDefault(); this.close(); }
       // Stop the app's global shortcuts from firing while typing here.
       e.stopPropagation();
@@ -69,20 +85,66 @@ export class FloatingCaptureWindow {
 
     this.restorePosition();
     this.wireDrag(header);
+    this.docCleanup = watchText(this, root);
   }
 
+  /** The text that is the window's own: without what a running send is writing. */
+  private ownText(): string {
+    const all = this.ta?.value ?? "";
+    return (this.inFlight !== null && all.startsWith(this.inFlight) ? all.slice(this.inFlight.length) : all).trim();
+  }
+  async keepText(quiet: boolean): Promise<void> {
+    const text = this.ownText();
+    if (!this.host) return;
+    if (text) await this.kept.save(text, quiet, this.host);
+    else if (this.inFlight === null) this.kept.drop(this.host); // else the send settles it
+  }
+  keeps(id: string): boolean { return this.kept.has(id); }
+  letGo(): void { this.kept.letGo(); }
+
+  /** Phase 2 (m) round 1, 0.653.8: the text is cleared only once the note
+   *  was written (the host used to drop createNoteUnder's null, so a refused
+   *  or failed write cleared the text and still said "Added"), one send at a
+   *  time (a second Enter during a slow write made a second note), and only
+   *  the part that was sent: text typed while it was writing stays. */
   private async send(): Promise<void> {
-    const text = (this.ta?.value ?? "").trim();
-    if (!text || !this.host) return;
+    if (this.sending) return;
+    const ta = this.ta, host = this.host;
+    const before = ta?.value ?? "";
+    const text = before.trim();
+    if (!text || !ta || !host) return;
+    this.sending = true;
+    this.inFlight = before;
+    const kept = this.kept;
+    let ok = false;
     try {
-      await this.host.createNote(text);
-      this.host.onAfter();
-      if (this.ta) { this.ta.value = ""; this.ta.focus(); }
+      ok = await host.createNote(text);
+      if (this.ta !== ta) {
+        // Closed while writing: close() kept only what was typed beyond the
+        // send, so a send that failed keeps its own text now.
+        if (!ok) await this.keepLoudly(kept, text, host);
+        else { kept.drop(host); host.onAfter(); }
+        return;
+      }
+      if (!ok) { this.flash("Not added: your text is still here"); return; }
+      host.onAfter();
+      if (ta.value === before) ta.value = "";
+      else if (ta.value.startsWith(before)) ta.value = ta.value.slice(before.length).replace(/^\s+/, "");
+      if (this.ta === ta) ta.focus();
       this.flash("Added ✓");
     } catch (err) {
       console.warn("[Stashpad] floating capture failed", err);
-      this.flash("Couldn't add");
+      if (this.ta !== ta) await this.keepLoudly(kept, text, host);
+      else this.flash("Couldn't add: your text is still here");
+    } finally {
+      this.sending = false;
+      this.inFlight = null;
+      if (this.ta === ta) void this.keepText(true); // what's left in it; nothing: its copy goes
     }
+  }
+
+  private async keepLoudly(kept: KeptText, text: string, host: FloatingCaptureHost): Promise<void> {
+    try { await kept.save(text, false, host); } catch (e) { console.warn("[Stashpad] keeping the capture text failed", e); }
   }
 
   private flash(msg: string): void {
@@ -151,7 +213,14 @@ export class FloatingCaptureWindow {
     } catch { /* position is a convenience; ignore storage failures */ }
   }
 
+  /** 0.653.8: closing (Esc, the X, or the tab closing) with text in the
+   *  window keeps that text as a draft instead of throwing it away. */
   close(): void {
+    // 0.653.11: text a running send is writing is that send's to keep.
+    const left = this.ownText(), host = this.host;
+    if (left && host) void this.keepLoudly(this.kept, left, host);
+    else if (host && this.inFlight === null) this.kept.drop(host);
+    this.kept = new KeptText();
     if (this.flashTimer != null) { window.clearTimeout(this.flashTimer); this.flashTimer = null; }
     this.docCleanup?.();
     this.docCleanup = null;

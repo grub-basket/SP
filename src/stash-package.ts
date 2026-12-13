@@ -1,10 +1,12 @@
 import { App, TFile, parseYaml, stringifyYaml } from "obsidian";
+import { markMadeHere } from "./local-arrivals";
 import { OWN_BUNDLE_CAPS, UNTRUSTED_CAPS, bytesToStr, unzipFiles, zipFiles, type ZipEntry } from "./zip";
 import { newId, readId } from "./id-service";
 import { inSecureFolder } from "./secure-write-guard";
 import { ROOT_ID, RESERVED_FRONTMATTER, attachmentLinkPath, toAttachmentLink, type StashpadId } from "./types";
 import { frontmatterParts, importedNoteText, lockedNoteText } from "./frontmatter-patch";
 import { fsCodeWords } from "./fs-error-words";
+import { attachmentStampMs } from "./slug-service";
 
 /** 0.637.3: Obsidian's YAML functions, for patchFrontmatter. */
 const YAML = { parse: parseYaml, stringify: stringifyYaml };
@@ -48,6 +50,8 @@ export function safeZipEntryName(name: string): string {
 // verified behaviour-identical to the old pattern across the alias, space, path,
 // empty-target and adjacent-link cases.
 const ATTACHMENT_LINK_RE = /!\[\[(?=[^[\]|]*[^\s[\]|])([^[\]|]+)(?:\|[^[\]]+)?\]\]/g;
+/** The same, and plain links too: group 1 is the `!`, group 2 the target. */
+const ANY_LINK_RE = /(!?)\[\[(?=[^[\]|]*[^\s[\]|])([^[\]|]+)(?:\|[^[\]]+)?\]\]/g;
 
 export interface StashManifest {
   stashSchema: number;
@@ -66,7 +70,7 @@ export interface StashManifest {
    *  the companion's original filename so unlock can re-pair it by extension.
    *  Only populated on encryption paths (notes carry a `companions` list); plain
    *  exports never set it. */
-  companions?: { i: number; noteStem: string; name: string }[];
+  companions?: { i: number; noteStem: string; name: string; /** 0.653.46: the note's version history, not a file beside it. */ history?: true }[];
   /** 0.451.0: companion sidecars for BUNDLED ATTACHMENTS (incl. embedded canvas/
    *  base — a text file the history plugin versions too). Paired by the
    *  attachment's zip BUNDLE name (`attName`, e.g. `diagram.svg`) rather than a
@@ -78,10 +82,27 @@ export interface StashManifest {
    *  never for shareable `.stash` exports or cross-vault payloads. Restore/unlock
    *  reuses an existing file only at THIS path, not any same-name file in the vault. */
   attachmentOrigins?: Record<string, string>;
+  /** 0.653.51: the notes' plain links to bundled files were rewritten too, so the
+   *  import points them at its copies. Without it they're as the note had them. */
+  linkedFiles?: true;
 }
 
 /** Options shared by importStashZip / importFromFileMap. */
 export interface StashImportOptions {
+  /** 0.653.46: puts a note's version history from a locked file back (see
+   *  NoteHistoryStore.putBack). Returns the file it created, or null. */
+  putHistory?: (folder: string, id: string, raw: string) => Promise<string | null>;
+  /** Phase 2 review (n) round 1: a set SHARED by every import into one folder
+   *  in this session. Its ids count as taken, and every id this import hands
+   *  out is added to it in the same synchronous step that claims it, so two
+   *  imports running back to back or at the same time (the metadata cache
+   *  has not seen the first one's notes yet) never give two notes one id. */
+  claimInto?: Set<StashpadId>;
+  /** 0.653.16 (review (n) r2 M4): a note whose id is already in the folder
+   *  with the same text is skipped (its children still go under it) rather
+   *  than written again as a renamed copy, so re-importing a bundle adds only
+   *  what's new. A note that differs still comes in as a renamed copy. */
+  skipUnchanged?: boolean;
   dedupeExisting?: boolean;
   forceNewIds?: boolean;
   reparentRootsTo?: StashpadId | null;
@@ -130,6 +151,8 @@ export interface ExportInput {
    *  Bundled next to the attachment binary and restored beside it on unlock so an
    *  attachment's edit history isn't left readable on disk. */
   attachmentCompanionsByPath?: Map<string, TFile[]>;
+  /** 0.653.46 (lock / encrypted trash only): note path → its version history. */
+  historyByPath?: ReadonlyMap<string, string>;
   /** 0.637.0 (Convert to secure folder, blind review round 31): told each
    *  note's text as read, before the bundle rewrites its frontmatter (that
    *  rewrite drops YAML comments). Round 55: with the note's bundle entry
@@ -142,12 +165,20 @@ export interface ExportInput {
    *  permanently delete an attachment that is IN the bundle. Frontmatter-only
    *  `attachments:` entries get a bundle NAME but no bytes, so they're not added. */
   bundledAttachmentPaths?: Set<string>;
+  /** 0.653.49 (review (n) r16 M1; exports only): also bundle files attached as
+   *  plain links (`[[report.pdf]]`, "Embed attached files" off). A lock leaves
+   *  them where they are, and the link with them. */
+  linkedFiles?: boolean;
+  /** OUT: one line per file the bundle names but doesn't hold (as in warnings.txt). */
+  leftOut?: string[];
 }
 
 export interface ImportSummary {
   notesWritten: number;
   attachmentsWritten: number;
   collisionsRenamed: number;
+  /** 0.653.16: notes skipped because the folder already has them unchanged. */
+  alreadyPresent?: number;
   warnings: string[];
   /** Hex→name aliases from the manifest, for the caller to merge into the
    *  destination folder's color aliases (importStashZip has no settings access). */
@@ -204,7 +235,7 @@ export async function buildStashEntries(app: App, input: ExportInput): Promise<Z
   // 0.277.0: companion sidecars are collected as we walk notes and appended after
   // the attachments so their `companions/<i>` indices are stable.
   const companionEntries: ZipEntry[] = [];
-  const companionManifest: { i: number; noteStem: string; name: string }[] = [];
+  const companionManifest: NonNullable<StashManifest["companions"]> = [];
   // 0.451.0: attachment companions, keyed by the attachment's BUNDLE name so the
   // manifest stays stable if the same attachment is referenced by several notes.
   const attCompanionManifest: { i: number; attName: string; name: string }[] = [];
@@ -213,10 +244,12 @@ export async function buildStashEntries(app: App, input: ExportInput): Promise<Z
 
   for (const n of allNotes) {
     const md = await readForBundle(() => app.vault.read(n.file), n.file.path, "a note");
-    let rewritten = md;
-    const refs = extractAttachmentRefs(md);
+    const links = input.linkedFiles ? linkedFileRefs(app, md, n.file.path) : new Map<string, TFile>();
+    const refs = [...extractAttachmentRefs(md).map((ref) => ({ ref, to: undefined as TFile | undefined })), ...[...links].map(([ref, to]) => ({ ref, to }))];
+    const names = new Map<string, string>(), linkNames = new Map<string, string>();
     const bodyPaths = new Set<string>(); // 0.520.0: gates the frontmatter self-heal
-    for (const ref of refs) {
+    for (const { ref, to } of refs) {
+      if (to && !isAttachedFile(to) && !bodyPaths.has(to.path)) { warnings.push(notBundled(ref, n.file.path)); continue; }
       // 0.209.0: defensive path fallback, NOT a fix for a demonstrated bug.
       // Trynalist's rendering notes report that getFirstLinkpathDest misses a
       // full path with a non-markdown extension; measured against Obsidian
@@ -230,9 +263,7 @@ export async function buildStashEntries(app: App, input: ExportInput): Promise<Z
       // getAbstractFileByPath can hand back a FOLDER, so narrow before using it
       // as an attachment (the compiler caught this — a folder would otherwise
       // have been zipped as if it were a file).
-      const byPath = app.vault.getAbstractFileByPath(ref);
-      const af = app.metadataCache.getFirstLinkpathDest(ref, n.file.path)
-        ?? (byPath instanceof TFile ? byPath : null);
+      const af = to ?? attachmentForRef(app, ref, n.file.path);
       if (!af) {
         warnings.push(`Missing attachment "${ref}" in ${n.file.path}`);
         continue;
@@ -263,10 +294,10 @@ export async function buildStashEntries(app: App, input: ExportInput): Promise<Z
       }
       // Rewrite: ![[some/path/foo.png]] -> ![[foo.png]] (or foo-2.png if another
       // file already claimed that name in this bundle).
-      rewritten = rewriteAttachmentRef(rewritten, ref, basename);
+      (to ? linkNames : names).set(ref, basename);
     }
     // Also normalize attachments: list in frontmatter to bare basenames.
-    rewritten = rewriteFrontmatterAttachmentList(rewritten, app, n.file.path, bundleNameFor, bodyPaths);
+    const rewritten = rewriteFrontmatterAttachmentList(renameLinks(renameEmbeds(md, names), linkNames), app, n.file.path, bundleNameFor, bodyPaths);
     // 0.211.8: flat, collision-free entry names — the same guard buildFilteredZip has.
     // A subtree can span nested folders, so two notes CAN share a filename; without
     // this, the second entry overwrites the first in the zip and that note is simply
@@ -289,6 +320,12 @@ export async function buildStashEntries(app: App, input: ExportInput): Promise<Z
       companionEntries.push({ name: `companions/${idx}`, data: await readForBundle(() => app.vault.readBinary(cf), cf.path, "a note's companion file") });
       companionManifest.push({ i: idx, noteStem: entryName.replace(/\.md$/, ""), name: cf.name });
     }
+    const history = input.historyByPath?.get(n.file.path);
+    if (history !== undefined) {
+      const idx = companionEntries.length;
+      companionEntries.push({ name: `companions/${idx}`, data: history });
+      companionManifest.push({ i: idx, noteStem: entryName.replace(/\.md$/, ""), name: "history.jsonl", history: true });
+    }
   }
 
   for (const [name, buf] of collectedAtts) {
@@ -302,6 +339,7 @@ export async function buildStashEntries(app: App, input: ExportInput): Promise<Z
     sourceFolder: input.sourceFolder,
     noteCount: allNotes.length,
     rootIds: input.rootNotes.map((n) => n.id),
+    ...(input.linkedFiles ? { linkedFiles: true as const } : {}),
     ...(companionManifest.length ? { companions: companionManifest } : {}),
     ...(attCompanionManifest.length ? { attachmentCompanions: attCompanionManifest } : {}),
     ...(input.bundledAttachmentPaths ? { attachmentOrigins: Object.fromEntries(attOrigins) } : {}),
@@ -310,6 +348,7 @@ export async function buildStashEntries(app: App, input: ExportInput): Promise<Z
 
   if (warnings.length) {
     entries.push({ name: "warnings.txt", data: warnings.join("\n") });
+    input.leftOut?.push(...warnings);
   }
 
   return entries;
@@ -340,6 +379,7 @@ export async function buildFilteredZip(
   app: App,
   notes: { file: TFile }[],
   content: ExportContent,
+  leftOut?: string[],
 ): Promise<Uint8Array> {
   const entries: ZipEntry[] = [];
   const collectedAtts = new Map<string, ArrayBuffer>();
@@ -366,15 +406,24 @@ export async function buildFilteredZip(
     // body to reference them, so skip that case).
     if (content !== "frontmatter") {
       const bodyPaths = new Set<string>(); // 0.520.0: gates the frontmatter self-heal
+      const names = new Map<string, string>();
       for (const ref of extractAttachmentRefs(md)) {
-        const af = app.metadataCache.getFirstLinkpathDest(ref, n.file.path);
+        const af = attachmentForRef(app, ref, n.file.path);
         if (!af) { warnings.push(`Missing attachment "${ref}" in ${n.file.path}`); continue; }
         const basename = bundleNameFor(af);
         if (!collectedAtts.has(basename)) collectedAtts.set(basename, await readForBundle(() => app.vault.readBinary(af), af.path, "an attached file"));
         bodyPaths.add(af.path);
-        md = rewriteAttachmentRef(md, ref, basename);
+        names.set(ref, basename);
       }
-      md = rewriteFrontmatterAttachmentList(md, app, n.file.path, bundleNameFor, bodyPaths);
+      const linkNames = new Map<string, string>();
+      for (const [ref, af] of linkedFileRefs(app, md, n.file.path)) { // 0.653.49, as buildStashEntries
+        if (!isAttachedFile(af) && !bodyPaths.has(af.path)) { warnings.push(notBundled(ref, n.file.path)); continue; }
+        const basename = bundleNameFor(af);
+        if (!collectedAtts.has(basename)) collectedAtts.set(basename, await readForBundle(() => app.vault.readBinary(af), af.path, "an attached file"));
+        bodyPaths.add(af.path);
+        linkNames.set(ref, basename);
+      }
+      md = rewriteFrontmatterAttachmentList(renameLinks(renameEmbeds(md, names), linkNames), app, n.file.path, bundleNameFor, bodyPaths);
     }
     const data = filterNoteContent(md, content);
     // Flat, collision-free filenames (the subtree may span nested folders).
@@ -385,7 +434,7 @@ export async function buildFilteredZip(
   }
 
   for (const [name, buf] of collectedAtts) entries.push({ name: `attachments/${name}`, data: buf });
-  if (warnings.length) entries.push({ name: "warnings.txt", data: warnings.join("\n") });
+  if (warnings.length) { entries.push({ name: "warnings.txt", data: warnings.join("\n") }); leftOut?.push(...warnings); }
   return zipFiles(entries, 6);
 }
 
@@ -407,12 +456,35 @@ export async function importStashZip(
  *  of importStashZip. The folder-based cross-vault transfer reads a staged folder
  *  into a map and imports it here, reusing all the id/parent/attachment remap +
  *  zip-slip-safe naming without ever zipping/unzipping. */
+/** 0.653.21 (review (n) r5 M1): bodies of the notes an import running NOW has
+ *  claimed (per shared claim registry) but may not have written yet. A second
+ *  copy of the same bundle imported at the same time finds them here, not on
+ *  disk, and skips them instead of writing every note again as a renamed copy.
+ *  Entries live only while their import runs. */
+const inFlightBodies = new WeakMap<Set<StashpadId>, Map<StashpadId, string>>();
+
 export async function importFromFileMap(
   app: App,
   zip: Record<string, Uint8Array>,
   destFolder: string,
   existingIds: Set<StashpadId>,
   opts: StashImportOptions = {},
+): Promise<ImportSummary> {
+  const mine: StashpadId[] = [];
+  try { return await importFromFileMapImpl(app, zip, destFolder, existingIds, opts, mine); }
+  finally {
+    const m = opts.claimInto ? inFlightBodies.get(opts.claimInto) : undefined;
+    if (m) for (const id of mine) m.delete(id);
+  }
+}
+
+async function importFromFileMapImpl(
+  app: App,
+  zip: Record<string, Uint8Array>,
+  destFolder: string,
+  existingIds: Set<StashpadId>,
+  opts: StashImportOptions,
+  mine: StashpadId[],
 ): Promise<ImportSummary> {
   const manifestBytes = zip["manifest.json"];
   if (!manifestBytes) throw new Error("Not a valid .stash package: missing manifest.json");
@@ -455,11 +527,73 @@ export async function importFromFileMap(
   // own identity, checked against ids already taken on disk AND ids handed out
   // earlier in this same import.
   const assigned = new Map<ParsedNote, StashpadId>();
+  // 0.653.16 (review (n) r2 M4): which notes the folder already has unchanged.
+  // Read BEFORE the claim registry below (no await may sit between those).
+  const unchanged = new Set<ParsedNote>();
+  // 0.653.37: where those notes' attachments are (bundle name → vault path), so
+  // the same file isn't written again beside a renamed one.
+  const hereAs = new Map<string, string>();
+  // 0.653.21 (review (n) r5 M2): the folder's ids as they are on disk, always —
+  // they're taken even when the caller's id set is stale (a note just synced
+  // in or restored, one made by another import path): a note kept its id next
+  // to an edited note on disk with the same id.
+  const byId = new Map<string, TFile>();
+  {
+    const prefix = `${destFolder.replace(/\/+$/, "")}/`;
+    for (const f of app.vault.getMarkdownFiles()) {
+      if (!f.path.startsWith(prefix)) continue;
+      // Live notes sit at the folder root (subfolders are reserved ones or
+      // other Stashpads).
+      if (f.path.slice(prefix.length).includes("/")) continue;
+      // A file the metadata cache hasn't parsed yet (just written) is read.
+      const cache = app.metadataCache.getFileCache(f);
+      let id: string | null = null;
+      if (cache) id = readId(cache.frontmatter?.id);
+      else { try { id = readId(splitFrontmatter(await app.vault.read(f)).fm.id); } catch { /* unreadable */ } }
+      if (id && !byId.has(id)) byId.set(id, f);
+    }
+  }
+  const norm = (b: string): string => b.replace(/\r\n/g, "\n").trim();
+  if (opts.skipUnchanged && !opts.forceNewIds) {
+    for (const p of parsed) {
+      const oldId = readId(p.fm.id);
+      // 0.653.20 (review (n) r4 M2): by what's on disk — the caller's id set
+      // can be stale (two copies of one bundle dropped together: the second
+      // found nothing present and wrote every note again as a renamed copy).
+      const f = oldId ? byId.get(oldId) : undefined;
+      if (!f) continue;
+      try {
+        const mine = await sameNoteBody(app, zip, norm(splitFrontmatter(await app.vault.read(f)).body), norm(p.body), f.path);
+        if (!mine) continue;
+        unchanged.add(p);
+        for (const [name, path] of mine) if (!hereAs.has(name)) hereAs.set(name, path);
+      } catch { /* differs: copy */ }
+    }
+  }
+  let alreadyPresent = 0;
   const takenIds = new Set<StashpadId>(existingIds);
+  for (const id of byId.keys()) takenIds.add(id); // 0.653.21 (n) r5 M2
+  // Read the shared registry here, with no await between this and the claims
+  // below, so a concurrent import's claims are always seen (review (n) r1).
+  if (opts.claimInto) for (const id of opts.claimInto) takenIds.add(id);
+  // 0.653.21 (n) r5 M1: a note a concurrent import of the same folder claimed
+  // with the same text is already being written: skip it like one on disk.
+  let flight: Map<StashpadId, string> | undefined;
+  if (opts.claimInto) {
+    flight = inFlightBodies.get(opts.claimInto);
+    if (!flight) { flight = new Map(); inFlightBodies.set(opts.claimInto, flight); }
+    if (opts.skipUnchanged && !opts.forceNewIds) {
+      for (const p of parsed) {
+        const oldId = readId(p.fm.id);
+        if (oldId && !unchanged.has(p) && !byId.has(oldId) && flight.get(oldId) === norm(p.body)) unchanged.add(p);
+      }
+    }
+  }
   const claim = (candidate: StashpadId, oldId: StashpadId): StashpadId => {
     let id = candidate;
     while (takenIds.has(id)) id = `${oldId}-${newId(4)}-Imported`;
     takenIds.add(id);
+    opts.claimInto?.add(id);
     return id;
   };
   let collisionsRenamed = 0;
@@ -475,6 +609,11 @@ export async function importFromFileMap(
       if (!opts.stripReserved) assigned.set(p, claim(newId(6), "note"));
       continue;
     }
+    if (unchanged.has(p)) {
+      alreadyPresent++;
+      if (!idRemap.has(oldId)) idRemap.set(oldId, oldId);
+      continue;
+    }
     let newIdVal: StashpadId;
     if (opts.forceNewIds) {
       newIdVal = claim(newId(6), oldId); // cross-folder COPY → a fresh identity (not a same-id twin)
@@ -485,6 +624,7 @@ export async function importFromFileMap(
       newIdVal = claim(oldId, oldId);
     }
     assigned.set(p, newIdVal);
+    if (flight && !flight.has(newIdVal)) { flight.set(newIdVal, norm(p.body)); mine.push(newIdVal); }
     // The returned map stays old→new for the caller's root lookup and for parent
     // remapping below. With a duplicated old id the parent link is ambiguous by
     // construction, so first-wins: don't let a later duplicate silently reparent the
@@ -574,6 +714,8 @@ export async function importFromFileMap(
     const candidates: string[] = [];
     const vaultMatch = origins ? originOf(basename) : existingByName?.get(basename);
     if (vaultMatch) candidates.push(vaultMatch);
+    const here = hereAs.get(basename);
+    if (here && !inOtherStashpadStore(here)) candidates.push(here);
     const defaultPath = `${attachmentsFolder}/${basename}`;
     if (await app.vault.adapter.exists(defaultPath)) candidates.push(defaultPath);
     let reused: string | null = null;
@@ -632,6 +774,7 @@ export async function importFromFileMap(
   // filename minus the note stem (e.g. `.edtz`); a malformed record that doesn't
   // start with the stem falls back to the file's own extension.
   const companionsByStem = new Map<string, { ext: string; data: Uint8Array }[]>();
+  const historyByStem = new Map<string, Uint8Array>(); // 0.653.46
   // 0.648.0: trusted imports only (see the attachment companions above).
   if (!opts.stripReserved && Array.isArray(manifest.companions)) {
     for (const c of manifest.companions) {
@@ -640,6 +783,7 @@ export async function importFromFileMap(
       const stem = String(c.noteStem ?? "");
       const fullName = String(c.name ?? "");
       if (!stem || !fullName) continue;
+      if (c.history) { historyByStem.set(stem, data); continue; }
       const ext = fullName.startsWith(stem) ? fullName.slice(stem.length) : fullName.slice(fullName.lastIndexOf("."));
       if (!ext) continue;
       const arr = companionsByStem.get(stem) ?? [];
@@ -653,6 +797,7 @@ export async function importFromFileMap(
   const notePathsWritten: string[] = [];
   for (const p of parsed) {
     const oldId = readId(p.fm.id);   // 0.648.0: readId (see the remap loop)
+    if (unchanged.has(p)) continue;   // 0.653.16: already in the folder
     const newIdVal = assigned.get(p); // per-note (F3), not idRemap.get(oldId)
     if (!newIdVal) { warnings.push(`Skipped ${p.originalName} — no id in frontmatter`); continue; }
 
@@ -678,12 +823,16 @@ export async function importFromFileMap(
       // `parent:` that YAML turned into a number the same way (readId), as
       // heldBackParents does; it was compared raw and missed its parent.
       const held = opts.heldBackParents?.has(oldParent) ?? false;
-      newParent = existingIds.has(oldParent) && !held ? oldParent : (opts.reparentRootsTo ?? ROOT_ID);
+      // 0.653.26 (review (n) r6 M1): the caller's id set can be stale (one set
+      // reused across several bundles dropped or swept together): a parent
+      // on disk now (byId) or claimed by an import into this folder counts too.
+      const present = existingIds.has(oldParent) || byId.has(oldParent) || (opts.claimInto?.has(oldParent as StashpadId) ?? false);
+      newParent = present && !held ? oldParent : (opts.reparentRootsTo ?? ROOT_ID);
     }
 
     // Rewrite body: ![[basename]] -> ![[<routed path>]] (the _attachments copy,
     // or a reused existing file when deduping).
-    const rewrittenBody = rewriteImportedAttachmentLinks(p.body, attRoute, attachmentsFolder);
+    const rewrittenBody = rewriteImportedAttachmentLinks(p.body, attRoute, manifest.linkedFiles === true);
 
     // For UNTRUSTED imports (external `.stash` bundles) strip reserved
     // frontmatter the same way the markdown drop-import does, so a crafted
@@ -760,6 +909,7 @@ export async function importFromFileMap(
         outName = `${stem}-${newId(4)}.md`;
         outPath = `${destFolder}/${outName}`;
       }
+      markMadeHere(outPath);
       await app.vault.create(outPath, finalContent);
       opts.createdPaths?.push(outPath);
       notePathsWritten.push(outPath);
@@ -782,6 +932,14 @@ export async function importFromFileMap(
         try { await app.vault.createBinary(compPath, comp.data.slice().buffer as ArrayBuffer); opts.createdPaths?.push(compPath); }
         catch (e) { warnings.push(`Couldn't restore companion ${compName} — ${(e as Error).message}`); }
       }
+      const history = historyByStem.get(noteStem);
+      if (history) {
+        try {
+          if (!opts.putHistory) throw new Error("no place for it");
+          const made = await opts.putHistory(destFolder, newIdVal, bytesToStr(history));
+          if (made) opts.createdPaths?.push(made);
+        } catch (e) { warnings.push(`Couldn't restore a note's version history — ${(e as Error).message}`); }
+      }
     } catch (e) {
       warnings.push(`Couldn't write ${p.originalName} — ${(e as Error).message}`);
     }
@@ -800,10 +958,25 @@ export async function importFromFileMap(
     if (Object.keys(clean).length) colorAliases = clean;
   }
 
-  return { notesWritten, notePaths: notePathsWritten, attachmentsWritten, collisionsRenamed, warnings, colorAliases, idRemap: Object.fromEntries(idRemap) };
+  return { notesWritten, notePaths: notePathsWritten, attachmentsWritten, collisionsRenamed, alreadyPresent, warnings, colorAliases, idRemap: Object.fromEntries(idRemap) };
 }
 
 // ---------------- Helpers ----------------
+
+/** Phase 2 (l), 0.653.0: why an internal paste (cut or copy between folders,
+ *  and the split-out / merge that run on it) must not finish, or null when
+ *  everything arrived. `expected` is how many distinct note files were sent.
+ *  The import records a note, attachment or sidecar it couldn't write as a
+ *  warning and goes on, and an attachment write can throw out of it; a cut
+ *  that then trashed the originals lost whatever wasn't written. Any warning
+ *  counts: the bundle was built from this vault a moment ago, so a warning is
+ *  a write that failed, not a quirk of someone else's file. */
+export function pasteImportFailure(summary: ImportSummary | Error, expected: number): string | null {
+  if (summary instanceof Error) return summary.message || "the copies couldn't be written";
+  if (summary.warnings.length) return summary.warnings[0];
+  if (summary.notesWritten < expected) return `${expected - summary.notesWritten} of the ${expected} notes weren't written`;
+  return null;
+}
 
 function dedupeById<T extends { id: string }>(items: T[]): T[] {
   const seen = new Set<string>();
@@ -815,6 +988,79 @@ function dedupeById<T extends { id: string }>(items: T[]): T[] {
   }
   return out;
 }
+
+/** 0.653.39 (review (n) r11 M1): the file part of an embed's target, and what
+ *  follows it. `![[doc.pdf#page=2]]` names doc.pdf, and `![[x.png\|100]]` (how a
+ *  table writes a size) names x.png; looked up whole, neither resolved, so the
+ *  file was left out of the bundle. `path` is always a prefix of `ref`. */
+export function attachmentRefParts(ref: string): { path: string; rest: string } {
+  const hash = ref.indexOf("#");
+  let end = hash < 0 ? ref.length : hash;
+  if (hash < 0 && ref.endsWith("\\")) end--;
+  return { path: ref.slice(0, end), rest: ref.slice(end) };
+}
+
+/** The file an embed names. A part of a NOTE (`![[Note#heading]]`) isn't an
+ *  attachment and never was one here: null. */
+function attachmentForRef(app: App, ref: string, notePath: string): TFile | null {
+  const { path, rest } = attachmentRefParts(ref);
+  if (!path.trim()) return null; // `![[#heading]]`: the note itself
+  const byPath = app.vault.getAbstractFileByPath(path);
+  const af = app.metadataCache.getFirstLinkpathDest(path, notePath) ?? (byPath instanceof TFile ? byPath : null);
+  return af && rest && af.extension === "md" ? null : af;
+}
+
+/** Point each embed whose target is in `names` at its new name, keeping the
+ *  `#page=2` / `|size` after it. 0.653.39 (review (n) r11 M2): in ONE pass. One
+ *  ref at a time, `![[A/x.png]]` became `![[x.png]]` and the replace for the
+ *  other x.png (now x-2.png) then hit both: the first showed the wrong picture. */
+export function renameEmbeds(md: string, names: ReadonlyMap<string, string>): string {
+  if (!names.size) return md;
+  return md.replace(ATTACHMENT_LINK_RE, (match: string, ref: string) => {
+    const to = names.get(ref);
+    return to === undefined ? match : `![[${to}${attachmentRefParts(ref).rest}${match.slice(3 + ref.length)}`;
+  });
+}
+
+/** Where a note's text starts: 0.653.51 (review (n) r17 M1), plain links are only
+ *  looked for, and changed, there. A property's link (`attachments:`, a cover) is
+ *  not how a file is attached, and rewriting it broke the list or the YAML. */
+export function bodyStart(md: string): number {
+  const parts = frontmatterParts(md);
+  return parts ? md.length - parts.after.length : 0;
+}
+/** renameEmbeds for the plain links in a note's text. */
+function renameLinks(md: string, names: ReadonlyMap<string, string>): string {
+  if (!names.size) return md;
+  const from = bodyStart(md);
+  return md.slice(0, from) + md.slice(from).replace(ANY_LINK_RE, (match: string, bang: string, ref: string) => {
+    const to = bang ? undefined : names.get(ref);
+    return to === undefined ? match : `[[${to}${attachmentRefParts(ref).rest}${match.slice(2 + ref.length)}`;
+  });
+}
+function plainRefs(md: string): string[] {
+  return [...new Set([...md.matchAll(ANY_LINK_RE)].filter((m) => !m[1]).map((m) => m[2]))];
+}
+/** 0.653.49: the files (not notes) a note names in plain links, by the link's target. */
+function linkedFileRefs(app: App, md: string, notePath: string): Map<string, TFile> {
+  const out = new Map<string, TFile>();
+  for (const ref of plainRefs(md.slice(bodyStart(md)))) {
+    const af = attachmentForRef(app, ref, notePath);
+    if (af instanceof TFile && af.extension !== "md") out.set(ref, af);
+  }
+  return out;
+}
+/** Attached to a note (the composer, an import), not just any vault file a note
+ *  points at: that one isn't sent along unasked. In an `_attachments` folder, or,
+ *  with attachments kept elsewhere, named with the composer's upload stamp. A
+ *  stamp without a digit could be a word (`acme-invoices.pdf`): then the file
+ *  must also date from that moment. */
+export function isAttachedFile(f: TFile): boolean {
+  if (f.path.split("/").slice(0, -1).includes("_attachments")) return true;
+  const stem = f.extension ? f.name.slice(0, -f.extension.length - 1) : f.name, at = attachmentStampMs(stem);
+  return at !== null && (/\d[^-]*$/.test(stem) || Math.abs((f.stat?.mtime ?? 0) - at) < 86_400_000);
+}
+const notBundled = (ref: string, notePath: string): string => `Linked file "${ref}" isn't an attachment, so it isn't included (${notePath})`;
 
 function extractAttachmentRefs(md: string): string[] {
   const out = new Set<string>();
@@ -832,16 +1078,10 @@ export async function resolveNoteAttachmentFiles(app: App, file: TFile): Promise
   const out: TFile[] = [];
   const seen = new Set<string>();
   for (const ref of extractAttachmentRefs(md)) {
-    const af = app.metadataCache.getFirstLinkpathDest(ref, file.path);
+    const af = attachmentForRef(app, ref, file.path);
     if (af && !seen.has(af.path)) { seen.add(af.path); out.push(af); }
   }
   return out;
-}
-
-function rewriteAttachmentRef(md: string, oldRef: string, basename: string): string {
-  // Replace exactly inside ![[...]] occurrences only.
-  return md.replace(new RegExp(`!\\[\\[${escapeRegex(oldRef)}(\\|[^\\]]+)?\\]\\]`, "g"),
-    (_m, alias) => `![[${basename}${alias ?? ""}]]`);
 }
 
 /** Insert `-<n>` before the extension: `foo.png` + 2 -> `foo-2.png`. Used to give
@@ -851,15 +1091,59 @@ function uniqueAttachmentName(basename: string, n: number): string {
   return dot > 0 ? `${basename.slice(0, dot)}-${n}${basename.slice(dot)}` : `${basename}-${n}`;
 }
 
-function rewriteImportedAttachmentLinks(body: string, attRoute: Map<string, string>, attachmentsFolder: string): string {
-  return body.replace(ATTACHMENT_LINK_RE, (match, ref: string, _aliasRaw) => {
-    // If ref already contains a slash, leave it alone (assume the importer wants a specific path).
-    if (ref.includes("/")) return match;
-    // Point at the routed path (reused existing file when deduping, else the
-    // _attachments copy). Fall back to _attachments for a ref that wasn't bundled.
-    const target = attRoute.get(ref) ?? `${attachmentsFolder}/${ref}`;
-    return match.replace(ref, target);
-  });
+/** 0.653.37 (review (n) r10 M1): is the note on disk the bundle's note, unchanged?
+ *  A bundle names its attachments by file name (`![[x.png]]`); importing writes
+ *  their path (`![[D/_attachments/x.png]]`, or `x-1.png` beside another x.png),
+ *  so comparing the text alone never matched a note with an attachment: every
+ *  re-import made a second copy, and hung the bundle's new notes under it. The
+ *  text around the embeds must be equal, and each bundled attachment the same
+ *  file, byte for byte. Returns bundle name → vault path, or null when changed. */
+async function sameNoteBody(
+  app: App, zip: Record<string, Uint8Array>, onDisk: string, bundled: string, notePath: string,
+): Promise<Map<string, string> | null> {
+  const a = [...onDisk.matchAll(ANY_LINK_RE)], b = [...bundled.matchAll(ANY_LINK_RE)];
+  const routes = new Map<string, string>();
+  if (a.length !== b.length) return null;
+  let ia = 0, ib = 0;
+  for (let i = 0; i < a.length; i++) {
+    const [la, bang, ra] = a[i], [lb, bangB, rb] = b[i], open = bang ? 3 : 2;
+    if (bang !== bangB) return null;
+    if (onDisk.slice(ia, a[i].index) !== bundled.slice(ib, b[i].index)) return null;
+    ia = a[i].index + la.length; ib = b[i].index + lb.length;
+    if (!bang && la === lb) continue; // a link to a note, or one left as written
+    const pa = attachmentRefParts(ra).path, pb = attachmentRefParts(rb).path;
+    const want = Object.prototype.hasOwnProperty.call(zip, `attachments/${pb}`) ? zip[`attachments/${pb}`] : null;
+    if (!want) {
+      // Not in the bundle (a note embed, a missing file): written as it was, or,
+      // before 0.653.39, with the attachments folder in front of a bare name.
+      if (la !== lb && !(ra.endsWith(`/_attachments/${rb}`) && la.slice(open + ra.length) === lb.slice(open + rb.length))) return null;
+      continue;
+    }
+    if (la.slice(open + pa.length) !== lb.slice(open + pb.length)) return null; // the page / size / label after it
+    const f = app.vault.getAbstractFileByPath(pa) ?? app.metadataCache.getFirstLinkpathDest(pa, notePath);
+    if (!(f instanceof TFile)) return null;
+    const got = new Uint8Array(await app.vault.adapter.readBinary(f.path));
+    if (got.length !== want.length || got.some((x, j) => x !== want[j])) return null;
+    if (!routes.has(pb)) routes.set(pb, f.path);
+  }
+  return onDisk.slice(ia) === bundled.slice(ib) ? routes : null;
+}
+
+/** Bundled names → where their file is now (a reused one, or the _attachments
+ *  copy). A path, or a name the bundle has no file for (a note's embed, a file
+ *  that was missing), stays as written: 0.653.39 (review (n) r11 M1), it used to
+ *  get the attachments folder in front, which broke an embed that worked. */
+function rewriteImportedAttachmentLinks(body: string, attRoute: ReadonlyMap<string, string>, links: boolean): string {
+  const names = new Map<string, string>(), linkNames = new Map<string, string>();
+  if (links) for (const ref of plainRefs(body)) {
+    const to = attRoute.get(attachmentRefParts(ref).path);
+    if (to) linkNames.set(ref, to);
+  }
+  for (const ref of extractAttachmentRefs(body)) {
+    const to = attRoute.get(attachmentRefParts(ref).path);
+    if (to) names.set(ref, to);
+  }
+  return renameLinks(renameEmbeds(body, names), linkNames);
 }
 
 /** `nameFor` (0.211.4, F2) must be the SAME resolver the body rewrite used, or the
@@ -929,10 +1213,6 @@ function rewriteFrontmatterAttachmentList(
     () => serializeNote({ ...split.fm, attachments: remapped }, split.body));
 }
 
-function escapeRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function baseFileName(p: string): string {
   const i = p.lastIndexOf("/");
   return i < 0 ? p : p.slice(i + 1);
@@ -957,6 +1237,20 @@ export function splitFrontmatter(content: string): { fm: Record<string, any>; bo
   let fm: Record<string, any> = {};
   try { fm = (parseYaml(parts.yamlText) as Record<string, any>) ?? {}; } catch { fm = {}; }
   return { fm, body: parts.body };
+}
+
+/** 0.653.45 (review (n) r14 M1, M2): a file being imported, split the same way,
+ *  except that a block which isn't a set of properties stays in the body: text
+ *  or a list between two `---` rules, or YAML that doesn't parse (`title: Trip:
+ *  plan`). It was written as properties "0", "1", … or dropped without a word. */
+export function splitForImport(content: string): { fm: Record<string, any>; body: string } {
+  const parts = frontmatterParts(content), whole = { fm: {}, body: content.replace(/^\uFEFF/, "") };
+  if (!parts) return whole;
+  let fm: unknown;
+  try { fm = parseYaml(parts.yamlText); } catch { return whole; }
+  // 0.653.47 ((n) r15 M1): nothing but `# …` lines is text too, a heading between two rules.
+  if (fm === null || fm === undefined) return parts.yamlText.trim() ? whole : { fm: {}, body: parts.body };
+  return typeof fm === "object" && !Array.isArray(fm) ? { fm: fm as Record<string, any>, body: parts.body } : whole;
 }
 
 /** 0.648.1 (review round 2, fix review R2-B): frontmatter Stashpad writes ON

@@ -86,3 +86,42 @@ __eq(gridToMarkdown([["one"], ["two"], ["three"]]), "one\ntwo\nthree", "single c
 // Nothing tabular → null (caller falls through to file/image handling).
 __assert(gridToMarkdown([]) === null, "empty grid → null");
 __assert(gridToMarkdown([[""], [""]]) === null, "blank single column → null");
+
+// 0.653.28 (review (m) r7 M1): only a whole-table paste converts.
+{
+  const { clipboardToMarkdownTable, isRectangular } = await import("../../src/excel-paste");
+  const dt = (plain: string, html: string): DataTransfer => ({ getData: (t: string) => (t === "text/plain" ? plain : t === "text/html" ? html : "") }) as unknown as DataTransfer;
+  const tbl = "<table><tr><td>Name</td><td>Age</td></tr><tr><td>Alice</td><td>30</td></tr></table>";
+  // a spreadsheet range still converts
+  const md = clipboardToMarkdownTable(dt("Name\tAge\nAlice\t30", tbl));
+  __eq(!!md && md.includes("| Name") && md.includes("Alice"), true, "a range converts");
+  // a web page: prose around the table → no conversion (normal paste runs)
+  const page = "Intro paragraph about it.\n\nName\tAge\nAlice\t30\n\n\"Quoted,\" she said.\nOutro";
+  __eq(clipboardToMarkdownTable(dt(page, `<p>Intro</p>${tbl}<p>Quoted</p>`)), null, "prose + table: not converted");
+  __eq(isRectangular([["a", "b"], ["c", "d"]]), true, "rectangular");
+  __eq(isRectangular([["Intro"], ["a", "b"]]), false, "a one-cell prose row isn't");
+  __eq(isRectangular([["a", "b"], [""], ["c", "d"]]), true, "blank rows ignored");
+  __eq(isRectangular([["solo"]]), false, "one column isn't a range by itself");
+}
+
+// 0.653.30 (review (m) r8 M1): a blank top-left or last cell is still a range.
+{
+  const { clipboardToMarkdownTable } = await import("../../src/excel-paste");
+  const dt = (plain: string): DataTransfer => ({ getData: (t: string) => (t === "text/plain" ? plain : t === "text/html" ? "<table><tr><td>x</td></tr></table>" : "") }) as unknown as DataTransfer;
+  const corner = clipboardToMarkdownTable(dt("\tQ1\tQ2\r\nNorth\t1\t2\r\nSouth\t3\t4\r\n"));
+  __eq(!!corner && corner.includes("Q1") && corner.includes("North"), true, "blank corner converts");
+  const last = clipboardToMarkdownTable(dt("Region\tQ1\tQ2\r\nNorth\t1\t2\r\nSouth\t3\t\r\n"));
+  __eq(!!last && last.includes("South"), true, "blank last cell converts");
+}
+
+// 0.653.35 (review (m) r10 M1): text copied from Obsidian's own editor is
+// Markdown already, so neither conversion touches it.
+{
+  const { clipboardToMarkdownTable, isObsidianCopy } = await import("../../src/excel-paste");
+  const dt = (plain: string, html: string): DataTransfer => ({ getData: (t: string) => (t === "text/plain" ? plain : t === "text/html" ? html : "") }) as unknown as DataTransfer;
+  const tbl = "<table><tr><td>A</td><td>B</td></tr><tr><td>N</td><td>2</td></tr></table>";
+  const md = "A\tB\n[[N]]\t2"; // tabs: the old code converted this
+  __eq(clipboardToMarkdownTable(dt(md, `<!-- obsidian -->${tbl}`)), null, "Obsidian's own table: pasted as it is");
+  __eq(!!clipboardToMarkdownTable(dt(md, tbl)), true, "the same without the marker converts");
+  __eq(isObsidianCopy(dt("", `<!-- obsidian -->${tbl}`)), false, "no plain text to paste: still converted");
+}

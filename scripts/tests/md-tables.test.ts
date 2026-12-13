@@ -46,3 +46,28 @@ __eq(splitRow(emptyRow(3)), ["", "", ""], "emptyRow has N empty cells");
 const delimAt = TABLE.indexOf("---") + 1;
 const dctx = detectTable(TABLE, delimAt);
 __assert(!!dctx && dctx.caretLine === 1, "delimiter-row caret resolves to the delimiter line");
+
+// ---- Phase 2 review (m) round 4 (0.653.15): a cell typed past the delimiter row's count is kept ----
+{
+  const T = "| Name | Age | City |\n|---|---|\n| Alice | 30 | Paris |";
+  const c = detectTable(T, T.indexOf("Paris") + 2)!;
+  __eq(c.colCount, 3, "column count from the widest row");
+  const { lines: out } = formatTable(c);
+  __eq(out.join("\n").includes("City") && out.join("\n").includes("Paris"), true, "no cell deleted");
+  __eq(splitRow(out[1]).length, 3, "delimiter row grows to match");
+}
+
+// 0.653.30 (review (m) r8 M3): an emoji (two string units) doesn't shift the
+// cell ranges Tab / Shift+Tab select.
+{
+  const { detectTable: dt2, formatTable: ft2 } = await import("../../src/md-tables");
+  const v = "| Status | City |\n| --- | --- |\n| 🔥 | Paris |\n| ok 🔥🔥 | Rome |";
+  const ctx = dt2(v, v.indexOf("🔥"))!;
+  const { lines, textRange } = ft2(ctx);
+  const block = lines.join("\n");
+  const sel = (r: number, c: number) => { const x = textRange(r, c); return block.slice(x.start, x.end); };
+  __eq(sel(2, 1), "Paris", "emoji row: next cell");
+  __eq(sel(2, 0), "🔥", "emoji row: the emoji cell, whole");
+  __eq(sel(3, 1), "Rome", "two emoji: next cell");
+  __eq(sel(3, 0), "ok 🔥🔥", "two emoji: the cell");
+}

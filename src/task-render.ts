@@ -261,7 +261,10 @@ export function renderTaskTriage(
 
   const toggleCompleted = async (t: TaskItem): Promise<void> => {
     // 0.578.0: repeat-aware (rolls forward / spawns the next occurrence like the list).
-    try { await toggleTaskFile(app, t.file, () => plugin.mintNoteId()); }
+    try {
+      // 0.653.10 (review (o) M4): toggle from the state the row SHOWS.
+      if (await toggleTaskFile(app, t.file, () => plugin.mintNoteId(), t.completed, t.due) === "stale") notify("That task changed since the list was drawn. The list is updated.");
+    }
     catch (e) { notify(`Couldn't update task: ${(e as Error).message}`); return; }
     rerender();
   };

@@ -188,7 +188,10 @@ export class StashpadPanelsView extends ItemView {
     this.render();
     // Re-render when notes change, so newly-pinned items / renamed
     // titles / color changes reflect promptly.
-    this.registerEvent(this.app.metadataCache.on("changed", () => this.scheduleRender()));
+    this.registerEvent(this.app.metadataCache.on("changed", (f) => {
+      if (this.activePanel === "tasks" && !this.tasksCareAbout(f)) return;
+      this.scheduleRender();
+    }));
     this.registerEvent(this.app.vault.on("rename", () => this.scheduleRender()));
     this.registerEvent(this.app.vault.on("delete", () => this.scheduleRender()));
     // 0.71.26: re-render when the user switches to a different
@@ -549,7 +552,7 @@ export class StashpadPanelsView extends ItemView {
     if (color) icon.style.color = color;
     // 0.461.0: pin nickname (pinAlias) — shown instead of the title, real title
     // as tooltip. Mirrors the folder panel so both pinned surfaces agree.
-    const alias = typeof fm.pinAlias === "string" && fm.pinAlias.trim() ? fm.pinAlias.trim() : null;
+    const alias = typeof fm.pinAlias === "string" && fm.pinAlias.trim() && !this.plugin.isFileObscured(file) ? fm.pinAlias.trim() : null;
     const label = row.createSpan({ cls: "stashpad-pinned-label", text: alias ?? title });
     if (alias) { label.addClass("has-alias"); label.title = title; }
     label.onclick = () => this.openPinFromPanel(pin);
@@ -697,7 +700,9 @@ export class StashpadPanelsView extends ItemView {
 
   /** Display title from a TFile — strip the trailing "-id" suffix and
    *  un-hyphenate. */
+  refreshObscured(): void { this.render(); }
   private titleFromFile(file: TFile): string {
+    if (this.plugin.isFileObscured(file)) return "Hidden note"; // 0.653.58 (review (r) r1 M5)
     const id = this.app.metadataCache.getFileCache(file)?.frontmatter?.id;
     return titleFromTaskFile(file, typeof id === "string" ? id : null);
   }
@@ -1232,6 +1237,7 @@ export class StashpadPanelsView extends ItemView {
     }
   }
 
+  private taskTitle(t: TaskItem): string { return t.file && this.plugin.isFileObscured(t.file) ? "Hidden note" : t.title; }
   private renderTaskRow(parent: HTMLElement, t: TaskItem, isToday: boolean): void {
     const row = parent.createDiv({ cls: "stashpad-pinned-row stashpad-task-row" });
     if (t.color) row.addClass("has-color");
@@ -1246,7 +1252,7 @@ export class StashpadPanelsView extends ItemView {
       e.stopPropagation();
       void this.toggleTaskCompleted(t);
     };
-    const label = row.createSpan({ cls: "stashpad-pinned-label", text: t.title });
+    const label = row.createSpan({ cls: "stashpad-pinned-label", text: this.taskTitle(t) });
     label.onclick = () => this.openTaskFromPanel(t.folder, t.id);
     // Folder chip — tasks span folders in the status-grouped view.
     row.createSpan({ cls: "stashpad-task-folder", text: t.folder.split("/").pop() || t.folder });
@@ -1324,7 +1330,8 @@ export class StashpadPanelsView extends ItemView {
    *  REPEATING task rolls forward / spawns its next occurrence like the list. */
   private async toggleTaskCompleted(t: TaskItem): Promise<void> {
     try {
-      await toggleTaskFile(this.app, t.file, () => this.plugin.mintNoteId());
+      // 0.653.10 (review (o) M4): toggle from the state the row SHOWS.
+      if (await toggleTaskFile(this.app, t.file, () => this.plugin.mintNoteId(), t.completed, t.due) === "stale") notify("That task changed since the list was drawn. The list is updated.");
     } catch (e) {
       notify(`Couldn't update task: ${(e as Error).message}`);
       return;
@@ -1342,7 +1349,23 @@ export class StashpadPanelsView extends ItemView {
   }
 
   private collectTasks(): TaskItem[] {
-    return collectTasksShared(this.app, this.plugin);
+    const tasks = collectTasksShared(this.app, this.plugin);
+    this.shownTaskPaths = new Set(tasks.map((t) => t.file.path));
+    return tasks;
+  }
+
+  /** 0.653.31 (review (o) r9 M2): the notes the last Tasks render listed. */
+  private shownTaskPaths = new Set<string>();
+  /** 0.653.31 (review (o) r9 M2): could this note's change alter the Tasks
+   *  panel? A visible panel re-read the whole vault (and every locked bundle's
+   *  sidecar) on every save of ANY note. Only a note in a Stashpad folder
+   *  (cold discovery memo → yes) that is a task now, or was one when last
+   *  shown, can. */
+  private tasksCareAbout(f: TFile): boolean {
+    if (this.shownTaskPaths.has(f.path)) return true;
+    if (this.plugin.stashpadFolderMemoHas((f.parent?.path ?? "").replace(/\/+$/, "")) === false) return false;
+    const fm = (this.app.metadataCache.getFileCache(f)?.frontmatter ?? {}) as Record<string, unknown>;
+    return fmHasTag(fm, "task") || fm.task === true || fm.completed !== undefined || fm.due != null;
   }
 }
 

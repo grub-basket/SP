@@ -301,10 +301,18 @@ export class StructureSnapshotStore {
     const adapter = this.app.vault.adapter;
     const now = new Date().toISOString();
     const notes: Record<string, StructureEntry> = { ...next.notes };
+    // Phase 2 (k) round 3, 0.653.2: a file a LIVE note sits at now isn't a
+    // damaged note waiting for repair. After a wipe, fix-orphans / adopt / the
+    // auto-fix gives the note a fresh id at the same path; the old entry was
+    // kept forever (its file exists), and indexByPath let it win, so the next
+    // wipe repaired the note back to its OLD id and parent, orphaning the
+    // children it had gained under the new one.
+    const livePaths = new Set(Object.values(next.notes).map((e) => e?.path).filter((p): p is string => !!p));
     let retained = 0;
     for (const [id, entry] of Object.entries(prev.notes)) {
       if (notes[id]) continue;              // still in the tree — the live entry wins
       if (!entry?.path) continue;
+      if (livePaths.has(entry.path)) continue;   // that file is a live note now (see above)
       let onDisk = false;
       try { onDisk = await adapter.exists(entry.path); } catch { onDisk = false; }
       if (!onDisk) continue;                // really deleted — let it go
@@ -329,7 +337,13 @@ export class StructureSnapshotStore {
 export function indexByPath(snap: StructureSnapshot): Map<string, { id: string; entry: StructureEntry }> {
   const out = new Map<string, { id: string; entry: StructureEntry }>();
   for (const [id, entry] of Object.entries(snap.notes)) {
-    if (entry?.path) out.set(entry.path, { id, entry });
+    if (!entry?.path) continue;
+    // Phase 2 (k) round 3, 0.653.2: a live entry beats a retained (`missing`)
+    // one for the same file, whatever their order in the file (a snapshot
+    // written before mergeWithPrevious dropped such entries can hold both).
+    const prior = out.get(entry.path);
+    if (prior && !prior.entry.missing && entry.missing) continue;
+    out.set(entry.path, { id, entry });
   }
   return out;
 }

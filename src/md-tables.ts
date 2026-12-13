@@ -120,7 +120,12 @@ export function detectTable(value: string, caret: number): TableCtx | null {
   if (blockLines.length < 2) return null;
 
   const aligns = splitRow(blockLines[delimRel]).map(alignOf);
-  const colCount = aligns.length;
+  // 0.653.15 (review (m) r4 M1): as many columns as the widest row — a cell
+  // typed past the delimiter row's count was cut off (deleted) on Tab/Enter.
+  // The delimiter row grows to match.
+  let colCount = aligns.length;
+  blockLines.forEach((ln, i) => { if (i !== delimRel) colCount = Math.max(colCount, splitRow(ln).length); });
+  while (aligns.length < colCount) aligns.push("none");
 
   // Char offset of the block start.
   let blockStart = 0;
@@ -182,19 +187,21 @@ export function formatTable(ctx: TableCtx): {
     cells.forEach((c, j) => { widths[j] = Math.max(widths[j], displayWidth(c)); });
   });
 
+  // 0.653.30 (review (m) r8 M3): each cell's start as a STRING offset in its
+  // formatted line. Widths are in code points, so an emoji (two string units)
+  // shifted every offset computed from widths: Tab selected " Pari" and
+  // Shift+Tab half of the emoji, which typing then broke.
+  const cellStarts: number[][] = [];
   const outLines = rows.map((cells, i) => {
-    if (i === delimIdx) {
-      return "| " + cells.map((_c, j) => delimCell(widths[j], aligns[j] ?? "none")).join(" | ") + " |";
-    }
-    return "| " + cells.map((c, j) => padCell(c, widths[j], aligns[j] ?? "none")).join(" | ") + " |";
-  });
-
-  // Offset of each cell's content area (after "| ") within a formatted line.
-  const colStartInLine = (col: number): number => {
+    const parts = i === delimIdx
+      ? cells.map((_c, j) => delimCell(widths[j], aligns[j] ?? "none"))
+      : cells.map((c, j) => padCell(c, widths[j], aligns[j] ?? "none"));
+    const starts: number[] = [];
     let off = 2; // leading "| "
-    for (let j = 0; j < col; j++) off += widths[j] + 3; // width + " | "
-    return off;
-  };
+    for (const part of parts) { starts.push(off); off += part.length + 3; } // + " | "
+    cellStarts.push(starts);
+    return "| " + parts.join(" | ") + " |";
+  });
   const lineStart = (rowRel: number): number => {
     let off = 0;
     for (let i = 0; i < rowRel; i++) off += outLines[i].length + 1;
@@ -206,11 +213,11 @@ export function formatTable(ctx: TableCtx): {
     const len = displayWidth(text);
     const width = widths[c];
     const align = aligns[c] ?? "none";
-    let lead = 0; // spaces before the text inside the cell content area
+    let lead = 0; // spaces (one string unit each) before the text in the cell
     if (align === "right") lead = width - len;
     else if (align === "center") lead = Math.floor((width - len) / 2);
-    const base = lineStart(rowRel) + colStartInLine(c) + Math.max(0, lead);
-    return { start: base, end: base + len };
+    const base = lineStart(rowRel) + (cellStarts[rowRel]?.[c] ?? 2) + Math.max(0, lead);
+    return { start: base, end: base + text.length };
   };
 
   return { lines: outLines, textRange };

@@ -19,6 +19,32 @@ function eventKeyId(e: KeyboardEvent): string {
   return (e.key || "").toLowerCase();
 }
 
+/** 0.653.55: this key types (or edits) in the text field it was pressed in, so
+ *  no shortcut may take it: a letter, Shift+letter, Enter, Backspace, an arrow…
+ *  Keys with Cmd / Ctrl / Alt and the F-keys stay shortcuts there. */
+export function isTypingKey(e: KeyboardEvent): boolean {
+  if (e.metaKey || e.ctrlKey || e.altKey || /^F\d{1,2}$/.test(e.key || "")) return false;
+  const t = e.target as { tagName?: string; isContentEditable?: boolean } | null;
+  return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable === true);
+}
+
+/** 0.653.59 (review (q) r2 M2): a bare key ignores Shift, unless some command has
+ *  Shift + that key: then that one is meant. Shift+G for "Add to Today" ran
+ *  Toggle task. main.ts says where the shortcuts are. */
+let allBindings: () => Iterable<AnyBinding | undefined> = () => [];
+export function setBindingsSource(f: () => Iterable<AnyBinding | undefined>): void { allBindings = f; }
+const shiftedTaken = new WeakMap<KeyboardEvent, boolean>();
+function shiftIsMeant(e: KeyboardEvent): boolean {
+  if (!e.shiftKey) return false;
+  let taken = shiftedTaken.get(e);
+  if (taken === undefined) {
+    taken = false;
+    for (const b of allBindings()) if (activeChords(b).some((c) => c.includes("+") && matchMod(e, c))) { taken = true; break; }
+    shiftedTaken.set(e, taken);
+  }
+  return taken;
+}
+
 export function matchKey(e: KeyboardEvent, key: string): boolean {
   if (!key) return false;
   if (e.metaKey || e.ctrlKey || e.altKey) return false;
@@ -30,7 +56,7 @@ export function matchKey(e: KeyboardEvent, key: string): boolean {
   // unshifted &), and plain "7" still won't trigger it (e.key is "7", not "&").
   // 0.144.0
   if (key.length === 1 && !/[a-z0-9]/i.test(key)) return e.key === key;
-  return eventKeyId(e) === key.toLowerCase();
+  return eventKeyId(e) === key.toLowerCase() && !shiftIsMeant(e);
 }
 
 /** Try a chord regardless of whether it's a single key or a Mod combo. */

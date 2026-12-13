@@ -38,20 +38,70 @@ export interface Recurrence {
   anchor: Anchor;
   /** Human echo of what we parsed, for confirmation UI. */
   label: string;
+  /** 0.653.12: steps by whole months / years from the due's day of month, so
+   *  that day can be shortened by a short month (see `repeatDay`). */
+  calendar?: boolean;
+  /** 0.653.40: steps by minutes or hours, so its dues always need a time. */
+  timed?: boolean;
 }
 
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 
-function addMonths(ms: number, n: number): number {
+/** 0.653.10 (review (o) H2): n CALENDAR days later, same local clock time. A
+ *  fixed 24h step drifts across a daylight-saving change: a date-only weekly
+ *  task slid a day each autumn, a daily one ticked on the change day rolled to
+ *  the same date, and a 09:00 task became 10:00 after the spring change. */
+export function addDays(ms: number, n: number): number {
   const d = new Date(ms);
-  const day = d.getDate();
-  d.setMonth(d.getMonth() + n);
-  // Clamp end-of-month overflow (Jan 31 + 1mo → Feb 28/29, not Mar 3).
-  if (d.getDate() < day) d.setDate(0);
+  d.setDate(d.getDate() + n);
   return d.getTime();
 }
-function addYears(ms: number, n: number): number {
-  const d = new Date(ms); d.setFullYear(d.getFullYear() + n); return d.getTime();
+
+/** n months later, on `anchorDay` (default: this date's day), clamped to the
+ *  month's last day (Jan 31 + 1mo → Feb 28/29, not Mar 3). 0.653.12 (review
+ *  (o) r2 M5): with the anchor, Feb 28 + 1mo is Mar 31 again for a task due on
+ *  the 31st — it used to stay on the 28th for ever. */
+function addMonths(ms: number, n: number, anchorDay?: number): number {
+  const d = new Date(ms);
+  const day = anchorDay ?? d.getDate();
+  d.setDate(1);
+  d.setMonth(d.getMonth() + n);
+  d.setDate(Math.min(day, daysIn(d.getFullYear(), d.getMonth())));
+  return d.getTime();
+}
+/** n years later, same month, clamped (Feb 29 → Feb 28, not Mar 1; back to
+ *  Feb 29 in a leap year with the anchor). */
+function addYears(ms: number, n: number, anchorDay?: number): number {
+  const d = new Date(ms);
+  const day = anchorDay ?? d.getDate();
+  d.setDate(1);
+  d.setFullYear(d.getFullYear() + n);
+  d.setDate(Math.min(day, daysIn(d.getFullYear(), d.getMonth())));
+  return d.getTime();
+}
+function daysIn(y: number, m: number): number { return new Date(y, m + 1, 0).getDate(); }
+
+/** 0.653.12 (review (o) r2 M5): the day of month a month/year repeat is meant
+ *  to land on, kept in `repeatDay` while a short month has moved the due off
+ *  it. Read from `repeatDay` when set, else the old due's day. */
+export const REPEAT_DAY_KEY = "repeatDay";
+export function recurrenceFor(rule: string | null | undefined, fm: Record<string, unknown> | null | undefined, oldDueMs: number | null): { rec: Recurrence | null; anchorDay?: number } {
+  const rec0 = parseRecurrence(rule);
+  if (!rec0 || !rec0.calendar || rec0.anchor !== "due") return { rec: rec0 };
+  const stored = Number(fm?.[REPEAT_DAY_KEY]);
+  const old = oldDueMs != null && Number.isFinite(oldDueMs) ? new Date(oldDueMs) : null;
+  // 0.653.12 (review (o) r3 M1): `repeatDay` counts only while the due is
+  // still the short month's last day it was clamped to; a due the user moved
+  // (Feb 28 → Feb 15) makes it stale, and the new due's day is the anchor.
+  const storedHolds = Number.isInteger(stored) && stored >= 1 && stored <= 31 && old != null
+    && stored > old.getDate() && old.getDate() === daysIn(old.getFullYear(), old.getMonth());
+  const anchorDay = storedHolds ? stored : (old ? old.getDate() : undefined);
+  return anchorDay ? { rec: parseRecurrence(rule, anchorDay), anchorDay } : { rec: rec0 };
+}
+/** Keep `repeatDay` only while the new due isn't on it (a short month). */
+export function stampRepeatDay(fm: Record<string, unknown>, anchorDay: number | undefined, nextMs: number): void {
+  if (anchorDay && new Date(nextMs).getDate() !== anchorDay) fm[REPEAT_DAY_KEY] = anchorDay;
+  else delete fm[REPEAT_DAY_KEY];
 }
 /** 0.203.0: short + initial forms, for the day-picker UI and rule labels. */
 export const WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -208,7 +258,7 @@ function nextBusinessDay(from: number): number {
  *  "every 2 months" / "first of the month"; "yearly" / "every year"; "every N
  *  hours" / "every N minutes". A trailing "when done" / "after completion" sets
  *  the completion anchor. Returns null if nothing matched. */
-export function parseRecurrence(rule: string | null | undefined): Recurrence | null {
+export function parseRecurrence(rule: string | null | undefined, anchorDay?: number): Recurrence | null {
   if (!rule) return null;
   let s = String(rule).trim().toLowerCase();
   if (!s) return null;
@@ -220,6 +270,8 @@ export function parseRecurrence(rule: string | null | undefined): Recurrence | n
   s = s.replace(/^every\s+/, "").replace(/\s+/g, " ").trim();
 
   const mk = (next: (from: number) => number, label: string): Recurrence => ({ next, anchor, label });
+  const mkTimed = (next: (from: number) => number, label: string): Recurrence => ({ next, anchor, label, timed: true });
+  const mkCal = (next: (from: number) => number, label: string): Recurrence => ({ next, anchor, label, calendar: true });
 
   // first of the month
   if (/^(first|1st) of (the )?month$/.test(s)) {
@@ -243,11 +295,11 @@ export function parseRecurrence(rule: string | null | undefined): Recurrence | n
   }
 
   // bare keywords
-  if (s === "daily" || s === "day") return mk((f) => f + UNIT_MS.day, "every day");
-  if (s === "weekly" || s === "week") return mk((f) => f + UNIT_MS.week, "every week");
-  if (s === "monthly" || s === "month") return mk((f) => addMonths(f, 1), "every month");
-  if (s === "yearly" || s === "annually" || s === "year") return mk((f) => addYears(f, 1), "every year");
-  if (s === "hourly" || s === "hour") return mk((f) => f + UNIT_MS.h, "every hour");
+  if (s === "daily" || s === "day") return mk((f) => addDays(f, 1), "every day");
+  if (s === "weekly" || s === "week") return mk((f) => addDays(f, 7), "every week");
+  if (s === "monthly" || s === "month") return mkCal((f) => addMonths(f, 1, anchorDay), "every month");
+  if (s === "yearly" || s === "annually" || s === "year") return mkCal((f) => addYears(f, 1, anchorDay), "every year");
+  if (s === "hourly" || s === "hour") return mkTimed((f) => f + UNIT_MS.h, "every hour");
 
   // "N <unit>"
   const m = s.match(/^(\d+)\s*([a-z]+)$/);
@@ -255,12 +307,12 @@ export function parseRecurrence(rule: string | null | undefined): Recurrence | n
     const n = parseInt(m[1], 10);
     const unit = m[2].replace(/s$/, "");
     if (n > 0) {
-      if (unit === "day") return mk((f) => f + n * UNIT_MS.day, `every ${n} days`);
-      if (unit === "week" || unit === "wk") return mk((f) => f + n * UNIT_MS.week, `every ${n} weeks`);
-      if (unit === "month" || unit === "mo") return mk((f) => addMonths(f, n), `every ${n} months`);
-      if (unit === "year" || unit === "yr") return mk((f) => addYears(f, n), `every ${n} years`);
-      if (unit === "hour" || unit === "hr" || unit === "h") return mk((f) => f + n * UNIT_MS.h, `every ${n} hours`);
-      if (unit === "min" || unit === "minute" || unit === "m") return mk((f) => f + n * UNIT_MS.min, `every ${n} minutes`);
+      if (unit === "day") return mk((f) => addDays(f, n), `every ${n} days`);
+      if (unit === "week" || unit === "wk") return mk((f) => addDays(f, 7 * n), `every ${n} weeks`);
+      if (unit === "month" || unit === "mo") return mkCal((f) => addMonths(f, n, anchorDay), `every ${n} months`);
+      if (unit === "year" || unit === "yr") return mkCal((f) => addYears(f, n, anchorDay), `every ${n} years`);
+      if (unit === "hour" || unit === "hr" || unit === "h") return mkTimed((f) => f + n * UNIT_MS.h, `every ${n} hours`);
+      if (unit === "min" || unit === "minute" || unit === "m") return mkTimed((f) => f + n * UNIT_MS.min, `every ${n} minutes`);
     }
   }
   return null;
@@ -269,18 +321,35 @@ export function parseRecurrence(rule: string | null | undefined): Recurrence | n
 /** The next due timestamp for a repeating task being completed now. Rolls from
  *  the completion time (`nowMs`) when anchored "when done", else from the old
  *  due — advancing PAST now so an overdue task doesn't reschedule into the past. */
-export function nextDueOnComplete(rec: Recurrence, oldDueMs: number | null, nowMs: number): number {
+export function nextDueOnComplete(rec: Recurrence, oldDueMs: number | null, nowMs: number, opts: { todayCounts?: boolean } = {}): number {
   const from = rec.anchor === "completion" ? nowMs : (oldDueMs ?? nowMs);
   let next = rec.next(from);
   // Never schedule the next occurrence in the past (missed several cycles).
+  // (Review (o) r3 M2 asked for an overdue date-only task finished today to
+  // land on today; kept as is on purpose: a finish covers the overdue run up
+  // to now, the same as a timed due — see docs/security-findings.md 0.653.14.)
+  // 0.653.17 (review (o) r4 H1): `todayCounts` — for the auto-resolve of a
+  // date-only due, which can only run after that day has ended: today's
+  // occurrence is the next one, not in the past (it skipped every other day).
+  const todayStart = (() => { const d = new Date(nowMs); d.setHours(0, 0, 0, 0); return d.getTime(); })();
+  const past = (t: number): boolean => opts.todayCounts ? t < todayStart : t <= nowMs;
   let guard = 0;
-  while (next <= nowMs && guard++ < 5000) next = rec.next(next);
+  while (past(next) && guard++ < 5000) next = rec.next(next);
   // 0.140.1: if we STILL landed in the past (pathological overdue — e.g. an
   // every-5-min task months overdue), advance from NOW so the contract "never
   // returns a past timestamp" always holds and callers don't rewrite the file
   // every poll trying to converge.
-  if (next <= nowMs) { next = rec.next(nowMs); let g = 0; while (next <= nowMs && g++ < 5000) next = rec.next(next); }
+  if (past(next)) { next = rec.next(nowMs); let g = 0; while (past(next) && g++ < 5000) next = rec.next(next); }
   return next;
+}
+/** 0.653.12 (review (o) r3 H1): the start of the interval occurrence running
+ *  at `now`, given that the one ending at `windowEnd` was missed: windowEnd
+ *  itself, unless later windows have begun too. */
+export function runningOccurrenceStart(rec: Recurrence, windowEnd: number, now: number): number {
+  let t = windowEnd;
+  let guard = 0;
+  while (rec.next(t) <= now && guard++ < 500) t = rec.next(t);
+  return t;
 }
 
 /** 0.197.0 — how a repeating task produces its next occurrence.
@@ -303,4 +372,23 @@ export function parseRepeatMode(v: unknown): RepeatMode {
   const s = typeof v === "string" ? v.trim().toLowerCase() : "";
   for (const m of REPEAT_MODES) if (m.id.toLowerCase() === s) return m.id;
   return "rollForward"; // legacy / unset
+}
+
+/** 0.653.12 (review (o) r3 M4): the id an interval occurrence's copy gets — the
+ *  same on every device for the same source and due (sweep and manual tick). */
+export function occurrenceId(srcId: string, dueIso: string): string {
+  return `o${fnv36(`${srcId}|${dueIso}`)}`.slice(0, 12);
+}
+/** 0.653.31 (review (o) r9 M1): the id of a source's next occurrence. A source
+ *  has one successor (spawnNextOccurrence's twin rule), so it's fixed by the
+ *  source alone: the tick, the sweep and a re-spawn after an undo, on any
+ *  device, name the same file even when they'd compute different next dues
+ *  (a "when done" rule, no due). */
+export function successorId(srcId: string): string {
+  return occurrenceId(srcId, "next");
+}
+function fnv36(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(36).padStart(6, "0");
 }

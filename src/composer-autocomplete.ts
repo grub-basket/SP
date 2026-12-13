@@ -6,7 +6,7 @@ import { HIGHLIGHT_COLORS, takeLeadingColor } from "./highlight-colors";
 import { getSettings, getTemplatesFormats } from "./settings";
 import { expandSnippet } from "./snippets";
 import { MarkdownInput, type MarkdownInputOptions } from "./markdown-input";
-import { siftRank } from "./suggest-match";
+import { enterPicks, siftRank, tagKeyAction } from "./suggest-match";
 
 /**
  * Composer autocomplete: a lightweight popup attached to a plain
@@ -101,6 +101,11 @@ export class ComposerAutocomplete {
   private popupEl: HTMLDivElement | null = null;
   private items: SuggestItem[] = [];
   private activeIdx = 0;
+  /** The highlight was moved with the arrow keys since the list was built. */
+  private movedHighlight = false;
+  /** 0.653.60+ (review (m) r23 M1): the link popup was opened by moving the
+   *  caret into a finished link, not by typing. */
+  private openedByCaret = false;
   private state: AutocompleteState | null = null;
 
   /** Cached lowercased labels + tag list, refreshed when the vault
@@ -172,6 +177,9 @@ export class ComposerAutocomplete {
 
   attach(): void {
     this.ta.addEventListener("input", this.onInput);
+    // Phase 2 (m) round 1, 0.653.8: input events during IME composition are
+    // skipped (see onInput); look once more when the composition is committed.
+    this.ta.addEventListener("compositionend", this.onCompositionEnd);
     // 0.357.0: track when the textarea last GAINED focus, so the mobile
     // reveal-delay only kicks in when the keyboard is actually rising (a toolbar
     // `[[`/`#` button just focused it) — not when you're already typing with the
@@ -257,6 +265,7 @@ export class ComposerAutocomplete {
   detach(): void {
     this.close();
     this.ta.removeEventListener("input", this.onInput);
+    this.ta.removeEventListener("compositionend", this.onCompositionEnd);
     this.input?.detach();
     this.input = null;
     this.ta.removeEventListener("keydown", this.onKeyDown, true);
@@ -366,7 +375,9 @@ export class ComposerAutocomplete {
         query: pipeIdx >= 0 ? query.slice(0, pipeIdx) : query,
         // null = user never typed a pipe; "" = typed it but hasn't typed the
         // alias yet. The two insert differently, so they can't be collapsed.
-        aliasPart: pipeIdx >= 0 ? query.slice(pipeIdx + 1)
+        // 0.653.61 (review (m) r23 M2): the caret inside the alias: the alias
+        // goes on after it, and the replaced range covers that part too.
+        aliasPart: pipeIdx >= 0 ? query.slice(pipeIdx + 1) + tail
           : tailPipe >= 0 ? tail.slice(tailPipe + 1) : null,
         replaceStart: caret - query.length - 2,
         replaceEnd,
@@ -407,7 +418,9 @@ export class ComposerAutocomplete {
     // `/` a user deliberately starts a token with does. Bounded to 32 chars so a
     // long path-ish run closes the popup instead of leaving it hanging.
     const slashMatch = getSettings().slashCommands
-      ? before.match(/(?:^|\s)\/([^\n]{0,32})$/)
+      // 0.653.33 (review (m) r9 M2): the query can't START with a space —
+      // "yes / no" + Enter ran a command instead of sending.
+      ? before.match(/(?:^|\s)\/((?:[^\s][^\n]{0,31})?)$/)
       : null;
     if (slashMatch) {
       const query = slashMatch[1];
@@ -439,7 +452,8 @@ export class ComposerAutocomplete {
       };
     }
 
-    const atMatch = before.match(/(^|\s)@([^\n@[#]{0,24})$/);
+    // 0.653.33 (review (m) r9 M2): nor here — "meet @ home" + Enter linked [[Home]].
+    const atMatch = before.match(/(^|\s)@((?:[^\s@[#][^\n@[#]{0,23})?)$/);
     if (atMatch) {
       const query = atMatch[2];
       return {
@@ -457,7 +471,10 @@ export class ComposerAutocomplete {
     // — that's the "dismiss if no match" behavior. Skipped once a color emoji is
     // already present right after the `==` (the color is chosen; don't reopen).
     // Only the query is replaced on accept, so the emoji lands right after `==`.
-    const hlMatch = before.match(/(?<!=)==([^=\s\n]{0,24})$/);
+    // 0.653.23 (review (m) r5 M2): only an `==` that opens a word (start, space
+    // or an opening bracket/quote/marker before it) — `a==b` is a comparison,
+    // and Enter there replaced `b` with a colour instead of sending.
+    const hlMatch = before.match(/(?:^|[\s([{"'“‘*_~>])==([^=\s\n]{0,24})$/u);
     if (hlMatch && !takeLeadingColor(hlMatch[1])) {
       const query = hlMatch[1];
       return {
@@ -568,11 +585,11 @@ export class ComposerAutocomplete {
       (this.app as unknown as { commands?: { executeCommandById?: (i: string) => void } })
         .commands?.executeCommandById?.(id);
     };
-    return Object.keys(registry)
+    const all = Object.keys(registry)
       .filter((id) => id.startsWith("stashpad:") && !SLASH_EXCLUDED.has(id))
       .map((id) => ({ id, name: (registry[id]?.name ?? id).replace(/^(?:\s*Stashpad:\s*)+/i, "").trim() }))
-      .filter((c) => siftMatch(query, c.name))
-      .sort((a, b) => a.name.localeCompare(b.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return siftRank(query, all, (c) => c.name) // 0.653.45: names that begin with it first
       .slice(0, 40)
       .map((c) => ({ label: `⚡ ${c.name}`, insert: "", subtitle: "", run: run(c.id) }));
   }
@@ -619,7 +636,7 @@ export class ComposerAutocomplete {
     const pathQuery = state.kind === "link" && q.includes("/");
     const fileMatches = (limit: number): SuggestItem[] => (pathQuery
       ? siftRank(q, this.fileIndex.filter((f) => !f.alias), (f) => f.file.path)
-      : this.fileIndex.filter((f) => matchesAll(f.lower)))
+      : siftRank(q, this.fileIndex, (f) => f.lower)) // 0.653.43: the exact name first, not vault order
       .slice(0, limit)
       .map((f) => {
         const target = !pathQuery ? f.insertText
@@ -657,7 +674,8 @@ export class ComposerAutocomplete {
       // usage count) tag list. 0.350.0: when the query matches NOTHING, fall back
       // to the full list (top 30 by usage) so the popup stays a browsable list
       // instead of vanishing — flagged as fallback so it doesn't auto-commit.
-      const matched = this.tagIndex.filter((t) => matchesAll(t.toLowerCase())).slice(0, 30);
+      // 0.653.43: exact, then starts-with, then contains; usage order within each.
+      const matched = siftRank(q, this.tagIndex, (t) => t.slice(1)).slice(0, 30);
       this.tagListIsFallback = state.query !== "" && matched.length === 0;
       const list = this.tagListIsFallback ? this.tagIndex.slice(0, 30) : matched;
       return list.map((t) => ({ label: t, insert: t, subtitle: "" }));
@@ -727,7 +745,13 @@ export class ComposerAutocomplete {
 
   // ---------- Event handlers ----------
 
-  private onInput = (): void => {
+  private onCompositionEnd = (): void => { this.onInput(); };
+
+  private onInput = (e?: Event): void => {
+    // Phase 2 (m) round 1, 0.653.8: never expand a snippet or open / commit a
+    // suggestion while an IME composition is in progress (the text isn't
+    // final yet, and rewriting it breaks the composition).
+    if ((e as InputEvent | undefined)?.isComposing) return;
     // 0.338.0: espanso-style snippet auto-expand — when a snippet trigger is
     // committed by a following whitespace, replace it with the expanded value.
     if (this.tryExpandSnippet()) { this.close(); return; }
@@ -747,7 +771,13 @@ export class ComposerAutocomplete {
   /** Expand a snippet whose trigger was just committed by a trailing space/newline
    *  (so a trigger that is a prefix of a longer word isn't expanded prematurely).
    *  Returns true when an expansion happened. */
+  /** 0.653.15 (review (m) r4 M2): set while an expansion dispatches its own
+   *  input event, so the expansion is never expanded again (a value ending in
+   *  its own trigger — "FYI" for `fyi` — recursed until the stack overflowed). */
+  private expandingSnippet = false;
+
   private tryExpandSnippet(): boolean {
+    if (this.expandingSnippet) return false;
     // 0.346.0: skip deactivated snippets (enabled === false).
     const snippets = (getSettings().snippets ?? []).filter((s) => s.trigger && s.value && s.enabled !== false);
     if (!snippets.length) return false;
@@ -770,7 +800,8 @@ export class ComposerAutocomplete {
       this.ta.value = val.slice(0, start) + expanded + boundary + val.slice(caret);
       const c = start + expanded.length + 1;
       this.ta.setSelectionRange(c, c);
-      this.ta.dispatchEvent(new Event("input", { bubbles: true }));
+      this.expandingSnippet = true;
+      try { this.ta.dispatchEvent(new Event("input", { bubbles: true })); } finally { this.expandingSnippet = false; }
       return true;
     }
     return false;
@@ -792,11 +823,14 @@ export class ComposerAutocomplete {
     // keyup like a click (re-searching on each char). Type string is realm-safe.
     if (e.type === "keyup") {
       const k = (e as KeyboardEvent).key;
+      if (!(e as KeyboardEvent).isComposing) this.closeIfLeft();
       if (k !== "ArrowLeft" && k !== "ArrowRight" && k !== "Home" && k !== "End") return;
     }
     const st = this.detectTrigger();
     if (st && st.kind === "link") {
+      const same = this.state?.kind === "link" && this.state.replaceStart === st.replaceStart && !this.openedByCaret;
       this.openFor(st);
+      this.openedByCaret = !same;
     } else if (this.state && this.state.kind === "link") {
       // Caret left the link → dismiss the popup we opened from a caret move.
       this.close();
@@ -848,39 +882,36 @@ export class ComposerAutocomplete {
   };
 
   private onKeyDown = (e: KeyboardEvent): void => {
+    // Phase 2 (m) round 1, 0.653.8: keys pressed during IME composition belong
+    // to the input method (Enter commits the composition, arrows pick a
+    // candidate, Space converts). The popup used to take them and rewrite the
+    // text mid-composition. 229 = the "process" key Chromium reports there.
+    if (e.isComposing || e.keyCode === 229) return;
     if (!this.state || !this.items.length) return;
+    if (this.closeIfLeft()) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       this.activeIdx = (this.activeIdx + 1) % this.items.length;
+      this.movedHighlight = true;
       this.refreshActive();
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       this.activeIdx = (this.activeIdx - 1 + this.items.length) % this.items.length;
+      this.movedHighlight = true;
       this.refreshActive();
     } else if (e.key === "Enter" || e.key === "Tab") {
-      // 0.350.0: on a browsable FALLBACK tag list (query matched nothing) that the
-      // user hasn't navigated, Enter/Tab must NOT insert an unrelated tag — keep
-      // what they typed and close.
-      if (this.state.kind === "tag" && this.tagListIsFallback && this.activeIdx === 0) {
-        e.preventDefault();
-        e.stopPropagation();
-        this.close();
-      } else {
-        e.preventDefault();
-        e.stopPropagation();
-        this.commit();
-      }
+      e.preventDefault();
+      e.stopPropagation();
+      // A tag the user hasn't picked with the arrows isn't always inserted:
+      // see tagKeyAction. Keep what they typed and close.
+      if (this.state.kind === "tag" && this.tagKey(e.key === "Tab" ? "tab" : "enter") !== "pick") this.close();
+      else if (e.key === "Enter" && !this.enterTakesRow()) this.close();
+      else this.commit();
     } else if (e.key === " " && this.state.kind === "tag") {
       // Space completes a tag (tags can't contain spaces, so the space that
       // would end the tag doubles as "accept the highlighted suggestion").
-      // NOT for links / @ (those legitimately contain spaces). Guards: only
-      // complete when there's a real (non-empty, non-fallback) query AND the
-      // highlighted tag STARTS WITH what's typed. So a bare `#` + space starts a
-      // Markdown heading, and `#newtag` + space creates the new tag — neither is
-      // hijacked. The inserted tag keeps the space so typing flows on.
-      const active = this.items[this.activeIdx];
-      const typed = "#" + this.state.query.toLowerCase();
-      if (this.state.query !== "" && !this.tagListIsFallback && active && active.insert.toLowerCase().startsWith(typed)) {
+      // NOT for links / @ (those legitimately contain spaces).
+      if (this.tagKey("space") === "pick") {
         e.preventDefault();
         e.stopPropagation();
         this.commit(" ");
@@ -897,12 +928,38 @@ export class ComposerAutocomplete {
     }
   };
 
+  /** A plain Enter on `/`, `@` or `>`: see enterPicks. The other popups follow
+   *  something only typed on purpose (`[[`, `==` before a word). */
+  private enterTakesRow(): boolean {
+    const st = this.state;
+    // 0.653.61 (review (m) r23 M1): Enter in a link the caret was moved into
+    // only closes the suggestions (a second Enter sends): picking replaced the
+    // finished link with the top match for the text before the caret. Tab, a
+    // click or the arrows pick.
+    if (st?.kind === "link" && this.openedByCaret && !this.movedHighlight) return false;
+    if (!st || (st.kind !== "command" && st.kind !== "at" && st.kind !== "dest") || st.inLink) return true;
+    return enterPicks({
+      kind: st.kind, query: st.query, label: this.items[this.activeIdx]?.label ?? "", moved: this.movedHighlight,
+      atStart: !this.ta.value.slice(0, st.replaceStart).trim(),
+      phrase: ["now", ...naturalDatePhrases()].includes(st.query.trim().toLowerCase()),
+    });
+  }
+
+  private tagKey(key: "enter" | "tab" | "space"): "pick" | "keep" | "pass" {
+    return tagKeyAction(key, {
+      query: this.state?.query ?? "", row: this.items[this.activeIdx]?.insert,
+      moved: this.movedHighlight, fallback: this.tagListIsFallback,
+    });
+  }
+
   // ---------- Popup rendering ----------
 
   private openFor(state: AutocompleteState): void {
     this.state = state;
     this.items = this.buildItems(state);
     this.activeIdx = 0;
+    this.movedHighlight = false;
+    this.openedByCaret = false;
     if (!this.items.length) { this.close(); return; }
     this.renderPopup();
     this.pushScope();
@@ -1073,8 +1130,20 @@ export class ComposerAutocomplete {
     this.popupEl.style.minWidth = `${Math.min(360, r.width)}px`;
   }
 
+  /** 0.653.57 (review (m) r20 M1): the caret is no longer in what the popup was
+   *  opened for: close it. Typing the closing `]]` or `==` over the paired one
+   *  only moves the caret (no input event), so the popup stayed open and the
+   *  next Enter put its suggestion over the finished text. */
+  private closeIfLeft(): boolean {
+    if (!this.state) return false;
+    const now = this.detectTrigger();
+    if (now && now.kind === this.state.kind && now.replaceStart === this.state.replaceStart) return false;
+    this.close();
+    return true;
+  }
+
   private commit(trailing = ""): void {
-    if (!this.state || !this.items.length) return;
+    if (!this.state || !this.items.length || this.closeIfLeft()) return;
     const item = this.items[this.activeIdx];
     if (!item) return;
     const before = this.ta.value.slice(0, this.state.replaceStart);

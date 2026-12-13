@@ -116,11 +116,22 @@ async function runOkfExport(view: StashpadView, roots: TreeNode[], all: TreeNode
   } catch (e) { notify(`OKF export failed: ${(e as Error).message}`); console.error(e); }
 }
 
+const leftOutWords = (l: string[]): string => l.length ? `\n${l.length} linked file${l.length === 1 ? " isn't" : "s aren't"} in it. warnings.txt inside the export lists ${l.length === 1 ? "it" : "them"}.` : "";
+
+/** 0.653.49 (review (n) r16 M2): a `.stash` over the limits an import accepts is
+ *  still written, but not as if it were a backup that can be restored. */
+export function warnIfTooBigToImport(zip: Uint8Array): void {
+  const tooBig = unzipCapsProblem(zip, UNTRUSTED_CAPS);
+  if (tooBig) new Notice(`Heads up: this export is too big for Stashpad to import back (${tooBig}). Keep the original notes, or export fewer at a time.`, 15000);
+}
+
 /** Build + write the .stash with the chosen base name, optionally encrypted,
  *  then notify. */
 async function runExport(view: StashpadView, roots: TreeNode[], all: TreeNode[], baseName: string, password: string | null, remember = false): Promise<void> {
   try {
+    const leftOut: string[] = [];
     let buf = await buildStashZip(view.app, {
+      linkedFiles: true, leftOut,
       rootNotes: roots.filter((n) => !!n.file).map((n) => ({ id: n.id, file: n.file! })),
       allDescendants: all
         .filter((n) => !roots.some((r) => r.id === n.id))
@@ -128,6 +139,7 @@ async function runExport(view: StashpadView, roots: TreeNode[], all: TreeNode[],
         .map((n) => ({ id: n.id, file: n.file! })),
       sourceFolder: view.noteFolder,
     });
+    warnIfTooBigToImport(buf);
     // 0.84.3: wrap the zip in an AES-GCM envelope when a password was set.
     // 0.84.15: surface which KDF was actually used (Argon2id, or the weaker
     // PBKDF2 fallback if Argon2's WASM couldn't run here).
@@ -163,8 +175,8 @@ async function runExport(view: StashpadView, roots: TreeNode[], all: TreeNode[],
       payload: { path: outPath, noteCount: all.length, rootIds: roots.map((r) => r.id) },
     });
     view.plugin.notifications.show({
-      message: `Exported ${all.length} note${all.length === 1 ? "" : "s"}${encNote} → \`${outPath}\``,
-      kind: password && encNote.includes("weaker") ? "warning" : "success",
+      message: `Exported ${all.length} note${all.length === 1 ? "" : "s"}${encNote} → \`${outPath}\`${leftOutWords(leftOut)}`,
+      kind: leftOut.length || (password && encNote.includes("weaker")) ? "warning" : "success",
       category: "export",
       affectedPaths: [outPath],
       folder: view.noteFolder,
@@ -198,7 +210,8 @@ async function runPlainZipExport(
 ): Promise<void> {
   try {
     const notes = all.filter((n) => !!n.file).map((n) => ({ file: n.file! }));
-    const buf = await buildFilteredZip(view.app, notes, content);
+    const leftOut: string[] = [];
+    const buf = await buildFilteredZip(view.app, notes, content, leftOut);
 
     const stamp = (moment as any)().format("YYYYMMDD-HHmmss");
     const safe = safeBaseName(baseName);
@@ -215,8 +228,8 @@ async function runPlainZipExport(
       payload: { path: outPath, noteCount: notes.length, rootIds: roots.map((r) => r.id), content },
     });
     view.plugin.notifications.show({
-      message: `Exported ${notes.length} note${notes.length === 1 ? "" : "s"} (${scope}, plain .zip) → \`${outPath}\``,
-      kind: "success",
+      message: `Exported ${notes.length} note${notes.length === 1 ? "" : "s"} (${scope}, plain .zip) → \`${outPath}\`${leftOutWords(leftOut)}`,
+      kind: leftOut.length ? "warning" : "success",
       category: "export",
       affectedPaths: [outPath],
       folder: view.noteFolder,
@@ -274,13 +287,23 @@ export async function cmdImportStash(view: StashpadView): Promise<void> {
 }
 
 export async function processStashFile(view: StashpadView, file: TFile): Promise<void> {
+  // Phase 2 review (n) round 3 M2: claim the bundle like the drop watcher and
+  // the sweep do, so it isn't imported twice at once.
+  const svc = view.plugin.importService;
+  if (!svc.claimStash(file.path)) { notify(`"${file.name}" is already being imported.`); return; }
+  const claimed = file.path; // 0.653.47: a partial import moves the file
+  try { await processStashFileClaimed(view, file); } finally { svc.releaseStash(claimed); }
+}
+
+async function processStashFileClaimed(view: StashpadView, file: TFile): Promise<void> {
   try {
     const raw = new Uint8Array(await view.app.vault.readBinary(file));
     // 0.84.3: if encrypted, prompt + decrypt before the unchanged import path.
     // 0.85.4: try a passphrase remembered for this filename first (silent).
     const buf = await resolveStashBytes(view.app, raw, { secretId: secretIdForStashName(file.basename) });
     if (!buf) return; // user cancelled the password prompt — leave the file as-is
-    const summary = await importStashZip(view.app, buf, view.noteFolder, collectExistingIds(view), { stripReserved: true });
+    const folder = view.noteFolder;
+    const summary = await importStashZip(view.app, buf, folder, collectExistingIds(view), { stripReserved: true, skipUnchanged: true, claimInto: view.plugin.importService.claimRegistry(folder) });
     view.tree.rebuild(view.noteFolder);
     view.render();
     await view.log.append({
@@ -293,14 +316,20 @@ export async function processStashFile(view: StashpadView, file: TFile): Promise
         collisionsRenamed: summary.collisionsRenamed,
       },
     });
-    // Send the source .stash to trash on success (respects user's deleted-files setting).
-    try { await trashVaultFile(view.app, file); } catch { /* ignore */ }
     // 0.84.17: if this bundle was parked + a "Remind me later" reminder is
     // pending for it, drop it from the queue so the reminder never resurfaces.
     view.plugin.importService.clearPendingEncrypted(file.path);
+    // Phase 2 review (n) round 1: a partial import keeps the bundle and warns.
+    if (summary.warnings.length) {
+      await view.plugin.importService.keepPartialImport(file, folder, summary.warnings, summary.notesWritten);
+      return;
+    }
+    // Send the source .stash to trash on success (respects user's deleted-files setting).
+    try { await trashVaultFile(view.app, file); } catch { /* ignore */ }
     const parts = [`Imported ${summary.notesWritten} note${summary.notesWritten === 1 ? "" : "s"}`];
     if (summary.attachmentsWritten) parts.push(`+ ${summary.attachmentsWritten} attachment${summary.attachmentsWritten === 1 ? "" : "s"}`);
     if (summary.collisionsRenamed) parts.push(`(${summary.collisionsRenamed} id collision${summary.collisionsRenamed === 1 ? "" : "s"} renamed)`);
+    if (summary.alreadyPresent) parts.push(`(${summary.alreadyPresent} already here, skipped)`);
     view.plugin.notifications.show({
       message: parts.join(" "),
       kind: "success",
