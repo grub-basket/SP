@@ -835,10 +835,12 @@ for (const kind of ["other key", "newer format"]) {
   // too: the backup it leaves is THEIR version (the one it was replacing), not
   // the older one of ours.
   v.o.noRename = true;
-  v.o.failWrite = (p) => p === P1;
+  // 0.661.0: the write breaks off partway. (One that never touched the file
+  // leaves their version there, and no backup is needed.)
+  v.o.truncateWrite = (p) => p === P1;
   eq(await codeOf(() => s.write(F, KEY, note("abc123", "overwrite"))), "error", `${kind}: test setup: the Overwrite fails`);
   eq(hex(v.fs.get(B1) ?? new Uint8Array(0)), hex(theirs), `${kind}: and the backup it leaves is their version`);
-  v.o.noRename = false; v.o.failWrite = undefined;
+  v.o.noRename = false; v.o.truncateWrite = undefined;
   eq(await codeOf(() => s.write(F, KEY, note("abc123", "overwrite"))), "ok", `${kind}: an Overwrite that works goes through`);
 }
 // Confirming round of pair (e): another device's whole version landing right

@@ -1,4 +1,5 @@
 import type { App, TFile } from "obsidian";
+import { writeOwnProps } from "./own-props-write";
 
 /** 0.527.0: quote bare all-digit `id:` / `parent:` frontmatter values.
  *
@@ -69,7 +70,7 @@ export async function quoteNumericIdsInFile(app: App, file: TFile): Promise<Quot
   }
   if (plan.length === 0) return unsafe ? "unsafe" : "none";
   try {
-    await app.fileManager.processFrontMatter(file, (m: Record<string, unknown>) => {
+    await writeOwnProps(app, file, (m: Record<string, unknown>) => {
       // Re-check against the file's TRUE frontmatter: only replace a value that
       // is still that exact number. Anything else (already quoted, edited
       // since) is left as it is.

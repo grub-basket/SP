@@ -30,6 +30,31 @@ export function parseDuration(s: string | number | null | undefined): number | n
   return ms && n > 0 ? n * ms : null;
 }
 
+/** 0.687.0 (RL-1): what "Fail after" says: a duration, a share of the time
+ *  between two repeats ("25%"), or 0 for right at the deadline. Null: neither. */
+export function parseFailAfter(s: unknown): { ms: number } | { share: number } | null {
+  const t = String(s ?? "").trim().toLowerCase();
+  if (/^0+\s*(%|[a-z]+)?$/.test(t)) return { ms: 0 };
+  const pct = t.match(/^(\d+(?:\.\d+)?)\s*%$/);
+  if (pct) return { share: parseFloat(pct[1]) / 100 };
+  const ms = parseDuration(t);
+  return ms == null ? null : { ms };
+}
+/** Blank on a repeating task: a quarter of the time between two repeats. A daily
+ *  one fails 6 hours after its deadline, a weekly one after 42. */
+export const FAIL_SHARE = 0.25;
+/** How long after its deadline a task with "Mark as failed if overdue" fails. A
+ *  share means nothing on a one-off task, which fails at its deadline unless it
+ *  has a duration. */
+export function failGraceMs(failAfter: unknown, rec: Recurrence | null, dueMs: number): number {
+  const set = parseFailAfter(failAfter);
+  if (set && "ms" in set) return set.ms;
+  if (!rec) return 0;
+  const ms = Math.max(0, rec.next(dueMs) - dueMs) * (set ? set.share : FAIL_SHARE);
+  const unit = ms >= 3 * UNIT_MS.d ? UNIT_MS.d : ms >= UNIT_MS.h ? UNIT_MS.h : UNIT_MS.min; // a round number
+  return Math.round(ms / unit) * unit;
+}
+
 type Anchor = "due" | "completion";
 export interface Recurrence {
   /** Advance `from` (ms) to the next occurrence AFTER it. */
@@ -43,6 +68,8 @@ export interface Recurrence {
   calendar?: boolean;
   /** 0.653.40: steps by minutes or hours, so its dues always need a time. */
   timed?: boolean;
+  /** 0.665.0: the fixed step of a `timed` rule, in ms. */
+  stepMs?: number;
 }
 
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
@@ -102,6 +129,21 @@ export function recurrenceFor(rule: string | null | undefined, fm: Record<string
 export function stampRepeatDay(fm: Record<string, unknown>, anchorDay: number | undefined, nextMs: number): void {
   if (anchorDay && new Date(nextMs).getDate() !== anchorDay) fm[REPEAT_DAY_KEY] = anchorDay;
   else delete fm[REPEAT_DAY_KEY];
+}
+/** 0.665.1: on a task the user reopened that the sweep would close again: the
+ *  sweep leaves it open. `true` = the sweep had closed it (missed, failed, done by
+ *  itself), and its next occurrence stays too. "late" (0.665.4) = the user's own
+ *  tick, taken back after the deadline. It outlives a tick and an untick; gone
+ *  once the task rolls, is skipped or gets another due. */
+export const REOPENED_KEY = "reopened";
+/** 0.665.3: on a task the sweep completed by itself ("Auto-complete after"), so
+ *  reopening it is told apart from unticking your own tick. */
+export const AUTO_DONE_KEY = "autoDone";
+/** 0.665.0: a due the user picked. It starts its own month-end day: a "31st" task
+ *  moved to April 30 by hand went on landing on the 31st. */
+export function setPickedDue(fm: Record<string, unknown>, iso: string | null): void {
+  if (String(fm.due ?? "") !== (iso ?? "")) { delete fm[REPEAT_DAY_KEY]; delete fm[REOPENED_KEY]; }
+  if (iso === null) delete fm.due; else fm.due = iso;
 }
 /** 0.203.0: short + initial forms, for the day-picker UI and rule labels. */
 export const WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -270,7 +312,7 @@ export function parseRecurrence(rule: string | null | undefined, anchorDay?: num
   s = s.replace(/^every\s+/, "").replace(/\s+/g, " ").trim();
 
   const mk = (next: (from: number) => number, label: string): Recurrence => ({ next, anchor, label });
-  const mkTimed = (next: (from: number) => number, label: string): Recurrence => ({ next, anchor, label, timed: true });
+  const mkTimed = (stepMs: number, label: string): Recurrence => ({ next: (f) => f + stepMs, anchor, label, timed: true, stepMs });
   const mkCal = (next: (from: number) => number, label: string): Recurrence => ({ next, anchor, label, calendar: true });
 
   // first of the month
@@ -299,7 +341,7 @@ export function parseRecurrence(rule: string | null | undefined, anchorDay?: num
   if (s === "weekly" || s === "week") return mk((f) => addDays(f, 7), "every week");
   if (s === "monthly" || s === "month") return mkCal((f) => addMonths(f, 1, anchorDay), "every month");
   if (s === "yearly" || s === "annually" || s === "year") return mkCal((f) => addYears(f, 1, anchorDay), "every year");
-  if (s === "hourly" || s === "hour") return mkTimed((f) => f + UNIT_MS.h, "every hour");
+  if (s === "hourly" || s === "hour") return mkTimed(UNIT_MS.h, "every hour");
 
   // "N <unit>"
   const m = s.match(/^(\d+)\s*([a-z]+)$/);
@@ -311,45 +353,46 @@ export function parseRecurrence(rule: string | null | undefined, anchorDay?: num
       if (unit === "week" || unit === "wk") return mk((f) => addDays(f, 7 * n), `every ${n} weeks`);
       if (unit === "month" || unit === "mo") return mkCal((f) => addMonths(f, n, anchorDay), `every ${n} months`);
       if (unit === "year" || unit === "yr") return mkCal((f) => addYears(f, n, anchorDay), `every ${n} years`);
-      if (unit === "hour" || unit === "hr" || unit === "h") return mkTimed((f) => f + n * UNIT_MS.h, `every ${n} hours`);
-      if (unit === "min" || unit === "minute" || unit === "m") return mkTimed((f) => f + n * UNIT_MS.min, `every ${n} minutes`);
+      if (unit === "hour" || unit === "hr" || unit === "h") return mkTimed(n * UNIT_MS.h, `every ${n} hours`);
+      if (unit === "min" || unit === "minute" || unit === "m") return mkTimed(n * UNIT_MS.min, `every ${n} minutes`);
     }
   }
   return null;
 }
 
-/** The next due timestamp for a repeating task being completed now. Rolls from
- *  the completion time (`nowMs`) when anchored "when done", else from the old
- *  due — advancing PAST now so an overdue task doesn't reschedule into the past. */
-export function nextDueOnComplete(rec: Recurrence, oldDueMs: number | null, nowMs: number, opts: { todayCounts?: boolean } = {}): number {
-  const from = rec.anchor === "completion" ? nowMs : (oldDueMs ?? nowMs);
-  let next = rec.next(from);
-  // Never schedule the next occurrence in the past (missed several cycles).
-  // (Review (o) r3 M2 asked for an overdue date-only task finished today to
-  // land on today; kept as is on purpose: a finish covers the overdue run up
-  // to now, the same as a timed due — see docs/security-findings.md 0.653.14.)
-  // 0.653.17 (review (o) r4 H1): `todayCounts` — for the auto-resolve of a
-  // date-only due, which can only run after that day has ended: today's
-  // occurrence is the next one, not in the past (it skipped every other day).
-  const todayStart = (() => { const d = new Date(nowMs); d.setHours(0, 0, 0, 0); return d.getTime(); })();
-  const past = (t: number): boolean => opts.todayCounts ? t < todayStart : t <= nowMs;
-  let guard = 0;
-  while (past(next) && guard++ < 5000) next = rec.next(next);
-  // 0.140.1: if we STILL landed in the past (pathological overdue — e.g. an
-  // every-5-min task months overdue), advance from NOW so the contract "never
-  // returns a past timestamp" always holds and callers don't rewrite the file
-  // every poll trying to converge.
-  if (past(next)) { next = rec.next(nowMs); let g = 0; while (past(next) && g++ < 5000) next = rec.next(next); }
-  return next;
+/** The last occurrence at or before `upTo`, stepping from the occurrence `t`
+ *  (`t` itself when the one after it is already later). */
+function catchUp(rec: Recurrence, t: number, upTo: number): number {
+  // 0.665.0: a rule in minutes or hours is worked out, not walked: it stopped
+  // after a few hundred steps, so a laptop asleep for two days fell behind.
+  if (rec.stepMs) return t < upTo ? t + Math.floor((upTo - t) / rec.stepMs) * rec.stepMs : t;
+  for (let guard = 0, next = rec.next(t); next <= upTo && next > t && guard < 40_000; guard++, next = rec.next(t)) t = next;
+  return t;
+}
+
+/** The next due timestamp for a repeating task being completed, skipped or
+ *  resolved now. Rolls from the completion time when anchored "when done", else
+ *  from the old due, to the first occurrence that hasn't happened yet.
+ *  `dateOnly`: the old due has no time, so today's occurrence still counts as not
+ *  happened (0.665.0, user decision 2026-12-13: a daily task due yesterday and
+ *  done this morning is next due today). Not for a rule in hours or minutes,
+ *  whose dues have a time. `doneAt`: when it was done, if not now. */
+export function nextDueOnComplete(rec: Recurrence, oldDueMs: number | null, nowMs: number, opts: { dateOnly?: boolean; doneAt?: number } = {}): number {
+  const next = rec.next(rec.anchor === "completion" ? opts.doneAt ?? nowMs : oldDueMs ?? nowMs);
+  const gone = opts.dateOnly && !rec.timed ? new Date(nowMs).setHours(0, 0, 0, 0) - 1 : nowMs;
+  return next > gone ? next : rec.next(catchUp(rec, next, gone));
 }
 /** 0.653.12 (review (o) r3 H1): the start of the interval occurrence running
  *  at `now`, given that the one ending at `windowEnd` was missed: windowEnd
  *  itself, unless later windows have begun too. */
 export function runningOccurrenceStart(rec: Recurrence, windowEnd: number, now: number): number {
-  let t = windowEnd;
-  let guard = 0;
-  while (rec.next(t) <= now && guard++ < 500) t = rec.next(t);
-  return t;
+  return catchUp(rec, windowEnd, now);
+}
+/** The occurrences after `dueMs` from `from` up to `to`, for the calendar. */
+export function occurrencesBetween(rec: Recurrence, dueMs: number, from: number, to: number): number[] {
+  const out: number[] = [];
+  for (let t = rec.next(catchUp(rec, dueMs, from - 1)), last = dueMs; t <= to && t > last; last = t, t = rec.next(t)) out.push(t);
+  return out;
 }
 
 /** 0.197.0 — how a repeating task produces its next occurrence.
@@ -386,6 +429,21 @@ export function occurrenceId(srcId: string, dueIso: string): string {
  *  (a "when done" rule, no due). */
 export function successorId(srcId: string): string {
   return occurrenceId(srcId, "next");
+}
+/** The id of the archive copy of one finished occurrence: one per source and due,
+ *  so a redo, or the same tick on two devices, files one. A "when done" task
+ *  ticked again on the same day keeps its due: the first such tick is `again` 1,
+ *  the next 2, and so on. Those copies have ids of their own: one passed for the
+ *  time that was still to come, which was then never filed (0.696.3, T3147). */
+export const snapshotId = (srcId: string, dueIso: string, again = 0): string =>
+  occurrenceId(srcId, `archive|${dueIso}${again ? `|again${again > 1 ? again : ""}` : ""}`);
+/** More ticks of one task in one day than this aren't told apart. */
+const MAX_AGAIN = 999;
+/** Which tick (1, 2, …) each id of those copies is. */
+export function againIds(srcId: string, dueIso: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (let n = 1; n <= MAX_AGAIN; n++) out.set(snapshotId(srcId, dueIso, n), n);
+  return out;
 }
 function fnv36(s: string): string {
   let h = 0x811c9dc5;

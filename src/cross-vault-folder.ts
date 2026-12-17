@@ -110,6 +110,14 @@ export function writeXvFolderPointer(plainText: string, meta: XvMeta, absPath: s
   } catch { return false; }
 }
 
+/** 0.663.2 (L48): does `p` look like a folder stageEntriesToFolder made
+ *  (`…/_exports/xv-<stamp>`)? The pointer is clipboard HTML that any web page
+ *  can write, so no other path is ever opened. */
+export function isStagedPath(p: string): boolean {
+  const parts = p.split(/[\\/]+/).filter(Boolean);
+  return !parts.includes("..") && parts.length > 2 && parts[parts.length - 2] === "_exports" && /^xv-[\w-]+$/.test(parts[parts.length - 1]);
+}
+
 /** Read a folder pointer off the clipboard, if present. */
 export function readXvFolderPointer(): { meta: XvMeta; absPath: string } | null {
   const ec = electronClip();
@@ -122,7 +130,7 @@ export function readXvFolderPointer(): { meta: XvMeta; absPath: string } | null 
     if (!metaM || !pathM) return null;
     const meta = JSON.parse(metaM[1].replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")) as XvMeta;
     const absPath = pathM[1].replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-    return { meta, absPath };
+    return isStagedPath(absPath) ? { meta, absPath } : null;
   } catch { return null; }
 }
 

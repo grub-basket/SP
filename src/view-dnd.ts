@@ -7,7 +7,7 @@ import type { StashpadId, TreeNode } from "./types";
  *  stays in the view because it drives the selection/cursor/render core). */
 export interface DnDHost {
   listEl: HTMLElement | null;
-  selection: Set<StashpadId>;
+  readonly selection: ReadonlySet<StashpadId>;
   reorderToTarget(
     sourceIds: StashpadId[],
     targetId: StashpadId,

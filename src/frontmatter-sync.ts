@@ -7,6 +7,7 @@ import { deriveCleanTitle } from "./alias-service";
 import { readId } from "./id-service";
 import { quoteNumericIdsInFile } from "./numeric-id-quote";
 import { inSecureFolder } from "./secure-write-guard";
+import { writeOwnProps } from "./own-props-write";
 
 const PARENT_LINK_FIELD = "parentLink";
 const CHILDREN_FIELD = "children";
@@ -60,36 +61,6 @@ export class FrontmatterSyncQueue {
    *  of a multi-move, slow enough not to compete with the user's
    *  active work. */
   private static readonly PACING_MS = 100;
-
-  /** 0.160.0: paths we just wrote frontmatter to (parentLink/children), with the
-   *  timestamp of the write. The `vault.modify` event our write triggers arrives
-   *  shortly after; the view consults `wasRecentSelfWrite` in its modify handler
-   *  so it can skip the render-cache evict + re-read (the body is provably
-   *  unchanged — we only touched frontmatter). One-shot per write. */
-  private recentSelfWrites = new Map<string, number>();
-  /** How long after our frontmatter write the resulting `modify` event may take
-   *  to arrive. Generous for a slow network share (the write itself can be ~600ms
-   *  and the echo can lag). Kept tight enough that an unrelated later edit isn't
-   *  swept up (and it's one-shot besides). */
-  private static readonly SELF_WRITE_GRACE_MS = 2500;
-
-  /** True (once) if `path` had a frontmatter-only self-write within the grace
-   *  window. Consumes the flag so only the FIRST modify after our write is
-   *  treated as ours — a later genuine body edit is handled normally. */
-  wasRecentSelfWrite(path: string): boolean {
-    const t = this.recentSelfWrites.get(path);
-    if (t == null) return false;
-    this.recentSelfWrites.delete(path); // one-shot
-    return Date.now() - t < FrontmatterSyncQueue.SELF_WRITE_GRACE_MS;
-  }
-
-  /** 0.523.9: same test as `wasRecentSelfWrite` but does NOT consume the flag.
-   *  The view's processOwnFrontMatter uses it to skip its own log-only marker
-   *  when this one will take the next modify event (see that helper). */
-  hasRecentSelfWrite(path: string): boolean {
-    const t = this.recentSelfWrites.get(path);
-    return t != null && Date.now() - t < FrontmatterSyncQueue.SELF_WRITE_GRACE_MS;
-  }
 
   constructor(
     private app: App,
@@ -359,6 +330,11 @@ export class FrontmatterSyncQueue {
     if (!node || !node.file) return;
     // 0.620.1: the recovery links are plain wikilinks to note titles.
     if (inSecureFolder(node.file.path)) return;
+    // 0.663.1 (L35): a note that lost its frontmatter keeps its row while the
+    // tab is open; links written into it now would be all the frontmatter it
+    // has. (No cache: not read yet, e.g. just created.)
+    const cache = this.app.metadataCache.getFileCache(node.file);
+    if (cache && readId(cache.frontmatter?.id) === null) return;
     // 0.294.0 (perf): compute the links ONCE and reuse them for both the
     // skip-if-equal check and the write (was: wouldWrite computed them, then
     // syncOne computed them again).
@@ -369,17 +345,12 @@ export class FrontmatterSyncQueue {
     // flashing"). Reads cached frontmatter, no disk IO.
     if (!this.differsFromDisk(node, parentLink, childrenLinks)) return;
     try {
-      // 0.160.0: mark this as our own frontmatter-only write so the view's modify
-      // handler can skip the render-cache evict/re-read it would otherwise trigger
-      // (the body is unchanged). Marked right before the write so the timestamp is
-      // as close as possible to the resulting modify event.
-      this.recentSelfWrites.set(node.file.path, Date.now());
-      await perf.timeAsync("write.fmSync", () => this.app.fileManager.processFrontMatter(node.file!, (fm) => {
+      await perf.timeAsync("write.fmSync", () => writeOwnProps(this.app, node.file!, (fm) => {
         if (parentLink) fm[PARENT_LINK_FIELD] = parentLink;
         else delete fm[PARENT_LINK_FIELD];
         if (childrenLinks.length > 0) fm[CHILDREN_FIELD] = childrenLinks;
         else delete fm[CHILDREN_FIELD];
-      }));
+      }, { painted: "all" })); // 0.160.0: the links show nowhere, so no tab redraws for them
     } catch (e) {
       console.warn("[Stashpad] frontmatter sync failed", node.file?.path, e);
       // Surface to subscribers (the view turns this into a persistent
@@ -387,6 +358,10 @@ export class FrontmatterSyncQueue {
       this.emitError(node.file.path, e as Error);
     }
   }
+
+  /** 0.712.0: the tree can be behind, and a link to a note that was just encrypted
+   *  would put its title back. */
+  private isThere(file: TFile): boolean { return !!this.app.vault.getAbstractFileByPath(file.path); }
 
   private computeParentLink(node: TreeNode): string | null {
     // The home note has no parent — leave the field absent so it
@@ -401,7 +376,7 @@ export class FrontmatterSyncQueue {
       return null;
     }
     const parent = tree.get(node.parent);
-    if (!parent?.file) return null;
+    if (!parent?.file || !this.isThere(parent.file)) return null;
     return wikilinkFor(parent.file.path);
   }
 
@@ -411,7 +386,7 @@ export class FrontmatterSyncQueue {
       // Must match rebootstrapFolderFrontmatter's exclusion exactly: the home
       // note is its own parent by id, and if one writer emits the self-link
       // while the other strips it, every move rewrites the home note forever.
-      .filter((c) => !!c.file && c.id !== node.id)
+      .filter((c) => !!c.file && c.id !== node.id && this.isThere(c.file))
       .map((c) => wikilinkFor(c.file!.path));
   }
 }
@@ -567,7 +542,7 @@ export async function rebootstrapFolderFrontmatter(
     }
     if (parentEqual && childrenEqual && aliasToAdd === null) continue;
     try {
-      await app.fileManager.processFrontMatter(entry.file, (m) => {
+      await writeOwnProps(app, entry.file, (m) => {
         if (desiredParent) m[PARENT_LINK_FIELD] = desiredParent;
         else delete m[PARENT_LINK_FIELD];
         if (childrenOut.length > 0) m[CHILDREN_FIELD] = childrenOut;

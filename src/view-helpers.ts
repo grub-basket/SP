@@ -1,5 +1,6 @@
 import { setIcon, type Workspace, type WorkspaceLeaf } from "obsidian";
 import { getSettings } from "./settings";
+import { FenceTracker, trimBlock } from "./md-text";
 
 /** 0.199.0: "New tabs open in the background" behavior. Call AFTER opening a
  *  new tab, passing the leaf that was active BEFORE `getLeaf("tab")`: when the
@@ -18,6 +19,9 @@ export function settleNewTab(ws: Workspace, prev: WorkspaceLeaf | null | undefin
   return true;
 }
 
+/** The last part of a vault path: the name a link by file name uses. */
+export const fileNameOf = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
+
 /** How a block of text is broken into multiple notes — for the composer's
  *  split-on-submit and the per-note Split modal's "Split by…" presets. */
 export type SplitMode = "lines" | "paragraphs" | "headings";
@@ -28,6 +32,26 @@ export const SPLIT_MODE_LABELS: Record<SplitMode, string> = {
   headings: "Headings",
 };
 
+/** One note of a split: its text, and which earlier piece it goes under (null:
+ *  beside the first one). */
+export interface SplitPiece { text: string; under: number | null }
+
+/** The notes a split into `parts` makes, in order (0.509.0; 0.664.2: shared by
+ *  the split window and the full-screen composer). Not nested: one per part.
+ *  Nested with exactly 2 parts: the second goes under the first. Nested with 3
+ *  or more: each part's first line becomes a note and its other lines go under
+ *  it. An empty part makes nothing. */
+export function planSplit(parts: readonly string[], nest: boolean): SplitPiece[] {
+  const out: SplitPiece[] = [];
+  parts.forEach((part, i) => {
+    if (!part.trim()) return;
+    const [head, ...rest] = nest && parts.length >= 3 ? splitIntoChunks(part, "lines") : [part.replace(/\s+$/, "")];
+    const at = out.push({ text: head, under: nest && parts.length === 2 && i === 1 && out.length ? 0 : null }) - 1;
+    for (const text of rest) out.push({ text, under: at });
+  });
+  return out;
+}
+
 /** Break `text` into trimmed, non-empty chunks per the chosen mode:
  *   - lines: one chunk per newline (the original split behavior)
  *   - paragraphs: split on blank lines (one or more)
@@ -35,62 +59,26 @@ export const SPLIT_MODE_LABELS: Record<SplitMode, string> = {
  *               any preamble before the first heading is its own chunk. */
 export function splitIntoChunks(text: string, mode: SplitMode): string[] {
   const norm = text.replace(/\r\n/g, "\n");
-  // 0.497.0: every mode keeps a fenced code block (``` … ```) ATOMIC — a block's
-  // interior newlines / blank lines / `#` lines are body text, not split points,
-  // so pasting a large code block never shreds into one note per line. A `` ``` ``
-  // line toggles fence state (same loose rule the paste importer uses); an
-  // unterminated fence runs to the end and stays one block.
-  const isFence = (line: string) => /^\s*```/.test(line);
-
-  if (mode === "lines") {
-    const chunks: string[] = [];
-    let fence: string[] | null = null;
-    const flushFence = (): void => {
-      if (fence) { const j = fence.join("\n").trim(); if (j) chunks.push(j); fence = null; }
-    };
-    for (const line of norm.split("\n")) {
-      if (fence) {
-        fence.push(line);
-        if (isFence(line)) flushFence(); // closing fence ends the block
-        continue;
-      }
-      if (isFence(line)) { fence = [line]; continue; }
-      const t = line.trim();
-      if (t) chunks.push(t);
-    }
-    flushFence(); // unterminated fence
-    return chunks;
-  }
-
-  if (mode === "paragraphs") {
-    const chunks: string[] = [];
-    let buf: string[] = [];
-    let inFence = false;
-    const flush = (): void => { const j = buf.join("\n").trim(); if (j) chunks.push(j); buf = []; };
-    for (const line of norm.split("\n")) {
-      if (isFence(line)) { inFence = !inFence; buf.push(line); continue; }
-      if (!inFence && line.trim() === "") { flush(); continue; } // blank line = paragraph break (outside fences only)
-      buf.push(line);
-    }
-    flush();
-    return chunks;
-  }
-
-  // headings
+  // 0.497.0: every mode keeps a fenced code block whole: its newlines, blank
+  // lines and `#` lines are body text, not split points, so pasting a large code
+  // block never shreds into one note per line.
+  const fences = new FenceTracker();
   const chunks: string[] = [];
-  let cur: string[] = [];
-  let inFence = false;
-  const isHeading = (line: string) => /^#{1,6}\s/.test(line);
+  let buf: string[] = [];
+  const flush = (): void => { const j = trimBlock(buf.join("\n")); if (j) chunks.push(j); buf = []; };
   for (const line of norm.split("\n")) {
-    if (isFence(line)) { inFence = !inFence; cur.push(line); continue; }
-    if (!inFence && isHeading(line) && cur.some((l) => l.trim())) { // `#` inside a fence is a comment, not a heading
-      chunks.push(cur.join("\n").trim());
-      cur = [];
+    if (fences.next(line)) {
+      if (mode === "lines" && fences.opened) flush(); // the item above ended its own block
+      buf.push(line);
+      if (mode === "lines" && !fences.open) flush(); // the block is a chunk of its own
+      continue;
     }
-    cur.push(line);
+    if (mode === "lines") { flush(); const t = line.trim(); if (t) chunks.push(t); } // flush: a block that ended with its list item
+    else if (mode === "paragraphs") { if (line.trim()) buf.push(line); else flush(); }
+    else { if (/^#{1,6}\s/.test(line)) flush(); buf.push(line); }
   }
-  if (cur.some((l) => l.trim())) chunks.push(cur.join("\n").trim());
-  return chunks.filter(Boolean);
+  flush(); // what's left, an unclosed code block included
+  return chunks;
 }
 
 /** 0.275.3: split on a user-supplied delimiter STRING (literal, not regex — a

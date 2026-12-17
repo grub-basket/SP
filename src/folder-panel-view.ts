@@ -1,3 +1,4 @@
+import { readId, sameId } from "./id-service";
 import { App, ItemView, Menu, Platform, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import { notify } from "./notify";
 import type StashpadPlugin from "./main";
@@ -8,6 +9,7 @@ import { canRevealInOs, osFileManagerName, revealInOsFileManager } from "./os-re
 import { fillFolderMenu } from "./folder-menu";
 import type { FolderPlacement } from "./types";
 import { titleFromBasename } from "./slug-service";
+import { writeOwnProps } from "./own-props-write";
 
 /** 0.164.0: a pinned item in the folder panel's shared pin order — either a
  *  pinned FOLDER or a pinned NOTE. `at` is the shared numeric order key. */
@@ -100,11 +102,9 @@ export class StashpadFolderPanelView extends ItemView {
    *  the duration of one synchronous render() (null otherwise). Each render used
    *  to walk the whole vault 2 + folders + pins + expanded-children times via
    *  childrenOf / rebuildHomeColors; now this view walks it once (the plugin's
-   *  listPinnedNotes still does its own walk, so 2 per render). Keyed with the exact
-   *  dir expression childrenOf compares against, so lookups by the raw `folder`
-   *  argument match the old per-file test; each bucket keeps getMarkdownFiles
-   *  order. Callers outside a render (click handlers) see null and fall back to
-   *  the live walk. Never hand a bucket out or sort it in place. */
+   *  listPinnedNotes still does its own walk, so 2 per render). A note in a
+   *  plain subfolder is also in its Stashpad's bucket (notesByStashpad, 0.710.0).
+   *  Callers outside a render (click handlers) see null and build one. Never hand a bucket out or sort it in place. */
   private filesByDir: Map<string, TFile[]> | null = null;
 
   private render(): void {
@@ -112,14 +112,8 @@ export class StashpadFolderPanelView extends ItemView {
     // scroll-restore tail), so the snapshot can't outlive this synchronous
     // render, even when a step throws.
     try {
-      const byDir = new Map<string, TFile[]>();
-      for (const f of this.app.vault.getMarkdownFiles()) {
-        const dir = f.parent?.path?.replace(/\/+$/, "") ?? "";
-        let bucket = byDir.get(dir);
-        if (!bucket) { bucket = []; byDir.set(dir, bucket); }
-        bucket.push(f);
-      }
-      this.filesByDir = byDir;
+      // 0.710.0 (T3245): and under the Stashpad whose list shows them.
+      this.filesByDir = this.plugin.notesByStashpad();
       this.renderBody();
     } finally {
       this.filesByDir = null;
@@ -634,7 +628,7 @@ export class StashpadFolderPanelView extends ItemView {
       this.plugin.settings.folderPanelPinnedAt[moved.folder] = at;
       await this.plugin.saveSettings();
     } else {
-      try { await this.app.fileManager.processFrontMatter(moved.file, (fm: any) => { fm.pinnedAt = at; }); }
+      try { await writeOwnProps(this.app, moved.file, (fm: any) => { fm.pinnedAt = at; }); }
       catch (e) { console.warn("[Stashpad] pin reorder failed", e); }
     }
     this.render();
@@ -711,19 +705,22 @@ export class StashpadFolderPanelView extends ItemView {
 
     if (hasChildren && isExpanded) {
       const box = list.createDiv({ cls: "stashpad-pinned-children" });
-      this.renderPinSubtree(box, folder, id, 1);
+      this.renderPinSubtree(box, folder, id, 1, [id]);
     }
     return row;
   }
 
-  private renderPinSubtree(parent: HTMLElement, folder: string, parentId: StashpadId, depth: number): void {
+  /** `above`: the ids this one hangs under. Parents that loop (a sync conflict
+   *  can make two notes each other's parent) ended in a crash when opened, and
+   *  the panel stayed half drawn (0.696.2, T3185): such a child has no toggle. */
+  private renderPinSubtree(parent: HTMLElement, folder: string, parentId: StashpadId, depth: number, above: readonly string[]): void {
     for (const child of this.childrenOf(folder, parentId)) {
       const fm = (this.app.metadataCache.getFileCache(child)?.frontmatter ?? {}) as any;
-      const childId = typeof fm.id === "string" ? fm.id : null;
+      const childId = readId(fm.id);
       if (!childId) continue;
       const color = typeof fm.color === "string" ? fm.color : null;
       const completed = fm.completed === true;
-      const grandkids = this.childrenOf(folder, childId);
+      const grandkids = above.includes(childId) ? [] : this.childrenOf(folder, childId);
       const hasGrandkids = grandkids.length > 0;
       const key = `${folder}|${childId}`;
       const isExpanded = this.pinExpanded.has(key);
@@ -745,7 +742,7 @@ export class StashpadFolderPanelView extends ItemView {
       if (color) icon.style.color = color;
       const label = row.createSpan({ cls: "stashpad-pinned-label", text: this.titleFromFile(child) });
       label.onclick = () => { this.onNavigateAway(); void this.plugin.revealNoteInStashpad(child); };
-      if (hasGrandkids && isExpanded) this.renderPinSubtree(parent, folder, childId, depth + 1);
+      if (hasGrandkids && isExpanded) this.renderPinSubtree(parent, folder, childId, depth + 1, [...above, childId]);
     }
   }
 
@@ -761,12 +758,12 @@ export class StashpadFolderPanelView extends ItemView {
       const dest = this.app.metadataCache.getFirstLinkpathDest(linktext, file.path);
       if (dest instanceof TFile) return dest;
     }
-    const pid = fm?.parent;
-    if (typeof pid === "string" && pid && pid !== "__root__") {
+    const pid = readId(fm?.parent);
+    if (pid && pid !== "__root__") {
       const folder = file.parent?.path?.replace(/\/+$/, "") ?? "";
       for (const f of this.app.vault.getMarkdownFiles()) {
         if ((f.parent?.path?.replace(/\/+$/, "") ?? "") !== folder) continue;
-        if ((this.app.metadataCache.getFileCache(f)?.frontmatter as any)?.id === pid) return f;
+        if (sameId((this.app.metadataCache.getFileCache(f)?.frontmatter as any)?.id, pid)) return f;
       }
     }
     return null;
@@ -775,18 +772,14 @@ export class StashpadFolderPanelView extends ItemView {
   private childrenOf(folder: string, parentId: StashpadId, keep?: (fm: Record<string, unknown>) => boolean): TFile[] {
     const out: TFile[] = [];
     // 0.517.5 (perf P08): during a render, walk only this folder's bucket
-    // (looked up by the RAW `folder`, exactly what the dir test below compares
-    // against); outside a render, the live whole-vault walk as before. The dir
-    // test stays for that fallback. `keep` filters BEFORE the stable sort, which
+    // (looked up by the RAW `folder`); outside a render, a fresh one. `keep` filters BEFORE the stable sort, which
     // orders the survivors exactly as sort-then-filter did.
-    const src = this.filesByDir ? (this.filesByDir.get(folder) ?? []) : this.app.vault.getMarkdownFiles();
+    const src = (this.filesByDir ?? this.plugin.notesByStashpad()).get(folder) ?? [];
     for (const f of src) {
-      const dir = f.parent?.path?.replace(/\/+$/, "") ?? "";
-      if (dir !== folder) continue;
       const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as any;
-      if (!fm || typeof fm.id !== "string") continue;
+      if (!fm || !readId(fm.id)) continue;
       const p = fm.parent;
-      if (p === parentId || (parentId === ROOT_ID && (p == null || p === ROOT_ID))) {
+      if (sameId(p, parentId) || (parentId === ROOT_ID && (p == null || p === ROOT_ID))) {
         if (fm.id === ROOT_ID) continue;
         if (keep && !keep(fm)) continue;
         out.push(f);

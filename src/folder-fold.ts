@@ -38,9 +38,11 @@ import { readFolderSubtreeNodes } from "./encryption-ops";
 import { readId } from "./id-service";
 import { bodyToSlug, buildFilename, datePrefixFor } from "./slug-service";
 import { noteEditedSince, serializeNote, splitFrontmatter } from "./stash-package";
+import { inLockBatch, type LockBatch } from "./lock-batch";
 import { notify } from "./notify";
 import { secureFoldRefusal } from "./secure-folder-rules";
 import { isConverting } from "./convert-busy";
+import { writeOwnProps } from "./own-props-write";
 
 /** Where folded folders are parked. `_archive` is a reserved name, so nothing
  *  under it is ever discovered as a Stashpad, nest-checked, or searched. */
@@ -228,14 +230,26 @@ export function foldRefusal(plugin: StashpadPlugin, src: string, dest: string): 
   return secureFoldRefusal(src, dest, plugin.heldMarkerPrefs());
 }
 
+/** 0.710.1: said, and true, when a merge would leave notes behind in the archived
+ *  folder (NotesInSubfoldersError), before anything is written. */
+async function mergeStopped(plugin: StashpadPlugin, src: string): Promise<boolean> {
+  const reader = plugin.folderReader(src);
+  const ids = (await reader.now()).own.map((n) => n.id).filter((id) => id !== ROOT_ID);
+  return plugin.stopForSubfolders(src, ids, "merge", { reader });
+}
+
 /** The fold engine. Returns null when refused or when it failed and rolled back
  *  (a Notice says which). */
-export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string, destRaw: string): Promise<FoldResult | null> {
+export function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string, destRaw: string): Promise<FoldResult | null> {
+  return inLockBatch(plugin, (batch) => foldNow(plugin, srcRaw, destRaw, batch));
+}
+async function foldNow(plugin: StashpadPlugin, srcRaw: string, destRaw: string, batch: LockBatch): Promise<FoldResult | null> {
   const app = plugin.app;
   const src = clean(srcRaw);
   const dest = clean(destRaw);
   const refusal = foldRefusal(plugin, src, dest);
   if (refusal) { notify(refusal); return null; }
+  if (await mergeStopped(plugin, src)) return null;
   const name = baseName(src);
   const sub = `${FOLD_SUBFOLDER_PREFIX}${name}`;
 
@@ -429,7 +443,7 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
         const mappedBlob = b.path.startsWith(`${src}/archive/`) ? mapPath(b.path) : null;
         const blobFolder = mappedBlob ? mappedBlob.slice(0, mappedBlob.lastIndexOf("/")) : undefined;
         if (blobFolder) await ensureFolder(app, blobFolder, createdDirs);
-        const r = await plugin.relockBundleInto(b.path, dest, { reparentTo: container.id, blobFolder, parentRemap: idRemap });
+        const r = await plugin.relockBundleInto(b.path, dest, { reparentTo: container.id, blobFolder, parentRemap: idRemap, batch });
         const label = b.basename;
         if (r.status === "moved" && r.undo) {
           relock.moved++;
@@ -496,7 +510,7 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
         if (archivedId) { if (!ownIds.has(String(archivedId))) ownIds.set(String(archivedId), m.to); parentIds.add(String(archivedId)); }
         if (!m.to.startsWith(`${dest}/archive/`)) continue;
         if (fm.parent !== ROOT_ID && fm.parent !== null && fm.parent !== undefined) continue;
-        await app.fileManager.processFrontMatter(f, (x) => { x.parent = container.id; });
+        await writeOwnProps(app, f, (x) => { x.parent = container.id; });
         reparented.push(m.to);
       }
       undoSteps.push({
@@ -504,7 +518,7 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
         run: async () => {
           for (const path of reparented) {
             const f = app.vault.getAbstractFileByPath(path);
-            if (f instanceof TFile) await app.fileManager.processFrontMatter(f, (x) => { x.parent = ROOT_ID; });
+            if (f instanceof TFile) await writeOwnProps(app, f, (x) => { x.parent = ROOT_ID; });
           }
         },
       });
@@ -535,14 +549,18 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
     const shell = await uniqueFolderPath(app, shellBase);
     const priorPlacement = plugin.folderPlacement(src);
     plugin.closeStashpadTabsFor(src);
-    await plugin.prunePlacementFor(src);
+    const place = await plugin.prunePlacementFor(src);
     // Pushed BEFORE the rename so a failed rename still gets its placement back.
     // Only THIS folder's placement — never a whole-list snapshot, which would
     // revert unrelated pins made in the meantime.
-    undoSteps.push({ label: "restore the folder switcher placement", run: () => plugin.setFolderPlacement(src, priorPlacement) });
+    undoSteps.push({ label: "restore the folder switcher placement", run: () => plugin.restorePlacementOf(place) });
     plugin.suppressFolderDelete(src);
     plugin.knownStashpadFolders.delete(src);
-    await app.vault.adapter.rename(src, shell);
+    // 0.657.9 (review lows L57): the folder's undo history goes with it and
+    // comes back with the Undo (Obsidian may report this move as a delete).
+    const takenUndo = plugin.takeUndoUnder(src);
+    try { await app.vault.adapter.rename(src, shell); }
+    catch (e) { plugin.putUndoBack(takenUndo); throw e; }
     // Settings that name the old path: the default folder follows the content
     // to the destination; locked-subtree records follow their blobs to the shell.
     const wasDefault = clean(plugin.settings.folder || "") === src;
@@ -567,6 +585,7 @@ export async function foldStashpadFolder(plugin: StashpadPlugin, srcRaw: string,
         if (!(await app.vault.adapter.exists(shell))) throw new Error(`the archived folder “${shell}” is gone`);
         plugin.suppressFolderDelete(shell);
         await app.vault.adapter.rename(shell, src);
+        plugin.putUndoBack(takenUndo);
         plugin.invalidateStashpadFoldersMemo();
         // Its key moved back too — re-find it (see the forward step's note).
         // 0.615.0: hasFile() sees `.stashkey` OR its visible copy (an Obsidian
@@ -901,6 +920,7 @@ export async function runFoldFlow(plugin: StashpadPlugin, srcRaw: string | null,
   const go = async (dest: string): Promise<void> => {
     const refusal = foldRefusal(plugin, src, dest);
     if (refusal) { notify(refusal); return; }
+    if (await mergeStopped(plugin, src)) return;
     const nodes = await readFolderSubtreeNodes(plugin.app, src);
     const ids = new Set(nodes.map((n) => String(n.id)));
     const notes = nodes.filter((n) => n.id !== ROOT_ID && (n.parent === null || n.parent === ROOT_ID || !ids.has(String(n.parent)))).length;

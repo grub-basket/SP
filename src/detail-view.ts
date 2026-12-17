@@ -1,13 +1,15 @@
-import { App, Component, ItemView, MarkdownRenderer, TFile, WorkspaceLeaf, setIcon } from "obsidian";
+import { App, Component, ItemView, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import { notify } from "./notify";
 import type StashpadPlugin from "./main";
 import { renderCountBadge } from "./panels-view";
 import { ComposerAutocomplete } from "./composer-autocomplete";
+import { KeptText, ownText, watchText, type KeepTarget, type TextWindow } from "./kept-text";
 import { formatDateTime, formatDateOnly } from "./format";
 import { parseDueString, isBareDateDue } from "./due-warmth";
 import { titleFromBasename } from "./slug-service";
 import { ReblurTimers, reblurDelayMs } from "./obscure-reblur";
 import { isAnyModalOpen } from "./view-helpers";
+import { renderWithCovers } from "./embed-sources";
 import {
   ROOT_ID,
   STASHPAD_DETAIL_VIEW_TYPE,
@@ -52,7 +54,7 @@ export interface DetailSource {
  *  plugin's selection-listener registry), (b) file modify events for the
  *  currently-displayed note, and (c) workspace active-leaf-change (sidebar
  *  only). */
-export class DetailPanel extends Component {
+export class DetailPanel extends Component implements TextWindow {
   /** Path of the note currently displayed. Used to detect whether a
    *  vault.modify event is relevant to this panel. */
   private displayedPath: string | null = null;
@@ -113,6 +115,58 @@ export class DetailPanel extends Component {
   private composerInputEl: HTMLTextAreaElement | null = null;
   private composerDraft = "";
   private composerDraftForId: string | null = null;
+  /** 0.656.2: the folder of the note `composerDraft` was typed for. */
+  private get composerDraftFolder(): string | null { return this.draftHome?.() ?? null; }
+  private set composerDraftFolder(f: string | null) {
+    if (f !== this.composerDraftFolder) this.draftHome = f === null ? null : this.plugin.followingFolder(f);
+  }
+  /** 0.673.1 (review lows): through a rename: the box's text was taken for
+   *  another note's then, and kept as a draft of the old folder name. */
+  private draftHome: (() => string) | null = null;
+  /** 0.656.2: what a send is writing right now, and the note it was typed for. */
+  private sending: { text: string; id: string; folder: () => string } | null = null;
+  /** The part of it that is this box's: none once the box is another note's
+   *  (0.673.1: a box starting with the same words lost them). */
+  private get sendingText(): string | null {
+    const s = this.sending;
+    return s && s.id === this.composerDraftForId && s.folder() === this.composerDraftFolder ? s.text : null;
+  }
+
+  /** 0.656.2 (TODO L282): the box's text is about to go (the panel shows
+   *  another note, or closes): keep it as a draft of its note's folder.
+   *  Text a send is still writing is left to that send (it keeps its own
+   *  text if it fails), so nothing is kept twice. */
+  private keepLeftover(): void {
+    const folder = this.composerDraftFolder;
+    const text = ownText(this.sendingText, this.composerDraft.trimStart());
+    this.composerDraft = "";
+    // 0.656.3: into the copy kept while typing (one draft, not two).
+    if (folder && text) void this.kept.save(text, false, this.keepTarget(folder));
+    else if (folder && this.sendingText === null) this.kept.drop(this.keepTarget(folder)); // else the send settles it
+    this.kept = new KeptText(); // the next note's box starts its own copy
+  }
+
+  /** 0.656.3: a copy of the box's text kept as a draft while it's there (on a
+   *  pause in typing, when Obsidian loses focus, quits or reloads), so a quit
+   *  doesn't lose it. Leaving the note, closing, and a failed send reuse it. */
+  private kept = new KeptText();
+  private unwatchText: (() => void) | null = null;
+  private keepTarget(folder: string): KeepTarget {
+    return {
+      keepOnClose: (text, copy) => this.plugin.keepAsDraft(folder, text, "Your side panel text", copy),
+      dropKept: (id, text) => this.plugin.dropKeptCopy(id, text),
+    };
+  }
+  /** TextWindow: keep the box's own text (not what a send is writing). */
+  async keepText(quiet: boolean): Promise<void> {
+    const folder = this.composerDraftFolder;
+    if (!folder) return;
+    const text = ownText(this.sendingText, this.composerDraft.trimStart());
+    if (text) await this.kept.save(text, quiet, this.keepTarget(folder));
+    else if (this.sendingText === null) this.kept.drop(this.keepTarget(folder));
+  }
+  keeps(id: string): boolean { return this.kept.has(id); }
+  letGo(): void { this.kept.letGo(); }
   /** 0.74.6: the note the panel is LOCKED to. Survives content
    *  changes (reorder/edit) so a background reorder doesn't yank the
    *  panel off the note being reordered. Cleared on a genuine
@@ -136,6 +190,7 @@ export class DetailPanel extends Component {
   private showingRetained = false;
 
   onload(): void {
+    this.unwatchText = watchText(this, this.host);
     void this.render();
     // Genuine selection change → unlock so the panel re-locks to the
     // new live cursor on the next render.
@@ -204,6 +259,9 @@ export class DetailPanel extends Component {
     this.composerAutocomplete?.detach();
     this.composerAutocomplete = null;
     this.composerInputEl = null;
+    this.keepLeftover(); // 0.656.2: closing the panel keeps the box's text
+    this.unwatchText?.();
+    this.unwatchText = null;
     this.detailReblur.clear();
     this.detailObscureEl = null;
     if (this.renderTimer != null) {
@@ -283,6 +341,11 @@ export class DetailPanel extends Component {
 
     this.showingRetained = false;
     const sel = this.resolveDisplayed();
+    // 0.692.2 (T3243): another note is shown, so cover the one revealed here again.
+    if (this.detailObscureRevealed !== null && this.detailObscureRevealed !== sel?.file.path) {
+      this.detailObscureRevealed = null;
+      this.detailReblur.clear();
+    }
     if (!sel) {
       this.displayedPath = null;
       this.lastShown = null;
@@ -408,7 +471,7 @@ export class DetailPanel extends Component {
       const bodyComp = new Component();
       this.addChild(bodyComp);
       this.bodyComponent = bodyComp;
-      await MarkdownRenderer.render(this.app, stripped, bodyWrap, file.path, bodyComp);
+      await renderWithCovers(this.app, stripped, bodyWrap, file.path, bodyComp);
     } catch (e) {
       bodyWrap.createDiv({ cls: "stashpad-detail-error", text: `Couldn't read \`${file.path}\`: ${(e as Error).message}` });
     }
@@ -452,15 +515,19 @@ export class DetailPanel extends Component {
     });
     this.composerInputEl = ta;
     // Restore the draft only when it belongs to the displayed note.
-    if (this.composerDraftForId === sel.id) {
+    // 0.656.2: by folder too (legacy number ids repeat across folders).
+    if (this.composerDraftForId === sel.id && this.composerDraftFolder === sel.folder) {
       ta.value = this.composerDraft;
     } else {
-      this.composerDraft = "";
+      this.keepLeftover();
       this.composerDraftForId = sel.id;
     }
+    this.composerDraftFolder = sel.folder;
+    const home = this.plugin.followingFolder(sel.folder); // 0.677.0: renamed since, before the panel redrew
     ta.addEventListener("input", () => {
       this.composerDraft = ta.value;
       this.composerDraftForId = sel.id;
+      this.composerDraftFolder = home();
     });
     ta.addEventListener("keydown", (e) => {
       // Enter submits; Shift+Enter inserts a newline. Skip while an
@@ -504,17 +571,25 @@ export class DetailPanel extends Component {
     // The box was cleared all the same, and the text was lost.
     let id: StashpadId | null = null;
     this.submitting = true;
+    // The box's own folder: `sel` can still have the name from before a rename.
+    const home = (this.composerDraftForId === sel.id && this.draftHome) || this.plugin.followingFolder(sel.folder);
+    this.sending = { text, id: sel.id, folder: home };
+    const kept = this.kept, settled = kept.hold(); // leaving the note hands the box a new copy; this one is the send's
     try {
       id = await view.createNoteUnder(text, sel.id);
     } catch (e) {
       notify(`Couldn't add note: ${(e as Error).message}`);
-    } finally { this.submitting = false; }
-    const here = this.composerDraftForId === sel.id;
+    } finally { this.submitting = false; this.sending = null; settled(); }
+    const here = this.composerDraftForId === sel.id && this.composerDraftFolder === home();
     if (id === null) {
-      // The panel shows another note by now, so its box is gone.
-      if (!here) void view.keepAsDraft?.(sel.folder, text, "Your text");
+      // The panel moved on (its leftover was kept without this text), or the
+      // box no longer holds it: keep it as a draft.
+      // (Mid-render the box is null: its saved copy, composerDraft, counts.)
+      if (!here || !(this.composerInputEl?.value ?? this.composerDraft).trimStart().startsWith(text)) await kept.save(text, false, this.keepTarget(home()));
+      if (here) void this.keepText(true); // the box's copy follows what it holds
       return;
     }
+    if (kept !== this.kept) kept.drop(this.keepTarget(home())); // a copy that held the sent text
     if (!here) return;
     // Clear what was sent (text typed since stays), re-render to show the new
     // child, and keep focus in the composer for rapid successive entry.
@@ -522,6 +597,7 @@ export class DetailPanel extends Component {
     const left = now.trim() === text ? "" : now.trimStart().startsWith(text) ? now.trimStart().slice(text.length).trimStart() : now;
     this.composerDraft = left;
     if (this.composerInputEl) this.composerInputEl.value = left;
+    void this.keepText(true); // what's left; nothing: the copy goes
     await this.render();
     window.setTimeout(() => this.composerInputEl?.focus(), 0);
   }

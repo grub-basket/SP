@@ -48,16 +48,24 @@ export function normalizeForMatch(text: string | undefined): string {
     .trim();
 }
 
+/** One side of a leftover check: what the text says, and the tags in it. */
+export interface MatchText { norm: string; tags: string[] }
+
+export function matchText(text: string | undefined): MatchText {
+  return { norm: normalizeForMatch(text), tags: ((text ?? "").replace(INLINE_MARKS, "").match(HASHTAG) ?? []).map((t) => t.trim().toLowerCase()) };
+}
+
+/** 0.664.5 (review lows L130): a tag only the draft has is something that was
+ *  never sent, so the draft isn't a leftover. (One only the note has was added
+ *  later; a task box says nothing, sending takes it out of the text.) */
+function tagsWereSent(draft: string[], sent: string[], wholeWords: boolean): boolean {
+  return draft.every((t) => sent.some((s) => (wholeWords ? s === t : s.startsWith(t))));
+}
+
 /** True when the draft is a leftover of `sent`: after normalizing, it equals it
  *  or is its beginning ("the start of the text is a 100% match", at any length).
  *  A draft that goes BEYOND the sent text is new writing and doesn't match.
- *  Pass `sentNormalized: true` when `sent` is already normalized (a cache). */
-export function isLeftoverOf(draft: string, sent: string, sentNormalized = false, wholeWords = true): boolean {
-  return isLeftoverNormalized(normalizeForMatch(draft), sentNormalized ? sent : normalizeForMatch(sent), wholeWords);
-}
-
-/** `isLeftoverOf` for two already-normalized strings (hot loops normalize the
- *  draft once, not once per note).
+ *  Takes prepared text (hot loops prepare the draft once, not once per note).
  *
  *  0.573.3 `wholeWords` (default on): the draft must end on a word boundary of
  *  the note, so "Email Sam" is NOT a leftover of "Email Samantha about…" (a
@@ -65,7 +73,11 @@ export function isLeftoverOf(draft: string, sent: string, sentNormalized = false
  *  you JUST sent from this composer: the flush race that leaves a leftover can
  *  capture it mid-word ("small shap"), and there the match is to your own send
  *  a moment ago, not to some older note. */
-export function isLeftoverNormalized(draftNorm: string, sentNorm: string, wholeWords = true): boolean {
+export function isLeftoverOf(draft: MatchText, sent: MatchText, wholeWords = true): boolean {
+  return startsWithText(draft.norm, sent.norm, wholeWords) && tagsWereSent(draft.tags, sent.tags, wholeWords);
+}
+
+function startsWithText(draftNorm: string, sentNorm: string, wholeWords = true): boolean {
   if (!draftNorm || !sentNorm || !sentNorm.startsWith(draftNorm)) return false;
   return !wholeWords || endsAtWordBoundary(sentNorm, 0, draftNorm);
 }
@@ -145,24 +157,24 @@ export const MATCH_KIND_LABEL: Record<DraftMatchKind, string> = {
 };
 
 /** A note prepared once for many comparisons. */
-export interface PreparedNote { norm: string; words: string[]; created: number | null }
+export interface PreparedNote extends MatchText { words: string[]; created: number | null }
 
 /** Words kept per note. Fuzzy matching only reads the note's opening stretch
  *  (2 × the draft's words + 10), so the rest would be memory for nothing. */
 const NOTE_WORDS_CAP = 400;
 
 export function prepareNote(body: string, created: number | null = null): PreparedNote {
-  const norm = normalizeForMatch(body);
-  return { norm, words: matchWords(norm).slice(0, NOTE_WORDS_CAP), created };
+  const { norm, tags } = matchText(body);
+  return { norm, tags, words: matchWords(norm).slice(0, NOTE_WORDS_CAP), created };
 }
 
 /** A draft prepared once for many comparisons. */
-export interface PreparedDraft { norm: string; words: string[]; keys: Set<string>; modified: number }
+export interface PreparedDraft extends MatchText { words: string[]; keys: Set<string>; modified: number }
 
 export function prepareDraft(text: string, modified = 0): PreparedDraft {
-  const norm = normalizeForMatch(text);
+  const { norm, tags } = matchText(text);
   const words = matchWords(norm);
-  return { norm, words, keys: keyWords(words), modified };
+  return { norm, tags, words, keys: keyWords(words), modified };
 }
 
 /** Words the draft needs before a fuzzy score means anything. */
@@ -180,10 +192,13 @@ const TIMING_AFTER_MS = 30_000;
 /** Compare one draft with one note; null when they don't match. */
 export function compareDraftToNote(d: PreparedDraft, n: PreparedNote): DraftMatch | null {
   if (!d.norm || !n.norm) return null;
-  if (d.norm === n.norm) return { kind: "exact", score: 1 };
+  // 0.664.5: "already sent" drafts are discarded in bulk; one with a tag of its own isn't.
+  if (!tagsWereSent(d.tags, n.tags, true)) {
+    if (startsWithText(d.norm, n.norm)) return { kind: "similar", score: 1 };
+  } else if (d.norm === n.norm) return { kind: "exact", score: 1 };
   // 0.573.3: whole words only, so a partial word never counts as "verified".
-  if (isLeftoverNormalized(d.norm, n.norm)) return { kind: "prefix", score: 1 };
-  if (d.words.length >= MIN_FUZZY_WORDS && containsWholeWords(n.norm, d.norm)) return { kind: "contains", score: 1 };
+  else if (startsWithText(d.norm, n.norm)) return { kind: "prefix", score: 1 };
+  else if (d.words.length >= MIN_FUZZY_WORDS && containsWholeWords(n.norm, d.norm)) return { kind: "contains", score: 1 };
   if (d.keys.size < MIN_FUZZY_WORDS) return null;
   // Coverage: share of the draft's words found in the note's opening stretch.
   // Windowed so a short draft doesn't "match" every long note that happens to
@@ -247,10 +262,27 @@ export function compareMatches(a: DraftMatch, b: DraftMatch): number {
   return order.indexOf(a.kind) - order.indexOf(b.kind) || b.score - a.score;
 }
 
+/** The list with `text`, sent at `at`, in front. Sent before: it keeps the first
+ *  time, so a copy left over from that send is still known as one. */
+export function withSend(recent: readonly SentText[], text: string, at: number): SentText[] {
+  const same = recent.filter((x) => x.text.trim() === text);
+  return [{ text, at: Math.min(at, ...same.map((x) => x.at)) }, ...recent.filter((x) => !same.includes(x))];
+}
+
 /** 0.653.41 (review (m) r13 M1): the recent sends without those `text` would be
  *  a leftover of, for a send that was undone: otherwise its text, given back as
  *  a draft, is thrown away as already sent. */
-export function withoutSend(recent: string[], text: string): string[] {
-  const d = normalizeForMatch(text);
-  return d ? recent.filter((x) => !isLeftoverNormalized(d, normalizeForMatch(x), false)) : recent;
+export function withoutSend(recent: SentText[], text: string): SentText[] {
+  const d = matchText(text);
+  return d.norm ? recent.filter((x) => !isLeftoverOf(d, matchText(x.text), false)) : recent;
+}
+
+/** A text that was sent or saved as an edit, and when (`at`: the moment Send was
+ *  pressed, so before anything the send does). */
+export interface SentText { text: string; at: number }
+
+/** A folder's `lastSubmitted`, newest first. Entries from before 0.679.0 have no
+ *  time, so nothing can be told to have been started after them: skipped. */
+export function readSent(v: unknown): SentText[] {
+  return Array.isArray(v) ? v.filter((x): x is SentText => !!x && typeof (x as SentText).text === "string" && typeof (x as SentText).at === "number") : [];
 }

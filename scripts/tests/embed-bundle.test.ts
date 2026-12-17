@@ -2,7 +2,8 @@
  * (0.653.39, phase 2 review (n) round 11 M1, M2, L1). */
 import { fakeApp } from "./fake-app";
 import { TFile } from "obsidian";
-import { attachmentRefParts, buildFilteredZip, buildStashEntries, importFromFileMap, isAttachedFile, renameEmbeds, resolveNoteAttachmentFiles } from "../../src/stash-package";
+import { attachmentRefParts } from "../../src/attachment-refs";
+import { buildFilteredZip, buildStashEntries, importFromFileMap, isAttachedFile, ownDocumentsShown, renameEmbeds, resolveNoteAttachmentFiles } from "../../src/stash-package";
 import { buildOkfBundleFiles } from "../../src/okf-export";
 import { unzipFiles } from "../../src/zip";
 import { remapMovedLinks } from "../../src/moved-links";
@@ -116,4 +117,38 @@ __eq([att("S/_attachments/a.pdf"), att("Files/report-mj3k2a9x.pdf"), att("report
 { // a bundle made without linked files (a paste inside the vault): its plain links stay as they were
   const r = await trip({ "A/x.png": "A", "S/_attachments/x.png": "S" }, "![[A/x.png]] [[x.png]]");
   __eq(r.out, "![[D/_attachments/x.png]] [[x.png]]", "a plain link isn't pointed at another file's copy");
+}
+
+// Canvases and bases are documents of their own (0.678.1, RL-4), unless kept in _attachments.
+{
+  const files = { "S/Board.canvas": "{}", "Work/Tasks.base": "b", "S/_attachments/Kept.canvas": "{k}", "S/_attachments/x.png": "X" };
+  const body = "![[Board.canvas]] ![[Work/Tasks.base]] ![[Kept.canvas]] ![[x.png]]";
+  const after = "![[Board.canvas]] ![[Work/Tasks.base]] ![[D/_attachments/Kept.canvas]] ![[D/_attachments/x.png]]";
+  const r = await trip(files, body); // a move, a lock or the trash
+  __eq([r.in, r.used, r.out], [["attachments/Kept.canvas", "attachments/x.png"], ["S/_attachments/Kept.canvas", "S/_attachments/x.png"], after], "a move or a lock leaves them in place, and the embeds as links");
+  __eq([r.warn, r.leftOut], [false, []], "with nothing to warn about: they're still in this vault");
+  const e = await trip(files, body, true); // an export
+  __eq([e.in, e.out], [["attachments/Kept.canvas", "attachments/x.png"], after], "an export too");
+  __eq([e.leftOut.length, e.leftOut.some((w) => w.includes("Board.canvas")), e.leftOut.some((w) => w.includes("Tasks.base"))], [2, true, true], "which says they aren't in it");
+  const f = app(); for (const [p, x] of Object.entries({ ...files, "S/Idea.md": "# i" })) f.putBytes(p, te.encode(x));
+  f.putBytes("S/n-n1.md", te.encode(`---\nid: n1\n---\n${body} ![[Board.canvas]] ![[Idea]] ![[gone.canvas]]\n`));
+  const file = f.app.vault.getAbstractFileByPath("S/n-n1.md") as TFile, out: string[] = [];
+  __eq((await ownDocumentsShown(f.app, file)).sort(), ["S/Board.canvas", "Work/Tasks.base"], "what a lock names as still readable");
+  await buildFilteredZip(f.app, [{ file }], "full" as any, out);
+  __eq(out.filter((w) => w.includes("isn't an attachment")).length, 2, "the plain zip says so too");
+}
+
+// T3172 (0.692.0): an OKF bundle holds what a note attaches, never the notes it shows.
+{
+  const files = { "S/Other.md": "---\nid: o1\n---\nPRIVATE # H", "Work/Diary.md": "PRIVATE", "S/Board.canvas": "PRIVATE", "Tasks.base": "PRIVATE", "S/_attachments/kept.md": "KEPT", "S/_attachments/x.png": "X" };
+  const body = "![[Other]] ![[Other#H]] ![[Work/Diary|My diary]] ![[ Other ]] ![[#Mine]]\n![[Board.canvas]] ![[Tasks.base]] ![[gone.png]] ![[kept]] ![[x.png|60]]";
+  const f = app(); for (const [p, x] of Object.entries(files)) f.putBytes(p, te.encode(x));
+  f.putBytes("S/n-n1.md", te.encode(`---\nid: n1\n---\n${body}\n`));
+  const left: string[] = [];
+  const okf = await buildOkfBundleFiles(f.app, [f.app.vault.getAbstractFileByPath("S/n-n1.md") as TFile], "S", new Set(["n1"]), left);
+  __eq(okf.map((e) => e.name).filter((n) => n.startsWith("_att")).sort(), ["_attachments/kept.md", "_attachments/x.png"], "OKF: only attachments are copied");
+  __eq(okf.some((e) => td.decode(e.data).includes("PRIVATE")), false, "OKF: no embedded note's text anywhere in the bundle");
+  const md = td.decode(okf.find((e) => e.name === "n-n1.md")!.data).split("---\n")[2].trim();
+  __eq(md, "![[Other]] ![[Other#H]] ![[Work/Diary|My diary]] ![[ Other ]] ![[#Mine]]\n![[Board.canvas]] ![[Tasks.base]] ![[gone.png]] ![kept.md](_attachments/kept.md) ![60](_attachments/x.png)", "OKF: an embedded note stays as written");
+  __eq([left.length, ["Board.canvas", "Tasks.base", "gone.png"].every((n) => left.some((w) => w.includes(n)))], [3, true], "OKF: what is left out is named, notes aren't");
 }

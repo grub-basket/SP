@@ -2,7 +2,7 @@
  * outdated due is refused, so a roll-forward task isn't rolled twice. M2: the
  * two copies two devices make of one next occurrence settle to one. */
 import { fakeApp } from "./fake-app";
-import { completeTaskFile, shownDueMs } from "../../src/task-complete";
+import { completeTaskFile, shownDueMs, afterUncomplete } from "../../src/task-complete";
 import { spawnNextOccurrence, settleTwinOccurrences } from "../../src/recurrence-spawn";
 import { successorId } from "../../src/recurrence";
 
@@ -68,4 +68,31 @@ for (const order of [[0, 1], [1, 0]]) {
   const { fx, b, all } = await twins();
   fx.putText(b, fx.text(b)!.replace(`id: ${id}`, "id: other1"));
   __eq([await settleTwinOccurrences(fx.app as any, all([0, 1])), fx.trashed], [0, []], "no longer the same id: nothing removed");
+}
+
+// 0.691.3 (T3151): the next one was moved to another Stashpad, then the task is unticked and ticked again.
+for (const [what, moveTo, other, untick, made] of [
+  ["moved to another Stashpad", "G/next.md", null, true, false],
+  ["in a duplicate of the Stashpad, beside its own source", "G/next.md", "abc123", true, true],
+  ["in a duplicate whose own source is gone", "G/next.md", "oth111", true, true],
+  ["in a duplicate, and this is the first tick here", "G/next.md", null, false, true],
+  ["in another Stashpad's trash", "G/trash/next.md", null, true, true],
+] as const) {
+  const fx = fakeApp(); const app: any = fx.app;
+  fx.putText(SRC, src("complete")); fx.putText("F/other.md", "---\nid: oth111\n---\nx\n");
+  fx.putText("F/home.md", "---\nid: __root__\n---\n"); fx.putText("G/home.md", "---\nid: __root__\n---\n");
+  app.metadataCache.getFileCache = (x: { path: string }) => ({ frontmatter: fx.files.has(x.path) ? fx.fm(x.path) : undefined });
+  const get = () => app.vault.getAbstractFileByPath(SRC), dir = what.includes("first") ? "H" : "F"; // a key of its own
+  if (dir === "H") { fx.files.delete(SRC); fx.putText(SRC.replace("F/", "H/"), src("complete")); }
+  const at = SRC.replace("F/", `${dir}/`), task = () => (dir === "H" ? app.vault.getAbstractFileByPath(at) : get());
+  const opts = { createdMs: new Date(2026, 11, 10).getTime() };
+  const first = await spawnNextOccurrence(app, task(), "2026-12-11", () => id, opts);
+  if (untick) { // (worked in, so the untick leaves it; moved after that)
+    fx.putText(first!.path, fx.text(first!.path)! + "mine\n");
+    await afterUncomplete(app, task());
+  }
+  fx.putText(moveTo, fx.text(first!.path)!); fx.files.delete(first!.path);
+  if (other) fx.putText("G/same.md", `---\nid: ${other}\n---\nx\n`);
+  const again = await spawnNextOccurrence(app, task(), "2026-12-11", () => id, opts);
+  __eq([again?.path === moveTo, fx.files.has(first!.path)], made ? [false, true] : [true, false], `the next one is ${what}: ${made ? "one is made here" : "that one is used, no second note with its id"}`);
 }

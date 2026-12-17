@@ -45,24 +45,35 @@ function looksLikeRow(line: string): boolean {
   return /(?:^|[^\\])\|/.test(line);
 }
 
+/** Where `line`'s cells are cut: its pipes, but not an escaped one, nor (0.677.0,
+ *  review lows) the one in `[[Note|Alias]]`, which cut the link in two. */
+function cellPipes(line: string): number[] {
+  const links = [...line.matchAll(LINK_RE)].map((m) => [m.index, m.index + m[0].length]);
+  const at: number[] = [];
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === "\\" && line[i + 1] === "|") { i++; continue; }
+    if (line[i] === "|" && !links.some(([from, to]) => i > from && i < to)) at.push(i);
+  }
+  return at;
+}
+// 0.677.4: `[[target|alias]]`: both have text in them, and a code mark only as a
+// whole code span in the alias. A table about links can have `[[` in one cell and
+// `]]` in the next.
+const LINK_RE = /\[\[\s*[^\s[\]`|][^[\]`|]*(?:\|\s*(?:[^\s[\]`|]|`[^`|]*`)(?:[^[\]`|]|`[^`|]*`)*)*\]\]/g;
+
 /** Split a table row into trimmed cell strings, dropping the empty cell before a
- *  leading pipe and after a trailing pipe. Escaped pipes (`\|`) stay in-cell. */
+ *  leading pipe and after a trailing pipe. Escaped pipes (`\|`) stay in-cell; a
+ *  link's own pipe comes back escaped, as Markdown needs it in a table. */
 export function splitRow(line: string): string[] {
   const trimmed = line.trim();
   // Split on unescaped pipes.
   const parts: string[] = [];
-  let cur = "";
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed[i];
-    if (ch === "\\" && trimmed[i + 1] === "|") { cur += "\\|"; i++; continue; }
-    if (ch === "|") { parts.push(cur); cur = ""; continue; }
-    cur += ch;
-  }
-  parts.push(cur);
+  let from = 0;
+  for (const at of [...cellPipes(trimmed), trimmed.length]) { parts.push(trimmed.slice(from, at)); from = at + 1; }
   // A leading pipe makes parts[0] empty; a trailing pipe makes the last empty.
   if (parts.length && parts[0].trim() === "" && trimmed.startsWith("|")) parts.shift();
   if (parts.length && parts[parts.length - 1].trim() === "" && trimmed.endsWith("|")) parts.pop();
-  return parts.map((p) => p.trim());
+  return parts.map((p) => p.trim().replace(LINK_RE, (link) => link.replace(/(?<!\\)\|/g, "\\|")));
 }
 
 function alignOf(cell: string): TableAlign {
@@ -81,11 +92,7 @@ function caretColumn(line: string, offsetInLine: number): number {
   const leadingPipe = line.trimStart().startsWith("|");
   // Offset of the first non-space char (where trimming began) matters for the
   // leading-pipe adjustment; count pipes in the raw line up to the caret.
-  let col = 0;
-  for (let i = 0; i < offsetInLine && i < line.length; i++) {
-    if (line[i] === "\\" && line[i + 1] === "|") { i++; continue; }
-    if (line[i] === "|") col++;
-  }
+  let col = cellPipes(line).filter((at) => at < offsetInLine).length;
   // With a leading pipe, the first pipe opens column 0 (not a separator between
   // two columns), so subtract it.
   if (leadingPipe && col > 0) col -= 1;
@@ -108,16 +115,20 @@ export function detectTable(value: string, caret: number): TableCtx | null {
   }
   if (!looksLikeRow(lines[caretLineAbs] ?? "")) return null;
 
-  // Expand up/down over contiguous row-like lines.
+  // Expand up/down over contiguous row-like lines, a table's header being the
+  // line right above its divider: 0.664.4 (review lows L62, L125, L319), text with
+  // a `|` in it above a table ("Options: yes | no") became its header.
   let top = caretLineAbs;
   while (top > 0 && looksLikeRow(lines[top - 1]) && lines[top - 1].trim() !== "") top--;
   let bot = caretLineAbs;
   while (bot < lines.length - 1 && looksLikeRow(lines[bot + 1]) && lines[bot + 1].trim() !== "") bot++;
 
+  const delimAt = lines.slice(top, bot + 1).findIndex(isDelimiterLine);
+  if (delimAt < 1) return null; // no divider under a header → not a table
+  top += delimAt - 1;
+  if (caretLineAbs < top) return null; // in the text above it
   const blockLines = lines.slice(top, bot + 1);
-  const delimRel = blockLines.findIndex(isDelimiterLine);
-  if (delimRel < 0) return null; // no delimiter row → not a table
-  if (blockLines.length < 2) return null;
+  const delimRel = 1;
 
   const aligns = splitRow(blockLines[delimRel]).map(alignOf);
   // 0.653.15 (review (m) r4 M1): as many columns as the widest row — a cell

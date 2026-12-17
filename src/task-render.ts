@@ -1,10 +1,11 @@
+import { readId } from "./id-service";
 import { App, setIcon } from "obsidian";
 import { notify } from "./notify";
 import type StashpadPlugin from "./main";
 import { collectTasks, titleFromTaskFile, type TaskItem } from "./task-collect";
 import { toggleTaskFile } from "./task-complete";
 import { formatDateOnly, formatTimeOnly } from "./format";
-import { dueDeadlineMs, isBareDateDue } from "./due-warmth";
+import { dueDeadlineMs, isBareDateDue, endOfLocalDay } from "./due-warmth";
 
 type Section = "overdue" | "today" | "upcoming" | "nodate" | "completed" | "failed";
 
@@ -222,7 +223,7 @@ export function renderTaskTriage(
   const now = Date.now();
   const start = new Date(); start.setHours(0, 0, 0, 0);
   const startTodayMs = start.getTime();
-  const endTodayMs = startTodayMs + 86_400_000;
+  const endTodayMs = endOfLocalDay(startTodayMs) + 1;
   const filtered = allTasks.filter((t) => assignMatches(t) && personMatches(t) && folderMatches(t) && tagMatches(t));
   const buckets: Record<Section, TaskItem[]> = { overdue: [], today: [], upcoming: [], nodate: [], completed: [], failed: [] };
   for (const t of filtered) {
@@ -309,7 +310,7 @@ function parentContextForTask(plugin: StashpadPlugin, t: TaskItem): string | nul
   const lt = raw.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].split("#")[0].trim();
   const dest = app.metadataCache.getFirstLinkpathDest(lt, t.file.path);
   if (!dest) return null;
-  return titleFromTaskFile(dest, (app.metadataCache.getFileCache(dest)?.frontmatter as any)?.id ?? null);
+  return titleFromTaskFile(dest, readId(app.metadataCache.getFileCache(dest)?.frontmatter?.id));
 }
 
 function renderRow(
@@ -348,7 +349,7 @@ function renderRow(
     // renders them time-only with no date. (0.140.5 review.)
     const startToday = new Date(now); startToday.setHours(0, 0, 0, 0);
     const startTodayMs = startToday.getTime();
-    const isToday = t.due >= startTodayMs && t.due < startTodayMs + 86_400_000;
+    const isToday = t.due >= startTodayMs && t.due <= endOfLocalDay(now);
     const dueEl = meta.createSpan({
       cls: "stashpad-review-due",
       // A bare-date due has no time to show — "12:00 AM" would read as a deadline.

@@ -9,10 +9,12 @@
 // - unzipCapsProblem; lockedSnapshotInPlace.
 import { fakeApp } from "./fake-app";
 import { importFromFileMap, noteEditedSince } from "../../src/stash-package";
-import { unlockBundle, restoreDeleted, IncompleteImportError, LockedFileReplacedError, readFolderSubtreeNodes } from "../../src/encryption-ops";
+import { unlockBundle, restoreDeleted, restorePlaintextDeleted, IncompleteImportError, LockedFileReplacedError, readFolderSubtreeNodes } from "../../src/encryption-ops";
 import { encryptWithKey } from "../../src/stash-crypto";
 import { zipFiles, unzipFiles, unzipCapsProblem, OWN_BUNDLE_CAPS, UNTRUSTED_CAPS } from "../../src/zip";
 import { snapshotLockedSubtree, lockedSnapshotInPlace, writeGroup, groupIdOf, isGroupIndex } from "../../src/locked-group";
+import { LockedFiles } from "../../src/locked-files";
+import { parentIsIn } from "../../src/parent-here";
 import { zipSync } from "fflate";
 
 const assert = (globalThis as any).__assert as (c: boolean, m: string) => void;
@@ -431,4 +433,39 @@ const bundle = {
   assert(ra.notesWritten === 1, "A's readable note is back");
   const naming = [...A.files.entries()].filter(([p, b]) => (p.endsWith(".stashenc") || p.endsWith(".stashold")) && isGroupIndex(b) && groupIdOf(b) === w.groupId);
   assert(naming.length >= 1, "a file still names the group (B's remainder isn't removed)");
+}
+
+// ---- 0.711.1, 0.711.2: a note keeps its parent when it's unlocked or restored and that is
+// in the same Stashpad: locked, or readable anywhere its list looks ----
+{
+  const bundle = await encryptWithKey(await zipFiles([{ name: "manifest.json", data: manifest() }, { name: "notes/c.md", data: note("id: r1\nparent: ppp") }]), K);
+  const back = async (held: boolean, how: "unlock" | "restore" | "fold"): Promise<string> => {
+    const f = fakeApp(); f.mkdirs("F"); f.mkdirs("F/trash"); const at = how === "restore" ? "F/trash/x.stashenc" : "F/x.stashenc"; f.files.set(at, bundle.slice());
+    const asked = async (id: string): Promise<boolean> => held && id === "ppp";
+    if (how === "restore") await restoreDeleted(f.app, at, K, new Set(), undefined, undefined, undefined, asked);
+    else await unlockBundle(f.app, at, K, new Set(), undefined, undefined, { parentHere: asked, ...(how === "fold" ? { reparentRootsTo: "box" as any } : {}) });
+    const md = [...f.files.keys()].find((p) => p.endsWith(".md"))!;
+    return /^parent: "?([^"\n]*)/m.exec(new TextDecoder().decode(f.files.get(md)!))![1];
+  };
+  eq(await back(true, "unlock"), "ppp", "unlocked while its parent is locked: it keeps it");
+  eq(await back(false, "unlock"), "__root__", "unlocked, its parent nowhere: the top");
+  eq(await back(true, "restore"), "ppp", "restored while its parent is locked: it keeps it");
+  eq(await back(false, "restore"), "__root__", "restored, its parent nowhere: the top");
+  eq(await back(true, "fold"), "box", "a caller that says where it goes decides");
+
+  // The whole answer, as the plugin gives it: C in S/Ideas, its parent somewhere in S.
+  const plain = await zipFiles([{ name: "manifest.json", data: manifest() }, { name: "notes/c.md", data: note("id: r1\nparent: ppp") }]);
+  for (const how of ["unlock", "restore", "plain trash"]) for (const [at, want] of [["S/p.md", "ppp"], ["S/Old/p.md", "ppp"], ["S/Ideas/Deep/p.md", "ppp"], ["S/p.stashenc", "ppp"], ["S/archive/p.md", "__root__"], ["Else/p.md", "__root__"]]) {
+    const f = fakeApp(); for (const d of ["S/Ideas/Deep", "S/Ideas/trash", "S/Old", "S/archive", "Else"]) f.mkdirs(d);
+    f.files.set(at, at.endsWith(".md") ? note("id: ppp\nparent: __root__") : new Uint8Array([1]));
+    const blob = how === "unlock" ? "S/Ideas/c.stashenc" : how === "restore" ? "S/Ideas/trash/c.stashenc" : "S/Ideas/trash/c.stashpack";
+    f.files.set(blob, (how === "plain trash" ? plain : bundle).slice());
+    const here = (id: string): Promise<boolean> => parentIsIn(f.app, new LockedFiles(f.app), "S", id, [], blob);
+    if (how === "unlock") await unlockBundle(f.app, blob, K, new Set(), undefined, undefined, { parentHere: here });
+    else if (how === "restore") await restoreDeleted(f.app, blob, K, new Set(), undefined, undefined, undefined, here);
+    else await restorePlaintextDeleted(f.app, blob, new Set(), undefined, null, undefined, here);
+    const c = [...f.files.keys()].filter((p) => p.endsWith(".md") && p !== at);
+    eq(c.length, 1, "it's back");
+    eq(/^parent: "?([^"\n]*)/m.exec(new TextDecoder().decode(f.files.get(c[0])!))![1], want, `${how}, its parent in ${at}`);
+  }
 }

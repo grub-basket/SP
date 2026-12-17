@@ -5,6 +5,13 @@ import type { ComposerDraft } from "./types";
 type Remap = (p: string | null | undefined) => string | null;
 type AppendTargetRecord = { path?: string; folder?: string };
 
+/** The folder of an append target whose note went from `was` to `now`: the one
+ *  the note is in when it changed folder, else as it was. */
+export function targetFolderAfter<F extends string | undefined>(folder: F, was: string, now: string): F | string {
+  const dir = (p: string): string => p.slice(0, Math.max(0, p.lastIndexOf("/")));
+  return dir(now) !== dir(was) ? dir(now) : folder;
+}
+
 /** The three path-keyed records after `remap` (old path → new path, or null when
  *  it isn't in the moved folder), or null when nothing in them moved. When both
  *  the old and the new path have an entry, the new path's own one stays. */
@@ -40,7 +47,13 @@ export function remapDrafts<A extends AppendTargetRecord, S>(
     for (const [k, v] of fromOld) if (!Object.prototype.hasOwnProperty.call(out, k)) out[k] = v;
     return out;
   };
-  const append = keys(cur.append, (t) => (t && typeof t === "object" ? { ...t, ...(t.path ? { path: at(t.path) } : {}), ...(t.folder ? { folder: at(t.folder) } : {}) } : t));
+  const append = keys(cur.append, (t) => {
+    if (!t || typeof t !== "object") return t;
+    const path = at(t.path), folder = at(t.folder);
+    // 0.664.6: the note alone moved to another folder: its folder goes along.
+    const into = t.path && path && folder === t.folder ? targetFolderAfter(folder, t.path, path) : folder;
+    return { ...t, ...(t.path ? { path } : {}), ...(t.folder ? { folder: into } : {}) };
+  });
   const sent = keys(cur.sent, (v) => v);
   return moved ? { drafts, append, sent } : null;
 }

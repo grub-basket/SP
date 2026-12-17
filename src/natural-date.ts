@@ -11,7 +11,7 @@
  *    in N days|weeks|months|years|hours|minutes · N units ago · N units from now
  *    (N = digits or one..twelve/a/an; units may be abbreviated d w m y h min)
  *    7d · 2w · 1m · 1y   (shorthand: "ago" when preferring the past, else from now)
- *    2026-09-12 · 2026/09/12 · 9/12/2026 · 9/12 · sep 12 · september 12, 2026 · 12 sep · 12th of sept
+ *    2026-09-12 · 2026/09/12 · 9/12/2026 · 9/12 · 12.9.2026 · 12.9 (day first with dots) · sep 12 · september 12, 2026 · 12 sep · 12th of sept
  *    …optionally followed by a time: at 3pm · 3:30pm · 15:00 · noon · midnight · morning · afternoon · evening
  *
  *    first|second|third|fourth|fifth|last <weekday> of <month|next month|last month|this month>
@@ -87,6 +87,11 @@ function shift(base: Date, n: number, unit: Unit): Date {
   }
 }
 
+/** `t` with the match `m` taken out. */
+function without(t: string, m: RegExpExecArray | RegExpMatchArray): string {
+  return (t.slice(0, m.index) + " " + t.slice(m.index! + m[0].length)).replace(/\s+/g, " ").trim();
+}
+
 /** Pull a time-of-day off the end (or anywhere) of the text. Returns the
  *  remaining date text and the time in minutes since midnight. A bare
  *  "3" only counts as a time after "at" ("at 3" → 3pm-ish? no: 03:00 — we
@@ -103,17 +108,19 @@ function extractTime(text: string): { rest: string; minutes: number | null } {
   }
   // "at 3", "at 3pm", "3:30pm", "15:00", "3 pm", "at 10.30" — a colon/dot or
   // am/pm makes a bare number a time; without them only after "at".
-  const re = /(?:\b(at)\s+)?\b(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?\b/gi;
+  // 0.664.4 (review lows L287): with a dot only after "at" or with am/pm, and not as
+  // the start of a longer number: "9.12" and "12.09.2026" are dates.
+  const re = /(?:\b(at)\s+)?(?<![\d.])(\d{1,2})(?:([:.])(\d{2})(?!\.?\d))?(?!\.\d)\s*(am|pm|a\.m\.|p\.m\.)?(?!\w)/gi;
   for (let m = re.exec(t); m; m = re.exec(t)) {
-    const hasAt = !!m[1], hasMin = m[3] != null, ap = m[4]?.replace(/\./g, "").toLowerCase();
-    if (!hasAt && !hasMin && !ap) continue;
-    let h = parseInt(m[2], 10); const min = hasMin ? parseInt(m[3]!, 10) : 0;
+    const hasAt = !!m[1], hasMin = m[4] != null, ap = m[5]?.replace(/\./g, "").toLowerCase();
+    if (!hasAt && !ap && m[3] !== ":") continue;
+    let h = parseInt(m[2], 10); const min = hasMin ? parseInt(m[4]!, 10) : 0;
     if (h > 24 || min > 59) continue;
     if (ap === "pm" && h < 12) h += 12;
     if (ap === "am" && h === 12) h = 0;
     if (!ap && !hasMin && hasAt && h >= 1 && h <= 6) h += 12; // "at 3" → 15:00
     if (h === 24) h = 0;
-    return { rest: (t.slice(0, m.index) + " " + t.slice(m.index + m[0].length)).replace(/\s+/g, " ").trim(), minutes: h * 60 + min };
+    return { rest: without(t, m), minutes: h * 60 + min };
   }
   return { rest: t, minutes: null };
 }
@@ -121,30 +128,49 @@ function extractTime(text: string): { rest: string; minutes: number | null } {
 export function parseNaturalDate(input: string, opts: NaturalDateOptions = {}): NaturalDate | null {
   const prefer = opts.prefer ?? "future";
   const now = new Date(opts.now ?? Date.now());
-  const today = startOfDay(now);
   let text = (input || "").toLowerCase().replace(/[,]/g, " ").replace(/\s+/g, " ").trim();
   if (!text) return null;
   text = text.replace(/^(on|for|by|due)\s+/, "");
   const { rest, minutes } = extractTime(text);
-  let dateText = rest.replace(/^(on|the)\s+/, "").replace(/\s+(on|the)$/, "").trim();
+  const read = readDay(rest, minutes, prefer, now);
+  if (read || minutes != null) return read;
+  // 0.664.6: "tomorrow 9.30": it doesn't read as a date, so a number with a dot,
+  // the last one first, may be the time of a day that does (or of today). Not
+  // one after "on" or "the": in "9.30 on 9.12" that's the date.
+  for (const m of [...text.matchAll(/(?<![\d.]|\b(?:on|the)\s)(\d{1,2})\.(\d{2})(?![\d.])/g)].reverse()) {
+    const h = +m[1], min = +m[2], day = without(text, m);
+    const at = h <= 24 && min < 60 ? readDay(day, (h % 24) * 60 + min, prefer, now) : null;
+    if (at) return at;
+  }
+  return null;
+}
+
+/** The day `rest` names, at `minutes` past midnight (null: no time given). */
+function readDay(rest: string, minutes: number | null, prefer: "past" | "future", now: Date): NaturalDate | null {
+  const today = startOfDay(now);
+  let dateText = rest.replace(/^(?:(?:on|the)\s+)+|^at\s+(?=\d)/, "").replace(/(?:\s+(?:on|the))+$/, "").trim();
   if (dateText === "at") dateText = "";
   // "… of next year" / "… last year" / "… this year" suffix on a month-day form.
   let yearShift = 0;
   const ys = /\s+(?:of\s+)?(next|last|this|previous)\s+year$/.exec(dateText);
-  if (ys && !/^(next|last|this|previous)\s+year$/.test(dateText)) {
+  // ("end of next year" is a period of its own, below.)
+  if (ys && !/^(?:(?:end|eo|start|beginning|bo)\s+(?:of\s+)?(?:the\s+)?)?(next|last|this|previous)\s+year$/.test(dateText)) {
     yearShift = ys[1] === "next" ? 1 : ys[1] === "this" ? 0 : -1;
     dateText = dateText.slice(0, ys.index).trim();
   }
   const yearOf = (y: number): number => y + yearShift;
   const done = (day: Date, phrase: string): NaturalDate => {
+    // 0.664.4 (review lows L235): set on the clock. Added to midnight, "9am" was
+    // 8 or 10 on the days the clocks change.
     const base = startOfDay(day);
-    return { ms: base.getTime() + (minutes ?? 0) * 60_000, hasTime: minutes != null, phrase: phrase + (minutes != null ? "" : "") };
+    base.setMinutes(minutes ?? 0);
+    return { ms: base.getTime(), hasTime: minutes != null, phrase: phrase + (minutes != null ? "" : "") };
   };
   const wd = (i: number) => WEEKDAYS[i];
 
   // --- fixed words
   if (dateText === "" || dateText === "today" || dateText === "now" || dateText === "tonight") {
-    if (dateText === "tonight" && minutes == null) return { ms: today.getTime() + 20 * 3600_000, hasTime: true, phrase: "tonight" };
+    if (dateText === "tonight" && minutes == null) return { ms: new Date(today).setHours(20), hasTime: true, phrase: "tonight" };
     return done(today, dateText || "today");
   }
   if (/^(tomorrow|tmrw|tmr|tom)$/.test(dateText)) return done(addDays(today, 1), "tomorrow");
@@ -265,7 +291,11 @@ export function parseNaturalDate(input: string, opts: NaturalDateOptions = {}): 
   if (m) { const d = new Date(+m[1], +m[2] - 1, +m[3]); if (d.getMonth() === +m[2] - 1) return done(d, dateText); return null; }
   m = /^(\d{1,2})[-/.](\d{1,2})(?:[-/.](\d{2,4}))?$/.exec(dateText);
   if (m) {
-    const mo = +m[1], da = +m[2];
+    // Written with dots, the day comes first (12.09.2026, as in most of Europe).
+    // 12.25.2026 can only be December 25; without a year, "9.30" is a time.
+    const dotted = /^\d+\./.test(dateText), dots = dotted && +m[2] <= 12;
+    if (dotted && !dots && !m[3]) return null;
+    const mo = +m[dots ? 2 : 1], da = +m[dots ? 1 : 2];
     let y = m[3] ? +m[3] : today.getFullYear();
     if (m[3] && m[3].length === 2) y += 2000;
     y = yearOf(y);

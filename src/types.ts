@@ -54,7 +54,7 @@ export type StashpadId = string;
  *  delete the key when empty). `fm` is a live processFrontMatter
  *  object or a cached frontmatter snapshot. Tags are compared
  *  without a leading '#'. */
-function fmTagList(raw: unknown): string[] {
+export function fmTagList(raw: unknown): string[] {
   if (Array.isArray(raw)) return raw.filter((t): t is string => typeof t === "string");
   if (typeof raw === "string") return raw.split(/[,\s]+/).filter(Boolean);
   return [];
@@ -160,7 +160,7 @@ export const RESERVED_FRONTMATTER: readonly string[] = [
   // 0.653.10 (review (o) H1): a repeating task's spawned occurrence / archive
   // snapshot names the note it came from, so un-completing that note can take
   // the copy back. A clone carrying it would be taken back in its place.
-  "spawnedFrom", "archivedFrom", "occurrenceSig",
+  "spawnedFrom", "archivedFrom", "occurrenceSig", "reopened", "autoDone", "repeatCarried",
   // 0.237.0: visual obscuring ("blurred until tapped"). Stashpad-managed, so a
   // clone or template must not silently inherit someone else's hidden state —
   // inheriting it the WRONG way (a note that should be blurred arriving
@@ -252,6 +252,16 @@ export interface ComposerDraft {
    *  was composed at the folder root (nothing to return to). Absent on drafts
    *  written before 0.484.2 — treated the same as null. */
   origin?: { id: string; title: string } | null;
+  /** 0.656.8 (review lows L326): text the app kept on purpose (put back after
+   *  a send failed, kept from a closed window). Never taken for a leftover of
+   *  a recent send, so it's neither refused nor pruned for matching one. */
+  kept?: true;
+  /** 0.685.1 (L249): encrypted with the key of its folder; `text` is "" and the
+   *  titles are left out until it's opened (sealed-drafts.ts). */
+  sealed?: { keyId: string; data: string };
+  /** 0.685.3: the key it was encrypted with, when that key was removed on purpose
+   *  ("Remove encryption"): a device that still has the key leaves it readable. */
+  readable?: string;
 }
 
 export const RESERVED_SUBFOLDER_NAMES: ReadonlySet<string> = new Set([
@@ -304,6 +314,13 @@ export function isArchiveSubfolderPath(path: string): boolean {
 export function isInReservedSubfolder(path: string): boolean {
   return path.split("/").some((seg, i) =>
     RESERVED_SUBFOLDER_NAMES.has(seg) || (i > 0 && SUBFOLDER_ONLY_RESERVED_NAMES.has(seg)));
+}
+/** 0.695.1: does the tree of the Stashpad folder `folder` take in a file at
+ *  `path`? Directly in it or in a plain subfolder, not in a reserved one (the
+ *  same files collectMarkdown walks). */
+export function inNoteTree(folder: string, path: string): boolean {
+  const pre = `${folder.replace(/\/+$/, "")}/`;
+  return path.startsWith(pre) && !path.slice(pre.length).split("/").slice(0, -1).some(isReservedSubfolderName);
 }
 /** True if the path lives under an archive subfolder (`_archive`/`.archive`)
  *  — the import-originals graveyard, excluded from search + link surfaces. */

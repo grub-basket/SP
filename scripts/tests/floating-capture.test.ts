@@ -82,6 +82,24 @@ async function run(): Promise<void> {
       w = open(host(slow)); w.ta.value = "six"; fire("win:blur"); p = w.send(); w.ta.value = "six seven"; w.close(); await settle(); done(false); await p; await settle();
       __eq(all(), ["F|seven", "F|six"], "closed with more typed, and it wasn't added: both kept");
       reset();
+      // 0.673.1 (review lows): closed while it's added: not a composer's draft until that's over.
+      w = open(host(slow)); w.ta.value = "held"; fire("win:blur"); await settle(); p = w.send(); w.close(); await settle();
+      const heldId = Object.keys(drafts)[0];
+      __eq(isOpenWindowsDraft(heldId), true, "closed, still being added: the draft is still the window's");
+      done(false); await p; await settle();
+      __eq([isOpenWindowsDraft(heldId), all()], [false, ["F|held"]], "it wasn't added: the draft is free");
+      reset();
+      w = open(host(slow)); w.ta.value = "taken"; fire("win:blur"); await settle(); p = w.send(); w.close(); await settle();
+      letGoOfDraft(Object.keys(drafts)[0]); done(true); await p; await settle();
+      __eq(all(), ["F|taken"], "a composer that took it over anyway keeps it");
+      reset();
+      // 0.664.0 (review lows L74, L325): typed in front, or changed, while it's added.
+      for (const [now, left, flash] of [["first eight", "first", "Added ✓"], ["eighth", "h", "Added ✓"], ["ei-ght", "ei-ght", "Added as it was. Your changed text is still here"]] as const) {
+        w = open(host(slow)); const said: string[] = []; w.flash = (m: string) => { said.push(m); };
+        w.ta.value = "eight"; p = w.send(); w.ta.value = now; done(true); await p; await settle();
+        __eq([w.ta.value, said], [left, [flash]], `"${now}" in the window while "eight" is added`);
+        w.ta.value = ""; w.close(); await settle(); reset();
+      }
     }
     {
       const w = open(host(yes)); w.ta.value = "moves"; fire("win:blur"); await settle();

@@ -14,6 +14,8 @@
  *  and removed at unload. Without one installed, nothing is refused (unit
  *  tests and the first moments of load); a predicate that throws refuses, the
  *  held direction. Pure, no `obsidian` import. */
+import { isConverting } from "./convert-busy";
+
 let guard: ((path: string) => boolean) | null = null;
 
 /** Install (or remove, with null) the hold predicate. */
@@ -26,4 +28,18 @@ export function setSecureWriteGuard(fn: ((path: string) => boolean) | null): voi
 export function inSecureFolder(path: string | null | undefined): boolean {
   if (!path || !guard) return false;
   try { return guard(path); } catch { return true; }
+}
+
+/** 0.672.0: as `inSecureFolder`, or in a folder this device is converting to a
+ *  secure folder. What an import asks before each file it writes. */
+export function holdsNoPlain(path: string | null | undefined): boolean {
+  if (inSecureFolder(path)) return true;
+  for (let at = (path ?? "").replace(/^\/+|\/+$/g, ""); at; at = at.includes("/") ? at.slice(0, at.lastIndexOf("/")) : "") if (isConverting(at)) return true;
+  return false;
+}
+
+/** 0.672.3: why `holdsNoPlain(path)` says no, for after the folder's name. A
+ *  conversion can still be stopped, so it isn't called a secure folder yet. */
+export function noPlainReason(path: string | null | undefined): string {
+  return inSecureFolder(path) ? "is a secure folder now" : "is being made into a secure folder";
 }

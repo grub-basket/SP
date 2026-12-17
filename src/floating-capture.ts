@@ -1,5 +1,5 @@
 import { App, setIcon } from "obsidian";
-import { KeptText, watchText, type KeepTarget, type KeptCopy } from "./kept-text";
+import { KeptText, leftAfterSend, ownText, watchText, type KeepTarget, type KeptCopy } from "./kept-text";
 
 /** What the floating capture window writes to. Bound at open time to a specific
  *  note (the parent to nest under) so you keep capturing to the note you chose
@@ -90,8 +90,7 @@ export class FloatingCaptureWindow {
 
   /** The text that is the window's own: without what a running send is writing. */
   private ownText(): string {
-    const all = this.ta?.value ?? "";
-    return (this.inFlight !== null && all.startsWith(this.inFlight) ? all.slice(this.inFlight.length) : all).trim();
+    return ownText(this.inFlight, this.ta?.value ?? "");
   }
   async keepText(quiet: boolean): Promise<void> {
     const text = this.ownText();
@@ -115,7 +114,7 @@ export class FloatingCaptureWindow {
     if (!text || !ta || !host) return;
     this.sending = true;
     this.inFlight = before;
-    const kept = this.kept;
+    const kept = this.kept, settled = kept.hold();
     let ok = false;
     try {
       ok = await host.createNote(text);
@@ -128,15 +127,18 @@ export class FloatingCaptureWindow {
       }
       if (!ok) { this.flash("Not added: your text is still here"); return; }
       host.onAfter();
-      if (ta.value === before) ta.value = "";
-      else if (ta.value.startsWith(before)) ta.value = ta.value.slice(before.length).replace(/^\s+/, "");
+      // 0.664.0 (review lows L74, L325): text changed in the middle meanwhile
+      // stays whole, so say the note was added: Enter would add a second one.
+      const now = ta.value, left = leftAfterSend(before, now);
+      if (left !== now) ta.value = left;
       if (this.ta === ta) ta.focus();
-      this.flash("Added ✓");
+      this.flash(left && left === now ? "Added as it was. Your changed text is still here" : "Added ✓");
     } catch (err) {
       console.warn("[Stashpad] floating capture failed", err);
       if (this.ta !== ta) await this.keepLoudly(kept, text, host);
       else this.flash("Couldn't add: your text is still here");
     } finally {
+      settled();
       this.sending = false;
       this.inFlight = null;
       if (this.ta === ta) void this.keepText(true); // what's left in it; nothing: its copy goes

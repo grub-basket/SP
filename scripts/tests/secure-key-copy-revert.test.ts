@@ -127,6 +127,8 @@ async function service(files: Record<string, string>) {
 
 const K1r1: StashKey = { v: 1, keyId: "k1bbbbbb", folderPath: "F", slots: [slot("pw-old")], createdAt: "2026-02-01T00:00:00Z", rev: 1, replaces: ["k0aaaaaa"] } as StashKey;
 const K1r3: StashKey = { ...K1r1, slots: [slot("pw-new")], rev: 3, updatedAt: "2026-03-01T00:00:00Z" } as StashKey;
+/** As an unlock does (unlockWithLoadedKeyOnce): the loaded key file was opened here (0.669.5: only such a file is put back). */
+const markOpened = (enc: any) => { enc.folderKeystore.markOpened(enc.folderKeyFiles.get("F")); };
 const slotIn = (f: ReturnType<typeof fakeApp>, p: string) => { try { const j = JSON.parse(text(f, p) ?? ""); return `${j.keyId} rev${j.rev} ${j.slots[0].id}`; } catch { return null; } };
 
 // ---- (M1) the upgrade never sends an older revision of the loaded key ----
@@ -136,6 +138,7 @@ const slotIn = (f: ReturnType<typeof fakeApp>, p: string) => { try { const j = J
 {
   const { f, enc } = await service({ [P]: J(K1r1), [C]: J(K1r3), "F/Home.md": "x" });
   eq((enc as any).folderKeyFiles.get("F")?.rev, 3, "setup: X has rev3 loaded from the copy");
+  markOpened(enc);
   f.putText(C, J(K0b));
   await enc.reloadFolderKey("F");
   eq(slotIn(f, C), "k1bbbbbb rev3 pw-new", "the copy holds rev3 again (the loaded key), not X's rev1");
@@ -192,6 +195,15 @@ const slotIn = (f: ReturnType<typeof fakeApp>, p: string) => { try { const j = J
   const x = await service({ [P]: RJ(R1), [C]: RJ(R3), "F/Home.md": "x" });
   eq((x.enc as any).folderKeyFiles.get("F")?.rev, 3, "setup: rev3 loaded from the copy");
   eq(await x.enc.unlockFolder("F", "password-B-long-enough"), true, "setup: it opens with password B");
+  {
+    // 0.669.6: an older copy with a retired key arrived before the unlock: the unlock puts the opened key back.
+    const R0 = { ...R1, keyId: "k0aaaaaa" }, RK = { ...R3, replaces: ["k0aaaaaa"] } as StashKey;
+    const ks = keystore({ [C]: RJ(R0), "F/Home.md": "x" });
+    eq(await ks.ks.putLoadedBack("F", RK), "skipped", "before the unlock the older copy is left");
+    ks.ks.markOpened(RK);
+    eq([await ks.ks.putLoadedBack("F", RK), keyIdIn(ks.f, C)], ["upgraded", "k1bbbbbb"], "after it the opened key goes back");
+  }
+  eq((x.enc as any).folderKeystore.wasOpened((x.enc as any).folderKeyFiles.get("F")), true, "0.669.4: an unlock notes the key file as opened here");
   eq(text(x.f, P), text(x.f, C), "the hidden file now holds rev3, byte for byte the copy");
   await x.f.app.vault.adapter.remove(C);
   const again = await service({ [P]: text(x.f, P)!, "F/Home.md": "x" });
@@ -263,6 +275,8 @@ eq([newerKeyFile(K1, K0), newerKeyFile(K0, K1), newerKeyFile(K1r3, K1r1), newerK
   const tie = keystore({ [P]: J(K1r1), [C]: J({ ...K1r1, slots: [slot("same-rev-other")] } as StashKey), "F/Home.md": "x" });
   eq(await tie.ks.ensureCopy("F"), "current", "control: the same revision (two offline changes) is left to the tie-break");
   const behind = keystore({ [P]: J(K1r2c), [C]: J(K1r1), "F/Home.md": "x" });
+  eq(await behind.ks.ensureCopy("F", { loaded: K1r3 }), "skipped", "0.669.5: a loaded revision never opened here: nothing goes out");
+  behind.ks.markOpened(K1r3);
   eq(await behind.ks.ensureCopy("F", { loaded: K1r3 }), "upgraded", "`.stashkey` behind the loaded revision: the loaded one goes back");
   eq(text(behind.f, C), J(K1r3), "rev3, not the hidden rev2");
   const held = keystore({ [P]: J(K1r3), [C]: J(K1r1), "F/Home.md": "x" });
@@ -284,6 +298,7 @@ for (const [label, older] of [["a stale rev1 made the copy", K1r1], ["an offline
 {
   const a = await withRetired({ [P]: J(K0), [C]: J(K1), "F/Home.md": "x" }, ["k0aaaaaa"]);
   eq(a.enc.folderKeyEntry("F")?.keyId, "k1bbbbbb", "setup: K1 loaded from the copy");
+  markOpened(a.enc);
   a.f.putText(C, J(K0r9));                      // an offline device's K0 change wins the sync
   await a.enc.reloadFolderKey("F");
   eq(keyIdIn(a.f, C), "k1bbbbbb", "K0 retired here: K1 goes back as the copy");
@@ -298,6 +313,7 @@ for (const [label, older] of [["a stale rev1 made the copy", K1r1], ["an offline
 {
   // Never back to a retired key, even when the copy can't be written.
   const a = await withRetired({ [P]: J(K0), [C]: J(K1), "F/Home.md": "x" }, ["k0aaaaaa"]);
+  markOpened(a.enc);
   a.f.putText(C, J(K0r9));
   const ks = (a.enc as any).folderKeystore;
   const real = ks.putLoadedBack.bind(ks);
@@ -320,6 +336,7 @@ for (const [label, older] of [["a stale rev1 made the copy", K1r1], ["an offline
   // The same key, from the copy: hidden rev1, rev3 loaded from the copy, then an offline rev2 wins.
   const a = await service({ [P]: J(K1r1), [C]: J(K1r3), "F/Home.md": "x" });
   eq((a.enc as any).folderKeyFiles.get("F")?.rev, 3, "setup: rev3 loaded from the copy");
+  markOpened(a.enc);
   a.f.putText(C, J(K1r2c));
   await a.enc.reloadFolderKey("F");
   eq(slotIn(a.f, C), "k1bbbbbb rev3 pw-new", "rev3 goes back as the copy (the copy held it before)");
@@ -329,17 +346,24 @@ for (const [label, older] of [["a stale rev1 made the copy", K1r1], ["an offline
 // ---- putLoadedBack's own rules ----
 {
   const a = keystore({ [P]: J(K0), [C]: J(K0r9), "F/Home.md": "x" });
+  eq([await a.ks.putLoadedBack("F", K1), text(a.f, C)], ["skipped", J(K0r9)], "0.669.5: never opened here: the copy is left");
+  a.ks.markOpened(K1);
   eq(await a.ks.putLoadedBack("F", K1), "upgraded", "a loaded key that replaced the copy's: written");
   eq(text(a.f, C), J(K1), "byte for byte the loaded key's file");
   const b = keystore({ [P]: J(K0), [C]: J(K1), "F/Home.md": "x" });
+  b.ks.markOpened(K1);
   eq(await b.ks.putLoadedBack("F", K1), "skipped", "the copy already holds it: nothing written");
   const c = keystore({ [P]: J(K1r3), [C]: J(K1r1), "F/Home.md": "x" });
+  c.ks.markOpened({ ...K1r1, rev: 2 } as StashKey);
   eq(await c.ks.putLoadedBack("F", { ...K1r1, rev: 2 } as StashKey), "skipped", "`.stashkey` newer than the loaded key: left to ensureCopy");
   const d = keystore({ [P]: J(K0), [C]: J(K0r9), "F/Home.md": "x" });
+  d.ks.markOpened(K1);
   eq(await d.ks.putLoadedBack("F", K1, new Set(["k1bbbbbb"])), "skipped", "a retired loaded key never goes out");
   const e = keystore({ [P]: J(K0), [C]: J(OTHER), "F/Home.md": "x" });
+  e.ks.markOpened(K1);
   eq(await e.ks.putLoadedBack("F", K1), "skipped", "an unrelated copy is left");
   const g = keystore({ [P]: J(K0), "F/Home.md": "x" });
+  g.ks.markOpened(K1);
   eq(await g.ks.putLoadedBack("F", K1), "skipped", "no copy: nothing made");
 }
 
@@ -348,6 +372,7 @@ for (const [label, older] of [["a stale rev1 made the copy", K1r1], ["an offline
   // Two reloads at once (the copy's modify event and another): both read the
   // older copy; one puts rev3 back, the other must not publish its stale rev2.
   const a = await service({ [P]: J(K1r1), [C]: J(K1r3), "F/Home.md": "x" });
+  markOpened(a.enc);
   a.f.putText(C, J(K1r2c));
   await Promise.all([a.enc.reloadFolderKey("F"), a.enc.reloadFolderKey("F"), a.enc.reloadFolderKey("F")]);
   eq(slotIn(a.f, C), "k1bbbbbb rev3 pw-new", "concurrent reloads: rev3 back as the copy");
@@ -356,6 +381,7 @@ for (const [label, older] of [["a stale rev1 made the copy", K1r1], ["an offline
 {
   // The whole-vault walk reads the older copy and nothing reloads first.
   const a = await service({ [P]: J(K1r1), [C]: J(K1r3), "F/Home.md": "x" });
+  markOpened(a.enc);
   a.f.putText(C, J(K1r2c));
   await a.enc.refreshStashKeyIndex();
   await a.enc.whenKeysReady();
@@ -367,4 +393,105 @@ for (const [label, older] of [["a stale rev1 made the copy", K1r1], ["an offline
   await b.enc.refreshStashKeyIndex();
   await b.enc.whenKeysReady();
   eq((b.enc as any).folderKeyFiles.get("F")?.rev, 1, "control: copy gone, the walk takes `.stashkey`'s rev1");
+}
+
+// ---- 0.669.2 (review lows, secure folders phase 1) ----
+{
+  // The loaded rev3 can't be written back as the copy: no step back; the next reload does it.
+  const a = await service({ [P]: J(K1r1), [C]: J(K1r3), "F/Home.md": "x" });
+  markOpened(a.enc);
+  a.f.putText(C, J(K1r2c));
+  const ks = (a.enc as any).folderKeystore, real = ks.writeCopy.bind(ks);
+  ks.writeCopy = async () => false;
+  await a.enc.reloadFolderKey("F");
+  eq((a.enc as any).folderKeyFiles.get("F")?.rev, 3, "the write fails: rev3 stays loaded");
+  ks.writeCopy = real;
+  await a.enc.reloadFolderKey("F");
+  eq(slotIn(a.f, C), "k1bbbbbb rev3 pw-new", "and goes back as the copy on the next reload");
+}
+{
+  // The copy comes back at `.stashkey`'s own older revision.
+  const a = await service({ [P]: J(K1r1), [C]: J(K1r3), "F/Home.md": "x" });
+  a.f.putText(C, J(K1r1));
+  markOpened(a.enc);
+  await a.enc.reloadFolderKey("F");
+  eq([slotIn(a.f, C), (a.enc as any).folderKeyFiles.get("F")?.rev], ["k1bbbbbb rev3 pw-new", 3], "both files at rev1, rev3 opened here: it goes back, and stays loaded");
+  // 0.669.4 (blind review): a key file that only arrived, never opened here, and the good one put back.
+  const b = await service({ [P]: J(K1r1), [C]: J({ ...K1r1, slots: [slot("planted")], rev: 99 } as StashKey), "F/Home.md": "x" });
+  b.f.putText(C, J(K1r1));
+  await b.enc.reloadFolderKey("F");
+  eq([slotIn(b.f, C), (b.enc as any).folderKeyFiles.get("F")?.rev], ["k1bbbbbb rev1 pw-old", 1], "never opened here: the restored copy stays, and is what's loaded");
+}
+{
+  // 0.669.5 (second review): a device with only the copy; a bad rev99 arrives, the good copy is put back.
+  const a = await service({ [C]: J({ ...K1r1, slots: [slot("planted")], rev: 99 } as StashKey), "F/Home.md": "x" });
+  a.f.putText(C, J(K1r1));
+  await a.enc.reloadFolderKey("F");
+  eq([slotIn(a.f, C), (a.enc as any).folderKeyFiles.get("F")?.rev], ["k1bbbbbb rev1 pw-old", 1], "only the copy, never opened here: the restored one stays");
+}
+for (const reloaded of [true, false]) {
+  // 0.669.5: a key made on this device counts as opened: both files put back to the old key.
+  const a = await withRetired({ [P]: J(K0), [C]: J(K0), "F/Home.md": "x" }, ["k0aaaaaa"]);
+  (a.enc as any).rememberKeyFolder("F", await (a.enc as any).folderKeystore.write("F", K1));   // as Replace key does
+  if (reloaded) await a.enc.reloadFolderKey("F");          // the write's own file event
+  a.f.putText(P, J(K0)); a.f.putText(C, J(K0));
+  await a.enc.reloadFolderKey("F");
+  eq([keyIdIn(a.f, C), a.enc.folderKeyEntry("F")?.keyId], ["k1bbbbbb", "k1bbbbbb"], `a replaced key made here goes back as the copy (${reloaded ? "after" : "before"} its file event)`);
+}
+for (const reloaded of [true, false]) {
+  // The same for a password change made here.
+  const a = await service({ [P]: J(K1r1), [C]: J(K1r1), "F/Home.md": "x" });
+  (a.enc as any).rememberKeyFolder("F", await (a.enc as any).folderKeystore.write("F", { ...K1r1, slots: [slot("pw-new")] }));   // as changeFolderPassword does
+  eq(J((a.enc as any).folderKeyFiles.get("F")), text(a.f, P), "0.669.6: what's loaded is the file as written");
+  const made = (a.enc as any).folderKeyFiles.get("F").rev as number;   // 0.683.0: numbered by the clock
+  assert(made > 1, "a new key file is numbered above the one it was built on");
+  if (reloaded) await a.enc.reloadFolderKey("F");
+  a.f.putText(P, J(K1r1)); a.f.putText(C, J(K1r1));
+  await a.enc.reloadFolderKey("F");
+  eq([slotIn(a.f, C), (a.enc as any).folderKeyFiles.get("F")?.rev], [`k1bbbbbb rev${made} pw-new`, made], `both files back to the old password: the new one, made here, goes back (${reloaded ? "after" : "before"} its file event)`);
+}
+for (const again of [K1r3, K1r2c]) {
+  // 0.669.4: the copy fails to read at first, then reads: rev2 is older than the loaded rev3.
+  const a = await service({ [P]: J(K1r1), [C]: J(K1r3), "F/Home.md": "x" });
+  markOpened(a.enc);
+  a.f.putText(C, J(again));
+  const ad = (a.f.app as any).vault.adapter, read = ad.read, ks = (a.enc as any).folderKeystore, state = ks.copyState.bind(ks);
+  ad.read = async (p: string) => { if (p === C) throw new Error("EBUSY"); return read.call(ad, p); };
+  ks.copyState = async (p: string) => { ad.read = read; return state(p); };
+  await a.enc.reloadFolderKey("F");
+  eq([slotIn(a.f, C), (a.enc as any).folderKeyFiles.get("F")?.rev], ["k1bbbbbb rev3 pw-new", 3], `the second look reads rev${again.rev}: rev3 stays, in the copy too`);
+}
+{
+  // 0.669.4: K0 retired because K1 was opened; K2 says it replaced both, and never was.
+  const K2 = { ...K1r1, keyId: "k2cccccc", slots: [slot("planted")], replaces: ["k0aaaaaa", "k1bbbbbb"] } as StashKey;
+  const a = await withRetired({ [P]: J(K0), [C]: J(K2), "F/Home.md": "x" }, ["k0aaaaaa"]);
+  a.f.files.delete(C);
+  await a.enc.reloadFolderKey("F"); await a.enc.backfillKeyCopies();
+  eq(keyIdIn(a.f, C), null, "a replacing key never opened here isn't written as the copy");
+}
+{
+  // The copy fails to read twice, then reads (the loaded key) on the later look.
+  const a = await service({ [P]: J(K1r1), [C]: J(K1r3), "F/Home.md": "x" });
+  const ad = (a.f.app as any).vault.adapter, read = ad.read; let fails = 0;
+  const ks = (a.enc as any).folderKeystore, state = ks.copyState.bind(ks);
+  ad.read = async (p: string) => { if (p === C) { fails++; throw new Error("EBUSY"); } return read.call(ad, p); };
+  ks.copyState = async (p: string) => { ad.read = read; return state(p); };
+  await a.enc.reloadFolderKey("F");
+  eq([fails > 0, (a.enc as any).folderKeyFiles.get("F")?.rev], [true, 3], "a copy that reads on the second look is judged: rev3 stays");
+}
+for (const opened of [true, false]) {
+  // K1 only ever in the copy, and the copy is deleted.
+  const a = opened ? await withRetired({ [P]: J(K0), [C]: J(K1), "F/Home.md": "x" }, ["k0aaaaaa"]) : await service({ [P]: J(K0), [C]: J(K1), "F/Home.md": "x" });
+  if (opened) markOpened(a.enc);
+  a.f.files.delete(C);
+  await a.enc.reloadFolderKey("F");
+  eq([(a.enc as any).copyRecheckTimer !== null, a.enc.folderKeyEntry("F")?.keyId], opened ? [true, "k1bbbbbb"] : [false, "k0aaaaaa"], opened ? "K1 opened here: kept, and a later look is planned" : "never opened here: steps back, as before");
+  await a.enc.backfillKeyCopies();                        // that later look
+  eq(keyIdIn(a.f, C), opened ? "k1bbbbbb" : "k0aaaaaa", opened ? "which writes K1 as the copy again" : "nothing of K1 comes back");
+  if (!opened) continue;
+  const gone = await withRetired({ [P]: J(K0), [C]: J(K1), "F/Home.md": "x" }, ["k0aaaaaa"]);
+  markOpened(gone.enc);
+  gone.f.files.delete(C); gone.f.files.delete("F/Home.md");
+  await gone.enc.reloadFolderKey("F"); await gone.enc.backfillKeyCopies();
+  eq(keyIdIn(gone.f, C), null, "not in a folder that was removed meanwhile");
 }

@@ -26,11 +26,13 @@ export function isBareDateDue(raw: unknown): boolean {
 /** Drop-in for `Date.parse` on a `due` string: a bare `YYYY-MM-DD` is LOCAL
  *  midnight of that day. `Date.parse` reads it as UTC midnight, which lands on
  *  the previous evening for anyone west of Greenwich — a task due "2026-09-23"
- *  was reminding as "Sep 22, 5:00 PM". Anything with a time is unchanged. */
+ *  was reminding as "Sep 22, 5:00 PM". Anything with a time is unchanged.
+ *  0.665.0: the digits of an epoch time in ms (a `due` written as a number) are
+ *  that time, so a repeat counts from it and the due picker shows it. */
 export function parseDueString(raw: string): number {
   const s = raw.trim();
   const m = BARE_DATE.exec(s);
-  if (!m) return Date.parse(s);
+  if (!m) return /^\d{12,14}$/.test(s) ? Number(s) : Date.parse(s);
   return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
 }
 
@@ -132,4 +134,12 @@ export function dueRelative(due: DueInfo, now = Date.now()): string {
     : [Math.max(1, Math.round(abs / 60_000)), "minute"] as const;
   const txt = `${unit[0]} ${unit[1]}${unit[0] === 1 ? "" : "s"}`;
   return diff < 0 ? `${txt} overdue` : `in ${txt}`;
+}
+
+/** A `due` value as epoch ms, read as task-collect reads it: a raw epoch
+ *  number as-is, else parsed. */
+export function dueMsOf(raw: unknown): number | null {
+  const t = typeof raw === "number" ? (Number.isFinite(raw) && raw >= 1e11 ? raw : NaN)
+    : raw != null && String(raw).trim() ? parseDueString(String(raw)) : NaN;
+  return Number.isFinite(t) ? t : null;
 }

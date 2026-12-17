@@ -16,7 +16,7 @@ function world() {
   app.vault.getAbstractFileByPath = (p: string) => { const f = get(p); if (p === "Team" && f) f.children = [...w.files.keys()].filter((x) => /^Team\/[^/]+$/.test(x)).map((x) => get(x)); return f; };
   app.metadataCache.getFileCache = (f: any) => w.files.has(f.path) ? { frontmatter: f.path.endsWith(".md") ? w.fm(f.path) : undefined } : null;
   const h = new NoteHistoryStore(app, () => 40);
-  const leak = () => [...w.files.keys()].filter((p) => /4417|child was/.test(w.text(p) ?? ""));
+  const leak = () => [...w.files.keys()].filter((p) => /code 4417|child was/.test(w.text(p) ?? ""));
   const put = (f: string, i: string, r: string) => h.putBack(f, i, r);
   return { w, app, h, leak, put };
 }
@@ -42,6 +42,7 @@ const run = async (): Promise<void> => {
     await h.capture("Team", "aaaaaa", "code 4417 old", null);
     const r = await deleteEncryptSubtree(app, "Team", "aaaaaa" as any, K, "2026-12-12T00:00:00Z", false, undefined, "Team/trash", [], h);
     __eq([r.unpurged, leak()], [[], []], "encrypted trash: nothing readable is left");
+    __eq([r.away.folder, r.away.ids, r.away.paths, r.away.titles.includes("sub")], ["Team", ["aaaaaa", "bbbbbb"], ["Team/top-aaaaaa.md", "Team/sub-bbbbbb.md"], true], "encrypted trash: what went is handed to the records (0.692.5)");
     await restoreDeleted(app, r.blobPath, K, new Set(), undefined, undefined, put);
     __eq((await h.read("Team", "aaaaaa")).map((e) => e.b), ["code 4417 old"], "restoring brings it back");
   }
@@ -55,6 +56,19 @@ const run = async (): Promise<void> => {
     __eq(w.text(L)!.includes("late"), false, "no version is written while it locks");
     await h.capture("Team", "aaaaaa", "after", null);
     __eq(w.text(L)!.includes("after"), true, "and the store works again afterwards");
+  }
+  { // 0.660.2: the note list is corrected even if the file is busy for a moment
+    const { w, app, h } = world();
+    await h.capture("Team", "aaaaaa", "code 4417 old", null);
+    h.removeLocked = async (_f, i) => (i === "aaaaaa" ? [L] : []);
+    const write = app.vault.adapter.write; let busy = 2, tries = 0;
+    app.vault.adapter.write = async (p: string, t: string) => {
+      if (p.endsWith(".stashmeta") && !JSON.parse(t).ids.includes("aaaaaa")) { tries++; if (busy-- > 0) throw new Error("EBUSY"); }
+      return write.call(app.vault.adapter, p, t);
+    };
+    const r = await lockSubtree(app, "Team", "aaaaaa" as any, K, null, false, undefined, [], { history: h });
+    const meta = [...w.files.keys()].find((p) => p.endsWith(".stashmeta"))!;
+    __eq([r.unpurged, tries, JSON.parse(w.text(meta)!).ids], [[L], 3, ["bbbbbb"]], "a kept note's versions aren't left for the next start to remove");
   }
   { // an unlock that fails leaves no plain history behind, and loses nothing
     const { app, h, leak, put } = world();

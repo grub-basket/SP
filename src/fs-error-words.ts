@@ -58,6 +58,15 @@ export function fsCodeWords(e: unknown): string {
   return ` (${code})`;
 }
 
+/** 0.672.1: an error's words in brackets after a message about one note, or "".
+ *  A file-system error gives only its code; so does any error about a `covered`
+ *  note, as the words can hold its name or its properties (a YAML error does). */
+export function errorWords(e: unknown, covered: boolean): string {
+  if (covered || fsLikeError(e)) return fsCodeWords(e);
+  const words = e instanceof Error ? e.message : String(e ?? "");
+  return words ? ` (${words})` : "";
+}
+
 /** A message with a raw Node file-system error in it ("EBUSY: resource busy
  *  or locked, unlink '/path'", "EXDEV: …, rename 'a' -> 'b'") cut down to its
  *  code. Every notice goes through this (notify), so an error a caller passed

@@ -1,8 +1,10 @@
 import { App, Component, MarkdownRenderer, TFile } from "obsidian";
 import { perf } from "./perf";
+import { splitAttachments } from "./attachment-refs";
 import { takeLeadingColor } from "./highlight-colors";
 import { protectDeepLinks, restoreDeepLinks } from "./deep-link-markdown";
 import type { RenderCacheLike } from "./render-cache-store";
+import { linkResolver, markEmbeds } from "./embed-sources";
 
 /** A cached per-file body render. `html` is the rendered MarkdownRenderer
  *  output; `ovW`/`ovV` memoize the overflow (clamp) decision keyed by the
@@ -29,6 +31,8 @@ export interface RenderEntry {
   /** 0.545.0: the preview settings the verdict was made under (mode + lines +
    *  counts) — a settings change re-measures instead of trusting the memo. */
   ovS?: string;
+  /** 0.692.1: how many covered embeds were hidden when it was measured. */
+  ovN?: number;
   /** 0.542.0: DEEP_LINK_RENDER_VERSION this was rendered under. A cached body
    *  that contains `obsidian://` without it predates the deep-link fix (links cut
    *  at `_`/`*`, `&note` shown as `¬e`) and is re-rendered on next view. */
@@ -43,19 +47,6 @@ export const holdsEmbeds = (e: RenderEntry): boolean => !!e.html?.includes("inte
 /** The entry without its render: the note's own text stays (titles use it), and
  *  it's drawn anew when it's next shown. */
 export const withoutRender = (e: RenderEntry): RenderEntry => ({ mtime: -1, text: e.text, attachments: e.attachments, html: "", dlX: e.dlX });
-
-/** The notes embedded in a rendered body (see RenderEntry.embeds). */
-export function embeddedPaths(el: HTMLElement, sourcePath: string, resolve: (link: string, from: string) => string | null): string[] {
-  const at = new Map<Element, string>(), out = new Set<string>();
-  el.querySelectorAll(".internal-embed[src]").forEach((e) => { // outer ones come first
-    const src = e.getAttribute("src") ?? "", outer = e.parentElement?.closest(".internal-embed[src]");
-    const link = src.split("#")[0], from = (outer && at.get(outer)) || sourcePath;
-    const path = link ? resolve(link, from) : from;
-    if (path) at.set(e, path);
-    out.add(path ?? `?${link}`);
-  });
-  return [...out];
-}
 
 /** Bump when the deep-link render rules change (see `dlX`). Only renders whose
  *  text contains `obsidian://` are invalidated, not the whole cache. */
@@ -157,18 +148,19 @@ export class NoteBodyRenderer {
     // profile shows which dominates.
     const md = await perf.timeAsync("render.row.read", () => this.host.app.vault.cachedRead(file));
     const raw = this.host.stripFrontmatter(md);
-    const { text, attachments } = this.splitAttachments(raw);
+    const { text, attachments } = splitAttachments(raw);
     if (last && last.text === text) return { ...last, mtime, attachments };
     const detached = createDiv({ cls: "stashpad-note-text" });
     const comp = this.renderScope();
     try {
       await perf.timeAsync("render.row.markdown", () => this.renderMarkdown(text, detached, file.path, comp));
-      return { mtime, text, attachments, html: detached.innerHTML, dlX: DEEP_LINK_RENDER_VERSION, embeds: this.embedsIn(detached, file.path) };
+      const embeds = this.embedsIn(detached, file.path); // first: it marks them in the html
+      return { mtime, text, attachments, html: detached.innerHTML, dlX: DEEP_LINK_RENDER_VERSION, embeds };
     } finally { comp.unload(); }
   }
 
   private embedsIn(el: HTMLElement, path: string): string[] | undefined {
-    const found = embeddedPaths(el, path, (link, from) => this.host.app.metadataCache.getFirstLinkpathDest(link, from)?.path ?? null);
+    const found = markEmbeds(el, path, linkResolver(this.host.app));
     return found.length ? found : undefined;
   }
 
@@ -183,11 +175,12 @@ export class NoteBodyRenderer {
    *  a failure just leaves the row to render the normal (slower) way. */
   async primeRender(file: TFile, rawBody: string): Promise<void> {
     try {
-      const { text, attachments } = this.splitAttachments(this.host.stripFrontmatter(rawBody));
+      const { text, attachments } = splitAttachments(this.host.stripFrontmatter(rawBody));
       const detached = createDiv({ cls: "stashpad-note-text" }), began = this.renderCache.changeMark?.() ?? 0;
       const comp = this.renderScope();
       try { await this.renderMarkdown(text, detached, file.path, comp); } finally { comp.unload(); }
-      const entry: RenderEntry = { mtime: file.stat.mtime, text, attachments, html: detached.innerHTML, dlX: DEEP_LINK_RENDER_VERSION, embeds: this.embedsIn(detached, file.path) };
+      const embeds = this.embedsIn(detached, file.path); // first: it marks them in the html
+      const entry: RenderEntry = { mtime: file.stat.mtime, text, attachments, html: detached.innerHTML, dlX: DEEP_LINK_RENDER_VERSION, embeds };
       if (!this.renderCache.changedSince?.(entry.embeds ?? [], began)) this.renderCache.set(file.path, entry);
     } catch (e) {
       console.warn("[Stashpad] primeRender failed", e);
@@ -432,7 +425,7 @@ export class NoteBodyRenderer {
     if (!c) return false;
     const mtime = file.stat.mtime;
     let now: { text: string; attachments: string[] };
-    try { now = this.splitAttachments(this.host.stripFrontmatter(await this.host.app.vault.cachedRead(file))); }
+    try { now = splitAttachments(this.host.stripFrontmatter(await this.host.app.vault.cachedRead(file))); }
     catch { return false; }
     const have = this.renderCache.get(file.path);
     if (!have || file.stat.mtime !== mtime || have.mtime !== mtime) return false; // a later write handles itself
@@ -446,40 +439,5 @@ export class NoteBodyRenderer {
   defer(container: HTMLElement, fn: () => void): void {
     this.lazyBodies.set(container, fn);
     this.bodyObserver?.observe(container);
-  }
-
-  private splitAttachments(body: string): { text: string; attachments: string[] } {
-    // 0.272.2: a FILE embed shows in the rail, NOT inline. `![[photo.png]]` used
-    // to render its image preview in the note body (0.271.6, #3). The user found
-    // that too heavy: a file embed now loses its inline preview but KEEPS its
-    // text as a plain link (`[[photo.png]]`, visible), and the file goes to the
-    // rail — "as though they weren't embedded." Only the leading `!` is removed.
-    //
-    // A NOTE embed (`![[Note]]`, `![[2026-08-18]]`, `.md`) is a transclusion, not
-    // an attachment: left exactly as-is so it still renders inline. Plain file
-    // links (`[[photo.png]]`) already show as text; they just also index in the
-    // rail. Note LINKS stay body-only and show in the backlinks / outgoing rails.
-    const attachments: string[] = [];
-    const isFile = (raw: string): string | null => {
-      const target = raw.trim();
-      const ext = /\.([A-Za-z0-9]{1,8})$/.exec(target.split(/[?#]/)[0])?.[1]?.toLowerCase();
-      return ext && ext !== "md" ? target : null;
-    };
-    // File embeds → de-embed to a visible link (drop the `!`) + rail. Note
-    // embeds are returned untouched so they still transclude.
-    const text = body.replace(/!\[\[(?=[^\]|]*[^\s\]|])([^\]|]+)(?:\|[^\]]+)?\]\]/g, (m, p1: string) => {
-      const f = isFile(p1);
-      if (!f) return m;               // note transclusion — keep the embed
-      attachments.push(f);
-      return m.slice(1);              // `![[file]]` -> `[[file]]` (link, no preview)
-    });
-    // Plain file links → rail (text already visible). Lookbehind skips the `[[`
-    // inside any remaining `![[…]]` (there are none after the replace, but a
-    // note embed's inner brackets must not be miscounted).
-    for (const m of text.matchAll(/(?<!!)\[\[(?=[^\]|]*[^\s\]|])([^\]|]+)(?:\|[^\]]+)?\]\]/g)) {
-      const f = isFile(m[1]); if (f) attachments.push(f);
-    }
-    // De-dupe: the same file embedded and linked is one rail chip.
-    return { text, attachments: [...new Set(attachments)] };
   }
 }

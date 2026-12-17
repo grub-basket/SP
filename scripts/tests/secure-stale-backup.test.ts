@@ -848,3 +848,205 @@ for (const how of ["write", "staging"] as const) {
     eq(fresh.header("abc123")?.tags, ["task"], "control: and is listed");
   }
 }
+
+// ---- 0.661.0 (review lows, batch A6) ----
+{
+  // A whole version lands while the staged copy is read: not written over.
+  const { s, fs } = fakeStore();
+  const { tmp } = secureNoteStagingPaths(P);
+  const v1 = await encodeSecureNote(note("abc123", "V1"), KEY);
+  const v2 = await encodeSecureNote(note("abc123", "V2, another device"), KEY);
+  fs.set(P, v1.slice(0, v1.length - 20)); fs.set(tmp, v1.slice());
+  const a = (s as any).a; const read = a.readBinary; let n = 0;
+  a.readBinary = async (p: string) => { const r = await read(p); if (p === tmp && ++n === 2) fs.set(P, v2.slice()); return r; };
+  const r = await s.read(P, KEY);
+  await settle();
+  assert(r.ok && r.value.body === "V1" && n === 2, "setup: the staged V1 answers, and its repair ran");
+  eq(hex(fs.get(P)!), hex(v2), "V2, landed during the repair, stays");
+}
+{
+  // A staged copy that outlived its save goes once the note opens; another version's stays.
+  const { s, fs } = fakeStore();
+  const { tmp } = secureNoteStagingPaths(P);
+  await s.write("Sec", KEY, note("abc123", "V1"));
+  fs.set(tmp, fs.get(P)!.slice());
+  await s.read(P, KEY); await settle();
+  assert(!fs.has(tmp), "a staged copy identical to the note is removed");
+  fs.set(tmp, await encodeSecureNote(note("abc123", "maybe newer"), KEY));
+  await s.read(P, KEY); await settle();
+  assert(fs.has(tmp), "one holding another version stays");
+}
+{
+  // A save whose writes never touched the file isn't "broken off there".
+  const { s, fs, o } = fakeStore();
+  const w = await s.write("Sec", KEY, note("abc123", "V1"));
+  const v1 = fs.get(P)!.slice();
+  o.beforeWrite = (p) => { if (p === P) throw new Error("EACCES"); };
+  assert(/put back/.test(await codeOf(() => s.write("Sec", KEY, { ...note("abc123", "edit"), expectSaveId: w.prefix.saveId }))), "the save fails, the old version in place");
+  o.beforeWrite = undefined;
+  eq([hex(fs.get(P)!) === hex(v1), fs.has(bak)], [true, false], "the note is untouched, no backup left");
+  fs.set(bak, v1.slice());
+  fs.set(P, new Uint8Array(0));                              // another device's version starting to arrive
+  eq(await codeOf(() => s.write("Sec", KEY, { ...note("abc123", "edit"), expectSaveId: w.prefix.saveId })), "conflict", "a retry doesn't write over the arriving version");
+  eq(fs.get(P)!.length, 0, "and the file is left alone");
+}
+{
+  // A newer, shorter version being written over the old one without emptying it.
+  const { s, fs } = fakeStore();
+  const w = await s.write("Sec", KEY, note("abc123", "V1"));
+  const v2 = await encodeSecureNote(note("abc123", "V2"), KEY);
+  fs.set(bak, fs.get(P)!.slice());
+  const half = new Uint8Array(v2.length + 9); half.set(v2);
+  fs.set(P, half.slice());
+  eq(await codeOf(() => s.write("Sec", KEY, { ...note("abc123", "edit of V1"), expectSaveId: w.prefix.saveId })), "conflict", "a save from V1 is refused over a half-rewritten V2");
+  eq(hex(fs.get(P)!), hex(half), "and nothing is written over it");
+}
+{
+  // 0.661.2: the share goes away mid-save (nothing can be read back): the retry still repairs.
+  const { s, fs } = fakeStore();
+  const w = await s.write("Sec", KEY, note("abc123", "V1"));
+  const a = (s as any).a; const write = a.writeBinary, read = a.readBinary; let down = false;
+  a.writeBinary = async (p: string, d: ArrayBuffer) => { if (p === P) { fs.set(P, new Uint8Array(0)); down = true; } if (down) throw new Error("EIO"); return write(p, d); };
+  a.readBinary = async (p: string) => { if (down) throw new Error("EIO"); return read(p); };
+  const edit = { ...note("abc123", "edit"), expectSaveId: w.prefix.saveId };
+  assert((await codeOf(() => s.write("Sec", KEY, edit))) !== "ok", "setup: the save fails");
+  a.writeBinary = write; a.readBinary = read; down = false;
+  eq([fs.get(P)!.length, fs.has(bak)], [0, true], "setup: the note is empty, its backup kept");
+  eq(await codeOf(() => s.write("Sec", KEY, edit)), "ok", "the retry goes through");
+}
+{
+  // 0.661.2: another version starts arriving right after our write: not put back over.
+  const { s, fs, o } = fakeStore();
+  const w = await s.write("Sec", KEY, note("abc123", "V1"));
+  const v2 = await encodeSecureNote(note("abc123", "V2"), KEY);
+  const part = v2.slice(0, v2.length - 20); let once = false;
+  o.afterWrite = (p) => { if (p === P && !once) { once = true; fs.set(P, part.slice()); } };
+  eq(await codeOf(() => s.write("Sec", KEY, { ...note("abc123", "edit"), expectSaveId: w.prefix.saveId })), "conflict", "refused: another version is arriving");
+  eq([hex(fs.get(P)!) === hex(part), fs.has(bak)], [true, true], "it's left to finish; the backup stays until then");
+}
+{
+  // 0.661.3: the file is V2 cut short, the person chooses Overwrite, and the rest of V2 lands right after our write.
+  const { s, fs, o } = fakeStore();
+  const v2 = await encodeSecureNote(note("abc123", "V2"), KEY);
+  fs.set(P, v2.slice(0, v2.length - 20)); let once = false;
+  o.afterWrite = (p) => { if (p === P && !once) { once = true; fs.set(P, v2.slice()); } };
+  eq(await codeOf(() => s.write("Sec", KEY, note("abc123", "mine"))), "conflict", "refused: the whole version landed");
+  eq(hex(fs.get(P)!), hex(v2), "and it stays whole");
+}
+{
+  // 0.661.3: a staged copy under a key this device lacks is never staged over by a save from the backup.
+  const { s, fs } = fakeStore();
+  const w = await s.write("Sec", KEY, note("abc123", "V1"));
+  const v1 = fs.get(P)!.slice();
+  const other = await encodeSecureNote(note("abc123", "theirs"), { keyId: "zzzzzzzz", dek: new Uint8Array(32).fill(9) });
+  const tmpP = P.replace(/abc123\.stashsec$/, ".abc123.stashsec.tmp");
+  fs.set(bak, v1); fs.set(tmpP, other.slice()); fs.set(P, new Uint8Array(0));
+  const edit = { ...note("abc123", "edit"), expectSaveId: w.prefix.saveId, expectStandIn: true };
+  eq(await codeOf(() => s.write("Sec", KEY, edit)), "conflict", "refused");
+  eq(hex(fs.get(tmpP)!), hex(other), "the only whole copy of that version is still there");
+}
+for (const step of ["read whole in between", "twice"] as const) {
+  // 0.661.3: after a save that broke off with nothing readable.
+  const { s, fs } = fakeStore();
+  const w = await s.write("Sec", KEY, note("abc123", "V1"));
+  const a = (s as any).a; const write = a.writeBinary, read = a.readBinary; let down = false;
+  const edit = { ...note("abc123", "edit"), expectSaveId: w.prefix.saveId };
+  const breakOff = async (touch: boolean) => {
+    a.writeBinary = async (p: string, d: ArrayBuffer) => { if (p === P) { if (touch) fs.set(P, new Uint8Array(0)); down = true; } if (down) throw new Error("EIO"); return write(p, d); };
+    a.readBinary = async (p: string) => { if (down) throw new Error("EIO"); return read(p); };
+    assert((await codeOf(() => s.write("Sec", KEY, edit))) !== "ok", "setup: broke off");
+    a.writeBinary = write; a.readBinary = read; down = false;
+  };
+  if (step === "twice") {
+    await breakOff(true); await breakOff(true);
+    eq(await codeOf(() => s.write("Sec", KEY, edit)), "ok", "the third try still repairs");
+  } else {
+    await breakOff(false);
+    const v1 = fs.get(P)!.slice();
+    assert((await s.readHeader(P, KEY)).ok, "setup: the file was never touched");
+    fs.set(bak, v1); fs.set(P, new Uint8Array(0));
+    eq(await codeOf(() => s.write("Sec", KEY, edit)), "conflict", "a file emptying after it read whole is another version arriving");
+  }
+}
+
+// ---- 0.669.0 (review lows, secure folders phase 1) ----
+const sessionOn = async (s: SecureNoteStore, fs: Map<string, Uint8Array>) => {
+  const ss = new SecureSession("Sec", KEY, {
+    listNotes: () => [...fs.keys()].filter((p) => p === P),
+    notePath: (f: string, id: string) => s.notePath(f, id), inspect: (p: string) => s.inspect(p),
+    readHeader: (p: string, k: SecureKey) => s.readHeader(p, k), read: (p: string, k: SecureKey) => s.read(p, k),
+    write: (f: string, k: SecureKey, n: any) => s.write(f, k, n),
+  } as unknown as SecureSessionDeps, 1 << 20);
+  await ss.open(); await settle();
+  return ss;
+};
+for (const worked of [false, true]) {
+  // The file is cut short; its staged copy answers, and the repair fails or works.
+  const { s, fs, o } = fakeStore();
+  const { tmp } = secureNoteStagingPaths(P);
+  const v1 = await encodeSecureNote(note("abc123", "V1"), KEY);
+  fs.set(P, v1.slice(0, v1.length - 20)); fs.set(tmp, v1.slice());
+  if (!worked) o.beforeWrite = (p) => { if (p === P) throw new Error("EACCES"); };
+  const ss = await sessionOn(s, fs);
+  eq([ss.header("abc123")?.title, ss.problems().map((x) => x.reason)], ["V1", worked ? [] : ["truncated"]], worked ? "repaired: no problem" : "the repair failed: the note shows, and so does its problem");
+  if (!worked) { o.beforeWrite = undefined; fs.set(P, v1.slice()); await ss.fileEvent("modify", P); eq(ss.problems().length, 0, "whole again: cleared"); }
+}
+{
+  // 0.669.5 (second review): V2 is listed, a newer version arrives cut short, the backup holds V1: no copy is shown.
+  const { s, fs } = fakeStore();
+  const v1 = await encodeSecureNote(note("abc123", "V1"), KEY), v2 = await encodeSecureNote(note("abc123", "V2"), KEY), v3 = await encodeSecureNote(note("abc123", "V3"), KEY);
+  fs.set(P, v2);
+  const ss = await sessionOn(s, fs);
+  fs.set(bak, v1); fs.set(P, v3.slice(0, v3.length - 20)); await ss.fileEvent("modify", P);
+  eq([ss.header("abc123")?.title, ss.problems().map((x) => [x.reason, !!x.shown])], ["V2", [["truncated", false]]], "a refused older backup isn't called shown");
+}
+{
+  // 0.669.4 (blind review): a damaged file with its backup there from the start.
+  const { s, fs } = fakeStore();
+  const v1 = await encodeSecureNote(note("abc123", "V1"), KEY);
+  fs.set(P, v1.slice(0, v1.length - 20)); fs.set(bak, v1.slice());
+  const ss = await sessionOn(s, fs);
+  const p = ss.problems();
+  eq([ss.header("abc123")?.title, p.map((x) => x.reason), p[0]?.shown], ["V1", ["truncated"], true], "shown from its backup: listed as a problem when the folder opens");
+  fs.set(P, v1.slice()); await ss.fileEvent("modify", P);
+  eq(ss.problems().length, 0, "whole again: cleared");
+}
+{
+  // A problem noted for the file isn't cleared by its backup answering.
+  const { s, fs } = fakeStore();
+  const v1 = await encodeSecureNote(note("abc123", "V1"), KEY);
+  fs.set(P, v1.slice(0, v1.length - 20));
+  const ss = await sessionOn(s, fs);
+  eq([ss.header("abc123"), ss.problems().length], [null, 1], "setup: it can't be opened");
+  fs.set(bak, v1.slice()); await ss.fileEvent("modify", P);
+  eq([ss.header("abc123")?.title, ss.problems().length], ["V1", 1], "its backup arrives: shown, its file still listed as damaged");
+  eq([(await ss.readBody("abc123")).ok, ss.problems().length], [true, 1], "and after opening it too");
+}
+for (const how of ["event", "body"] as const) {
+  // Known through a stand-in first, then read whole: an empty file later is another version arriving.
+  const { s, fs } = fakeStore();
+  const v1 = await encodeSecureNote(note("abc123", "V1"), KEY);
+  fs.set(P, new Uint8Array(0)); fs.set(bak, v1.slice());
+  const ss = await sessionOn(s, fs);
+  eq((ss as any).standIns.size, 1, "setup: known through the backup");
+  fs.set(P, v1.slice());
+  if (how === "event") await ss.fileEvent("modify", P); else await ss.readBody("abc123");
+  eq((ss as any).standIns.size, 0, `read whole (${how}): no longer a stand-in`);
+}
+for (const left of [0, 60]) {
+  // Two saves in a row break off, the first leaving a file that names ITS version: the third try still works.
+  const { s, fs } = fakeStore();
+  const w = await s.write("Sec", KEY, note("abc123", "V1"));
+  const a = (s as any).a; const write = a.writeBinary, rename = a.rename;
+  const edit = { ...note("abc123", "edit"), expectSaveId: w.prefix.saveId };
+  const breakOff = async (keep: number) => {
+    a.rename = async () => { throw new Error("EBUSY"); };
+    let mine: Uint8Array | null = null;
+    a.writeBinary = async (p: string, d: ArrayBuffer) => { if (p !== P) return write(p, d); mine ??= new Uint8Array(d.slice(0)); fs.set(P, mine.slice(0, keep < 0 ? mine.length + keep : keep)); throw new Error("EIO"); };
+    assert((await codeOf(() => s.write("Sec", KEY, edit))) !== "ok", "setup: broke off");
+    a.writeBinary = write; a.rename = rename;
+  };
+  await breakOff(-20); await breakOff(left);
+  eq(await codeOf(() => s.write("Sec", KEY, edit)), "ok", `the third try goes through (${left} bytes left there)`);
+  const r = await s.read(P, KEY); assert(r.ok && r.value.body === "edit", "and the edit is saved");
+}

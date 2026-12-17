@@ -22,16 +22,18 @@
 //   sp info [--live]            folder stats (--live: a secure folder's state
 //                               from the obs-dev instance, no secrets)   [CDP]
 //   sp open <target>            open the note in the obs-dev instance   [CDP]
-//   sp add <target|/> <text>    create a note under target (undoable)   [CDP]
+//   sp add <parent|/> <text>    create a note under parent (undoable)   [CDP]
 //   sp done <target>            toggle task completion (undoable-ish)   [CDP]
 //
 // Target = full id | unique id prefix | "/"-separated title path where each
 // segment is a Sift match (all tokens, any order, case-insensitive) against
-// the children of the previous level. "/" alone = the folder root.
+// the children of the previous level. "/" alone = the folder root; an empty
+// target is an error. The verbs that change notes are stricter (0.670.0): see
+// resolveTarget and resolveParent.
 //
 // Flags: --vault <path> (default: the SP_SLOT's Claude Dev Vault, found beside
 // the shared _obs-dev driver the way obs-dev finds it — the ONLY vault writes
-// may ever drive), --folder <name> (default Stashpad; a path INSIDE the vault).
+// may ever drive), --folder <name> (default Alpha, the test folder; a path INSIDE the vault).
 // `--flag=value` works too; an unknown flag or a flag without its value is an
 // error, and `--` ends the flags (for text that starts with a dash). Reads may
 // point at any vault path; the CDP verbs (open, add, done, move, info --live)
@@ -222,7 +224,7 @@ function normFolder(raw) {
   return segs.join("/");
 }
 function checkFolderInVault() {
-  if (!existsSync(FOLDER_ABS)) die(`folder not found: ${FOLDER_ABS}`);
+  if (!existsSync(FOLDER_ABS)) die(`folder not found: ${FOLDER_ABS}${flags.folder === undefined ? ` (${DEFAULT_FOLDER} is the default; name another with --folder)` : ""}`);
   let v, f;
   try { v = realpathSync.native(VAULT); f = realpathSync.native(FOLDER_ABS); }
   catch (e) { die(`can't resolve ${FOLDER_ABS}: ${e?.message ?? e}`); }
@@ -262,14 +264,22 @@ function checkFolderInVault() {
 const { flags, pos } = parseArgs(process.argv.slice(2));
 const CMD = pos.shift();
 const VERBS = ["ls", "tree", "cat", "find", "path", "info", "open", "add", "done", "move"];
+// 0.670.0 (review lows L393): the default is the test folder (the one
+// scripts/reset-test-folder resets), not slot a's `Stashpad`, which holds real notes.
+const DEFAULT_FOLDER = "Alpha";
 const DEFAULT_VAULT = join(vaultRoot(), SLOT_CFG?.vault ?? "Claude Dev Vault");
 const helpText = () => `sp — Stashpad CLI. Commands: ls tree cat find path info open add done move
 Flags: --vault <path> --folder <path in the vault> -d <depth> (tree) --live (info); --flag=value works; -- ends the flags
 Default vault: ${DEFAULT_VAULT}
+Default folder: ${DEFAULT_FOLDER}
 Env: SP_SLOT=<obs-dev slot> (else OBS_DEV_SLOT, else a; also picks the default vault)
 Targets: id | id-prefix | Title/Path/Segments (Sift match) | "/" for root. Quote a title with spaces.`;
 // 2026-12-06 (review R2 low): an unknown command is an error (exit 2, help on
 // stderr); it printed the help and exited 0, so `sp ad / x` read as success.
+// 0.670.0 (review lows L391): -h / --help is a request for help only with no
+// other words: `sp add / "$T"` with T="-h" printed the help and exited 0, so it
+// read as done.
+if (flags.help && CMD !== "help" && pos.length) die("-h / --help goes with no other words. If it's text, put -- before it.");
 if (flags.help || CMD === undefined || CMD === "help") { say(helpText()); process.exit(0); }
 if (!VERBS.includes(CMD)) { console.error(clean(`unknown command “${CMD}”.\n${helpText()}`)); process.exit(2); }
 // 2026-12-06 (review R2 M1): each verb takes a fixed number of arguments, and
@@ -285,7 +295,7 @@ for (const [k, shown] of [["depth", "-d"], ["live", "--live"]]) {
   if (flags[k] !== undefined && !(VERB_FLAGS[CMD] ?? []).includes(k)) die(`${shown} doesn't apply to ${CMD}`);
 }
 const VAULT = resolve(flags.vault ?? DEFAULT_VAULT);
-const FOLDER = normFolder(flags.folder ?? "Stashpad");
+const FOLDER = normFolder(flags.folder ?? DEFAULT_FOLDER);
 const FOLDER_ABS = join(VAULT, FOLDER);
 // 2026-12-06 (fix review): a slot that isn't one would quietly read slot a's
 // vault (the default); with no --vault given, refuse instead.
@@ -627,13 +637,37 @@ function sift(hay, query) {
   return query.toLowerCase().split(/\s+/).filter(Boolean).every((t) => h.includes(t));
 }
 
-function resolveTarget(nodes, target) {
-  if (!target || target === "/" || target === ".") return nodes.get(ROOT_ID);
-  if (nodes.has(target)) return nodes.get(target);
+const listNotes = (ns) => ns.slice(0, 10).map((k) => `  ${k.id}  ${k.title.slice(0, 70)}`).join("\n");
+
+/** The root, or a full id; null for anything else. 0.670.0 (review lows L388):
+ *  an empty target (an unset shell variable) is an error, not the root. */
+function rootOrId(nodes, target) {
+  const t = target.trim();
+  if (t === "/") return nodes.get(ROOT_ID);
+  if (!t.replace(/\//g, "").trim() || t === ".") die("the target is empty. Use / for the top of the folder.");
+  return nodes.get(target) ?? null;
+}
+
+/** `changes`: for a verb that changes the note it finds. 0.670.0 (review lows
+ *  L389): there, a word that starts one note's id and is in another's title is
+ *  ambiguous (`sp done a` toggled whichever note's id began with "a"). */
+function resolveTarget(nodes, target, { changes = false } = {}) {
+  const exact = rootOrId(nodes, target);
+  if (exact) return exact;
   // unique id prefix
   const idHits = [...nodes.keys()].filter((id) => id !== ROOT_ID && id.startsWith(target));
-  if (idHits.length === 1) return nodes.get(idHits[0]);
+  if (idHits.length === 1) {
+    const hit = nodes.get(idHits[0]);
+    const titled = changes ? nodes.get(ROOT_ID).children.map((id) => nodes.get(id)).filter((k) => k !== hit && sift(k.title, target)) : [];
+    if (titled.length) die(`"${target}" starts one note's id and is in another's title. Give the whole id:\n${listNotes([hit, ...titled])}`);
+    return hit;
+  }
   if (idHits.length > 1) die(`ambiguous id prefix "${target}": ${idHits.slice(0, 8).join(", ")}`);
+  // 0.670.1: `sp move <id> "Projects/$SUB"` with SUB unset is the same slip
+  // as an empty target: it filed the note under Projects.
+  if (changes && target.trim().replace(/^\//, "").split("/").some((s) => !s.trim())) die(`"${target}" has an empty part. Write the path without it.`);
+  // 0.677.2: a full stop matched any title with one in it.
+  if (changes && target.split("/").some((s) => /^\.{1,2}$/.test(s.trim()))) die(`"${target}" has a . or .. part, which Stashpad paths don't have. Write the note's name there.`);
   // title path
   let cur = nodes.get(ROOT_ID);
   for (const seg of target.split("/").map((s) => s.trim()).filter(Boolean)) {
@@ -644,11 +678,26 @@ function resolveTarget(nodes, target) {
       // prefer an exact-ish (startsWith) match before giving up
       const tight = hits.filter((k) => k.title.toLowerCase().startsWith(seg.toLowerCase()));
       if (tight.length === 1) { cur = tight[0]; continue; }
-      die(`"${seg}" is ambiguous under "${cur.title}":\n` + hits.slice(0, 10).map((k) => `  ${k.id}  ${k.title.slice(0, 70)}`).join("\n"));
+      die(`"${seg}" is ambiguous under "${cur.title}":\n${listNotes(hits)}`);
     }
     cur = hits[0];
   }
   return cur;
+}
+
+/** The parent for `add`. 0.670.0 (review lows L389): `sp add buy milk` (the `/`
+ *  forgotten) put "milk" under whatever "buy" matched. So the parent is / , a
+ *  full id, a path that starts with / (matched like any target), or the whole
+ *  title of a top-level note. */
+function resolveParent(nodes, target) {
+  const exact = rootOrId(nodes, target);
+  if (exact) return exact;
+  if (target.trim().startsWith("/")) return resolveTarget(nodes, target.trim(), { changes: true });
+  const plain = (s) => s.replace(/^#+\s+/, "").trim().toLowerCase();
+  const hits = nodes.get(ROOT_ID).children.map((id) => nodes.get(id)).filter((k) => plain(k.title) === plain(target));
+  if (hits.length === 1) return hits[0];
+  if (hits.length > 1) die(`more than one note is titled "${target}". Give the whole id:\n${listNotes(hits)}`);
+  die(`"${target}" isn't a note's whole id or title, so nothing was added. To add at the top: sp add / "your text". To find the parent by some of its words: sp add "/${target}" "your text".`);
 }
 
 // ---- rendering ------------------------------------------------------------
@@ -788,7 +837,7 @@ async function obsDevEval(js) {
   return v;
 }
 // Find the Stashpad view for FOLDER by duck-typing (no view-type constant needed).
-const NO_VIEW = (folder) => `if (!view) return { __refused: ${JSON.stringify(`no open Stashpad view on folder ${folder} — run: sp open / first`)} };`;
+const NO_VIEW = (folder) => `if (!view) return { __refused: ${JSON.stringify(`no open Stashpad view on folder ${folder} — run: sp open / --folder "${folder}" first`)} };`;
 const FIND_VIEW = (folder) => `
   let view = null;
   app.workspace.iterateAllLeaves((l) => {
@@ -844,14 +893,14 @@ const nodes = VERBS.includes(CMD) ? loadTree() : null;
 
 switch (CMD) {
   case "ls": {
-    const t = resolveTarget(nodes, pos[0]);
+    const t = resolveTarget(nodes, pos[0] ?? "/");
     say(`${breadcrumb(nodes, t)}  [${t.id}]`);
     for (const cid of t.children) say("  " + line(nodes.get(cid)));
     if (!t.children.length) say("  (no children)");
     break;
   }
   case "tree": {
-    const t = resolveTarget(nodes, pos[0]);
+    const t = resolveTarget(nodes, pos[0] ?? "/");
     const depth = flags.depth ?? 3;
     say(`${breadcrumb(nodes, t)}  [${t.id}]`);
     // 2026-12-06 (review R2 low): a stack, not recursion (a chain thousands
@@ -880,7 +929,7 @@ switch (CMD) {
   }
   case "find": {
     const q = pos.join(" ");
-    if (!q) die("find needs a query");
+    if (!q.trim()) die("find needs a query");
     const hits = [...nodes.values()].filter((n) => n.id !== ROOT_ID && sift(n.body, q));
     for (const n of hits.slice(0, 50)) say(`${line(n)}\n    ${breadcrumb(nodes, n)}`);
     say(`${hits.length} match(es)${hits.length > 50 ? " (showing 50)" : ""}`);
@@ -907,34 +956,42 @@ switch (CMD) {
   case "open": {
     const t = resolveTarget(nodes, pos[0] ?? die("open needs a target"));
     // 2026-12-06 (review L4): report what the app did, not what was asked.
+    // 0.670.0 (review lows L392): opening a Stashpad tab on any other folder
+    // makes it one (Home, subfolders, ids in its notes). The app decides, by the
+    // check its own "open" uses: not discoverStashpadFolders(), which leaves out
+    // folders hidden from the pickers (by default every name starting with "_").
     const r = await obsDevEval(`
-      const __l = await app.plugins.plugins.stashpad.openDeepLinkTarget(${JSON.stringify(FOLDER)}, ${JSON.stringify(t.id)});
+      const __p = app.plugins.plugins.stashpad;
+      if (__p.checkNewStashpadFolder(${JSON.stringify(FOLDER)}).why !== "already" && !__p.encryption.isSecureFolderKey(${JSON.stringify(FOLDER)})) return { __refused: ${JSON.stringify(`“${FOLDER}” isn't a Stashpad folder, and opening it here would turn it into one. Nothing was opened. (If it's brand new, try again in a moment; to make one, use Stashpad itself.)`)} };
+      const __l = await __p.openDeepLinkTarget(${JSON.stringify(FOLDER)}, ${JSON.stringify(t.id)});
       return { opened: !!(__l && __l.leaf), how: (__l && __l.how) || null };`);
     if (!r.opened) die(`the app didn't open a tab for ${t.id}.`);
     say(`opened ${t.id} — ${t.title.slice(0, 60)}${r.how === "already-showing" ? " (a tab was already showing it)" : ""}`);
     break;
   }
   case "add": {
-    const t = resolveTarget(nodes, pos[0] ?? die("add needs a parent target (or /)"));
+    const t = resolveParent(nodes, pos[0] ?? die("add needs a parent target (or /)"));
     const text = pos.slice(1).join(" ");
-    if (!text) die("add needs note text");
+    if (!text.trim()) die("add needs note text");
     // Always pass the explicit id (ROOT_ID included): createNoteUnder treats
     // null as "the view's current drill-in focus", which is NOT necessarily root.
     // 2026-12-06 (review L1): the parent must be in the app's tree, or the new
     // note would hang from an id the plugin can't see (an orphan). And
     // createNoteUnder's null (it refused: a notice in the app says why) is
-    // reported, not printed as "created null" (review L4).
+    // reported, not printed as "created null" (review L4). keepComposer
+    // (0.670.0, review lows L390): undo / redo of this note leaves the text in
+    // the tab's composer alone.
     const r = await obsDevEval(`${FIND_VIEW(FOLDER)}
       const pid = ${JSON.stringify(t.id)};
       if (pid !== "__root__" && !view.tree.get(pid)) return { __refused: ${JSON.stringify(`${t.id} isn't in the app's tree of ${FOLDER} (the disk and the app disagree; try again once the app has caught up). Nothing was created.`)} };
-      const id = await view.createNoteUnder(${JSON.stringify(text)}, pid);
+      const id = await view.createNoteUnder(${JSON.stringify(text)}, pid, { record: true, keepComposer: true });
       return { id: id == null ? null : String(id) };`);
     if (!r.id) die(`the app didn't create the note (it shows why in a notice).`);
     say(`created ${r.id} under ${t.id}`);
     break;
   }
   case "done": {
-    const t = resolveTarget(nodes, pos[0] ?? die("done needs a target"));
+    const t = resolveTarget(nodes, pos[0] ?? die("done needs a target"), { changes: true });
     if (t.id === ROOT_ID) die("can't toggle the root");
     // 2026-12-06 (review L4): the new state is read back from the app after
     // the toggle (its completedState override, set before any cache event),
@@ -967,9 +1024,9 @@ switch (CMD) {
     // rather than the picker's own UI. That is the durable seam: the modal's
     // markup changes often and this method does not, and it already handles
     // the tree update, the frontmatter write and the undo entry.
-    const t = resolveTarget(nodes, pos[0] ?? die("move needs a target"));
+    const t = resolveTarget(nodes, pos[0] ?? die("move needs a target"), { changes: true });
     const destArg = pos[1] ?? die('move needs a destination (an id, a title, or "/" for root)');
-    const dest = resolveTarget(nodes, destArg);
+    const dest = resolveTarget(nodes, destArg, { changes: true });
     if (t.id === ROOT_ID) die("can't move the root");
     if (t.id === dest.id) die("a note cannot be its own parent");
     const r = await obsDevEval(`${FIND_VIEW(FOLDER)}

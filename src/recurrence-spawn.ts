@@ -1,13 +1,35 @@
+import { writeOwnProps } from "./own-props-write";
 import { App, TFile, TFolder, parseYaml, stringifyYaml } from "obsidian";
 import { newId, readId } from "./id-service";
 import { markMadeHere } from "./local-arrivals";
 import { frontmatterParts } from "./frontmatter-patch";
+import { readNote } from "./note-read";
+import { isInReservedSubfolder, ROOT_ID } from "./types";
 import { trashVaultFile } from "./trash";
 import { FOCUS_KEYS } from "./focus-time";
 import { redateStem, createdMsOf } from "./slug-service";
 import { inSecureFolder } from "./secure-write-guard";
-import { recurrenceFor, stampRepeatDay } from "./recurrence";
+import { parseRepeatMode, recurrenceFor, stampRepeatDay, REOPENED_KEY, AUTO_DONE_KEY } from "./recurrence";
 import { parseDueString } from "./due-warmth";
+import { carryChildren, uncarryChildren } from "./repeat-children";
+import { carriedBy, REPEAT_CHILDREN_KEY } from "./repeat-children-rules";
+
+/** Both pins (list and sidebar). They're on one note of a series: the open one. */
+const PIN_KEYS = ["listPinned", "listPinnedAt", "pinned", "pinnedAt", "pinAlias"];
+/** What belongs to the note it was set on, never to a copy of it: other people's
+ *  reactions, and which app note it was imported from. */
+const OWN_KEYS = ["reactions", "attachmentReactions", "stashpadAppId"];
+/** Move the pins between two notes of a series; `to` keeps any of its own. */
+async function movePins(app: App, pins: Record<string, unknown>, from: TFile | null, to: TFile | null): Promise<void> {
+  const keys = PIN_KEYS.filter((k) => pins[k] !== undefined);
+  if (keys.length === 0) return;
+  try {
+    if (to) await writeOwnProps(app, to, (fm: Record<string, unknown>) => {
+      for (const k of keys) if (fm[k] === undefined) fm[k] = pins[k];
+    });
+    if (from) await writeOwnProps(app, from, (fm: Record<string, unknown>) => { for (const k of keys) delete fm[k]; });
+  } catch (e) { console.warn("[Stashpad] couldn't move a repeating task's pin", e); }
+}
 
 /** 0.197.0 — clone a repeating task into its NEXT occurrence.
  *
@@ -51,12 +73,24 @@ export async function spawnNextOccurrence(
   // occurrence (after an untick, or the sweep closing a reopened one) never
   // makes a second copy of a day that's already been done or closed.
   if (srcId) {
-    const copies = await occurrencesFrom(app, src, srcId, SPAWNED_FROM_KEY);
+    let copies = await occurrencesFrom(app, src, srcId, SPAWNED_FROM_KEY);
+    // 0.691.3 (review lows): or it was moved to another Stashpad since. A second
+    // one here would have the same id.
+    if (copies.length === 0 && unticked.has(homeKey(src, srcId))) copies = await occurrencesMovedAway(app, src, srcId);
     const twin = copies.find((o) => o.fm.completed !== true) ?? copies[0];
-    if (twin) return twin.file;
+    if (twin) {
+      // 0.665.3: the source was pinned again since.
+      if (twin.fm.completed !== true) await movePins(app, (await readNote(app, src))?.fm ?? {}, src, twin.file);
+      return twin.file;
+    }
   }
   try {
-    const id = mintId();
+    let id = mintId();
+    // 0.665.1: a fixed id is 32 bits, so another note here can have it already
+    // (the list shows one note per id).
+    const taken = (src.parent?.children ?? []).some((f) => f instanceof TFile && f.path !== src.path && readId(app.metadataCache.getFileCache(f)?.frontmatter?.id) === id
+      && readId(app.metadataCache.getFileCache(f)?.frontmatter?.[SPAWNED_FROM_KEY]) !== srcId);
+    if (taken) id = newId();
     // Keep the human part of the filename, swap the trailing -<id>.
     // 0.580.0: the copy is a new note made now, so a date prefix on the source is
     // re-dated to now (same separator) rather than copied stale. The archive
@@ -74,7 +108,10 @@ export async function spawnNextOccurrence(
     }
     for (let i = 2; await app.vault.adapter.exists(path); i++) path = `${dir}${stem}-${id}-${i}.md`;
 
+    let pins: Record<string, unknown> = {};
     const copy = await createCopyWithFm(app, src, path, (fm: Record<string, unknown>) => {
+      pins = { ...fm };
+      for (const k of OWN_KEYS) delete fm[k];
       fm.id = id;
       fm.created = new Date(madeAt).toISOString();
       // 0.653.36 (review (o) r11 M1): the copy's month-end day (a "31st" task
@@ -90,7 +127,10 @@ export async function spawnNextOccurrence(
       delete fm[ARCHIVED_FROM_KEY];
       // A fresh occurrence starts clean: not done, not missed, and without the
       // previous instance's edit/authorship trail.
-      delete fm.completed;
+      // 0.665.1: `completed: false`, not gone: the copy of a board To do is one too.
+      fm.completed = false;
+      delete fm[REOPENED_KEY];
+      delete fm[AUTO_DONE_KEY];
       // 0.653.24 (review (o) r7 M3): the source's completion time isn't the new
       // occurrence's (and it made a tick's copy differ from the sweep's copy
       // of the same occurrence, at the same path: a sync conflict).
@@ -103,6 +143,9 @@ export async function spawnNextOccurrence(
       // worked on yet — don't copy the original's focusDate / time log.
       for (const k of FOCUS_KEYS) delete fm[k];
     });
+    await movePins(app, pins, src, null); // 0.665.2: the copy has them
+    try { if (copy && pins[REPEAT_CHILDREN_KEY]) await carryToNew(app, src, copy); }
+    catch (e) { console.error("[Stashpad] couldn't move the notes under the task", e); } // the copy is there all the same
     return copy;
   } catch (e) {
     console.error("[Stashpad] failed to spawn the next occurrence", e);
@@ -129,16 +172,30 @@ export async function spawnNextOccurrence(
  *  writer wins and any later one observes `completed === true` and backs off. This is
  *  the same reason `autoResolveDueTask` re-reads `due` inside its callback; the
  *  interval branch simply never got the equivalent. */
-export async function claimOccurrenceMissed(app: App, file: TFile, whenMs: number): Promise<boolean> {
+async function claimOccurrenceMissed(app: App, file: TFile, whenMs: number, due: unknown): Promise<boolean> {
   let claimed = false;
-  await app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+  await writeOwnProps(app, file, (fm: Record<string, unknown>) => {
     if (fm.completed === true) return; // already closed out — don't spawn again
+    if (String(fm.due ?? "") !== String(due ?? "")) return; // 0.665.1: snoozed a moment ago
+    if (!fm.repeat || parseRepeatMode(fm.repeatMode as string | undefined) !== "interval" || fm[REOPENED_KEY] != null) return; // 0.665.4: or its repeat changed
     claimed = true;
     fm.completed = true;
     fm.missed = true;
     fm.missedAt = new Date(whenMs).toISOString();
   });
   return claimed;
+}
+
+/** Close `file` as missed and make its next occurrence. False = nothing to do
+ *  (done or rescheduled meanwhile). 0.665.1: when the next one can't be written,
+ *  this one is opened again, so the next sweep retries; it ended the series. */
+export async function missOccurrence(app: App, file: TFile, whenMs: number, due: unknown, next: { iso: string; id: string; createdMs: number }): Promise<boolean> {
+  if (inSecureFolder(file.path)) return false; // no plain copy is ever made there
+  if (!(await claimOccurrenceMissed(app, file, whenMs, due))) return false;
+  const made = await spawnNextOccurrence(app, file, next.iso, () => next.id, { createdMs: next.createdMs });
+  if (made) return true;
+  await writeOwnProps(app, file, (fm: Record<string, unknown>) => { fm.completed = false; delete fm.missed; delete fm.missedAt; });
+  throw new Error("couldn't create the next occurrence");
 }
 
 /** 0.197.0 — `repeatMode: "archive"`: the live note rolls forward as before, but a
@@ -148,11 +205,29 @@ export async function claimOccurrenceMissed(app: App, file: TFile, whenMs: numbe
  *  (this session only — what an undo of the un-complete re-makes). */
 export const retractedCreated = new Map<string, number>();
 
+/** The archive copies of `src` for one due, each with which tick it is (see
+ *  snapshotId): 0 = the one that moved the due on. By due and not by id alone:
+ *  older copies have an id of their own. */
+async function snapshotsOf(app: App, src: TFile, srcId: string, due: string): Promise<Array<{ o: Occ; tick: number }>> {
+  const all = (await occurrencesFrom(app, src, srcId, ARCHIVED_FROM_KEY)).filter((o) => String(o.fm.due ?? "") === due);
+  const again = all.length ? againIds(srcId, due) : null;
+  return all.map((o) => ({ o, tick: again?.get(readId(o.fm.id) ?? "") ?? 0 }));
+}
+
+/** A tick that left the due where it was. `n`: which one, once it's filed (kept
+ *  for its Redo and Undo). `last`: it isn't known which, so the last one there is
+ *  (an untick in Focus); `n` is filled in when its copy is taken back. */
+export interface AgainTick { n?: number; last?: boolean }
+
 export async function archiveOccurrenceSnapshot(
   app: App,
   src: TFile,
   dueIso: string | null,
   mintId: () => string = newId,
+  /** 0.687.0: this time was missed, not done; when that was decided. */
+  missedMs?: number,
+  /** The task kept its due. Its `n` is filled in here. */
+  again?: AgainTick,
 ): Promise<TFile | null> {
   if (inSecureFolder(src.path)) return null;   // round 58, as spawnNextOccurrence
   // 0.653.12 (review (o) r2 M2): one snapshot per completed due. A redo (or a
@@ -160,18 +235,24 @@ export async function archiveOccurrenceSnapshot(
   // a second one.
   const sid = await ownId(app, src);
   if (sid) {
-    const have = (await occurrencesFrom(app, src, sid, ARCHIVED_FROM_KEY))
-      .find((o) => String(o.fm.due ?? "") === (dueIso ?? ""));
-    if (have) return have.file;
+    const filed = await snapshotsOf(app, src, sid, dueIso ?? "");
+    // 0.696.4: each such tick is one of its own, after the ones already there.
+    if (again && again.n === undefined) again.n = Math.max(0, ...filed.map((s) => s.tick)) + 1;
+    const have = filed.find((s) => s.tick === (again?.n ?? 0));
+    if (have) return have.o.file;
   }
   try {
-    const dir = `${src.parent?.path ? `${src.parent.path}/` : ""}archive`;
+    const dir = `${homeDir(src)}archive`;
     if (!(await app.vault.adapter.exists(dir))) await app.vault.createFolder(dir);
     // 0.653.25 (review (o) r8 M2): fixed by (source, due), like the spawned
     // copy — the same completion on two devices files ONE snapshot.
-    const id = sid && dueIso ? occurrenceId(sid, `archive|${dueIso}`) : mintId();
+    const id = sid && dueIso ? snapshotId(sid, dueIso, again?.n) : mintId();
     const stem = src.basename.replace(/-[a-z0-9]{4,12}$/, "") || "task";
     let path = `${dir}/${stem}-${id}.md`;
+    if (sid && dueIso) { // 0.665.1: a fixed id, so a file there IS this snapshot (not indexed yet)
+      const there = app.vault.getAbstractFileByPath(path);
+      if (there instanceof TFile) return there;
+    }
     for (let i = 2; await app.vault.adapter.exists(path); i++) path = `${dir}/${stem}-${id}-${i}.md`;
 
     const srcId = await ownId(app, src);
@@ -187,16 +268,19 @@ export async function archiveOccurrenceSnapshot(
       // 0.653.12 (review (o) r3 M3): an occurrence with no due files a
       // snapshot with no due (it carried the rolled-forward one, so neither
       // the duplicate check nor undo could find it).
-      if (dueIso) fm.due = dueIso; else delete fm.due;
-      fm.completedAt = new Date().toISOString();
+      if (dueIso) fm.due = /^\d{12,14}$/.test(dueIso) ? Number(dueIso) : dueIso; else delete fm.due;
+      if (missedMs == null) { fm.completedAt = new Date().toISOString(); delete fm.missed; delete fm.missedAt; }
+      else { delete fm.completedAt; fm.missed = true; fm.missedAt = new Date(missedMs).toISOString(); }
       // A snapshot must never repeat again, or the archive would breed.
       delete fm.repeat;
       delete fm.repeatMode;
       delete fm.remindEvery;
       delete fm.autoDoneAfter;
+      delete fm.failIfOverdue;
+      delete fm.failAfter;
       // 0.578.0: the snapshot is history, not a Focus item (the live note keeps
       // its own focusLog — copying it here would only duplicate it).
-      for (const k of FOCUS_KEYS) delete fm[k];
+      for (const k of [...FOCUS_KEYS, ...PIN_KEYS, ...OWN_KEYS, REOPENED_KEY, AUTO_DONE_KEY]) delete fm[k];
     });
     return copy;
   } catch (e) {
@@ -234,12 +318,12 @@ async function createCopyWithFm(app: App, src: TFile, path: string, mutate: (fm:
  *  note is made without the user doing anything (recovery links, authorship
  *  stamps, the id trail). Everything else — due, Focus day, assignees,
  *  reactions, a move (`parent`) — counts as use. */
-const SIG_SKIP = new Set(["id", "created", "modified", "author", "contributors", "position", "parentLink", "children", "spawnedFrom", "archivedFrom", "occurrenceSig"]);
+const SIG_SKIP = new Set(["id", "created", "modified", "author", "contributors", "position", "parentLink", "children", "spawnedFrom", "archivedFrom", "occurrenceSig", "okfParent", "okfChildren", REOPENED_KEY]);
 export const OCCURRENCE_SIG_KEY = "occurrenceSig";
 /** 0.653.12 (review (o) r3 M4): the id an interval-sweep spawn gets — the same
  *  on every device for the same source and due. */
 // 0.653.20: moved to ./recurrence (pure) so task-complete-fm can use it.
-import { occurrenceId } from "./recurrence";
+import { againIds, occurrenceId, snapshotId } from "./recurrence";
 export { occurrenceId };
 export function occurrenceSig(fm: Record<string, unknown>, body: string): string {
   const keys = Object.keys(fm).filter((k) => !SIG_SKIP.has(k)).sort();
@@ -257,17 +341,17 @@ export const ARCHIVED_FROM_KEY = "archivedFrom";
 
 interface Occ { file: TFile; fm: Record<string, unknown>; body: string }
 
-/** Frontmatter + body of a note, read from the FILE (the metadata cache lags a
- *  copy made a moment ago, which is exactly the one an undo looks for). */
-async function readNote(app: App, f: TFile): Promise<{ fm: Record<string, unknown>; body: string } | null> {
-  try {
-    const text = await app.vault.read(f);
-    const parts = frontmatterParts(text);
-    if (!parts) return { fm: {}, body: text };
-    let fm: Record<string, unknown> = {};
-    try { fm = (parseYaml(parts.yamlText) as Record<string, unknown>) ?? {}; } catch { fm = {}; }
-    return { fm, body: parts.body };
-  } catch { return null; }
+/** 0.687.1 (RL-2): the next occurrence was just made; what the task's rule says
+ *  happens to the notes under the finished one. Only then: one that was there
+ *  already got its share when it was made, and an untick or Undo that leaves it
+ *  couldn't tell this tick's notes from those. A reopened task's next one is left
+ *  too (retractOccurrences), so nothing goes there either. */
+async function carryToNew(app: App, src: TFile, next: TFile): Promise<void> {
+  const from = await readNote(app, src), to = await readNote(app, next);
+  const srcId = readId(from?.fm.id), toId = readId(to?.fm.id), rule = from?.fm[REPEAT_CHILDREN_KEY];
+  if (!rule || !srcId || !toId || from?.fm[REOPENED_KEY] === true) return;
+  const due = (v: unknown): string | null => (v != null ? String(v) : null);
+  await carryChildren(app, src, srcId, { rule: String(rule), dueBefore: due(from!.fm.due), dueNext: due(to!.fm.due), to: toId });
 }
 
 export async function ownId(app: App, f: TFile): Promise<string | null> {
@@ -276,19 +360,26 @@ export async function ownId(app: App, f: TFile): Promise<string | null> {
   return readId((await readNote(app, f))?.fm.id);
 }
 
+/** The Stashpad folder a task's copies live in, with a trailing slash ("" at the
+ *  vault root): its own, or the one around it for a task that was archived. */
+function homeDir(src: TFile): string {
+  const dir = src.parent?.path && src.parent.path !== "/" ? `${src.parent.path}/` : "";
+  return dir.replace(/\/archive\/$/, "/"); // a top-level "archive" is a folder like any other (types.ts)
+}
+
 /** Notes in `src`'s folder (or its archive/ subfolder) whose `key` names
  *  `srcId`. The cache narrows the search; a note the cache hasn't parsed yet
  *  (just copied) is read from disk. */
 async function occurrencesFrom(app: App, src: TFile, srcId: string, key: string): Promise<Occ[]> {
-  const dir = src.parent?.path && src.parent.path !== "/" ? src.parent.path : "";
-  const inScope = (p: string): boolean => {
-    const rest = dir ? (p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : null) : p;
-    if (rest == null) return false;
-    return !rest.includes("/") || (key === ARCHIVED_FROM_KEY && rest.startsWith("archive/") && !rest.slice(8).includes("/"));
-  };
+  // 0.665.1: the folder's own list, not the whole vault's.
+  const home = homeDir(src);
+  // 0.665.3: and the task's own folder, where the copy of one ticked in the archive is.
+  const own = src.parent?.path && src.parent.path !== "/" ? `${src.parent.path}/` : "";
+  const dirs = [...new Set([home, own, ...(key === ARCHIVED_FROM_KEY ? [`${home}archive/`] : [])])]
+    .map((d) => (d ? app.vault.getAbstractFileByPath(d.slice(0, -1)) : app.vault.getRoot()));
   const out: Occ[] = [];
-  for (const f of app.vault.getMarkdownFiles()) {
-    if (f.path === src.path || !inScope(f.path)) continue;
+  for (const f of dirs.flatMap((d) => (d instanceof TFolder ? d.children : []))) {
+    if (!(f instanceof TFile) || f.extension !== "md" || f.path === src.path) continue;
     const cached = app.metadataCache.getFileCache(f)?.frontmatter as Record<string, unknown> | undefined;
     if (cached && readId(cached[key]) !== srcId) continue;
     const n = await readNote(app, f);
@@ -297,13 +388,41 @@ async function occurrencesFrom(app: App, src: TFile, srcId: string, key: string)
   return out;
 }
 
+/** 0.691.3: tasks unticked this session. Ticked again, a next one that isn't in
+ *  their folder is looked for in the whole vault: only then, as a first tick has
+ *  none yet. */
+const unticked = new Set<string>();
+const homeKey = (src: TFile, srcId: string): string => `${homeDir(src)}\0${srcId}`;
+
+/** Next occurrences of `src` that are in another folder now. A duplicated Stashpad
+ *  has the same ids, so a folder that shares other notes' ids with this one has
+ *  its own series. Trashed and archived ones don't count, as at home. */
+async function occurrencesMovedAway(app: App, src: TFile, srcId: string): Promise<Occ[]> {
+  const home = homeDir(src), out: Occ[] = [];
+  const idsIn = (dir: string): string[] => [dir, `${dir}archive/`].flatMap((d) => {
+    const folder = d ? app.vault.getAbstractFileByPath(d.slice(0, -1)) : app.vault.getRoot();
+    const fms = folder instanceof TFolder ? folder.children.map((c) => (c instanceof TFile ? app.metadataCache.getFileCache(c)?.frontmatter : undefined)) : [];
+    return fms.map((fm) => readId(fm?.id)).filter((id): id is string => id !== null && id !== ROOT_ID);
+  });
+  const here = new Set([srcId, ...idsIn(home)]);
+  for (const f of app.vault.getMarkdownFiles()) {
+    if (readId(app.metadataCache.getFileCache(f)?.frontmatter?.[SPAWNED_FROM_KEY]) !== srcId) continue;
+    const dir = homeDir(f);
+    if (dir === home || isInReservedSubfolder(f.parent?.path ?? "") || idsIn(dir).some((id) => here.has(id))) continue;
+    const n = await readNote(app, f);
+    if (n && readId(n.fm[SPAWNED_FROM_KEY]) === srcId) out.push({ file: f, ...n });
+  }
+  return out;
+}
+
 /** Does any note in the folder name `id` as its parent? A spawned occurrence
- *  the user has hung notes under is theirs now. */
-function hasChildren(app: App, folder: TFolder | null, id: string): boolean {
-  const dir = folder?.path && folder.path !== "/" ? `${folder.path}/` : "";
-  return app.vault.getMarkdownFiles().some((f) =>
-    f.path.startsWith(dir) && !f.path.slice(dir.length).includes("/")
-    && readId(app.metadataCache.getFileCache(f)?.frontmatter?.parent) === id);
+ *  the user has hung notes under is theirs now. Not the ones Stashpad moved there
+ *  from `srcId` (0.687.1): those go back. */
+function hasChildren(app: App, folder: TFolder | null, id: string, srcId: string): boolean {
+  return (folder?.children ?? []).some((f) => {
+    const fm = f instanceof TFile ? app.metadataCache.getFileCache(f)?.frontmatter : undefined;
+    return readId(fm?.parent) === id && !carriedBy(fm, srcId, id);
+  });
 }
 
 /** 0.653.34 (review (o) r10 M2): the same occurrence ticked on two devices
@@ -365,6 +484,8 @@ export interface RetractResult {
 export async function retractOccurrences(
   app: App, src: TFile, what: {
     spawn?: boolean; archiveDue?: string | null | false;
+    /** The completion kept the task's due: take back that tick's copy. */
+    again?: AgainTick;
     /** 0.653.36 (review (o) r11 L1): notes reopened in the same step. Reopening
      *  a finished task and its finished next one trashed the second, which by
      *  then was open and untouched. */
@@ -374,12 +495,15 @@ export async function retractOccurrences(
   const res: RetractResult = { removedDues: [], removedSnapshots: 0, kept: 0 };
   const srcId = await ownId(app, src);
   if (!srcId) return res;
+  if (what.spawn) unticked.add(homeKey(src, srcId));
+  // 0.665.1: a reopened missed occurrence and the one after it are both open.
+  if (what.spawn && (await readNote(app, src))?.fm[REOPENED_KEY] === true) return res;
   // 0.653.12 (review (o) r2 M1/M3): untouched = still matches the fingerprint
   // it was written with (text and frontmatter); a copy without one is kept.
   const untouched = (o: Occ): boolean => {
     const sig = o.fm[OCCURRENCE_SIG_KEY];
     return typeof sig === "string" && sig === occurrenceSig(o.fm, o.body)
-      && !hasChildren(app, o.file.parent, readId(o.fm.id) ?? "\u0000");
+      && !hasChildren(app, o.file.parent, readId(o.fm.id) ?? "\u0000", srcId);
   };
   if (what.spawn) {
     for (const o of await occurrencesFrom(app, src, srcId, SPAWNED_FROM_KEY)) {
@@ -387,7 +511,10 @@ export async function retractOccurrences(
       if (o.fm.completed === true) continue; // a finished later occurrence is history
       if (!untouched(o)) { res.kept++; continue; }
       try {
+        // First: a note whose parent is gone for a moment is put at Home.
+        if (await uncarryChildren(app, src, srcId, readId(o.fm.id) ?? "") > 0) { res.kept++; continue; } // one is still under it
         await trashVaultFile(app, o.file);
+        await movePins(app, o.fm, null, src);
         res.removedDues.push(String(o.fm.due ?? ""));
         // 0.653.25 (review (o) r8 M4): a re-spawn (undo of this un-complete)
         // re-makes the copy with its own created time, not a guessed one.
@@ -396,11 +523,17 @@ export async function retractOccurrences(
       }
       catch (e) { console.error("[Stashpad] couldn't remove the spawned occurrence", e); res.kept++; }
     }
+    if (res.removedDues.length && !res.kept) unticked.delete(homeKey(src, srcId)); // taken back: there's none to look for
   }
   if (what.archiveDue !== undefined && what.archiveDue !== false) {
     const due = what.archiveDue == null ? "" : String(what.archiveDue);
-    for (const o of await occurrencesFrom(app, src, srcId, ARCHIVED_FROM_KEY)) {
-      if (String(o.fm.due ?? "") !== due) continue; // another occurrence's snapshot
+    const filed = await snapshotsOf(app, src, srcId, due);
+    const again = what.again;
+    if (again?.last && again.n === undefined) again.n = Math.max(0, ...filed.map((s) => s.tick)) || undefined;
+    // A tick whose copy was never filed has none to take back.
+    const tick = again ? again.n ?? -1 : 0;
+    for (const { o, tick: its } of filed) {
+      if (its !== tick) continue; // another occurrence's snapshot
       if (!untouched(o)) { res.kept++; continue; }
       try { await trashVaultFile(app, o.file); res.removedSnapshots++; }
       catch (e) { console.error("[Stashpad] couldn't remove the archive snapshot", e); res.kept++; }

@@ -2,13 +2,14 @@ import { trashVaultFile } from "../trash";
 import { notify } from "../notify";
 import { FuzzySuggestModal, Notice, TFile, moment } from "obsidian";
 import { ROOT_ID, type StashpadId, type TreeNode } from "../types";
-import { buildStashZip, buildFilteredZip, importStashZip, STASH_EXT, type ExportContent } from "../stash-package";
+import { buildStashZip, buildFilteredZip, importStashZip, STASH_EXT, ImportRefused, type ExportContent } from "../stash-package";
 import { argon2Available, encryptStash, resolveStashBytes, STASH_KDF_INFO } from "../stash-crypto";
 import { readLockedZip } from "../locked-group";
 import { UNTRUSTED_CAPS, unzipCapsProblem } from "../zip";
 import { secretIdForStashName } from "../passphrase";
 import { ExportStashModal } from "../modals";
 import { readLockedMeta } from "../encryption-ops";
+import { exportSubpath, exportTarget, isInExportFolder } from "../export-folder";
 import type { StashpadView } from "../view";
 import type StashpadPlugin from "../main";
 
@@ -83,13 +84,7 @@ async function deliverLockedExport(plugin: StashpadPlugin, folder: string, baseN
       encNote = info.strong ? ` (encrypted · ${info.label})` : ` (encrypted · ${info.label} — Argon2id unavailable here, weaker)`;
     }
     const stamp = (moment as unknown as (...a: unknown[]) => { format(f: string): string })().format("YYYYMMDD-HHmmss");
-    // Sanitize the configured export subfolder — reject `..`/absolute segments so a
-    // bad settings value can't escape the folder (consistent with safeVaultFolder).
-    const rawSub = (plugin.settings.exportFolder || "_exports").trim().replace(/^\/+|\/+$/g, "");
-    const exportSub = rawSub.split("/").filter((s) => s && s !== "." && s !== ".." && !/[\\:]/.test(s)).join("/") || "_exports";
-    const exportFolder = `${folder}/${exportSub}`;
-    if (!(await plugin.app.vault.adapter.exists(exportFolder))) await plugin.app.vault.adapter.mkdir(exportFolder);
-    const outBase = `${safeBaseName(baseName)}-${stamp}`;
+    const { folder: exportFolder, base: outBase } = await exportTarget(plugin.app, folder, plugin.settings.exportFolder, `${safeBaseName(baseName)}-${stamp}`, [`.${STASH_EXT}`]);
     const outPath = `${exportFolder}/${outBase}.${STASH_EXT}`;
     await plugin.app.vault.createBinary(outPath, buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer);
     if (remember && password) {
@@ -105,15 +100,27 @@ async function deliverLockedExport(plugin: StashpadPlugin, folder: string, baseN
  *  = OKF). Delegates the actual bundle build to plugin.exportOkf (okf-export.ts). */
 async function runOkfExport(view: StashpadView, roots: TreeNode[], all: TreeNode[], baseName: string, okf: { zip: boolean; targz: boolean }): Promise<void> {
   try {
-    const written = await view.plugin.exportOkf(view.noteFolder, roots.map((r) => r.id), baseName, { zip: okf.zip, targz: okf.targz });
+    const leftOut: string[] = [];
+    const written = await view.plugin.exportOkf(view.noteFolder, roots.map((r) => r.id), baseName, { zip: okf.zip, targz: okf.targz }, leftOut);
     if (!written.length) { new Notice("Nothing exported."); return; }
+    // 0.710.1: the bundle takes this Stashpad's notes; the list shows a nested one's too.
+    const locked = lockedLeftOutWords(view.plugin, view.noteFolder, all) + await view.plugin.notInCopy(view.noteFolder, roots.map((r) => r.id));
     view.plugin.notifications.show({
-      message: `Exported OKF — ${written.length} file${written.length === 1 ? "" : "s"} → \`${view.noteFolder}/${(view.plugin.settings.exportFolder || "_exports")}\``,
-      kind: "success", category: "export", affectedPaths: written, folder: view.noteFolder,
+      message: `Exported OKF — ${written.length} file${written.length === 1 ? "" : "s"} → \`${view.noteFolder}/${exportSubpath(view.plugin.settings.exportFolder)}\`${leftOutWords(leftOut)}${locked}`,
+      kind: leftOut.length || locked ? "warning" : "success", category: "export", affectedPaths: written, folder: view.noteFolder,
       actions: written[0] ? view.actionsForFile(written[0]) : undefined, duration: 0,
     });
     await view.log.append({ type: "stash_export", id: roots[0].id, payload: { okf: true, paths: written, noteCount: all.length, rootIds: roots.map((r) => r.id) } });
   } catch (e) { notify(`OKF export failed: ${(e as Error).message}`); console.error(e); }
+}
+
+/** 0.666.0 (TODO L254): locked notes under the exported ones aren't in an export;
+ *  it didn't say so. "" when there are none. */
+export function lockedLeftOutWords(plugin: StashpadPlugin, folder: string, exported: readonly { id: StashpadId }[]): string {
+  const under = plugin.lockedSubtreesIndex(folder);
+  let n = 0;
+  for (const id of new Set(exported.map((x) => x.id))) for (const e of under.get(id) ?? []) n += Math.max(1, e.count || 0);
+  return n ? `\n${n} locked note${n === 1 ? " isn't" : "s aren't"} in it. Unlock ${n === 1 ? "it" : "them"} first to include ${n === 1 ? "it" : "them"}.` : "";
 }
 
 const leftOutWords = (l: string[]): string => l.length ? `\n${l.length} linked file${l.length === 1 ? " isn't" : "s aren't"} in it. warnings.txt inside the export lists ${l.length === 1 ? "it" : "them"}.` : "";
@@ -140,6 +147,7 @@ async function runExport(view: StashpadView, roots: TreeNode[], all: TreeNode[],
       sourceFolder: view.noteFolder,
     });
     warnIfTooBigToImport(buf);
+    const locked = lockedLeftOutWords(view.plugin, view.noteFolder, all);
     // 0.84.3: wrap the zip in an AES-GCM envelope when a password was set.
     // 0.84.15: surface which KDF was actually used (Argon2id, or the weaker
     // PBKDF2 fallback if Argon2's WASM couldn't run here).
@@ -153,11 +161,7 @@ async function runExport(view: StashpadView, roots: TreeNode[], all: TreeNode[],
         : ` (encrypted · ${info.label} — Argon2id unavailable on this device, this export is weaker)`;
     }
     const stamp = (moment as any)().format("YYYYMMDD-HHmmss");
-    const safe = safeBaseName(baseName);
-    const exportSub = (view.plugin.settings.exportFolder || "_exports").trim().replace(/^\/+|\/+$/g, "");
-    const exportFolder = `${view.noteFolder}/${exportSub}`;
-    await view.ensureFolder(exportFolder);
-    const outBase = `${safe}-${stamp}`;
+    const { folder: exportFolder, base: outBase } = await exportTarget(view.app, view.noteFolder, view.plugin.settings.exportFolder, `${safeBaseName(baseName)}-${stamp}`, [`.${STASH_EXT}`]);
     const outPath = `${exportFolder}/${outBase}.${STASH_EXT}`;
     await view.app.vault.createBinary(outPath, buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer);
     // 0.85.4: optionally remember the passphrase in this vault's secret storage
@@ -175,8 +179,8 @@ async function runExport(view: StashpadView, roots: TreeNode[], all: TreeNode[],
       payload: { path: outPath, noteCount: all.length, rootIds: roots.map((r) => r.id) },
     });
     view.plugin.notifications.show({
-      message: `Exported ${all.length} note${all.length === 1 ? "" : "s"}${encNote} → \`${outPath}\`${leftOutWords(leftOut)}`,
-      kind: leftOut.length || (password && encNote.includes("weaker")) ? "warning" : "success",
+      message: `Exported ${all.length} note${all.length === 1 ? "" : "s"}${encNote} → \`${outPath}\`${leftOutWords(leftOut)}${locked}`,
+      kind: leftOut.length || locked || (password && encNote.includes("weaker")) ? "warning" : "success",
       category: "export",
       affectedPaths: [outPath],
       folder: view.noteFolder,
@@ -212,13 +216,11 @@ async function runPlainZipExport(
     const notes = all.filter((n) => !!n.file).map((n) => ({ file: n.file! }));
     const leftOut: string[] = [];
     const buf = await buildFilteredZip(view.app, notes, content, leftOut);
+    const locked = lockedLeftOutWords(view.plugin, view.noteFolder, all);
 
     const stamp = (moment as any)().format("YYYYMMDD-HHmmss");
-    const safe = safeBaseName(baseName);
-    const exportSub = (view.plugin.settings.exportFolder || "_exports").trim().replace(/^\/+|\/+$/g, "");
-    const exportFolder = `${view.noteFolder}/${exportSub}`;
-    await view.ensureFolder(exportFolder);
-    const outPath = `${exportFolder}/${safe}-${stamp}.zip`;
+    const { folder: exportFolder, base } = await exportTarget(view.app, view.noteFolder, view.plugin.settings.exportFolder, `${safeBaseName(baseName)}-${stamp}`, [".zip"]);
+    const outPath = `${exportFolder}/${base}.zip`;
     await view.app.vault.createBinary(outPath, buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer);
 
     const scope = content === "frontmatter" ? "frontmatter only" : content === "body" ? "body only" : "full notes";
@@ -228,8 +230,8 @@ async function runPlainZipExport(
       payload: { path: outPath, noteCount: notes.length, rootIds: roots.map((r) => r.id), content },
     });
     view.plugin.notifications.show({
-      message: `Exported ${notes.length} note${notes.length === 1 ? "" : "s"} (${scope}, plain .zip) → \`${outPath}\`${leftOutWords(leftOut)}`,
-      kind: leftOut.length ? "warning" : "success",
+      message: `Exported ${notes.length} note${notes.length === 1 ? "" : "s"} (${scope}, plain .zip) → \`${outPath}\`${leftOutWords(leftOut)}${locked}`,
+      kind: leftOut.length || locked ? "warning" : "success",
       category: "export",
       affectedPaths: [outPath],
       folder: view.noteFolder,
@@ -248,16 +250,10 @@ async function runPlainZipExport(
 
 function collectExportRoots(view: StashpadView, node?: TreeNode): TreeNode[] {
   if (node?.file) return [node];
-  if (view.selection.size > 0) {
-    return [...view.selection]
-      .map((id) => view.tree.get(id))
-      .filter((n): n is TreeNode => !!n?.file);
-  }
-  if (view.cursorIdx >= 0 && view.currentChildren[view.cursorIdx]) {
-    return [view.currentChildren[view.cursorIdx]];
-  }
-  const focused = view.tree.get(view.focusId);
-  return focused?.file ? [focused] : [];
+  const picked = view.getActionTargets();
+  if (picked.length) return picked;
+  const focused = view.enclosingNote();
+  return focused ? [focused] : [];
 }
 
 function collectExportSubtree(view: StashpadView, roots: TreeNode[]): TreeNode[] {
@@ -277,6 +273,9 @@ function collectExportSubtree(view: StashpadView, roots: TreeNode[]): TreeNode[]
 export async function cmdImportStash(view: StashpadView): Promise<void> {
   const files = view.app.vault.getFiles().filter((f) => f.extension === STASH_EXT);
   if (files.length === 0) { new Notice("No .stash files found in this vault."); return; }
+  const stashpads = view.plugin.discoverStashpadFolders();
+  const exported = (f: TFile): boolean => isInExportFolder(f.path, view.plugin.settings.exportFolder, stashpads);
+  files.sort((a, b) => Number(exported(a)) - Number(exported(b)));   // your own exports last
   const modal = new (class extends FuzzySuggestModal<TFile> {
     getItems(): TFile[] { return files; }
     getItemText(f: TFile): string { return f.path; }
@@ -303,7 +302,7 @@ async function processStashFileClaimed(view: StashpadView, file: TFile): Promise
     const buf = await resolveStashBytes(view.app, raw, { secretId: secretIdForStashName(file.basename) });
     if (!buf) return; // user cancelled the password prompt — leave the file as-is
     const folder = view.noteFolder;
-    const summary = await importStashZip(view.app, buf, folder, collectExistingIds(view), { stripReserved: true, skipUnchanged: true, claimInto: view.plugin.importService.claimRegistry(folder) });
+    const summary = await importStashZip(view.app, buf, folder, collectExistingIds(view), view.plugin.importService.bundleOptions(file, folder));
     view.tree.rebuild(view.noteFolder);
     view.render();
     await view.log.append({
@@ -319,17 +318,29 @@ async function processStashFileClaimed(view: StashpadView, file: TFile): Promise
     // 0.84.17: if this bundle was parked + a "Remind me later" reminder is
     // pending for it, drop it from the queue so the reminder never resurfaces.
     view.plugin.importService.clearPendingEncrypted(file.path);
+    // 0.660.1 (review low L147): an export is the user's backup. It stays where
+    // it is, whether everything came across or not.
+    const backup = isInExportFolder(file.path, view.plugin.settings.exportFolder, view.plugin.discoverStashpadFolders());
+    if (backup && summary.warnings.length) {
+      const shown = summary.warnings.slice(0, 5).join("; ") + (summary.warnings.length > 5 ? `; and ${summary.warnings.length - 5} more` : "");
+      view.plugin.notifications.show({
+        message: `Imported ${summary.notesWritten} note${summary.notesWritten === 1 ? "" : "s"} from ${file.name}, but ${summary.warnings.length} item${summary.warnings.length === 1 ? "" : "s"} could not be brought in: ${shown}. The export file was kept.`,
+        kind: "warning", category: "import", folder,
+      });
+      return;
+    }
     // Phase 2 review (n) round 1: a partial import keeps the bundle and warns.
     if (summary.warnings.length) {
       await view.plugin.importService.keepPartialImport(file, folder, summary.warnings, summary.notesWritten);
       return;
     }
     // Send the source .stash to trash on success (respects user's deleted-files setting).
-    try { await trashVaultFile(view.app, file); } catch { /* ignore */ }
+    if (!backup) { try { await trashVaultFile(view.app, file); } catch { /* ignore */ } }
     const parts = [`Imported ${summary.notesWritten} note${summary.notesWritten === 1 ? "" : "s"}`];
     if (summary.attachmentsWritten) parts.push(`+ ${summary.attachmentsWritten} attachment${summary.attachmentsWritten === 1 ? "" : "s"}`);
     if (summary.collisionsRenamed) parts.push(`(${summary.collisionsRenamed} id collision${summary.collisionsRenamed === 1 ? "" : "s"} renamed)`);
     if (summary.alreadyPresent) parts.push(`(${summary.alreadyPresent} already here, skipped)`);
+    if (backup) parts.push("· the export file was kept");
     view.plugin.notifications.show({
       message: parts.join(" "),
       kind: "success",
@@ -337,6 +348,7 @@ async function processStashFileClaimed(view: StashpadView, file: TFile): Promise
       folder: view.noteFolder,
     });
   } catch (e) {
+    if (e instanceof ImportRefused) { await view.plugin.importService.sayRefused(file, e); return; }
     view.plugin.notifications.show({
       message: `Stashpad: import failed\nFile: \`${file.name}\`\nError: ${(e as Error).message}\nInspect with the buttons below — rename to .zip to crack it open in an archive tool.`,
       kind: "error",

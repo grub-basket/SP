@@ -10,6 +10,7 @@ import { encodeSecureNote, decodeSecureNote, parseSecureFile, type SecureKey, ty
 import { secureNoteStagingPaths, SecureNoteStore } from "../../src/secure-note-store";
 import { SecureRekeyIO } from "../../src/secure-rekey-io";
 import { rekeyOne } from "../../src/secure-rekey";
+import { RekeyWaits } from "../../src/secure-rekey-waits";
 const assert = (globalThis as any).__assert as (c: boolean, m: string) => void;
 const eq = (globalThis as any).__eq as (a: unknown, b: unknown, m: string) => void;
 
@@ -20,7 +21,9 @@ const note = (id: string, body: string) => ({ header: hdr(id, body), body });
 const P = "Sec/abc123.stashsec";
 const { bak, tmp } = secureNoteStagingPaths(P);
 const OLD = "Sec/_old-key/k1/abc123.stashsec";
-const DAMAGED = "Sec/_old-key/k1/abc123.damaged.stashsec";
+const DAMAGED = "Sec/_old-key/k1/abc123 (conflicted copy, damaged).stashsec";
+/** A file that was already waited for (0.682.0). */
+const READY = { unchanged: async () => true, wait: async () => {}, olderOf: async () => null, done: async () => {}, absent: async () => 0 } as unknown as RekeyWaits;
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const hex = (u: Uint8Array | undefined) => (u ? Buffer.from(u).toString("hex") : "none");
 
@@ -68,7 +71,7 @@ const v2 = await encodeSecureNote(note("abc123", "V2 newest text"), K1);
 {
   const { fs, io } = world();
   fs.set(P, v2.slice(0, 10)); fs.set(tmp, v2.slice()); fs.set(bak, v1.slice());
-  const res = await rekeyOne("Sec", item, K2, io);
+  const res = await rekeyOne("Sec", item, K2, io, READY);
   eq(res.outcome, "restored", "a stand-in, as the store shows it: restored (the damage kept)");
   eq(await bodyAt(fs, P, K2), "V2 newest text", "the note now holds V2, sealed with the new key");
   eq(hex(fs.get(OLD)), hex(v2), "the old copy is the staged V2's own bytes");
@@ -80,7 +83,7 @@ const v2 = await encodeSecureNote(note("abc123", "V2 newest text"), K1);
 {
   const { fs, io } = world();
   fs.set(P, v2.slice(0, v2.length - 40)); fs.set(tmp, v2.slice()); fs.set(bak, v1.slice());
-  const res = await rekeyOne("Sec", item, K2, io);
+  const res = await rekeyOne("Sec", item, K2, io, READY);
   eq(res.outcome, "done", "the version itself: done");
   eq(await bodyAt(fs, P, K2), "V2 newest text", "the note holds V2 on the new key");
   eq(hex(fs.get(OLD)), hex(v2), "the old copy is V2");
@@ -92,7 +95,7 @@ const v2 = await encodeSecureNote(note("abc123", "V2 newest text"), K1);
   const { fs, io } = world();
   const v2new = await encodeSecureNote(note("abc123", "V2 newest text"), { keyId: "k2", dek: K2.dek });
   fs.set(P, v2new.slice(0, 10)); fs.set(tmp, v2new.slice()); fs.set(bak, v1.slice());
-  const res = await rekeyOne("Sec", item, K2, io);
+  const res = await rekeyOne("Sec", item, K2, io, READY);
   eq(res.outcome, "current", "nothing to re-seal");
   eq([hex(fs.get(P)), hex(fs.get(tmp)), hex(fs.get(bak))], [hex(v2new.slice(0, 10)), hex(v2new), hex(v1)], "and nothing is touched: the older backup never replaces it");
   eq(fs.has(OLD), false, "no old copy made");
@@ -103,7 +106,7 @@ const v2 = await encodeSecureNote(note("abc123", "V2 newest text"), K1);
   // No staged copy.
   const { fs, io } = world();
   fs.set(P, v2.slice(0, 10)); fs.set(bak, v1.slice());
-  eq((await rekeyOne("Sec", item, K2, io)).outcome, "restored", "control: no staged copy: re-sealed from the backup");
+  eq((await rekeyOne("Sec", item, K2, io, READY)).outcome, "restored", "control: no staged copy: re-sealed from the backup");
   eq(await bodyAt(fs, P, K2), "V1 older text", "control: holding V1");
   eq(hex(fs.get(DAMAGED)), hex(v2.slice(0, 10)), "control: the damage kept");
 }
@@ -115,7 +118,7 @@ const v2 = await encodeSecureNote(note("abc123", "V2 newest text"), K1);
   // Confirming round 6 (e), 0.648.16: nor the backup: the file names a
   // version after it (another device's, arriving), and the store refuses a
   // save from the backup's version over it. Left for a later run.
-  eq((await rekeyOne("Sec", item, K2, io)).outcome, "changed", "control: a staged copy naming another version doesn't stand in, nor the backup over an arriving version");
+  eq((await rekeyOne("Sec", item, K2, io, new RekeyWaits())).outcome, "changed", "control: a staged copy naming another version doesn't stand in, nor the backup over an arriving version");
   eq([hex(fs.get(P)), hex(fs.get(tmp)), hex(fs.get(bak))], [hex(v3.slice(0, v3.length - 40)), hex(v2), hex(v1)], "control: nothing written");
 }
 {
@@ -123,14 +126,14 @@ const v2 = await encodeSecureNote(note("abc123", "V2 newest text"), K1);
   const { fs, io } = world();
   const other = await encodeSecureNote(note("zzz999", "another note"), K1);
   fs.set(P, v2.slice(0, 10)); fs.set(tmp, other.slice()); fs.set(bak, v1.slice());
-  eq((await rekeyOne("Sec", item, K2, io)).outcome, "restored", "control: another note's staged copy doesn't stand in");
+  eq((await rekeyOne("Sec", item, K2, io, READY)).outcome, "restored", "control: another note's staged copy doesn't stand in");
   eq(await bodyAt(fs, P, K2), "V1 older text", "control: from the backup");
 }
 {
   // A whole file: the staged copy (a stale leftover) plays no part.
   const { fs, io } = world();
   fs.set(P, v1.slice()); fs.set(tmp, v2.slice());
-  eq((await rekeyOne("Sec", item, K2, io)).outcome, "done", "control: a whole file is re-sealed from itself");
+  eq((await rekeyOne("Sec", item, K2, io, READY)).outcome, "done", "control: a whole file is re-sealed from itself");
   eq(await bodyAt(fs, P, K2), "V1 older text", "control: holding its own text");
   assert(!fs.has(DAMAGED), "control: no damaged copy");
 }
@@ -162,10 +165,10 @@ for (const [label, start] of [["cut naming V2", startCutNamingV2], ["cut in the 
     const { fs, o, io } = world();
     start(fs);
     o.killOn = killOn;
-    await rekeyOne("Sec", item, K2, io);
+    await rekeyOne("Sec", item, K2, io, READY);
     eq(await storeBody(fs), "V2 newest text", `${label}, killed at ${at}: the store still shows V2`);
     const w2 = world(); for (const [k, v] of fs) w2.fs.set(k, v);
-    const res2 = await rekeyOne("Sec", item, K2, w2.io);
+    const res2 = await rekeyOne("Sec", item, K2, w2.io, READY);
     assert(["done", "restored", "current"].includes(res2.outcome), `${label}, killed at ${at}: Continue finishes (${res2.outcome})`);
     eq(await storeBody(w2.fs), "V2 newest text", `${label}, killed at ${at}: after Continue the note is V2`);
   }
@@ -174,11 +177,11 @@ for (const [label, start] of [["cut naming V2", startCutNamingV2], ["cut in the 
     const { fs, o, io } = world();
     start(fs);
     o.cutOn = (p, n) => p === P && n === 1;
-    const res = await rekeyOne("Sec", item, K2, io);
+    const res = await rekeyOne("Sec", item, K2, io, READY);
     eq(res.outcome, "failed", `${label}: putting the staged copy in place broke off: failed, tried again later`);
     eq(hex(fs.get(tmp)), hex(v2), `${label}: the staged V2 untouched`);
     eq(await storeBody(fs), "V2 newest text", `${label}: the store still shows V2`);
-    const res2 = await rekeyOne("Sec", item, K2, io);
+    const res2 = await rekeyOne("Sec", item, K2, io, READY);
     assert(res2.outcome === "done" || res2.outcome === "restored", `${label}: the next run finishes`);
     eq(await bodyAt(fs, P, K2), "V2 newest text", `${label}: then the note is V2 on the new key`);
   }
@@ -187,7 +190,7 @@ for (const [label, start] of [["cut naming V2", startCutNamingV2], ["cut in the 
     const { fs, o, io } = world();
     start(fs);
     o.quietCutOn = (p, n) => p === P && n === 1;
-    const res = await rekeyOne("Sec", item, K2, io);
+    const res = await rekeyOne("Sec", item, K2, io, READY);
     eq(res.outcome, "failed", `${label}: the staged copy landing cut short unnoticed by the write: failed (its read-back)`);
     eq(hex(fs.get(tmp)), hex(v2), `${label}: the staged V2 still untouched`);
   }
@@ -196,11 +199,11 @@ for (const [label, start] of [["cut naming V2", startCutNamingV2], ["cut in the 
     const { fs, o, io } = world();
     start(fs);
     o.cutOn = (p, n) => p === P && n === 2;
-    const res = await rekeyOne("Sec", item, K2, io);
+    const res = await rekeyOne("Sec", item, K2, io, READY);
     eq(res.outcome, "failed", `${label}: the re-seal's write broke off: failed`);
     eq(await bodyAt(fs, P, K1), "V2 newest text", `${label}: the note is V2 whole, still on the old key`);
     eq(await storeBody(fs), "V2 newest text", `${label}: the store shows V2`);
-    const res2 = await rekeyOne("Sec", item, K2, io);
+    const res2 = await rekeyOne("Sec", item, K2, io, READY);
     eq(res2.outcome, "done", `${label}: the next run re-seals the whole V2: done`);
     eq(await bodyAt(fs, P, K2), "V2 newest text", `${label}: V2 on the new key`);
     eq([fs.has(tmp), fs.has(bak)], [false, false], `${label}: nothing left`);
@@ -214,7 +217,7 @@ for (const [label, start] of [["cut naming V2", startCutNamingV2], ["cut in the 
   const realRead = io.read.bind(io);
   let swapped = false;
   (io as any).read = async (p: string) => { const r = await realRead(p); if (p === tmp && !swapped) { swapped = true; fs.set(P, v3.slice()); } return r; };
-  const res = await rekeyOne("Sec", item, K2, io);
+  const res = await rekeyOne("Sec", item, K2, io, READY);
   eq(res.outcome, "changed", "a version landing before the staged copy goes in: changed, nothing written over it");
   eq(hex(fs.get(P)), hex(v3), "their V3 stays");
 }
@@ -234,10 +237,10 @@ const saveIdOf = (u: Uint8Array | undefined): string | null => {
   const { fs, io, app } = world();
   const cut = v2.slice(0, v2.length - 40);
   fs.set(P, cut); fs.set(bak, v1.slice());
-  const res = await rekeyOne("Sec", item, K2, io);
+  const res = await rekeyOne("Sec", item, K2, io, new RekeyWaits());
   eq(res.outcome, "changed", "arriving: changed (left for a later run), not restored from the older backup");
   eq([hex(fs.get(P)), hex(fs.get(bak))], [hex(cut), hex(v1)], "arriving: nothing written over it, the backup untouched");
-  eq([fs.has(OLD), fs.has(DAMAGED), fs.has(tmp)], [false, false, false], "arriving: no old copy, no damaged copy, nothing staged");
+  eq([hex(fs.get("Sec/_old-key/k1/abc123 (conflicted copy).stashsec")), fs.has(DAMAGED), fs.has(tmp)], [hex(v1), false, false], "arriving: the older copy kept safe, no damaged copy, nothing staged");
   // The store says the same about this disk state.
   const v1id = saveIdOf(v1)!;
   let code = "ok";
@@ -245,7 +248,7 @@ const saveIdOf = (u: Uint8Array | undefined): string | null => {
   eq(code, "conflict", "arriving: the store refuses a save from V1 over it too");
   // V2 lands whole: the next run re-seals V2.
   fs.set(P, v2.slice());
-  const res2 = await rekeyOne("Sec", item, K2, io);
+  const res2 = await rekeyOne("Sec", item, K2, io, READY);
   eq(res2.outcome, "done", "arrived whole: done");
   eq(await bodyAt(fs, P, K2), "V2 newest text", "arrived whole: V2 on the new key");
 }
@@ -253,7 +256,7 @@ const saveIdOf = (u: Uint8Array | undefined): string | null => {
   // A backup naming the very version the file names is a whole copy of it.
   const { fs, io } = world();
   fs.set(P, v2.slice(0, v2.length - 40)); fs.set(bak, v2.slice());
-  const res = await rekeyOne("Sec", item, K2, io);
+  const res = await rekeyOne("Sec", item, K2, io, READY);
   eq(res.outcome, "restored", "a backup of that same version: re-sealed from it");
   eq(await bodyAt(fs, P, K2), "V2 newest text", "the same version: V2 on the new key");
 }
@@ -261,7 +264,7 @@ const saveIdOf = (u: Uint8Array | undefined): string | null => {
   // Cut before naming any version: the backup as before (a no-version file is the Known case).
   const { fs, io } = world();
   fs.set(P, v2.slice(0, 10)); fs.set(bak, v1.slice());
-  eq((await rekeyOne("Sec", item, K2, io)).outcome, "restored", "no version named: from the backup as before");
+  eq((await rekeyOne("Sec", item, K2, io, READY)).outcome, "restored", "no version named: from the backup as before");
 }
 {
   // This run's own re-seal: the write in place breaks off naming the new
@@ -271,7 +274,7 @@ const saveIdOf = (u: Uint8Array | undefined): string | null => {
   o.cutLen = v1.length - 40;
   o.cutOn = (p, n) => p === P && n === 1;
   o.failOn = (p, n) => p === P && n === 2;
-  const res = await rekeyOne("Sec", item, K2, io);
+  const res = await rekeyOne("Sec", item, K2, io, READY);
   eq(res.outcome, "failed", "own re-seal broken off, not put back: failed");
   const named = saveIdOf(fs.get(P));
   assert(named !== null && named !== saveIdOf(v1), "own re-seal: the file is cut short naming the new bytes' save id");
@@ -280,12 +283,12 @@ const saveIdOf = (u: Uint8Array | undefined): string | null => {
   // After a restart (a new SecureRekeyIO) it's indistinguishable from an
   // arriving version: left (the Known case; saving the note over it heals it).
   const fresh = new SecureRekeyIO(app);
-  eq((await rekeyOne("Sec", item, K2, fresh)).outcome, "changed", "own re-seal after a restart: left, as arriving");
+  eq((await rekeyOne("Sec", item, K2, fresh, new RekeyWaits())).outcome, "changed", "own re-seal after a restart: left, as arriving");
   eq(hex(fs.get(P)), hex(left), "own re-seal after a restart: nothing written");
   // In this run it's ours: re-sealed from the backup (the same text).
   o.cutOn = undefined; o.failOn = undefined;
-  const res2 = await rekeyOne("Sec", item, K2, io);
-  eq(res2.outcome, "restored", "own re-seal this run: re-sealed from the backup");
+  const res2 = await rekeyOne("Sec", item, K2, io, READY);
+  eq(res2.outcome, "done", "own re-seal this run: re-sealed from the backup");
   eq(await bodyAt(fs, P, K2), "V1 older text", "own re-seal this run: V1's text on the new key");
   eq(fs.has(bak), false, "own re-seal this run: nothing left");
 }
@@ -296,12 +299,73 @@ const saveIdOf = (u: Uint8Array | undefined): string | null => {
   o.cutLen = v1.length - 40;
   o.cutOn = (p, n) => p === P && n === 1;
   o.failOn = (p, n) => p === P && n === 2;
-  await rekeyOne("Sec", item, K2, io);
+  await rekeyOne("Sec", item, K2, io, READY);
   o.cutOn = undefined; o.failOn = undefined;
   const theirs = await encodeSecureNote(note("abc123", "V3 from another device"), K2);
   const cut3 = theirs.slice(0, theirs.length - 40);
   fs.set(P, cut3);
-  eq((await rekeyOne("Sec", item, K2, io)).outcome, "changed", "a different version arriving after our broken-off write: left");
+  eq((await rekeyOne("Sec", item, K2, io, new RekeyWaits())).outcome, "changed", "a different version arriving after our broken-off write: left");
   eq(hex(fs.get(P)), hex(cut3), "theirs not written over");
 }
 
+
+// ---- 0.661.1 (review lows, batch A6) ----
+{
+  // The staged copy that stands in is sealed with a key this device lacks: kept.
+  const { fs, io } = world();
+  const v3 = await encodeSecureNote(note("abc123", "V3, another device's key"), { keyId: "k3", dek: new Uint8Array(32).fill(4) });
+  fs.set(P, v3.slice(0, 10)); fs.set(tmp, v3.slice()); fs.set(bak, v1.slice());
+  eq((await rekeyOne("Sec", item, K2, io, READY)).outcome, "other-key", "left for the other key");
+  eq([hex(fs.get(P)), hex(fs.get(tmp)), hex(fs.get(bak))], [hex(v3.slice(0, 10)), hex(v3), hex(v1)], "nothing is touched");
+}
+{
+  // A newer version being written over the old one without emptying it first.
+  const { fs, io } = world();
+  const half = new Uint8Array(v2.length + 9); half.set(v2);
+  fs.set(P, half.slice()); fs.set(bak, v1.slice());
+  eq((await rekeyOne("Sec", item, K2, io, new RekeyWaits())).outcome, "changed", "half-rewritten: still arriving, not restored from the backup");
+  eq(hex(fs.get(P)), hex(half), "and left alone");
+}
+for (const what of ["another version lands", "the note is deleted"] as const) {
+  const { fs, io, app } = world();
+  fs.set(P, v1.slice());
+  const a = app.vault.adapter; const write = a.writeBinary;
+  a.writeBinary = async (p: string, d: ArrayBuffer) => { await write(p, d); if (p === bak) { if (what === "the note is deleted") fs.delete(P); else fs.set(P, v2.slice()); } };
+  eq((await rekeyOne("Sec", item, K2, io, READY)).outcome, "failed", `${what} during the staging: left for the next run`);
+  eq(hex(fs.get(P)), what === "the note is deleted" ? "none" : hex(v2), `${what}: what's there now stays`);
+  eq([fs.has(tmp), fs.has(bak), hex(fs.get(OLD))], [false, false, hex(v1)], `${what}: nothing left next to it; the old copy is kept`);
+}
+for (const when of ["during the staging", "right after the write"] as const) {
+  // 0.661.2: only the beginning of another version has landed.
+  const { fs, io, app } = world();
+  fs.set(P, v1.slice());
+  const part = v2.slice(0, v2.length - 20);
+  const a = app.vault.adapter; const write = a.writeBinary; let once = false;
+  a.writeBinary = async (p: string, d: ArrayBuffer) => { await write(p, d); if (!once && p === (when === "during the staging" ? bak : P)) { once = true; fs.set(P, part.slice()); } };
+  eq((await rekeyOne("Sec", item, K2, io, READY)).outcome, "failed", `half a version ${when}: left for the next run`);
+  eq([hex(fs.get(P)), hex(fs.get(bak))], [hex(part), hex(v1)], `${when}: it's left to finish, and the backup stays for reads`);
+}
+{
+  // 0.661.2: the staged copy is in a newer format.
+  const { fs, io } = world();
+  const newer = v2.slice(); newer[8] = 2;
+  fs.set(P, v2.slice(0, 5)); fs.set(tmp, newer.slice()); fs.set(bak, v1.slice());
+  eq((await rekeyOne("Sec", item, K2, io, READY)).outcome, "damaged", "left as it is");
+  eq([hex(fs.get(tmp)), hex(fs.get(P))], [hex(newer), hex(v2.slice(0, 5))], "the newer copy is not staged over");
+}
+{
+  // 0.661.3: re-sealed from the backup; the rest of the very version the file was cut from lands after our write.
+  const { fs, io, app } = world();
+  fs.set(P, v1.slice(0, v1.length - 20)); fs.set(bak, v1.slice());
+  const a = app.vault.adapter; const write = a.writeBinary; let once = false;
+  a.writeBinary = async (p: string, d: ArrayBuffer) => { await write(p, d); if (!once && p === P) { once = true; fs.set(P, v1.slice()); } };
+  eq((await rekeyOne("Sec", item, K2, io, READY)).outcome, "failed", "left for the next run");
+  eq(hex(fs.get(P)), hex(v1), "the whole version stays");
+}
+{
+  // 0.661.3: a backup under the replaced key, next to a note already on the current one.
+  const { fs, io } = world();
+  fs.set(P, (await encodeSecureNote(note("abc123", "V3"), { keyId: K2.keyId, dek: K2.dek })).slice()); fs.set(bak, v1.slice());
+  eq((await rekeyOne("Sec", item, K2, io, READY)).outcome, "current", "nothing to re-seal");
+  eq([fs.has(bak), hex(fs.get(OLD))], [false, hex(v1)], "the backup joined the old copies");
+}

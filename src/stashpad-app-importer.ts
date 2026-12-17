@@ -8,7 +8,7 @@
  *  Background, palette table and field caveats: docs/stashpad-app-import-plan.md.
  *  Stays Obsidian-free so it can be reasoned about (and tested) on its own.
  */
-import { BUILTIN_COLOR_NAMES, type ImportNote } from "./text-importer";
+import { BUILTIN_COLOR_NAMES, CHECKBOX_START, type ImportNote } from "./text-importer";
 import { expandShortcodes } from "./emoji-shortcodes";
 
 /** The desktop app stored colour as an integer 0-9. Index = that colorCode.
@@ -62,9 +62,6 @@ export const APP_COLOR_BY_CODE: ReadonlyArray<{ appName: string; hex: string | n
 export const APP_ROOTS = ["HOME", "TODOS", "SHARE_ROOT", "SHARED_STASHES", "ORPHAN", "TRASH", "SIDEBAR", "NOTES_FOOTER"] as const;
 export type AppRoot = (typeof APP_ROOTS)[number] | string;
 
-/** Roots imported unless the user says otherwise. TRASH is deliberately out:
- *  nothing is soft-deleted in the source, so Trash is only tree membership, and
- *  importing it would silently resurrect deleted notes. */
 /** Everything, by default. Earlier this omitted TRASH/SIDEBAR/NOTES_FOOTER on
  *  the grounds that Trash was deleted material - but a rescue from a dead app
  *  should default to leaving nothing behind, and silently skipping thousands of
@@ -267,9 +264,32 @@ function tagsFor(n: RawNote, root: string, colorName: string | null): string[] {
  *  carrying an id and a children array). Used to tell notes.json apart from the
  *  helper files when several are dropped at once. */
 export function looksLikeNotesJson(value: unknown): boolean {
-  if (!Array.isArray(value) || value.length === 0) return false;
-  const first = value[0] as Record<string, unknown>;
+  if (!Array.isArray(value)) return false;
+  const first = value.find((v) => !!v && typeof v === "object") as Record<string, unknown> | undefined;
   return !!first && typeof first.id === "string" && Array.isArray(first.children);
+}
+
+/** 0.666.2 (review lows L252): one record of the file, with its lists and text
+ *  in the shape the code below reads, or null when it isn't a note. One damaged
+ *  record refused the whole file. */
+function readRecord(v: unknown): RawNote | null {
+  const n = v as RawNote | null;
+  if (!n || typeof n !== "object" || typeof n.id !== "string" || !n.id) return null;
+  const list = <T>(x: T[] | undefined, ok: (item: T) => boolean): T[] => Array.isArray(x) ? x.filter(ok) : [];
+  return {
+    ...n,
+    text: typeof n.text === "string" ? n.text : "",
+    children: list(n.children, (c) => typeof c === "string"),
+    parents: list(n.parents, (p) => !!p && typeof p.id === "string"),
+    attachments: list(n.attachments, (a) => !!a && typeof a === "object"),
+  };
+}
+
+/** The body of a note that was done in the app, as a ticked task. A note that
+ *  starts with its own checkbox has that one ticked: with a second one in front
+ *  it would read "[x] [ ] text". 0.666.2 (review lows L251): it came in open. */
+export function doneBody(body: string): string {
+  return CHECKBOX_START.test(body) ? body.replace(/\[[ xX]?\]/, "[x]") : `[x] ${body}`;
 }
 
 /** Build the create-list from a parsed notes.json.
@@ -283,6 +303,8 @@ export function buildAppImport(
   opts: AppImportOptions,
   /** Stashpad ids already present in the destination folder — the re-run guard. */
   existingSourceIds: ReadonlySet<string> = new Set<string>(),
+  /** Those of them that are archived or in the trash: nothing can go under them. */
+  awaySourceIds: ReadonlySet<string> = new Set<string>(),
 ): AppImportResult {
   const warnings: string[] = [];
   if (!Array.isArray(raw)) {
@@ -293,9 +315,11 @@ export function buildAppImport(
     };
   }
 
-  const all = raw as RawNote[];
+  const all = raw.map(readRecord).filter((n): n is RawNote => !!n);
+  const damaged = raw.length - all.length;
+  if (damaged) warnings.push(`${damaged} damaged ${damaged === 1 ? "entry isn't a note and was" : "entries aren't notes and were"} skipped.`);
   const byId = new Map<string, RawNote>();
-  for (const n of all) if (n && typeof n.id === "string") byId.set(n.id, n);
+  for (const n of all) byId.set(n.id, n);
 
   const wanted = new Set(opts.roots);
   let duplicateChildRefs = 0;
@@ -416,16 +440,19 @@ export function buildAppImport(
     // TRASH or TODOS was silently dropped and could not be recovered by
     // re-importing, because the guard matches on stashpadAppId and a stand-in
     // has none. 7 real notes were lost this way on a 12,868-note archive.
+    const label = meta.blurb ? `${meta.title}\n\n${meta.blurb}` : meta.title;
     if (real) {
       const idx = push(real, null, 1);
       notes[idx].sectionRoot = rootKind;
+      // 0.666.2: one without text of its own came in as "Untitled".
+      if (!notes[idx].body.trim()) notes[idx].body = label;
       queued.add(real.id);
       sectionIndex.set(rootKind, idx);
       return idx;
     }
 
     notes.push({
-      body: meta.blurb ? `${meta.title}\n\n${meta.blurb}` : meta.title,
+      body: label,
       level: 1,
       parentIndex: null,
       color: hex,
@@ -450,12 +477,24 @@ export function buildAppImport(
     return idx;
   };
 
-  for (const root of all) {
-    if (!root || isChild.has(root.id)) continue;
+  /** Everything reached from a root, also from one that isn't wanted. */
+  const reached = new Set<string>();
+  const reach = (id: string): void => {
+    const stack = [id];
+    while (stack.length) {
+      const at = stack.pop()!;
+      if (reached.has(at)) continue;
+      reached.add(at);
+      stack.push(...(byId.get(at)?.children ?? []));
+    }
+  };
+
+  const importRoot = (root: RawNote): void => {
     const rootKind = root.root ?? (root.specialType ?? "HOME");
+    reach(root.id);
     if (!wanted.has(rootKind)) {
       skippedRoot++;
-      continue;
+      return;
     }
 
     // A structural container is a scaffold, not content — import its children.
@@ -469,6 +508,11 @@ export function buildAppImport(
     const host = sectionParent(rootKind, structural ? root : undefined);
     const startLevel = host === null ? 1 : 2;
     if (structural) {
+      // 0.666.2 (review lows L310): no section note, so what was written in the
+      // container comes in as a note of its own.
+      if (host === null && (root.text ?? "").trim()) { queued.add(root.id); push(root, null, 1); }
+      // 0.677.3: a second container of one kind: its text comes in under the section.
+      else if (host !== null && notes[host].sourceId !== root.id && (root.text ?? "").trim()) { queued.add(root.id); push(root, host, startLevel); }
       for (const c of root.children ?? []) queue.push({ id: c, parentIndex: host, level: startLevel });
     } else {
       // A detached root IS a real note, and the thing the user could not find.
@@ -486,6 +530,29 @@ export function buildAppImport(
         if (!queued.has(c)) queue.push({ id: c, parentIndex: idx, level: item.level + 1 });
       }
     }
+  };
+  // 0.677.2: the app's own section notes first. A detached note of the same kind
+  // listed before one made a stand-in section, and the real one's text was dropped.
+  const roots = all.filter((n) => !isChild.has(n.id));
+  for (const root of [...roots.filter((n) => n.specialType), ...roots.filter((n) => !n.specialType)]) importRoot(root);
+
+  // 0.666.2 (review lows L309): notes that are each other's parents hang under
+  // no root, and were left out without a word. The loop is opened at one of
+  // them, which then holds the rest.
+  const listedBy = new Map<string, string>();
+  for (const n of all) for (const c of n.children ?? []) if (!listedBy.has(c)) listedBy.set(c, n.id);
+  let loops = 0;
+  for (const n of all) {
+    if (reached.has(n.id)) continue;
+    let at = n.id;   // up to a note of the loop itself, which may be further up
+    const seen = new Set<string>();
+    while (!seen.has(at)) { seen.add(at); at = listedBy.get(at) ?? at; }
+    const before = notes.length;
+    importRoot(byId.get(at)!);
+    if (notes.length > before) loops++;
+  }
+  if (loops) {
+    warnings.push(`${loops === 1 ? "A group of notes was" : `${loops} groups of notes were`} filed in a circle (each inside another), out of reach in the app. They're included, with one note of the circle at the top.`);
   }
 
   // ---- re-run guard -------------------------------------------------------
@@ -497,7 +564,7 @@ export function buildAppImport(
   if (opts.skipAlreadyImported && existingSourceIds.size) {
     // Phase 2 review (n) round 1: a section root (the app's own HOME / TRASH /
     // TODOS note) is KEPT even when its id is already here. The importer then
-    // reuses the existing section note (existingSectionParents) instead of
+    // reuses the existing section note (AppImports.sections) instead of
     // making a new one; dropping it sent every new child of that section to
     // the top level, so a note deleted in the app landed in Home.
     const existing = notes.map((n) => !n.synthetic && existingSourceIds.has(n.sourceId));
@@ -515,7 +582,8 @@ export function buildAppImport(
         while (cur !== null && !guard.has(cur)) {
           guard.add(cur);
           if (keep[cur]) return cur;
-          if (existing[cur]) { viaExisting[self] = notes[cur].sourceId; return null; }
+          // 0.666.2 (review lows L105, L183): not under an archived note; on up.
+          if (existing[cur] && !awaySourceIds.has(notes[cur].sourceId)) { viaExisting[self] = notes[cur].sourceId; return null; }
           cur = notes[cur].parentIndex;
         }
         return null;
@@ -593,7 +661,7 @@ export function buildAppImport(
     notes,
     byRoot,
     stats: {
-      totalInFile: all.length,
+      totalInFile: raw.length,
       selected: notes.filter((n) => !n.synthetic).length,
       syntheticParents: notes.filter((n) => n.synthetic).length,
       skippedRoot,

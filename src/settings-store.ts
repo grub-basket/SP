@@ -107,6 +107,8 @@ export interface AdoptionReport {
   adopted: Record<string, string[]>;
   /** True when anything at all was adopted. */
   any: boolean;
+  /** 0.693.1: files whose change isn't on disk: they couldn't be read or written. */
+  unsaved?: string[];
 }
 
 export class SettingsStore {
@@ -471,9 +473,14 @@ export class SettingsStore {
     try { if (await a.exists(tmp)) await a.remove(tmp); } catch { /* best-effort */ }
   }
 
+  /** 0.685.1 (L249): `composerDrafts` as data.json may hold them (protected
+   *  folders' encrypted). */
+  sealDrafts: ((drafts: unknown) => Promise<unknown>) | null = null;
+
   /** 0.349.0: atomically write the data.json-owned core (replaces the plugin's
    *  non-atomic saveData for the settings blob). */
   async saveCore(core: Bag): Promise<void> {
+    if (this.sealDrafts) core = { ...core, composerDrafts: await this.sealDrafts(core.composerDrafts) }; // 0.685.1: here, so no writer of data.json can skip it
     const seen = this.sync.stamp("data.json");
     const body = JSON.stringify({ ...core, [SEEN_KEY]: seen });
     // 0.600.2: remembered BEFORE the write. The vault modify event for this very
@@ -720,14 +727,19 @@ export class SettingsStore {
    *  the collision-protected guardedSave in main.ts). Files whose contents didn't
    *  change are skipped entirely; concurrent edits we'd otherwise clobber are adopted. */
   async saveSplit(settings: Bag): Promise<AdoptionReport> {
-    const report: AdoptionReport = { adopted: {}, any: false };
+    const report: AdoptionReport = { adopted: {}, any: false, unsaved: [] };
+    const dirty = (file: string, keys: readonly string[]): boolean => this.sync.isBehind(file) || keys.some((k) => JSON.stringify(settings[k]) !== this.baseline[k]);
 
     for (const [file, keys] of this.activeFiles()) {
       const isConfig = file in CONFIG_FILES;
       const r = await this.readFile(this.pathFor(file));
       // 0.653.54: can't tell what's in it, so don't write over it. Our change
-      // stays unsaved and goes with the next save.
-      if (r.state === "unreadable") { console.warn(`[Stashpad] ${file} can't be read; not saving it now.`); continue; }
+      // stays unsaved and goes with a later save.
+      if (r.state === "unreadable") {
+        console.warn(`[Stashpad] ${file} can't be read; not saving it now.`);
+        if (dirty(file, keys)) report.unsaved?.push(file);
+        continue;
+      }
       if (r.state === "damaged") {
         // A config file never seen whole is left alone (loadAll said so).
         // Otherwise memory holds the good contents and ours may replace it.
@@ -746,6 +758,7 @@ export class SettingsStore {
           const theirs = JSON.stringify(disk[k]), was = this.baseline[k];
           if (theirs === was) continue;
           if (JSON.stringify(settings[k]) !== was) {
+            this.baseline[k] = theirs; // looked at: ours is a change to this now, also when the write below fails
             // 0.653.56: changed on both sides: item by item.
             if (!LIST_KEYS.has(k)) continue;
             const both = mergeSetting(was === undefined ? undefined : JSON.parse(was), settings[k], disk[k], "ours");
@@ -773,7 +786,7 @@ export class SettingsStore {
       if (isConfig && !(await this.sentinelPresent(this.configFolder))) continue;
       // Nothing of ours to persist for this domain → don't touch the file at all.
       // (After the awaits above, so a change made during them goes along.)
-      if (!this.sync.isBehind(file) && !keys.some((k) => JSON.stringify(settings[k]) !== this.baseline[k])) continue;
+      if (!dirty(file, keys)) continue;
 
       const payload = SettingsStore.pick(settings, keys);
       if (Object.keys(payload).length === 0) continue; // never write an empty domain over a populated one
@@ -782,7 +795,9 @@ export class SettingsStore {
       // the write: a change made meanwhile counted as saved, and the save after
       // it took the older value back from the file (0.600.3, for these files).
       const written = keys.map((k) => [k, JSON.stringify(settings[k])] as const);
-      await this.writeSplit(file, payload, rev);
+      // One that can't be written doesn't keep the next ones from being saved.
+      try { await this.writeSplit(file, payload, rev); }
+      catch (e) { console.warn(`[Stashpad] couldn't save ${file}`, e); report.unsaved?.push(file); continue; }
       this.revs.set(file, rev);
       this.unseen.delete(file);
       for (const [k, v] of written) this.baseline[k] = v;
@@ -814,10 +829,26 @@ export class SettingsStore {
    *  watcher tell "another device wrote this" from "our own write landing". */
   savedJson(key: string): string | undefined { return this.baseline[key]; }
 
+  /** 0.693.8: the caller read `key` in data.json and dealt with it: this is what
+   *  the file holds now. Without it, setting an adopted value back to what it was
+   *  looked like no change at all and wasn't written (coreDirty). */
+  fileHolds(key: string, json: string | undefined): void { this.baseline[key] = json; }
+
+  /** 0.693.1 (T3216): what the files hold for each of these settings, for the
+   *  next save to tell an edit here from one elsewhere. After a save, this and
+   *  never the live settings or what they were when it began: either can differ
+   *  from what was written, and then our own write looks like another device's. */
+  savedAll(settings: Bag): Record<string, string | undefined> {
+    return Object.fromEntries(Object.keys(settings).filter((k) => k !== "settingsRev").map((k) => [k, this.baseline[k]]));
+  }
+
   /** Re-baseline the data.json-owned keys after the caller writes them. */
   markCoreSaved(settings: Bag): void {
-    const moved = new Set(MOVED_KEYS);
-    this.snapshotKeys(settings, Object.keys(settings).filter((k) => !moved.has(k)));
+    const moved = this.movedKeys();
+    // 0.693.1: one that isn't in the file any more has nothing saved. (Its old
+    // value here made every later save count as a change.)
+    for (const k of Object.keys(this.baseline)) if (!moved.has(k) && settings[k] === undefined) delete this.baseline[k];
+    this.snapshotKeys(settings, Object.keys(settings).filter((k) => !MOVED_KEYS.includes(k)));
   }
 
   /** An outside writer (other window / synced device) touched one of our files:

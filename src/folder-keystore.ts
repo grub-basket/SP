@@ -1,6 +1,7 @@
 import type { App } from "obsidian";
 import { encryptStash, decryptStash, type StashKdf } from "./stash-crypto";
 import { newId } from "./id-service";
+import { checkKeyFile, countedRev, MAX_REV, nextLine, nextRev, signKeyFile, type KeySigner } from "./key-file-seal";
 
 /** Per-folder key file (`<folder>/.stashkey`) — the decentralized replacement for
  *  the central `.stashpad/keys.json`. Each encrypted folder owns one; it holds the
@@ -242,7 +243,8 @@ export interface StashKey {
    *  written before 0.615.0. */
   updatedAt?: string;
   /** 0.615.0: revision, one higher than every key file on disk at write time.
-   *  Decides which of `.stashkey` and its visible copy is newer without trusting
+   *  0.683.0: the writing device's clock in ms, always higher than those files
+   *  (key-file-seal.ts). Decides which of `.stashkey` and its visible copy is newer without trusting
    *  device clocks: a change made on another device is always built on the file
    *  it read there, so it carries a higher number. Absent (= 0) before 0.615.0. */
   rev?: number;
@@ -265,6 +267,11 @@ export interface StashKey {
    *  id, that key's id and `previousKeys` (secure-key-replace.ts
    *  checkReplaceProof). Proves the maker had the old key. */
   proof?: string;
+  /** 0.683.0: the numbers (`rev`) this file was built on, newest last, and its
+   *  signature under the folder's key (key-file-seal.ts). Read only through
+   *  lineOf() and checkKeyFile(). */
+  line?: number[];
+  sig?: string;
 }
 
 /** 0.635.0: one older folder key inside a replacement key file. */
@@ -295,7 +302,23 @@ function sameKeyBody(a: StashKey, b: StashKey): boolean {
 }
 
 export function keyRev(sk: StashKey): number {
-  return typeof sk.rev === "number" && Number.isFinite(sk.rev) && sk.rev > 0 ? Math.floor(sk.rev) : 0;
+  return typeof sk.rev === "number" && Number.isFinite(sk.rev) && sk.rev > 0 && sk.rev <= MAX_REV ? Math.floor(sk.rev) : 0;
+}
+
+/** 0.683.0: is `a` a later file of the same key than `b`? By number, then date,
+ *  then content, so every device picks the same one of two changes that got the
+ *  same number (before 0.683.0). False both ways only when they say the same. */
+export function laterFile(a: StashKey, b: StashKey): boolean {
+  // 0.683.3: a signed file is later than an unsigned one, whatever their numbers:
+  // nothing takes the signature off again, except someone altering the file.
+  const sa = a.sig !== undefined, sb = b.sig !== undefined;
+  if (sa !== sb) return sa;
+  const ra = keyRev(a), rb = keyRev(b);
+  if (ra !== rb) return ra > rb;
+  const ta = keyStamp(a), tb = keyStamp(b);
+  if (ta !== tb) return ta > tb;
+  const body = (k: StashKey): string => JSON.stringify([k.slots, k.replaces ?? [], k.previousKeys ?? [], k.proof ?? null, k.line ?? [], k.sig ?? null]);
+  return body(a) > body(b);
 }
 
 /** 0.633.0: how many replaced key ids a key file keeps (the newest ones). */
@@ -334,11 +357,10 @@ export function supersedes(newer: StashKey, older: StashKey | string): boolean {
 }
 
 /** Confirming round 4 (g), 0.648.14 (pure, for tests): `newer` is a later key
- *  file than `older`: a key that replaced it, or a strictly higher revision of
- *  the same key. Equal revisions are never "newer" (two offline changes at the
- *  same revision are left to pickKeyFile's tie-break). */
+ *  file than `older`: a key that replaced it, or a later file of the same key
+ *  (laterFile). */
 export function newerKeyFile(newer: StashKey, older: StashKey): boolean {
-  return supersedes(newer, older) || (newer.keyId === older.keyId && keyRev(newer) > keyRev(older));
+  return supersedes(newer, older) || (newer.keyId === older.keyId && laterFile(newer, older));
 }
 
 /** 0.633.0: the `replaces` line for a key that replaces `old`: everything `old`
@@ -372,7 +394,7 @@ export function shouldReloadKey(now: StashKey, disk: StashKey, changedMeanwhile:
   if (JSON.stringify(disk) === JSON.stringify(now)) return false;
   if (isStepBack(now, disk) && copyMidSync) return false;
   const sameKey = disk.keyId === now.keyId;
-  const forward = (sameKey && keyRev(disk) > keyRev(now)) || supersedes(disk, now);
+  const forward = (sameKey && laterFile(disk, now)) || supersedes(disk, now);
   if (changedMeanwhile && !forward) return false;
   return true;
 }
@@ -386,7 +408,7 @@ export function shouldReloadKey(now: StashKey, disk: StashKey, changedMeanwhile:
  *  and the whole-index publish after a walk or the registry fast path. */
 export function isStepBack(loaded: StashKey, fromDisk: StashKey): boolean {
   if (supersedes(loaded, fromDisk)) return true;
-  return loaded.keyId === fromDisk.keyId && keyRev(fromDisk) < keyRev(loaded);
+  return loaded.keyId === fromDisk.keyId && laterFile(loaded, fromDisk);
 }
 
 /** When a key file was last written: `updatedAt`, else the newest slot or
@@ -404,7 +426,7 @@ export function keyStamp(sk: StashKey): string {
  *  - different keyIds → the one that replaced the other (0.633.0: Replace key
  *    on another device reaches this one only as the visible copy), else the
  *    primary (two unrelated keys; never mix them up);
- *  - otherwise the higher revision, then the later stamp, the primary on a tie. */
+ *  - otherwise the later file (laterFile), the primary when they're the same. */
 export function pickKeyFile(primary: StashKey | null, copy: StashKey | null): { sk: StashKey; from: "primary" | "copy" } | null {
   if (primary && !copy) return { sk: primary, from: "primary" };
   if (copy && !primary) return { sk: copy, from: "copy" };
@@ -413,9 +435,7 @@ export function pickKeyFile(primary: StashKey | null, copy: StashKey | null): { 
     if (supersedes(copy, primary)) return { sk: copy, from: "copy" };
     return { sk: primary, from: "primary" };
   }
-  const rp = keyRev(primary), rc = keyRev(copy);
-  if (rc !== rp) return rc > rp ? { sk: copy, from: "copy" } : { sk: primary, from: "primary" };
-  return keyStamp(copy) > keyStamp(primary) ? { sk: copy, from: "copy" } : { sk: primary, from: "primary" };
+  return laterFile(copy, primary) ? { sk: copy, from: "copy" } : { sk: primary, from: "primary" };
 }
 
 /** A copy that this device has seen unreadable (the same bytes) for this long
@@ -436,7 +456,7 @@ function unb64(s: string): Uint8Array {
 }
 const iso = (): string => new Date().toISOString();
 /** 0.633.0: a cheap fingerprint (FNV-1a) to tell one unreadable copy from the next. */
-function fnv1a(s: string): string {
+export function fnv1a(s: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
   return (h >>> 0).toString(16);
@@ -445,7 +465,7 @@ function fnv1a(s: string): string {
 export class FolderKeystore {
   /** `clock` (0.633.0): this session's monotonic clock, for copyLooksMidSync;
    *  tests pass their own. */
-  constructor(private app: App, private clock: () => number = () => performance.now()) {}
+  constructor(private app: App, private clock: () => number = () => performance.now(), private wall: () => number = () => Date.now()) {}
   private get a() { return this.app.vault.adapter; }
 
   /** 0.615.0: one key operation per folder at a time. write() and ensureCopy()
@@ -495,6 +515,9 @@ export class FolderKeystore {
       return j;
     } catch { return null; }
   }
+
+  /** 0.708.0: a key file kept under another name (Replace key's parked one). */
+  readAt(path: string): Promise<StashKey | null> { return this.readPath(path); }
 
   /** Read a folder's key: `.stashkey` and its visible copy, whichever is newer
    *  (see pickKeyFile). Never throws — null when neither is present and valid.
@@ -582,7 +605,11 @@ export class FolderKeystore {
    *  3. Verify by reading back and comparing bytes, both for the temp and for the
    *     final file. A silently truncated write is the failure mode that matters here,
    *     and only a compare catches it. */
-  async write(folder: string, sk: StashKey): Promise<void> {
+  /** Returns the key file as written (0.669.6): the caller loads THAT, not `sk`,
+   *  whose revision is one behind: an older file put back then looked as new. */
+  /** `signer` (0.683.0): the folder's key, to sign the file with; null when
+   *  there is none at hand (the file is then written without a signature). */
+  async write(folder: string, sk: StashKey, signer: KeySigner | null): Promise<StashKey> {
     return this.withLock(folder, async () => {
       const path = this.keyPath(folder);
       // 0.615.0: number this write above every key file on disk for this key, so
@@ -614,12 +641,24 @@ export class FolderKeystore {
           if (supersedes(copy, sk)) throw unwritten("This folder's key was replaced. Nothing was changed.");
         }
       }
-      const rev = Math.max(
-        keyRev(sk),
-        primary && primary.keyId === sk.keyId ? keyRev(primary) : 0,
-        copy && copy.keyId === sk.keyId ? keyRev(copy) : 0,
-      ) + 1;
-      const body = JSON.stringify({ ...sk, rev, updatedAt: iso() }, null, 2);
+      // 0.683.0: a file on disk with a forged number doesn't count.
+      const now = this.wall();
+      const on = [keyRev(sk)];
+      for (const f of [primary, copy]) {
+        if (f && f.keyId === sk.keyId) on.push(countedRev(keyRev(f), signer ? await checkKeyFile(f, signer) : "none", now));
+      }
+      // 0.683.3: an unsigned one (an old key list converted) says nothing about
+      // when it was changed, so it isn't numbered by the clock.
+      const next: StashKey = signer
+        ? { ...sk, rev: nextRev(on, now), updatedAt: new Date(now).toISOString(), line: nextLine(sk, keyRev(sk)) }
+        : { ...sk, rev: Math.max(0, ...on) + 1, updatedAt: new Date(now).toISOString() };
+      delete next.sig;
+      if (signer) next.sig = await signKeyFile(next, signer); else delete next.line;
+      const body = JSON.stringify(next, null, 2);
+      // 0.669.5: made here, as good as opened. Before the write: one that throws
+      // can still have landed.
+      const written = JSON.parse(body) as StashKey;
+      this.markOpened(written);
       await this.writeAtomic(path, `${path}.tmp`, `${path}.bak`, body);
       // 0.615.0: then the visible copy, with the SAME bytes. Its failure never
       // fails the write: the primary is on disk and verified, which is everything
@@ -630,9 +669,10 @@ export class FolderKeystore {
       // stay in the hidden `.stashkey`, which Obsidian Sync never carries.
       if (copy && copy.keyId !== sk.keyId && !supersedes(sk, copy)) {
         console.warn(`[Stashpad] ${this.copyPath(folder)} holds a different key than the one just written; left it alone.`);
-        return;
+        return written;
       }
       await this.writeCopy(folder, body);
+      return written;
     });
   }
 
@@ -668,7 +708,8 @@ export class FolderKeystore {
    *  newer than `.stashkey` (a key that replaced it, or a later revision of
    *  it: a device that took a Replace key from the copy keeps its old hidden
    *  file), a missing or damaged copy is NOT created or repaired from
-   *  `.stashkey`, since that would send the replaced key to every device. */
+   *  `.stashkey`, since that would send the replaced key to every device.
+   *  0.669.5: it only ever goes out itself when it was opened here (wasOpened). */
   async ensureCopy(folder: string, opts: { upgradeOnly?: boolean; loaded?: StashKey | null; retired?: ReadonlySet<string> } = {}): Promise<"created" | "repaired" | "upgraded" | "current" | "skipped" | "waiting"> {
     return this.withLock(folder, async () => {
       const primaryPath = this.keyPath(folder);
@@ -682,12 +723,13 @@ export class FolderKeystore {
         primary = this.validate(j) ? j : null;
       } catch { return "skipped"; }
       if (!primary) return "skipped";          // never spread an unreadable key
+      if (this.unsureFiles.has(JSON.stringify(primary))) return "skipped";   // 0.683.2: nor one whose signature is wrong
       const loaded = opts.loaded ?? null;
       // Confirming round 3 (g), 0.648.12: also a key this device has retired
       // (it opened a key that replaced it): at start, with no readable copy,
       // the loaded key IS the stale `.stashkey`, so `loaded` can't tell.
       const newerLoaded = !!loaded && (supersedes(loaded, primary)
-        || (loaded.keyId === primary.keyId && keyRev(loaded) > keyRev(primary)));
+        || (loaded.keyId === primary.keyId && laterFile(loaded, primary)));
       const behind = newerLoaded || !!opts.retired?.has(primary.keyId);
       const holdBack = (): "skipped" => {
         console.warn(`[Stashpad] ${primaryPath} is older than the key loaded for this folder; not writing it as the sync copy.`);
@@ -698,13 +740,17 @@ export class FolderKeystore {
       try { copyExists = await this.a.exists(copyPath); } catch { return "skipped"; }
       if (!copyExists) {
         if (opts.upgradeOnly) return "skipped";
-        if (behind) return holdBack();
+        // 0.669.2: the loaded key was opened here (0.669.4: itself; a retired
+        // `.stashkey` only says some key that replaced it was), and no file holds it any more: it makes the copy, or after a restart
+        // only the retired key would be found and the folder stay locked.
+        const opened = newerLoaded && loaded && this.wasOpened(loaded) && opts.retired?.has(primary.keyId) && !opts.retired.has(loaded.keyId) ? loaded : null;
+        if (behind && !opened) return holdBack();
         // A folder holding nothing visible is a leftover, e.g. a folder renamed or
         // removed on another device: sync moved everything visible and left the
         // hidden `.stashkey` behind. A copy there would sync the dead folder back
         // to every device.
         if (await this.onlyHiddenFiles(folder)) return "skipped";
-        return (await this.writeCopy(folder, raw)) ? "created" : "skipped";
+        return (await this.writeCopy(folder, opened ? JSON.stringify(opened, null, 2) : raw)) ? "created" : "skipped";
       }
 
       const judge = async (copy: StashKey): Promise<"upgraded" | "current" | "skipped"> => {
@@ -721,10 +767,15 @@ export class FolderKeystore {
         // the highest one. Before, the same key id counted as current, and
         // every device with only the copy kept the older password for good.
         if (newerKeyFile(primary, copy)) {
-          if (newerLoaded && loaded && newerKeyFile(loaded, copy) && !opts.retired?.has(loaded.keyId)) {
+          if (newerLoaded && loaded && this.wasOpened(loaded) && newerKeyFile(loaded, copy) && !opts.retired?.has(loaded.keyId)) {
             return (await this.writeCopy(folder, JSON.stringify(loaded, null, 2))) ? "upgraded" : "skipped";
           }
           if (behind) return holdBack();
+          // 0.683.1: a signed copy of the same key isn't written over with a
+          // `.stashkey` that was never opened here: its higher number can't be
+          // checked while the folder is locked. Opening the folder settles it
+          // (putBackIfDoubted, then putLoadedBack).
+          if (copy.keyId === primary.keyId && copy.sig !== undefined && !this.wasOpened(primary)) return "skipped";
           return (await this.writeCopy(folder, raw)) ? "upgraded" : "skipped";
         }
         // The copy replaced the primary's key: the expected state on a device
@@ -778,12 +829,13 @@ export class FolderKeystore {
   /** Confirming round 4 (g), 0.648.14: write the key loaded for `folder` back
    *  as the visible copy, when the copy now holds an older key file than it (a
    *  key it replaced, or a lower revision of it) and `.stashkey` isn't newer
-   *  than it either (then ensureCopy's upgrade is the one to run). The loaded
-   *  key came from one of the two files, so the copy held it before: nothing
-   *  new is trusted. A retired key never goes out. Under the folder's lock;
-   *  the files are read again there. */
-  async putLoadedBack(folder: string, loaded: StashKey, retired?: ReadonlySet<string>): Promise<"upgraded" | "skipped"> {
-    if (retired?.has(loaded.keyId)) return "skipped";
+   *  than it either (then ensureCopy's upgrade is the one to run). Only a
+   *  key file opened or made here (0.669.5, wasOpened): one that merely arrived
+   *  may be the bad one, and the older copy the good one put back. A retired key never goes out. Under the folder's lock;
+   *  the files are read again there. "failed" (0.669.2): it should have gone
+   *  back, but couldn't be written. */
+  async putLoadedBack(folder: string, loaded: StashKey, retired?: ReadonlySet<string>): Promise<"upgraded" | "failed" | "skipped"> {
+    if (retired?.has(loaded.keyId) || !this.wasOpened(loaded)) return "skipped";
     return this.withLock(folder, async () => {
       try {
         const copyPath = this.copyPath(folder);
@@ -798,9 +850,36 @@ export class FolderKeystore {
             if (this.validate(pj) && newerKeyFile(pj as StashKey, loaded)) return "skipped";
           } catch { /* an unreadable `.stashkey` isn't newer */ }
         }
-        return (await this.writeCopy(folder, JSON.stringify(loaded, null, 2))) ? "upgraded" : "skipped";
+        return (await this.writeCopy(folder, JSON.stringify(loaded, null, 2))) ? "upgraded" : "failed";
       } catch { return "skipped"; }
     });
+  }
+
+  /** 0.683.0: put `sk`, the last key file this device confirmed, back over files
+   *  of the same key that aren't believed: `doubted`, and any earlier one (0.683.2:
+   *  or one whose key `sk` replaced). Any
+   *  other file (another key, one that just arrived, one that can't be read) is
+   *  left alone, to be judged when it's read. `doubted` may name another key id
+   *  (altered). Never throws; false when it couldn't be written. */
+  async putConfirmedBack(folder: string, sk: StashKey, doubted: StashKey): Promise<boolean> {
+    return this.withLock(folder, async () => {
+      const body = JSON.stringify(sk, null, 2);
+      this.markOpened(sk);
+      const path = this.keyPath(folder);
+      try {
+        const primary = await this.readPath(path), copy = await this.readPath(this.copyPath(folder));
+        const other = (f: StashKey | null): boolean => !!f && JSON.stringify(f) !== JSON.stringify(sk)
+          && (JSON.stringify(f) === JSON.stringify(doubted) || (f.keyId === sk.keyId && laterFile(sk, f)) || supersedes(sk, f));
+        if (other(primary)) await this.writeAtomic(path, `${path}.tmp`, `${path}.bak`, body);
+        return other(copy) ? await this.writeCopy(folder, body) : true;
+      } catch (e) { console.warn(`[Stashpad] couldn't put the key file of ${folder} back`, e); return false; }
+    });
+  }
+
+  /** 0.683.1: both key files as they are now (null: none, or it can't be read). */
+  async readBoth(folder: string): Promise<{ primary: StashKey | null; copy: StashKey | null }> {
+    const read = async (p: string): Promise<StashKey | null> => { try { return await this.readPath(p); } catch { return null; } };
+    return { primary: await read(this.keyPath(folder)), copy: await read(this.copyPath(folder)) };
   }
 
   async catchUpHidden(folder: string, sk: StashKey): Promise<"updated" | "current" | "skipped"> {
@@ -813,7 +892,7 @@ export class FolderKeystore {
         primary = this.validate(j) ? j : null;
       } catch { return "skipped"; }
       if (!primary) return "skipped";
-      const older = supersedes(sk, primary) || (sk.keyId === primary.keyId && keyRev(sk) > keyRev(primary));
+      const older = supersedes(sk, primary) || (sk.keyId === primary.keyId && laterFile(sk, primary));
       if (!older) return "current";
       let text: string;
       let copy: StashKey | null = null;
@@ -823,7 +902,7 @@ export class FolderKeystore {
         copy = this.validate(j) ? j : null;
       } catch { return "skipped"; }
       if (!copy || copy.keyId !== sk.keyId || keyRev(copy) !== keyRev(sk)
-        || JSON.stringify(copy.slots) !== JSON.stringify(sk.slots)) return "skipped";
+        || JSON.stringify(copy.slots) !== JSON.stringify(sk.slots) || copy.sig !== sk.sig) return "skipped";
       try {
         await this.writeAtomic(primaryPath, `${primaryPath}.tmp`, `${primaryPath}.bak`, text);
         return "updated";
@@ -859,7 +938,7 @@ export class FolderKeystore {
         // writing again here won't help; the caller says so.
         const judge = async (copy: StashKey): Promise<"current" | "failed" | "elsewhere"> => {
           if (JSON.stringify(copy) === JSON.stringify(primary)) return "current";
-          const older = copy.keyId === primary.keyId && keyRev(copy) < keyRev(primary);
+          const older = copy.keyId === primary.keyId && laterFile(primary, copy);
           return older || supersedes(primary, copy) ? put() : "elsewhere";
         };
         let copyRaw: string | null = null;
@@ -879,6 +958,16 @@ export class FolderKeystore {
       });
     } catch { return "failed"; }
   }
+
+  /** 0.669.4: key files opened on this device in this run, or (0.669.5) made on
+   *  it: whole, as one string each (nothing secret in them). Only one of these
+   *  is ever written back over an older file. */
+  private openedFiles = new Set<string>();
+  /** 0.683.2: opened, but its signature is wrong: never sent out. */
+  markUnsure(sk: StashKey): void { this.unsureFiles.add(JSON.stringify(sk)); }
+  private unsureFiles = new Set<string>();
+  markOpened(sk: StashKey): void { this.openedFiles.add(JSON.stringify(sk)); }
+  wasOpened(sk: StashKey): boolean { return this.openedFiles.has(JSON.stringify(sk)); }
 
   /** 0.633.0: copy path → when THIS device first saw it present but unreadable
    *  (this session's clock) and a fingerprint of what it held then. See
@@ -934,7 +1023,39 @@ export class FolderKeystore {
 
   /** True when `folder` contains no visible file or subfolder (dot-named entries
    *  don't count). False if it can't be listed, so an error never blocks a copy. */
-  private async onlyHiddenFiles(folder: string): Promise<boolean> {
+  /** 0.662.0: `from` was moved to `to` by sync, which carries only visible
+   *  files: bring the hidden `.stashkey` left in the empty shell along, when
+   *  the new place has none and no copy of another key. Returns the key file
+   *  in the new place now, or null. Nothing is ever written over. */
+  async moveLeftBehindKey(from: string, to: string): Promise<StashKey | null> {
+    return this.withLock(to, async () => {
+      const there = await this.read(to);
+      const left = await this.readPath(this.keyPath(from));
+      const fits = !there || (left && (keyLineage(there).includes(left.keyId) || keyLineage(left).includes(there.keyId)));
+      if (left && fits && !(await this.a.exists(this.keyPath(to))) && await this.noVisibleFiles(from)
+        && (there || !(await this.a.exists(this.copyPath(to))))) {
+        try { await this.a.rename(this.keyPath(from), this.keyPath(to)); } catch { /* it stays where it was */ }
+      }
+      return this.read(to);
+    });
+  }
+
+  /** 0.662.2: nothing but hidden files, at any depth: sync removes files, and
+   *  can leave the empty folders. False when a listing fails. */
+  async noVisibleFiles(folder: string): Promise<boolean> {
+    const visible = (p: string) => !p.slice(p.lastIndexOf("/") + 1).startsWith(".");
+    try {
+      const todo = [folder.replace(/\/+$/, "")];
+      for (let d = todo.pop(); d !== undefined; d = todo.pop()) {
+        const l = await this.a.list(d);
+        if ((l.files ?? []).some(visible)) return false;
+        todo.push(...(l.folders ?? []).filter(visible));
+      }
+      return true;
+    } catch { return false; }
+  }
+
+  async onlyHiddenFiles(folder: string): Promise<boolean> {
     const base = folder.replace(/\/+$/, "");
     try {
       const l = await this.a.list(base);

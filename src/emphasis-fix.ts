@@ -1,3 +1,5 @@
+import { FenceTracker } from "./md-text";
+
 /** 0.353.0: post-send cleanup for a mobile autopair bug: on some mobile
  *  keyboards, producing a closing emphasis pair leaves the OPENING marker
  *  doubled (`***bold**`, `====hi==`, `"""after"`). This trims an opening run
@@ -45,6 +47,9 @@ function fixSpans(seg: string): string {
     const re = new RegExp(`(?<![\\p{L}\\p{N}_/\\\\${e}])(${e}{2,})(?=[^\\s/\\\\.${e}])([^${e}\\n]*[^\\s/\\\\${e}])(${e}+)(?![\\p{L}\\p{N}_${e}])`, "gu");
     out = out.replace(re, (full: string, open: string, inner: string, close: string, at: number, whole: string) => {
       if (open.length <= close.length) return full;
+      // 0.664.3 (review lows L70): `*`, `~` and `=` are only paired two at a time,
+      // so a single one isn't a closer whose opener was doubled (`**1*`, `==mark= x`).
+      if (close.length === 1 && (m === "*" || m === "~" || m === "=")) return full;
       // 0.653.25 (review (m) r6 M2): nested emphasis — `***bold** then italic*`
       // closes the rest of the opener later on the line; that's valid, not a slip.
       const extra = open.length - close.length;
@@ -57,25 +62,20 @@ function fixSpans(seg: string): string {
   return out;
 }
 
-/** Apply `f` to the text outside fenced code blocks (``` or ~~~ fences, up to
- *  three spaces of indent; a fence closes on a bare run of the same character
- *  at least as long). An unclosed fence protects to the end. */
+/** Apply `f` to the text outside code blocks: fenced ones, and (0.664.3, review
+ *  lows L70) ones indented by four spaces or a tab after a blank line. */
 function mapOutsideFences(text: string, f: (s: string) => string): string {
-  const lines = text.split("\n");
   const out: string[] = [];
   let buf: string[] = [];
-  let fence: string | null = null;
+  const fences = new FenceTracker();
   const flush = (): void => { if (buf.length) { out.push(f(buf.join("\n"))); buf = []; } };
-  for (const line of lines) {
-    const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (fence) {
-      out.push(line);
-      const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
-      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
-      continue;
-    }
-    if (open) { flush(); fence = open[1]; out.push(line); continue; }
-    buf.push(line);
+  let codeMayStart = true; // after a blank line, or going on from indented code
+  for (const line of text.split("\n")) {
+    const blank = line.trim() === "";
+    const fenced = fences.next(line);
+    const indented: boolean = !fenced && !blank && codeMayStart && /^(?: {4}| {0,3}\t)/.test(line);
+    codeMayStart = blank || indented;
+    if (fenced || indented) { flush(); out.push(line); } else buf.push(line);
   }
   flush();
   return out.join("\n");

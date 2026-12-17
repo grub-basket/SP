@@ -33,7 +33,7 @@ export const LIST_KEYS: ReadonlySet<string> = new Set([
   "contextSubmenus", "contextMenuOrder", "contextMenuHidden", "itemButtons", "itemButtonsMobile", "toolbarButtons",
   "quickMenuActions", "quickMenuCustom", "zapMenuOrder", "zapSubmenus", "favoriteReactions", "taskTagChips", "slugStopWords", "attachmentAlwaysShared",
   // 0.653.60 (review (q) r3 M1): where merged folders went, which notes and folders wait to be encrypted again, and smaller lists.
-  "foldedFolders", "encryptionPendingFolders", "reEncryptWatch",
+  "foldedFolders", "encryptionPendingFolders", "reEncryptWatch", "keptFolderSettings",
   "zapMenuPlatforms", "quickMenuPlatforms", "forceDeviceActions", "dueTimePresets", "dueQuickAdjusts", "taskTagSuggestions",
   "mutedNotificationCategories", "draftAppendTargets", "folderPanelGroupItemOrder",
 ]);

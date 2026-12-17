@@ -66,6 +66,15 @@ export function tagKeyAction(
   return o.row.toLowerCase().startsWith(`#${o.query.toLowerCase()}`) ? "pick" : no;
 }
 
+/** 0.680.0: the `#` popup's "Add as new tag" row: what was typed, as a tag, or
+ *  null when there is nothing to add: no text, a tag that exists already (case
+ *  doesn't count), a number (never a tag), or a nested tag with a part missing. */
+export function newTagFor(query: string, tags: readonly string[]): string | null {
+  if (!query || /^\d+$/.test(query) || query.split("/").some((part) => !part)) return null;
+  const tag = `#${query}`;
+  return tags.some((t) => t.toLowerCase() === tag.toLowerCase()) ? null : tag;
+}
+
 /** 0.653.45 (review (m) r15 M2): does a plain Enter pick the highlighted row of
  *  the `/`, `@` or `>` popup? Row 1 is highlighted without being asked for, and
  *  these marks turn up in ordinary text: "great idea /s" ran the first command

@@ -5,6 +5,7 @@ import { collectTasks, type TaskItem } from "./task-collect";
 import { applyCompleteFm, applyUncompleteFm, finishCompletion, afterUncomplete, sameDue, type CompletionPlan } from "./task-complete";
 import { notify } from "./notify";
 import { formatDateOnly } from "./format";
+import { writeOwnProps } from "./own-props-write";
 
 /** 0.273.1: the task TIMELINE — each task as a horizontal span from its
  *  creation to its completion (or to today, while open), Basecamp-lineup
@@ -153,12 +154,12 @@ export function renderTaskTimeline(
       let plan = null as CompletionPlan | null;
       let reopened = false;
       let stale = false;
-      await app.fileManager.processFrontMatter(t.file, (m: Record<string, unknown>) => {
+      await writeOwnProps(app, t.file, (m: Record<string, unknown>) => {
         // 0.653.17 (review (o) r4 M2): the bar was drawn for the due it shows;
         // a task that rolled since (another device, another tab) isn't rolled again.
         if (!sameDue(m.due, t.due) || (m.completed === true) !== !!t.completed) { stale = true; return; }
         if (!on) { reopened = m.completed === true; applyUncompleteFm(m); return; }
-        plan = applyCompleteFm(m);
+        plan = applyCompleteFm(m, Date.now(), atMs);
         if (atMs != null && m.completed === true) m.completedAt = new Date(atMs).toISOString();
       });
       if (stale) notify("That task changed since the timeline was drawn. The timeline is updated.");

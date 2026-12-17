@@ -24,7 +24,8 @@ interface PaletteCommand {
 export class StashpadCommandPalette extends SuggestModal<PaletteCommand> {
   private commands: PaletteCommand[];
 
-  constructor(app: App) {
+  /** `beforeRun`: called right before the chosen command. */
+  constructor(app: App, private beforeRun?: () => void) {
     super(app);
     this.setPlaceholder("Run a Stashpad command…");
 
@@ -47,6 +48,7 @@ export class StashpadCommandPalette extends SuggestModal<PaletteCommand> {
   }
 
   onChooseSuggestion(cmd: PaletteCommand): void {
+    this.beforeRun?.();
     (this.app as any).commands?.executeCommandById?.(cmd.id);
   }
 }

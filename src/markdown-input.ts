@@ -1,6 +1,8 @@
 import type { App } from "obsidian";
 import { Platform } from "obsidian";
 import { getSettings } from "./settings";
+import { editText } from "./edit-text";
+import { lineStart } from "./md-text";
 import { detectTable, formatTable, emptyRow, splitRow, type TableCtx } from "./md-tables";
 
 /** 0.202.0: the shared Markdown text-editing behaviors for Stashpad's plain
@@ -57,6 +59,11 @@ const MD_MARKERS = new Set(["*", "~", "=", "`"]);
 /** Auto-close only when the next character is one of these (or end-of-line):
  *  whitespace, or a closing delimiter. CodeMirror's `before` rule. */
 const BEFORE_OK = /[\s)\]}>,.;:!?'"`]/;
+
+/** A character that a doubled marker right after it doesn't open a span on.
+ *  Only scripts that put spaces between words: in Chinese or Japanese, bold
+ *  starts mid-sentence. */
+const GLUED = /[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{N}_)\]]/u;
 
 /** One parsed list line. `marker` is what a continuation should repeat. */
 interface ListLine {
@@ -117,9 +124,8 @@ export function parseListLine(line: string): ListLine | null {
  *  quotes → ' (also fixes a curly apostrophe in "don't"). Requested so notes stay
  *  plain-ASCII. Deliberately narrow to quotes; other characters are left alone. */
 export function straightenCurlyQuotes(text: string): string {
-  return text
-    .replace(/[“”]/g, '"')   // “ ” → "
-    .replace(/[‘’]/g, "'");  // ‘ ’ → '
+  // 0.664.3: not inside a `[[link]]`, where it would point at another name.
+  return text.replace(/\[\[[^[\]\n]*\]\]|[“”]|[‘’]/g, (m) => (m.length > 1 ? m : m === "“" || m === "”" ? '"' : "'"));
 }
 
 // Phase 2 (m) round 1, 0.653.8: the send-time doubled-opener cleanup moved to
@@ -136,8 +142,7 @@ export { fixDuplicatedEmphasisOpeners } from "./emphasis-fix";
  *  Exported for unit checks. */
 export function moveLines(value: string, start: number, end: number, dir: -1 | 1):
   { from: number; to: number; text: string; selStart: number; selEnd: number } | null {
-  // start === 0 guard: lastIndexOf("\n", -1) still inspects index 0.
-  const blockStart = start === 0 ? 0 : value.lastIndexOf("\n", start - 1) + 1;
+  const blockStart = lineStart(value, start);
   const endPos = end > start && end > blockStart && value[end - 1] === "\n" ? end - 1 : end;
   const nl = value.indexOf("\n", endPos);
   const blockEnd = nl === -1 ? value.length : nl;
@@ -225,15 +230,12 @@ export class MarkdownInput {
   /** Replace [start,end) with `text`, then place/extend the selection.
    *  Fires `input` so hosts (draft save, diff, autosize) resync. */
   private splice(start: number, end: number, text: string, selStart: number, selEnd = selStart): void {
-    const v = this.ta.value;
-    this.ta.value = v.slice(0, start) + text + v.slice(end);
-    this.ta.setSelectionRange(selStart, selEnd);
-    this.ta.dispatchEvent(new Event("input", { bubbles: true }));
+    editText(this.ta, start, end, text, selStart, selEnd);
   }
 
   private lineBounds(pos: number): { start: number; end: number } {
     const v = this.ta.value;
-    const start = v.lastIndexOf("\n", pos - 1) + 1;
+    const start = lineStart(v, pos);
     const nl = v.indexOf("\n", pos);
     return { start, end: nl === -1 ? v.length : nl };
   }
@@ -286,8 +288,7 @@ export class MarkdownInput {
    *  selection touches) up/down. Always consumed — even at the top/bottom edge,
    *  where it's a no-op — so it never falls through to a host's plain-arrow
    *  handler (the composer's "↑ at the start leaves the field") or the open
-   *  autocomplete list. Applied via execCommand("insertText") so Cmd/Ctrl+Z
-   *  undoes the move; falls back to a plain splice if that's unavailable.
+   *  autocomplete list. Cmd/Ctrl+Z undoes the move (see editText).
    *  macOS note: Ctrl+↑/↓ is Mission Control by default, so on a Mac it only
    *  reaches us if that system shortcut is off — Option+↑/↓ always works. */
   private handleMoveLines(e: KeyboardEvent, start: number, end: number, dir: -1 | 1): void {
@@ -296,16 +297,7 @@ export class MarkdownInput {
     e.stopImmediatePropagation();
     const mv = moveLines(this.ta.value, start, end, dir);
     if (!mv) return;
-    const before = this.ta.value;
-    this.ta.setSelectionRange(mv.from, mv.to);
-    let ok = false;
-    try { ok = this.ta.ownerDocument.execCommand("insertText", false, mv.text); } catch { ok = false; }
-    if (!ok || this.ta.value === before) {
-      this.ta.value = before;
-      this.splice(mv.from, mv.to, mv.text, mv.selStart, mv.selEnd);
-      return;
-    }
-    this.ta.setSelectionRange(mv.selStart, mv.selEnd);
+    this.splice(mv.from, mv.to, mv.text, mv.selStart, mv.selEnd);
   }
 
   /** List continuation (Obsidian's `smartIndentList`). Runs ONLY when this
@@ -330,6 +322,14 @@ export class MarkdownInput {
     // (matching every Markdown editor; otherwise Enter-Enter nests forever).
     if (!item.content.trim()) {
       e.preventDefault();
+      // 0.664.3 (review lows L246): the caret is right after the marker of an item
+      // WITH text: a new empty item goes above it, and the item keeps its marker.
+      if (this.ta.value.slice(start, this.lineBounds(start).end).trim()) {
+        const own = item.ordered ? `${item.ordered.n + 1}${item.ordered.delim}` : item.marker;
+        const above = `${item.indent}${item.marker}${item.gap}${item.task ? "[ ] " : ""}\n${item.indent}${own}${item.gap}${item.task}`;
+        this.splice(ls, start, above, ls + above.length);
+        return;
+      }
       this.splice(ls, start, item.indent, ls + item.indent.length);
       return;
     }
@@ -552,9 +552,12 @@ export class MarkdownInput {
     // 0.653.47 (review (m) r16 M3): `||` too, the spoiler pair (`a || b`, an empty table cell).
     if (prev !== undefined && (DOUBLED.has(prev) || (prev === "|" && spoilerPair)) && m2 === prev + prev && v[start - 3] !== prev
         && v.slice(start, start + 2) === prev + prev && v[start + 2] !== prev
-        && (e.key === " " || (e.key === "=" && prev === "="))) {
+        && (e.key === " " || (e.key === "=" && prev === "=") || e.key === prev)) {
       e.preventDefault();
-      this.splice(start, start + 2, e.key, start + 1);
+      // 0.664.3 (review lows L207): a third `*` is bold italic, so the closer grows
+      // too. It typed over one closing star, and `***both***` ended up with four.
+      const grown = e.key === "*" ? "***" : "";
+      this.splice(start, start + 2, e.key + grown, start + 1);
       return;
     }
 
@@ -601,6 +604,9 @@ export class MarkdownInput {
       insertPair(e.key, SIMPLE[e.key]);
       return;
     }
+    // 0.664.3 (review lows L206, L321): two markers typed right after a word are an
+    // operator (`a==1`, `2**3`, `a||b`) or close a span, so they get no closer.
+    if (v[start - 2] !== undefined && GLUED.test(v[start - 2])) return;
     if (DOUBLED.has(e.key)) {
       // Pair on the SECOND marker only, and never on a third.
       if (prev === e.key && v[start - 2] !== e.key && beforeOk) insertPair(e.key, e.key + e.key);

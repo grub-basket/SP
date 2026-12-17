@@ -66,11 +66,11 @@ for (const mode of ["complete", "interval"]) {
   __eq(fm.focusDone, undefined, `${mode}: completed already counts; no stamp`);
 }
 
-// Overdue daily task: the next due never lands in the past.
+// Overdue daily task: next due today, never in the past (0.665.0, user decision).
 {
   const fm: Record<string, unknown> = { repeat: "daily", due: "2026-10-01" };
   applyCompleteFm(fm, now);
-  __eq(fm.due, "2026-10-22", "overdue roll advances past now");
+  __eq(fm.due, "2026-10-21", "overdue roll lands on today");
 }
 
 // A to-do's explicit completed:false survives a roll (kanban To do column).
@@ -90,5 +90,5 @@ for (const mode of ["complete", "rollForward"]) {
 {
   const fm: Record<string, unknown> = { completed: true, completedAt: "x", focusDone: "2026-10-21", tags: ["task"] };
   applyUncompleteFm(fm);
-  __eq(fm, { tags: ["task"] }, "uncomplete: completed / completedAt / focusDone gone");
+  __eq(fm, { completed: false, tags: ["task"] }, "uncomplete: an open task, completedAt / focusDone gone"); // 0.665.1: still a task
 }

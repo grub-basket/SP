@@ -34,6 +34,7 @@ import { formatGroupedPaths } from "./notification-text";
 import { buildAttachmentName } from "./slug-service";
 import { archiveSubfolderOf, attachmentLinkPath, owningFolder, toAttachmentLink } from "./types";
 import { inSecureFolder } from "./secure-write-guard";
+import { writeOwnProps } from "./own-props-write";
 
 const ORIGINALS_DIR = "_attachment-originals";
 const LOG_PREFIX = "split-";
@@ -386,7 +387,7 @@ async function rewriteNote(plugin: StashpadPlugin, note: TFile, retarget: Retarg
   await app.vault.process(note, (data) => rewriteLinks(data, retarget).text);
   const fm = parseFrontmatterOf(await app.vault.read(note));
   if (fm && fixFrontmatter(fm, retarget) > 0) {
-    await app.fileManager.processFrontMatter(note, (m: Record<string, unknown>) => { fixFrontmatter(m, retarget); });
+    await writeOwnProps(app, note, (m: Record<string, unknown>) => { fixFrontmatter(m, retarget); });
   }
   plugin.linkRewriteQuiet.set(note, Date.now() + 5000);
 }

@@ -12,6 +12,7 @@
  *  `- [x] [color: #ffe243 | alias: boogers] the text`) a lossless ROUND TRIP —
  *  copy notes out of one folder and paste them into another with tasks, colors and
  *  nesting intact. */
+import { FenceTracker } from "./md-text";
 
 export interface ImportOptions {
   /** Leading tabs/spaces set nesting depth (2 spaces or 1 tab per level). */
@@ -133,13 +134,14 @@ function takeColorMeta(s: string): { rest: string; color: string | null; alias: 
  *  or `[]`, after an optional list marker, with text after it. Not the start of
  *  a link: `[X](https://…)`, `[x][ref]` and `[x]: …` are links titled "X", and
  *  were saved as a finished task with the link cut off. The one pattern for the
- *  composer (createNoteUnder) and the importer. Group 1 = the mark. */
-export const CHECKBOX_START = /^\s*(?:[-*+]\s+)?\[([ xX]?)\](?![([:])\s*(?=\S)/;
+ *  composer (createNoteUnder) and the importer. Group 1 = the mark. 0.664.3
+ *  (review lows L308): nor Go code, `[]string{"a"}` or `[]byte("a")`. */
+export const CHECKBOX_START = /^\s*(?:[-*+]\s+)?(?!\[\](?:[*\w.]+\{|(?:byte|rune)\())\[([ xX]?)\](?![([:])\s*(?=\S)/;
 
 /** Extract a `[ ]` / `[x]` checkbox from the front of a line. */
 function takeCheckbox(s: string): { rest: string; task: "none" | "open" | "done" } {
   const m = s.match(/^\[([ xX]?)\](?![([:])\s*/);
-  if (!m) return { rest: s, task: "none" };
+  if (!m || (s.length > m[0].length && !CHECKBOX_START.test(s))) return { rest: s, task: "none" };
   return { rest: s.slice(m[0].length), task: /[xX]/.test(m[1]) ? "done" : "open" };
 }
 
@@ -150,8 +152,9 @@ function takeCheckbox(s: string): { rest: string; task: "none" | "open" | "done"
 export function isAllCheckboxLines(text: string): boolean {
   // 0.497.0: text containing a ``` fenced block is never a pure task list — the
   // code is non-checkbox content — so don't let it trigger the all-checkbox split.
-  if (/^\s*```/m.test(text)) return false;
+  const fences = new FenceTracker();
   const lines = text.replace(/\r\n?/g, "\n").split("\n").filter((l) => l.trim() !== "");
+  if (lines.some((l) => fences.next(l))) return false;
   if (lines.length < 2) return false;
   return lines.every((l) => isCheckboxLine(l));
 }
@@ -163,10 +166,9 @@ export function isAllCheckboxLines(text: string): boolean {
  *  still got shredded into many notes. A `` ``` `` line toggles fence state. */
 function nonFencedLines(text: string): string[] {
   const out: string[] = [];
-  let inFence = false;
+  const fences = new FenceTracker();
   for (const l of text.replace(/\r\n?/g, "\n").split("\n")) {
-    if (/^\s*```/.test(l)) { inFence = !inFence; continue; }
-    if (inFence) continue;
+    if (fences.next(l)) continue;
     if (l.trim() !== "") out.push(l);
   }
   return out;
@@ -192,19 +194,19 @@ export function hasMixedCheckboxLines(text: string): boolean {
 /** Split a MIXED checkbox/prose block: each checkbox line becomes its own chunk
  *  (its own task), while consecutive runs of non-checkbox lines stay grouped as a
  *  single chunk (so a title + its checkboxes yields "title" + one task per box).
- *  Blank lines are dropped. Order is preserved. */
+ *  Blank lines around a chunk are dropped. Order is preserved. */
 export function splitCheckboxAware(text: string): string[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const chunks: string[] = [];
   let buf: string[] = [];
   const flush = (): void => { if (buf.length) { const j = buf.join("\n").trim(); if (j) chunks.push(j); buf = []; } };
-  let inFence = false;
+  const fences = new FenceTracker();
   for (const line of lines) {
     // 0.497.0: a ``` fenced block stays grouped with its surrounding prose run
     // and is never peeled as a checkbox, even if its body contains "- [ ] …".
-    if (/^\s*```/.test(line)) { inFence = !inFence; buf.push(line); continue; }
-    if (inFence) { buf.push(line); continue; }
-    if (line.trim() === "") continue;
+    if (fences.next(line)) { buf.push(line); continue; }
+    // 0.664.3 (review lows L234): a blank line inside the prose stays: without it
+    // two paragraphs became one.
     if (isCheckboxLine(line)) { flush(); chunks.push(line.trim()); }
     else buf.push(line);
   }
@@ -258,11 +260,9 @@ export function parseImport(text: string, opts: ImportOptions): ImportNote[] {
   // verbatim as body text, so letting either vote would invent phantom levels.
   const indentWidths: number[] = [];
   {
-    let fence = false;
+    const fences = new FenceTracker();
     for (const raw of lines) {
-      const isFence = /^\s*```/.test(raw);
-      if (opts.keepCodeBlocks && fence) { if (isFence) fence = false; continue; }
-      if (opts.keepCodeBlocks && isFence) { fence = true; continue; }
+      if (opts.keepCodeBlocks && fences.next(raw)) continue;
       if (raw.trim() === "") continue;
       indentWidths.push(indentWidth((raw.match(/^([\t ]*)/) ?? ["", ""])[1]));
     }
@@ -270,22 +270,14 @@ export function parseImport(text: string, opts: ImportOptions): ImportNote[] {
   const levelForWidth = buildIndentLevels(indentWidths);
 
   const rows: Row[] = [];
-  let inFence = false;
+  const fences = new FenceTracker();
   let haveNote = false;
   /** Paragraph mode: is a paragraph currently open (so the next line continues it)? */
   let paraOpen = false;
 
   for (const raw of lines) {
-    const isFence = /^\s*```/.test(raw);
-
-    // Inside a fence everything (including the closing fence) folds into one note.
-    if (opts.keepCodeBlocks && inFence) {
-      rows.push({ raw, text: raw, level: 1, merged: true });
-      if (isFence) inFence = false;
-      continue;
-    }
-    if (opts.keepCodeBlocks && isFence) {
-      inFence = true;
+    // A code block, its fences included, folds into one note.
+    if (opts.keepCodeBlocks && fences.next(raw)) {
       rows.push({ raw, text: raw, level: 1, merged: haveNote });
       haveNote = true;
       continue;
@@ -347,6 +339,19 @@ export function relinkParents(notes: ImportNote[]): ImportNote[] {
   return out;
 }
 
+/** 0.666.2 (review lows L104): where note `i` goes when `ids` holds what was
+ *  made so far (null = it couldn't be): under the nearest note above it that
+ *  exists. `id` null = none does; `top` is then the note the chain ends at. */
+export function nearestMade<T>(notes: ReadonlyArray<{ parentIndex: number | null }>, ids: ReadonlyArray<T | null>, i: number): { id: T | null; top: number } {
+  let top = i;
+  for (let p = notes[i].parentIndex; p !== null; p = notes[p].parentIndex) {
+    const id = ids[p];
+    if (id) return { id, top };
+    top = p;
+  }
+  return { id: null, top };
+}
+
 /** Fold merged rows into their preceding note, normalise depth, resolve parents. */
 function assemble(rows: Row[], opts: ImportOptions): ImportNote[] {
   interface Draft { rawLevel: number; bodyLines: string[] }
@@ -379,13 +384,17 @@ function assemble(rows: Row[], opts: ImportOptions): ImportNote[] {
 
     if (opts.parseMeta) {
       // Order matters and mirrors what copy emits: [marker] [checkbox] [color] text.
-      // The marker is already stripped when detectLists is on; strip it here too so
-      // metadata still parses when list detection is off.
+      // The marker is already stripped when detectLists is on; look past it here
+      // too so metadata still parses when list detection is off.
+      const asTyped = first;
       first = first.replace(LIST_MARKER, "");
       ({ rest: first, task } = takeCheckbox(first));
       ({ rest: first, color, alias, name: colorName } = takeColorMeta(first));
       // Tolerate the reverse order ([color] before [checkbox]) too.
       if (task === "none") ({ rest: first, task } = takeCheckbox(first));
+      // 0.666.2 (review lows L250): no task or color, so the marker is the
+      // line's own and stays ("Strip list markers" is off).
+      if (task === "none" && !color && !colorName) first = asTyped;
     }
 
     // Re-attach a NORMALISED checkbox so createNoteUnder's existing prefix parser

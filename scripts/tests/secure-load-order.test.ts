@@ -126,9 +126,9 @@ async function scenario(viaLock: boolean) {
   }
 }
 
-// Same round: a lock clears the new-note box's unsent text (Q7-A: it's never
-// written to disk) and now says so; whitespace alone isn't worth a notice.
-for (const [draft, said] of [["unsent words", true], ["  \n ", false], ["", false]] as const) {
+// Same round: a lock that can't keep the new-note box's unsent text (0.685.0:
+// nowhere to keep it here) says so; whitespace alone isn't worth a notice.
+for (const [draft, said] of [["unsent words", "text"], ["  \n ", false], ["", false]] as const) {
   const files = new Map<string, FF>([[`${F}/n1.stashsec`, { saveId: "s0", header: hdr("n1"), body: "old" }]]);
   const prefix = (f: FF) => ({ version: 1, noteId: f.header.id, keyId: K, saveId: f.saveId, extensions: [] });
   const deps = {
@@ -146,4 +146,4 @@ for (const [draft, said] of [["unsent words", true], ["  \n ", false], ["", fals
   eq(s.clearedDraft, said, `a lock with ${JSON.stringify(draft)} in the new-note box ${said ? "says" : "doesn't say"} it was cleared`);
   eq(s.draft, "", "and the box is empty after the lock");
 }
-assert(secureDraftClearedWords("A/Sec", true).startsWith("“Sec” locked."), "the notice names the folder only");
+assert(secureDraftClearedWords("A/Sec", true, "text").startsWith("“Sec” locked."), "the notice names the folder only");

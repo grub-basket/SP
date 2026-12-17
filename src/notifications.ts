@@ -247,6 +247,11 @@ const DEFAULT_HISTORY_LIMIT = 5000;
  *      everything to filter against. */
 export class NotificationService {
   private history: NotificationRecord[] = [];
+  /** The saved history is in (0.667.1). Until then, what was cleared or forgotten
+   *  is kept here and done to it as it comes in. */
+  historyLoaded = false;
+  private beforeLoad: Array<(records: NotificationRecord[]) => NotificationRecord[]> = [];
+  get changedBeforeLoad(): boolean { return this.history.length > 0 || this.beforeLoad.length > 0; }
   private nextId = 1;
   private historyLimit = DEFAULT_HISTORY_LIMIT;
   private changeListeners = new Set<() => void>();
@@ -255,10 +260,10 @@ export class NotificationService {
    *  Default empty (nothing muted). */
   private muted = new Set<NotificationCategory>();
   /** Default authorId stamped onto records when the caller didn't
-   *  provide one. Set from the plugin's authorName/authorId settings
-   *  on load. Lets the multiplayer history filter answer "who acted
+   *  provide one. Asked each time (0.671.0): it changes when the user takes
+   *  another identity. Lets the multiplayer history filter answer "who acted
    *  here" without every call site having to remember to pass it. */
-  private defaultAuthorId: string | null = null;
+  private defaultAuthorId: () => string | null | undefined = () => null;
 
   /** 0.569.0: the plugin's notification click router (set on load). Every
    *  `open` target — toast button, card click, OS notification, history row —
@@ -278,8 +283,8 @@ export class NotificationService {
     await this.openRouter({ folder: target.folder, id: target.id });
   }
 
-  setDefaultAuthorId(id: string | null): void {
-    this.defaultAuthorId = id || null;
+  setDefaultAuthorId(current: () => string | null | undefined): void {
+    this.defaultAuthorId = current;
   }
 
   /** Show a toast. Returns the Notice in case the caller wants to keep
@@ -301,7 +306,7 @@ export class NotificationService {
       // Auto-stamp the local user's authorId when the caller didn't
       // override it — feeds the "Me" / "Cross-author" multiplayer
       // filters in the history modal.
-      authorId: opts.authorId ?? this.defaultAuthorId ?? undefined,
+      authorId: opts.authorId ?? (this.defaultAuthorId() || undefined),
       affectedIds: opts.affectedIds ? opts.affectedIds.slice() : [],
       affectedPaths: opts.affectedPaths ? opts.affectedPaths.slice() : [],
       affectedAuthorIds: opts.affectedAuthorIds ? opts.affectedAuthorIds.slice() : [],
@@ -432,6 +437,7 @@ export class NotificationService {
   }
 
   clearHistory(): void {
+    if (!this.historyLoaded) this.beforeLoad.push(() => []);
     this.history = [];
     this.emit();
   }
@@ -477,12 +483,22 @@ export class NotificationService {
     // "Notes/…" doesn't match "Project Notes/…" or "Work/Notes/…".
     const esc = f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const pathIn = new RegExp(`(?:^|[“"‘'«(\\[<])${esc}/`);
-    const keep = this.history.filter((r) => !old(r) || (!inside(r.folder) && !r.affectedPaths.some(inside)
+    const keeps = (r: NotificationRecord): boolean => !old(r) || (!inside(r.folder) && !r.affectedPaths.some(inside)
       && !(r.open && inside((r.open as { folder?: string }).folder)) && !pathIn.test(r.message)
-      && !(folderless(r) && namesOne(r.message))));
+      && !(folderless(r) && namesOne(r.message)));
+    if (!this.historyLoaded) this.beforeLoad.push((rs) => rs.filter(keeps));
+    const keep = this.history.filter(keeps);
     const gone = this.history.length - keep.length;
     if (gone) { this.history = keep; this.emit(); }
     return gone;
+  }
+
+  /** 0.692.3 (T3203): every record through `fn` (a lock takes the names out of
+   *  them), also the saved ones when they aren't in yet. */
+  rewriteHistory(fn: (r: NotificationRecord) => NotificationRecord): void {
+    if (!this.historyLoaded) this.beforeLoad.push((rs) => rs.map(fn));
+    const next = this.history.map(fn);
+    if (next.some((r, i) => r !== this.history[i])) { this.history = next; this.emit(); }
   }
 
   setMuted(category: NotificationCategory, muted: boolean): void {
@@ -509,11 +525,13 @@ export class NotificationService {
    *  on the way in. nextId is bumped past the max persisted id so
    *  new records don't collide with restored ones. */
   loadHistory(records: NotificationRecord[]): void {
-    const trimmed = this.applyLimit(records.slice());
-    this.history = trimmed;
-    let maxId = 0;
-    for (const r of trimmed) if (r.id > maxId) maxId = r.id;
-    this.nextId = Math.max(this.nextId, maxId + 1);
+    const saved = this.beforeLoad.reduce((rs, f) => f(rs), records.slice());
+    this.historyLoaded = true;
+    // What was shown while it was being read goes on top, numbered after it.
+    let id = saved.reduce((n, r) => Math.max(n, r.id || 0), 0);
+    const early = this.history.map((r) => ({ ...r, id: ++id }));
+    this.history = this.applyLimit([...saved, ...early]);
+    this.nextId = Math.max(this.nextId, id + 1);
     this.emit();
   }
 
@@ -521,7 +539,9 @@ export class NotificationService {
    *  grows forever; the plugin still has to fit data.json so plan
    *  accordingly). Trims the in-memory buffer to the new cap. */
   setHistoryLimit(limit: number): void {
-    this.historyLimit = Number.isFinite(limit) ? limit : DEFAULT_HISTORY_LIMIT;
+    const next = Number.isFinite(limit) ? limit : DEFAULT_HISTORY_LIMIT;
+    if (next === this.historyLimit) return;
+    this.historyLimit = next;
     this.history = this.applyLimit(this.history);
     this.emit();
   }
@@ -675,18 +695,7 @@ export function buildFileActions(
   const actions: NotificationAction[] = [{
     label: "Reveal",
     keepOpen: true,
-    onClick: () => {
-      // 0.72.2: reveal the file-explorer LEAF first, then call
-      // revealInFolder. Without the revealLeaf step, the scroll-to /
-      // highlight runs inside a collapsed sidebar tab and isn't
-      // visible until the user manually switches to the Files panel —
-      // at which point the previous reveal has long been overwritten.
-      const leaf = app.workspace.getLeavesOfType("file-explorer")[0];
-      if (!leaf) return;
-      app.workspace.revealLeaf(leaf);
-      const fe = leaf.view as any;
-      fe?.revealInFolder?.(file);
-    },
+    onClick: () => { void revealInFileExplorer(app, file); },
   }];
   if (!isMobile) {
     // Platform-correct OS file-manager name (Windows: "File Explorer",
@@ -710,4 +719,17 @@ export function buildFileActions(
     });
   }
   return actions;
+}
+
+/** Show `file` in Obsidian's own file list. The list's tab is brought up first
+ *  (0.72.2): in a collapsed sidebar tab the scroll and highlight ran unseen.
+ *  False when there is no file list (its core plugin is off). */
+export async function revealInFileExplorer(app: App, file: TFile): Promise<boolean> {
+  const leaf = app.workspace.getLeavesOfType("file-explorer")[0];
+  if (!leaf) return false;
+  // 0.681.1: awaited: a list not opened since Obsidian started has no
+  // `revealInFolder` until it is.
+  await app.workspace.revealLeaf(leaf);
+  (leaf.view as { revealInFolder?: (f: TFile) => void }).revealInFolder?.(file);
+  return true;
 }

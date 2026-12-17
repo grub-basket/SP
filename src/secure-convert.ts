@@ -201,7 +201,7 @@ export function settingsWithoutFolder(core: Record<string, unknown>, folder: str
   mapBy("composerDrafts", (_k, e) => {
     if (!e || typeof e !== "object") return false;
     const d = e as Record<string, unknown>;
-    return inside(d.folder) && (!!opts.copy || !(typeof d.text === "string" && d.text.trim()));
+    return inside(d.folder) && (!!opts.copy || !(d.sealed || (typeof d.text === "string" && d.text.trim())));
   });
   const ft = out.focusTimer as Record<string, unknown> | null | undefined;
   if (ft && typeof ft === "object" && (inside(ft.folder) || inside(ft.path))) { out.focusTimer = null; changed = true; }
@@ -706,6 +706,8 @@ export interface ParsedBundle {
    *  and the folder the bundle's notes came from. */
   origins: Map<string, string>;
   sourceFolder: string;
+  /** 0.707.3: it holds earlier versions of its notes (left out of `companions`). */
+  history: boolean;
 }
 
 /** Is `name` (an `attachments/<name>` entry that is a NOTE, embedded with
@@ -744,12 +746,15 @@ export function parseBundle(entries: Readonly<Record<string, Uint8Array>>, split
   const have = new Set<string>();
   for (const name of Object.keys(entries)) if (name.startsWith("attachments/")) have.add(name.slice("attachments/".length));
   const companionNames = new Map<number, string>();
+  let history = false;
   const byStem = new Map<string, number[]>();
   const attachmentCompanions = new Map<string, number[]>();
   const rec = (x: unknown): Record<string, unknown> | null => (x && typeof x === "object" && !Array.isArray(x) ? x as Record<string, unknown> : null);
   for (const c of Array.isArray(manifest.companions) ? manifest.companions : []) {
     const r = rec(c);
     if (!r || typeof r.i !== "number" || typeof r.noteStem !== "string") continue;
+    // 0.707.2: a note's versions aren't a file beside it; they stay in the old locked file.
+    if (r.history === true) { history = true; continue; }
     if (!entries[`companions/${r.i}`]) continue;
     companionNames.set(r.i, typeof r.name === "string" ? r.name : `history-${r.i}`);
     byStem.set(r.noteStem, [...(byStem.get(r.noteStem) ?? []), r.i]);
@@ -788,7 +793,7 @@ export function parseBundle(entries: Readonly<Record<string, Uint8Array>>, split
   const ro = rec(manifest.attachmentOrigins);
   if (ro) for (const [k, v] of Object.entries(ro)) if (typeof v === "string") origins.set(k, v);
   const sourceFolder = typeof manifest.sourceFolder === "string" ? manifest.sourceFolder : "";
-  return { notes, rootIds, companionNames, attachmentCompanions, unused, origins, sourceFolder };
+  return { notes, rootIds, companionNames, attachmentCompanions, unused, origins, sourceFolder, history };
 }
 
 /** Parents before their children (within the bundle), so the list a person
@@ -853,6 +858,9 @@ export interface ConvertAnalysis {
   /** Blind review round 61: other folders whose new-note template is a note
    *  in it (they stop using it). */
   templatesIn?: number;
+  /** 0.678.2: canvases and bases outside the folder that its notes show: files of
+   *  their own, so they stay as they are. (One inside the folder is a blocker.) */
+  documentsOutside?: number;
   /** Files from a conversion that didn't finish (they're replaced). */
   leftovers: number;
   /** Stashpad's note history files (past versions of the notes). */
@@ -881,8 +889,11 @@ export function convertAnalysisWords(name: string, r: ConvertAnalysis): { lines:
   if (r.homeText) lines.push("The Home note has text of its own: it becomes an encrypted note at the top, and the Home note keeps only a short explanation.");
   if (r.linksIn) lines.push(`${plural(r.linksIn, "note outside the folder links", "notes outside the folder link")} to notes in it. Those links stop working.`);
   if (r.templatesIn) lines.push(`${plural(r.templatesIn, "other folder uses", "other folders use")} a note in it as ${r.templatesIn === 1 ? "its" : "their"} new-note template. ${r.templatesIn === 1 ? "That folder stops" : "Those folders stop"} using it: pick another template for ${r.templatesIn === 1 ? "it" : "them"} in its settings.`);
+  if (r.documentsOutside) lines.push(`${plural(r.documentsOutside, "canvas or base", "canvases or bases")} outside the folder that its notes show ${r.documentsOutside === 1 ? "isn't" : "aren't"} encrypted: ${r.documentsOutside === 1 ? "it's a file of its own and stays" : "they're files of their own and stay"} readable. Put ${r.documentsOutside === 1 ? "it" : "them"} in an _attachments folder first to encrypt ${r.documentsOutside === 1 ? "it" : "them"} too.`);
   if (r.leftovers) lines.push(`${plural(r.leftovers, "encrypted file", "encrypted files")} from a conversion that didn't finish will be replaced.`);
   if (r.history) lines.push("Stashpad's history of earlier versions of these notes can't be used in a secure folder: it's kept, encrypted, with the old locked files until you remove them.");
+  // 0.707.3: the look needs no key, so it can't tell whether a locked group holds any.
+  else if (r.locked || r.trashSealed) lines.push("If the locked or deleted notes have earlier versions, those can't be used in a secure folder: they're kept, encrypted, with the old locked files until you remove them.");
   const need = r.largestBytes * 3;
   if (r.largestBytes) lines.push(`Memory: the biggest group of notes (a top-level note with everything under it, or a locked file) needs about ${mb(need)} free while it's converted.${r.freeBytes == null ? " This device can't tell how much is free; if the folder is big, convert it on a computer." : ` About ${mb(r.freeBytes)} is free now.`}`);
   const warn = r.largestBytes && r.freeBytes != null && r.freeBytes < need
@@ -893,6 +904,8 @@ export function convertAnalysisWords(name: string, r: ConvertAnalysis): { lines:
 
 export interface ConvertReport {
   notes: number; trashed: number; files: number;
+  /** 0.707.3: there were earlier versions of its notes (kept with the old locked files). */
+  history?: boolean;
   /** Plain files that couldn't be removed (still plain on disk). */
   unpurged: number;
   /** Old locked files kept in `_old-key/converted/`. */
@@ -904,6 +917,9 @@ export interface ConvertReport {
   /** Round 10: plain files OUTSIDE the folder (attached files only its notes
    *  used) that couldn't be removed. Said, but they don't keep the journal. */
   unpurgedOutside?: number;
+  /** 0.671.0: plain files OUTSIDE the folder that only its notes used, kept
+   *  because they changed after they were encrypted. A count only. */
+  changedOutside?: number;
   /** Round 10: locked files changed after they were converted (on another
    *  device?): left where they are, not moved aside with the old copy. */
   changedAfter?: number;
@@ -919,9 +935,11 @@ export interface ConvertReport {
 /** The outcome, in words. Pure, for the unit test. */
 export function convertOutcomeWords(name: string, r: ConvertReport): string {
   const parts = [`“${name}” is a secure folder now: ${plural(r.notes, "note", "notes")} and ${plural(r.files, "file", "files")} encrypted${r.trashed ? `, and ${plural(r.trashed, "deleted note", "deleted notes")} in its Deleted notes` : ""}.`];
+  if (r.history) parts.push("Earlier versions of its notes aren't in it: they're kept, encrypted, with the old locked files until you remove them.");
   if (r.unpurged) parts.push(`${plural(r.unpurged, "plain file", "plain files")} couldn't be removed (changed meanwhile, or in use) and ${r.unpurged === 1 ? "is" : "are"} still there in plain text. Check the folder.`);
   if (r.unparked) parts.push(`${plural(r.unparked, "old locked file", "old locked files")} couldn't be moved aside and ${r.unparked === 1 ? "stays" : "stay"} where ${r.unparked === 1 ? "it was" : "they were"} (still encrypted).`);
   if (r.unpurgedOutside) parts.push(`${plural(r.unpurgedOutside, "plain file", "plain files")} outside the folder that only its notes used couldn't be removed and ${r.unpurgedOutside === 1 ? "is" : "are"} still there in plain text.`);
+  if (r.changedOutside) parts.push(`${plural(r.changedOutside, "plain file", "plain files")} outside the folder that only its notes used changed after ${r.changedOutside === 1 ? "it was" : "they were"} encrypted, so ${r.changedOutside === 1 ? "it's" : "they're"} kept, in plain text: the secure folder has ${r.changedOutside === 1 ? "its" : "their"} earlier version.`);
   if (r.trashedOutside) parts.push(`${plural(r.trashedOutside, "plain file", "plain files")} outside the folder that only its notes used ${r.trashedOutside === 1 ? "was" : "were"} moved to the trash, where ${r.trashedOutside === 1 ? "it stays" : "they stay"} readable until the trash is emptied.`);
   if (r.changedAfter) parts.push(`${plural(r.changedAfter, "locked file", "locked files")} changed after ${r.changedAfter === 1 ? "it was" : "they were"} converted (on another device?), so ${r.changedAfter === 1 ? "it's" : "they're"} left where ${r.changedAfter === 1 ? "it was" : "they were"}, still encrypted, and not put with the old copy: ${r.changedAfter === 1 ? "it holds" : "they hold"} changes the secure folder doesn't have (named “_changed-…”). Don't delete ${r.changedAfter === 1 ? "it" : "them"}: Encryption settings → the folder → “Locked files from another device” unlocks ${r.changedAfter === 1 ? "it" : "them"} into another folder.`);
   if (r.unfinished) {

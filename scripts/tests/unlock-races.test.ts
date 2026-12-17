@@ -33,7 +33,7 @@ const realWarn = console.warn;
   const f = fakeApp(); f.mkdirs("G");
   f.putBytes("G/My Secret Title.stashenc", await encryptWithKey(await zip({ "manifest.json": te.encode(JSON.stringify({ stashSchema: 1, rootIds: ["r"] })), "notes/r.md": note("id: r\nparent: __root__") }), K));
   const ad = f.app.vault.adapter as any; const rm = ad.remove.bind(ad);
-  ad.remove = async (p: string) => { if (p.endsWith(".stashenc")) throw new Error("EBUSY: resource busy or locked, unlink '/Users/someone/Vault/G/My Secret Title.stashenc'"); return rm(p); };
+  ad.remove = async (p: string) => { if (p.endsWith(".stashenc")) throw new Error("EBUSY: resource busy or locked, unlink '/Users/you/Vault/G/My Secret Title.stashenc'"); return rm(p); };
   let msg = "";
   console.warn = () => { /* the console gets the raw error */ };
   try { await unlockBundle(f.app, "G/My Secret Title.stashenc", K, new Set()); } catch (e) { msg = (e as Error).message; } finally { console.warn = realWarn; }

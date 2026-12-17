@@ -85,12 +85,12 @@ try {
   // H1: auto-resolve of a date-only daily task (runs just after midnight) → today.
   const rec = parseRecurrence("daily")!;
   const due = new Date(2026, 11, 9).getTime(), now = new Date(2026, 11, 10, 0, 1).getTime();
-  __eq(new Date(nextDueOnComplete(rec, due, now, { todayCounts: true })).getDate(), 10, "auto-resolve date-only → today");
+  __eq(new Date(nextDueOnComplete(rec, due, now, { dateOnly: true })).getDate(), 10, "auto-resolve date-only → today");
   __eq(new Date(nextDueOnComplete(rec, due, now)).getDate(), 11, "a late finish still rolls past today");
   // M1: re-ticking a missed interval occurrence on the next morning → the running one.
   const fm: Record<string, unknown> = { due: new Date(2026, 11, 7, 9).toISOString(), repeat: "daily", repeatMode: "interval", completed: true, missed: true, missedAt: "x" };
   applyUncompleteFm(fm);
-  __eq([fm.missed, fm.missedAt, fm.completed], [undefined, undefined, undefined], "untick clears missed");
+  __eq([fm.missed, fm.missedAt, fm.completed], [undefined, undefined, false], "untick clears missed");
   const plan = applyCompleteFm(fm, new Date(2026, 11, 8, 10).getTime());
   __eq(new Date(Date.parse(plan.spawnNextIso!)).getDate(), 8, "re-tick spawns Tuesday (running), not Wednesday");
 }

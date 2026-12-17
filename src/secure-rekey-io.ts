@@ -8,7 +8,8 @@ import {
   OLD_KEY_FILE_NAME, SECURE_OLD_KEY_DIR, oldKeyDir, rekeyBackupPath, rekeyItems, type RekeyDeps, type RekeyItem,
 } from "./secure-rekey";
 import { SECURE_TRASH_DIR, parseSecureFile, secureNoteIdFromPath } from "./secure-note-format";
-import { SECURE_FILES_DIR } from "./secure-file-format";
+import { SECURE_FILES_DIR, inspectSecureFile } from "./secure-file-format";
+import { landedInstead } from "./secure-note-store";
 import { deletedFilesGoTo, trashVaultFile } from "./trash";
 
 type Adapter = App["vault"]["adapter"];
@@ -29,6 +30,16 @@ function stagingPath(path: string): string {
   return `${i >= 0 ? path.slice(0, i + 1) : ""}.${path.slice(i + 1)}.tmp`;
 }
 
+
+/** Whether `bytes` are a complete sealed file that belongs at `path` (its
+ *  shape; nothing is decrypted). */
+function wholeFileOf(path: string, bytes: Uint8Array): boolean {
+  const id = secureNoteIdFromPath(path);
+  const p = parseSecureFile(bytes);
+  // 0.675.0: a sync conflict copy of a note isn't named by its id.
+  if (id === null) return p.ok || inspectSecureFile(bytes).ok;
+  return p.ok && p.value.prefix.noteId === id;
+}
 
 export class SecureRekeyIO implements RekeyDeps {
   constructor(private app: App) {}
@@ -88,6 +99,17 @@ export class SecureRekeyIO implements RekeyDeps {
     try { return same(new Uint8Array(await this.a.readBinary(path)), bytes) ? "placed" : "failed"; } catch { return "failed"; }
   }
 
+  async dropBackup(path: string, bytes: Uint8Array): Promise<void> {
+    const bak = rekeyBackupPath(path);
+    const now = await this.read(bak);
+    if (now && same(now, bytes)) await this.a.remove(bak);
+  }
+
+  async dropKept(path: string, bytes: Uint8Array): Promise<void> {
+    const now = await this.read(path);
+    if (now && same(now, bytes) && path.includes(`/${SECURE_OLD_KEY_DIR}/`)) await this.a.remove(path);
+  }
+
   async replace(path: string, next: Uint8Array, prev: Uint8Array, opts: { fromBackup?: boolean } = {}): Promise<void> {
     const tmp = stagingPath(path);
     const bak = rekeyBackupPath(path);
@@ -116,6 +138,24 @@ export class SecureRekeyIO implements RekeyDeps {
         throw new Error(`couldn't keep a backup before writing: ${(e as Error).message}`);
       }
     }
+    // 0.661.1: look again right before the write. Staging and keeping the
+    // backup take a while for a big file or a slow share, and another
+    // device's version landing meanwhile was written over (a note deleted
+    // meanwhile came back).
+    let now: Uint8Array | null = null;
+    let unread = false;
+    try { now = await this.read(path); } catch { unread = true; }
+    if (unread || !now || !same(now, prev)) {
+      await drop(tmp);
+      // The backup goes once what's there is whole, or (our own) when the
+      // file is gone: the old bytes are in `_old-key` (keepOldCopy runs
+      // first). 0.661.2: it stays while the other version is only partly
+      // there, as in the note store: until it's whole, reads need it.
+      if (now ? wholeFileOf(path, now) : !unread && !opts.fromBackup) await drop(bak);
+      throw new Error(unread ? "the file couldn't be checked again before writing; it was left as it is"
+        : now ? "another version was saved meanwhile; it was kept, and this one wasn't re-encrypted"
+          : "the file was deleted meanwhile");
+    }
     // Never remove the file first: rename over it, or (where that isn't
     // allowed) write straight over it.
     let placed = false;
@@ -138,16 +178,21 @@ export class SecureRekeyIO implements RekeyDeps {
     // here (`same(after, prev)`, and parsing needs the exact lengths).
     if (after && !same(after, prev)) {
       const id = secureNoteIdFromPath(path);
-      const theirs = id ? parseSecureFile(after) : null;
-      const sid = (u: Uint8Array): string | null => { const q = parseSecureFile(u); return q.ok ? q.value.prefix.saveId : null; };
-      if (theirs?.ok && theirs.value.prefix.noteId === id && theirs.value.prefix.saveId !== sid(next) && theirs.value.prefix.saveId !== sid(prev)) {
+      const q = parseSecureFile(next);
+      // 0.661.2: or the beginning of one, still arriving (landedInstead).
+      const ours = q.ok ? q.value.prefix.saveId : null;
+      const theirs = id ? landedInstead(after, id, ours, prev, !opts.fromBackup) : null;
+      if (theirs) {
         // Fix review 7: the hidden backup holds the old-key version, which is
         // kept in `_old-key` already (keepOldCopy runs first: the file's own
         // bytes, or, from the backup, the backup's); left here it would stay
         // readable with the old key, and the note (on the new key now) is
         // never re-sealed again to clear it. Fix review 8: from the backup
         // too (their whole version replaces the damage it stood in for).
-        await drop(bak);
+        // 0.675.1 (blind review): not when only `prev` not opening says it's
+        // theirs: nothing here can tell whether these bytes open. The next run
+        // clears it once the note does (clearOldKeyBackup).
+        if (theirs === "whole" && (!opts.fromBackup || landedInstead(after, id!, ours, prev) === "whole")) await drop(bak);
         throw new Error("another version of this note was saved at the same moment; it was kept, and this one wasn't re-encrypted");
       }
     }

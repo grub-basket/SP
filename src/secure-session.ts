@@ -11,7 +11,7 @@
  *  - a byte-capped cache of decrypted bodies (and their rendered HTML), so a
  *    note's text is decrypted only when its row is on screen and dropped again
  *    under memory pressure. A note bigger than the cap is shown, not kept;
- *  - the composer's unsent text, in memory only (Q7-A).
+ *  - the composer's unsent text (0.685.0: kept encrypted, deps.saveDraft).
  *
  *  Changes on disk (another device's save, a sync, a delete) arrive through
  *  `fileEvent`. Each indexed note remembers the save id of the version it was
@@ -27,7 +27,7 @@ import {
   type SecureExtension, type SecureFailure, type SecureKey, type SecureNoteHeader, type SecureNoteInput, type SecurePrefix,
   type SecureResult,
 } from "./secure-note-format";
-import type { SecureNoteSave } from "./secure-note-store";
+import type { ReadFrom, SecureNoteSave } from "./secure-note-store";
 import { buildSecureTree, secureSubtreeIds, secureTitleFromBody, secureTrashRestorePlan, type SecureTreeNode } from "./secure-tree";
 import { SecureHistory, type SecureHistoryEntry } from "./secure-history";
 import { withBodyTags } from "./secure-tags";
@@ -57,10 +57,11 @@ export function secureRescueWords(folder: string, how: "conflict" | "gone" | "fa
   return `${head} was saved as a new note, because the note had been ${how === "gone" ? "deleted" : "changed somewhere else"}.`;
 }
 
-/** Confirming round (e): the notice for a lock that cleared the new-note box. */
-export function secureDraftClearedWords(folder: string, locked: boolean): string {
+/** Confirming round (e): the notice for a lock that cleared the new-note box.
+ *  0.685.0: its text is kept now, so only when that failed, or for its files. */
+export function secureDraftClearedWords(folder: string, locked: boolean, what: "text" | "files"): string {
   const name = folder.split("/").pop() || folder;
-  return `${locked ? `“${name}” locked. The` : `“${name}” closed. The`} note you hadn't added yet (in the box for a new note) was cleared: unsent text is never saved to disk.`;
+  return `${locked ? `“${name}” locked. The` : `“${name}” closed. The`} note you hadn't added yet (in the box for a new note) ${what === "text" ? "couldn't be kept, and it's gone" : "lost the files you'd added to it. Its text is kept, encrypted"}.`;
 }
 
 export class SecureEditError extends Error {
@@ -114,8 +115,8 @@ export interface SecureSessionDeps {
   listNotes(folder: string): string[];
   notePath(folder: string, noteId: string): string;
   inspect(path: string): Promise<SecureResult<SecurePrefix>>;
-  readHeader(path: string, key: SecureKey): Promise<SecureResult<{ prefix: SecurePrefix; header: SecureNoteHeader; fromBackup: boolean }>>;
-  read(path: string, key: SecureKey): Promise<SecureResult<{ prefix: SecurePrefix; header: SecureNoteHeader; body: string; fromBackup: boolean }>>;
+  readHeader(path: string, key: SecureKey): Promise<SecureResult<{ prefix: SecurePrefix; header: SecureNoteHeader } & ReadFrom>>;
+  read(path: string, key: SecureKey): Promise<SecureResult<{ prefix: SecurePrefix; header: SecureNoteHeader; body: string } & ReadFrom>>;
   /** Fix review 4 (round 2 (e)): where `folder`'s writes go now (a folder
    *  renamed while open: its new place; see main.ts deps.write). Optional:
    *  without it, the folder itself. */
@@ -147,6 +148,11 @@ export interface SecureSessionDeps {
   fileExists?(path: string): Promise<boolean>;
   listFiles?(dir: string): string[];
   purgeFile?(path: string): Promise<void>;
+  /** 0.685.0: the new-note box's unsent text, kept encrypted on this device
+   *  (secure-drafts.ts; a folder renamed while open: under its new name).
+   *  Without them it's in memory only. */
+  saveDraft?(folder: string, key: SecureKey, text: string): Promise<void>;
+  loadDraft?(folder: string, key: SecureKey): Promise<{ text: string; current: boolean } | null>;
 }
 
 /** 0.623.0: one note a delete moved, for its undo. */
@@ -164,7 +170,11 @@ export interface SecureRestoreResult { restored: SecureTrashed[]; taken: number;
 /** A note that couldn't be opened, for the "couldn't be opened" Details list.
  *  `reason` is the store's failure, or "conflict-copy" for a file whose name
  *  isn't a note id (a sync conflict copy). */
-export interface SecureProblem { path: string; reason: SecureFailure | "conflict-copy"; detail: string }
+export interface SecureProblem {
+  path: string; reason: SecureFailure | "conflict-copy"; detail: string;
+  /** 0.669.5: the note is shown all the same, from a copy kept next to its file. */
+  shown?: true;
+}
 
 export type SecureSessionState = "opening" | "open" | "locked";
 
@@ -280,8 +290,67 @@ export class SecureSession {
   /** path → why it couldn't be opened. */
   private problemsByPath = new Map<string, SecureProblem>();
   readonly bodies: BodyCache;
-  /** The composer's unsent text (memory only, cleared on lock). */
-  draft = "";
+  /** The composer's unsent text. 0.685.0: kept encrypted a moment after the last
+   *  keystroke and on lock, and back when the folder opens again. */
+  get draft(): string { return this.draftText; }
+  set draft(text: string) {
+    if (text === this.draftText) return;
+    this.draftText = text;
+    this.stageDraft();
+  }
+  private draftText = "";
+  /** Text being sent: not in the box any more, and in no note yet. */
+  private sendingText = "";
+  /** 0.685.3: text kept earlier that couldn't be put in the box (it couldn't be
+   *  read when the folder opened, or something was typed by then). It stays kept,
+   *  and is in the box the next time. */
+  private earlierText = "";
+  private sendRun: Promise<void> | null = null;
+  /** What's on disk (null: not known). */
+  private draftOnDisk: string | null = null;
+  private draftRead = false;
+  private draftTimer: number | null = null;
+  private draftChain: Promise<void> = Promise.resolve();
+  private unsent(): string { return [this.earlierText, this.sendingText, this.draftText].filter((t) => t.trim()).join("\n"); }
+  private stageDraft(): void {
+    if (!this.deps.saveDraft || !this.deps.setTimer || this.isLocking) return;
+    if (this.draftTimer !== null) this.deps.clearTimer?.(this.draftTimer);
+    this.draftTimer = this.deps.setTimer(() => {
+      this.draftTimer = null;
+      void this.keepDraft().catch((e: unknown) => console.warn("[Stashpad] couldn't keep a secure folder's unsent text yet", e));
+    }, SecureSession.AUTOSAVE_MS);
+  }
+  /** Write the unsent text, if it changed. One at a time. */
+  private keepDraft(): Promise<void> {
+    const run = this.draftChain.catch(() => { /* its own caller's */ }).then(async () => {
+      const key = this.key;
+      if (!this.unsent() && !this.draftRead) return;     // locked while opening: what's kept stays
+      if (key && !this.draftRead && this.deps.loadDraft) {   // never over something that wasn't read
+        const kept = await this.deps.loadDraft(this.folder, key);
+        if (!this.draftRead) { this.draftRead = true; this.setEarlier(kept?.text); }
+      }
+      const text = this.unsent();
+      if (!key || !this.deps.saveDraft || text === this.draftOnDisk) return;
+      this.draftOnDisk = null;
+      await this.deps.saveDraft(this.folder, key, text);
+      this.draftOnDisk = text;
+    });
+    this.draftChain = run;
+    run.catch(() => { /* handled by the caller; the chain itself isn't an unhandled rejection */ });
+    return run;
+  }
+  private setEarlier(text: string | undefined): void { if (text && text !== this.draftText) this.earlierText = text; }
+  /** 0.685.0: save a new note whose text left the box. Until it's in, the text
+   *  still counts as unsent: a lock that refuses the save keeps it. */
+  async sendNote(note: SecureNoteInput, text: string): Promise<void> {
+    this.sendingText = text;
+    const run = (async () => {
+      try { await this.saveNote(note); this.sendingText = ""; }
+      catch (e) { if (!this.isLocking) this.sendingText = ""; throw e; }
+    })();
+    this.sendRun = run;
+    try { await run; } finally { if (this.sendRun === run) this.sendRun = null; this.stageDraft(); }
+  }
   /** 0.623.0: the note being edited, or null (memory only). */
   editing: SecureEdit | null = null;
   /** 0.623.0: undo / redo for this folder (memory only, cleared on lock). */
@@ -295,10 +364,10 @@ export class SecureSession {
   rescuedEdit: "conflict" | "gone" | "failed" | "lost" | null = null;
   /** With rescuedEdit "lost": why the edit couldn't go over its note. */
   rescueLostWhy: "conflict" | "gone" | "failed" | null = null;
-  /** Confirming round (e): the lock cleared unsent text (or files) in the
-   *  new-note box (Q7-A: never written to disk), so the caller says so. Read
+  /** Confirming round (e): what the lock cleared in the new-note box, so the
+   *  caller says so: its text (it couldn't be kept), or only its files. Read
    *  after lock() resolves. */
-  clearedDraft = false;
+  clearedDraft: "text" | "files" | false = false;
   /** Autosave delay after the last keystroke (design §9: a crash loses
    *  seconds, not the session). */
   static AUTOSAVE_MS = 2000;
@@ -367,6 +436,18 @@ export class SecureSession {
       onProgress?.();
     }
     if (this.isLocked || this.closing) return;
+    if (this.deps.loadDraft) {
+      const kept = await this.deps.loadDraft(this.folder, this.key).catch((e: unknown) => { console.warn("[Stashpad] couldn't read a secure folder's unsent text", e); return undefined; });
+      if (this.isLocked || this.closing) return;
+      if (kept === undefined || this.draftRead) { /* asked again before anything is written; or that already happened */ }
+      else if (!kept) { this.draftRead = true; if (!this.draftText) this.draftOnDisk = ""; }
+      else if (this.draftText) { this.draftRead = true; this.setEarlier(kept.text); this.stageDraft(); }
+      else {
+        this.draftRead = true;
+        this.draftText = kept.text;
+        if (kept.current) this.draftOnDisk = kept.text; else this.stageDraft();
+      }
+    }
     this.state = "open";
     this.changed();
   }
@@ -439,6 +520,7 @@ export class SecureSession {
     if (stale()) return false;
     if (pre.ok) {
       if (this.saveIds.get(id) === pre.value.saveId && this.headers.has(id)) {
+        this.standIns.delete(id);                      // 0.669.0: the file itself holds that version now
         return this.clearProblem(path);                // unchanged (our own save, or a no-op event)
       }
       if (!secureKeyFor(key, pre.value.keyId)) {           // 0.635.0: or an older key of the ring
@@ -467,14 +549,37 @@ export class SecureSession {
     this.headers.set(id, r.value.header);
     this.recordSave(id, r.value.prefix, r.value.fromBackup);
     this.bodies.delete(id);
-    this.problemsByPath.delete(path);
+    if (r.value.fromBackup) this.noteStandIn(path, r.value.damage);
+    else this.problemsByPath.delete(path);
     this.bump(id);
+    this.watchRepair(id, path, r.value.repair);
     return true;
   }
+  /** 0.669.0: a file cut short, shown from its staged copy, that couldn't be
+   *  repaired: say so, or nothing did until the next save. A repair that worked,
+   *  or a version that landed instead, has its own file event. */
+  private watchRepair(id: string, path: string, repair: Promise<boolean> | undefined): void {
+    const key = this.key, g = this.gen(id);
+    const stale = (): boolean => this.key !== key || this.closing || this.gen(id) !== g;
+    void repair?.then(async (worked) => {
+      if (worked || stale()) return;
+      const now = await this.deps.inspect(path);
+      if (stale() || now.ok || now.reason !== "truncated") return;
+      if (this.setProblem({ path, reason: "truncated", detail: "its file is cut short and couldn't be repaired yet; the whole copy kept next to it is shown", shown: true })) this.changed();
+    }).catch(() => { /* the next read looks again */ });
+  }
 
+  /** 0.669.4: a note shown from the copy kept before its last save: its file is
+   *  damaged, and the text may be an older one, so it's a problem from the first
+   *  look. A read error already listed stays until the file itself reads. */
+  private noteStandIn(path: string, damage: SecureFailure | undefined): void {
+    const cur = this.problemsByPath.get(path);
+    if (cur?.reason === "io") { this.setProblem({ ...cur, shown: true }); return; }
+    this.setProblem({ path, reason: damage ?? "truncated", detail: "its file is damaged; the copy kept from before its last save is shown", shown: true });
+  }
   private setProblem(p: SecureProblem): boolean {
     const cur = this.problemsByPath.get(p.path);
-    if (cur && cur.reason === p.reason && cur.detail === p.detail) return false;
+    if (cur && cur.reason === p.reason && cur.detail === p.detail && cur.shown === p.shown) return false;
     this.problemsByPath.set(p.path, p);
     return true;
   }
@@ -494,7 +599,10 @@ export class SecureSession {
    *  shows. Anything else fails it (by design: an unreadable note leaves the
    *  list and shows among the problems; fix review 6 of 0.648.8, Known). */
   private failOrKeep(id: string, path: string, reason: SecureFailure, detail: string): boolean {
-    if (reason === "io" && this.headers.has(id)) return this.setProblem({ path, reason, detail });
+    if (reason === "io" && this.headers.has(id)) {
+      const shown = this.problemsByPath.get(path)?.shown;   // 0.669.6: still shown from its copy
+      return this.setProblem({ path, reason, detail, ...(shown ? { shown } : {}) });
+    }
     return this.failId(id, path, reason, detail);
   }
   /** A note that was readable (or new) now isn't: out of the list, into problems. */
@@ -935,6 +1043,32 @@ export class SecureSession {
     return ref;
   }
 
+  /** 0.689.0: the id for the note made from a plain file found here: the same on
+   *  every device for the same path and contents (two devices that both encrypt it
+   *  make one note), and no one without the folder's key can check a guess. */
+  async importId(path: string, data: Uint8Array): Promise<string> {
+    if (!this.key || this.isLocking) throw new SecureEditError("locked", "The secure folder is locked.");
+    const dek = this.key.dek.slice();
+    try {
+      const k = await crypto.subtle.importKey("raw", dek, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", data as unknown as BufferSource));
+      const label = new TextEncoder().encode(`stashpad-import-id-v1\n${path}\n`);
+      const msg = new Uint8Array(label.length + sum.length);
+      msg.set(label); msg.set(sum, label.length);
+      const mac = new Uint8Array(await crypto.subtle.sign("HMAC", k, msg));
+      return `i${Array.from(mac.slice(0, 13), (b) => (b % 36).toString(36)).join("")}`;
+    } finally { dek.fill(0); }
+  }
+
+  /** 0.689.1: a note's text as it is in its own file now: never from memory, nor
+   *  from the older backup that can stand in for a damaged file. */
+  async bodyOnDisk(id: string): Promise<string | null> {
+    const key = this.key;
+    if (!key || this.isLocking) return null;
+    const r = await this.deps.read(this.deps.notePath(this.folder, id), key);
+    return this.key === key && r.ok && !r.value.fromBackup ? r.value.body : null;
+  }
+
   /** Delete files that are on no note (a pending file taken off the box, a
    *  file whose note couldn't be saved), wherever they are. Best effort;
    *  resolves to how many went. Never one a note in the folder lists. */
@@ -1121,12 +1255,15 @@ export class SecureSession {
       if (this.saveIds.get(id) !== r.value.prefix.saveId) {
         this.headers.set(id, r.value.header);
         this.recordSave(id, r.value.prefix, r.value.fromBackup);
-        this.problemsByPath.delete(path);
+        if (r.value.fromBackup) this.noteStandIn(path, r.value.damage);
+        else this.problemsByPath.delete(path);
         this.bump(id);
         this.changed();
-      } else if (!r.value.fromBackup && this.clearProblem(path)) {
-        this.changed();   // fix reviews 3 and 5: a good read of the file clears its problem (one answered from the backup doesn't)
+      } else if (!r.value.fromBackup) {
+        this.standIns.delete(id);                     // 0.669.0: as loadPath
+        if (this.clearProblem(path)) this.changed();   // fix reviews 3 and 5: a good read of the file clears its problem (one answered from the backup doesn't)
       }
+      this.watchRepair(id, path, r.value.repair);
       this.bodies.set(id, r.value.body);
       return { ok: true, value: r.value.body };
     }
@@ -2070,6 +2207,15 @@ export class SecureSession {
       }
       this.closing = true;
       while (this.inFlight.size) await Promise.allSettled([...this.inFlight.values()]);
+      // 0.685.0: the unsent text, before the key goes. With a note still being
+      // sent, only once that's decided: in, or refused by this lock.
+      if (this.draftTimer !== null) { this.deps.clearTimer?.(this.draftTimer); this.draftTimer = null; }
+      if (this.sendRun) await Promise.allSettled([this.sendRun]);
+      if (this.deps.saveDraft && this.key) {
+        for (let i = 0; i < 2 && this.draftOnDisk !== this.unsent(); i++) {
+          await this.keepDraft().catch((e: unknown) => console.warn("[Stashpad] couldn't keep a secure folder's unsent text", e));
+        }
+      }
       if (this.key) {
         this.key.dek.fill(0);
         for (const k of this.key.previous ?? []) k.dek.fill(0);   // 0.635.0: the older keys too
@@ -2080,7 +2226,8 @@ export class SecureSession {
       // (Q7-A): their sealed files are deleted (they are on no note). Taken
       // while the index still says which files notes list (never one of those).
       const pending = this.pendingFiles.map((f) => f.id);
-      this.clearedDraft = this.draft.trim() !== "" || pending.length > 0;
+      const left = this.unsent();
+      this.clearedDraft = left !== "" && left !== this.draftOnDisk ? "text" : pending.length ? "files" : false;
       this.pendingFiles = [];
       if (pending.length) { try { await this.discardFiles(pending); } catch { /* sealed leftovers */ } }
       this.headers.clear();
@@ -2090,7 +2237,9 @@ export class SecureSession {
       this.prefixExts.clear();
       this.problemsByPath.clear();
       this.bodies.clear();
-      this.draft = "";
+      this.draftText = "";
+      this.sendingText = "";
+      this.draftOnDisk = null;
       this.editing = null;
       this.history.clear();
       this.progress = { done: 0, total: 0 };

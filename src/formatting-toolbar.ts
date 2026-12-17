@@ -1,5 +1,7 @@
 import { App, Menu, Platform } from "obsidian";
 import { setIconSafe } from "./view-helpers";
+import { editText } from "./edit-text";
+import { blankCode, lineStart } from "./md-text";
 import { type Snippet, expandSnippet } from "./snippets";
 import { MultiInsert } from "./multi-insert";
 
@@ -19,10 +21,7 @@ export function wrapSelection(ta: HTMLTextAreaElement, before: string, after: st
   const e = ta.selectionEnd ?? s;
   const val = ta.value;
   const sel = val.slice(s, e);
-  ta.value = val.slice(0, s) + before + sel + after + val.slice(e);
-  if (sel) ta.setSelectionRange(s + before.length, e + before.length);
-  else { const c = s + before.length; ta.setSelectionRange(c, c); }
-  ta.dispatchEvent(new Event("input", { bubbles: true }));
+  editText(ta, s, e, before + sel + after, s + before.length, e + before.length);
   ta.focus();
 }
 
@@ -35,16 +34,9 @@ export function insertWebLink(ta: HTMLTextAreaElement): void {
   const val = ta.value;
   const sel = val.slice(s, e);
   if (sel) {
-    const inserted = `[${sel}](url)`;
-    ta.value = val.slice(0, s) + inserted + val.slice(e);
     const urlStart = s + sel.length + 3; // after "[sel]("
-    ta.setSelectionRange(urlStart, urlStart + 3); // select "url"
-  } else {
-    const inserted = `[](url)`;
-    ta.value = val.slice(0, s) + inserted + val.slice(e);
-    ta.setSelectionRange(s + 1, s + 1); // caret between the []
-  }
-  ta.dispatchEvent(new Event("input", { bubbles: true }));
+    editText(ta, s, e, `[${sel}](url)`, urlStart, urlStart + 3); // select "url"
+  } else editText(ta, s, e, `[](url)`, s + 1); // caret between the []
   ta.focus();
 }
 
@@ -55,20 +47,16 @@ export function insertWebLink(ta: HTMLTextAreaElement): void {
 export function setHeadingLevel(ta: HTMLTextAreaElement, level: number): void {
   const val = ta.value;
   const s = ta.selectionStart ?? val.length;
-  const lineStart = val.lastIndexOf("\n", s - 1) + 1;
-  let lineEnd = val.indexOf("\n", lineStart);
+  const from = lineStart(val, s);
+  let lineEnd = val.indexOf("\n", from);
   if (lineEnd === -1) lineEnd = val.length;
-  const line = val.slice(lineStart, lineEnd);
+  const line = val.slice(from, lineEnd);
   const m = line.match(/^(#{1,6})\s+/);
   const current = m ? m[1].length : 0;
   const bare = m ? line.slice(m[0].length) : line;
   const target = level === current ? 0 : level; // toggle off if unchanged
   const next = target > 0 ? "#".repeat(target) + " " + bare : bare;
-  ta.value = val.slice(0, lineStart) + next + val.slice(lineEnd);
-  const delta = next.length - line.length;
-  const c = Math.max(lineStart, s + delta);
-  ta.setSelectionRange(c, c);
-  ta.dispatchEvent(new Event("input", { bubbles: true }));
+  editText(ta, from, lineEnd, next, Math.max(from, s + next.length - line.length));
   ta.focus();
 }
 
@@ -82,11 +70,9 @@ export function insertCodeBlock(ta: HTMLTextAreaElement): void {
   const sel = val.slice(s, e);
   const atLineStart = s === 0 || val[s - 1] === "\n";
   const before = (atLineStart ? "" : "\n") + "```\n";
-  const after = "\n```";
-  ta.value = val.slice(0, s) + before + sel + after + val.slice(e);
-  if (sel) ta.setSelectionRange(s + before.length, s + before.length + sel.length);
-  else { const c = s + before.length; ta.setSelectionRange(c, c); }
-  ta.dispatchEvent(new Event("input", { bubbles: true }));
+  // Text left on the closing fence's line would keep the block open (0.671.0).
+  const after = "\n```" + (e < val.length && val[e] !== "\n" ? "\n" : "");
+  editText(ta, s, e, before + sel + after, s + before.length, s + before.length + sel.length);
   ta.focus();
 }
 
@@ -94,17 +80,10 @@ export function insertCodeBlock(ta: HTMLTextAreaElement): void {
 export function prefixLine(ta: HTMLTextAreaElement, prefix: string): void {
   const val = ta.value;
   const s = ta.selectionStart ?? val.length;
-  const lineStart = val.lastIndexOf("\n", s - 1) + 1;
-  const rest = val.slice(lineStart);
-  if (rest.startsWith(prefix)) {
-    ta.value = val.slice(0, lineStart) + rest.slice(prefix.length);
-    const c = Math.max(lineStart, s - prefix.length);
-    ta.setSelectionRange(c, c);
-  } else {
-    ta.value = val.slice(0, lineStart) + prefix + rest;
-    ta.setSelectionRange(s + prefix.length, s + prefix.length);
-  }
-  ta.dispatchEvent(new Event("input", { bubbles: true }));
+  const from = lineStart(val, s);
+  if (val.startsWith(prefix, from)) {
+    editText(ta, from, from + prefix.length, "", Math.max(from, s - prefix.length));
+  } else editText(ta, from, from, prefix, s + prefix.length);
   ta.focus();
 }
 
@@ -120,15 +99,16 @@ export interface FormatSpan {
   inner: string;
 }
 
-/** The format vocabulary the inspector understands. `re` captures the inner text
- *  in group 1. Order matters: bold before italic so `**x**` reads as bold. */
-export const FORMAT_KINDS: { type: string; label: string; icon: string; open: string; close: string; re: RegExp }[] = [
+/** The format vocabulary the inspector understands. `re` matches one, marks
+ *  included (null: inline code has its own rule, codeSpans). Order matters: bold
+ *  before italic so `**x**` reads as bold. */
+export const FORMAT_KINDS: { type: string; label: string; icon: string; open: string; close: string; re: RegExp | null }[] = [
   { type: "bold", label: "Bold", icon: "bold", open: "**", close: "**", re: /\*\*([^*\n]+?)\*\*/g },
   { type: "italic", label: "Italic", icon: "italic", open: "*", close: "*", re: /(?<!\*)\*([^*\n]+?)\*(?!\*)/g },
   { type: "highlight", label: "Highlight", icon: "highlighter", open: "==", close: "==", re: /==([^=\n]+?)==/g },
   { type: "spoiler", label: "Spoiler", icon: "eye-off", open: "||", close: "||", re: /\|\|([^|\n]+?)\|\|/g },
   { type: "strikethrough", label: "Strikethrough", icon: "strikethrough", open: "~~", close: "~~", re: /~~([^~\n]+?)~~/g },
-  { type: "code", label: "Code", icon: "code", open: "`", close: "`", re: /`([^`\n]+?)`/g },
+  { type: "code", label: "Code", icon: "code", open: "`", close: "`", re: null }, // codeSpans
   { type: "link", label: "Link", icon: "link", open: "[[", close: "]]", re: /\[\[([^\]\n]+?)\]\]/g },
 ];
 
@@ -137,13 +117,15 @@ export const FORMAT_KINDS: { type: string; label: string; icon: string; open: st
  *  "formatting content you can modify" without the user hunting/selecting it. */
 export function parseFormatSpans(text: string): FormatSpan[] {
   const found: FormatSpan[] = [];
-  for (const k of FORMAT_KINDS) {
-    k.re.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = k.re.exec(text))) {
-      found.push({ type: k.type, label: k.label, icon: k.icon, open: k.open, close: k.close, outerStart: m.index, outerEnd: m.index + m[0].length, inner: m[1] });
-    }
-  }
+  const add = (k: (typeof FORMAT_KINDS)[number], start: number, end: number, open = k.open, close = k.close): void => {
+    found.push({ type: k.type, label: k.label, icon: k.icon, open, close, outerStart: start, outerEnd: end, inner: text.slice(start + open.length, end - close.length) });
+  };
+  // 0.697.0 (review lows): `a * b * c` in code is not formatting, and "Remove
+  // formatting" rewrote the code. So the marks are looked for in a copy with the
+  // code blanked out, as long as the text, and the code in a line is found first.
+  const codeKind = FORMAT_KINDS.find((k) => k.type === "code")!;
+  const marks = blankCode(text, (start, end, n) => { const ticks = "`".repeat(n); add(codeKind, start, end, ticks, ticks); });
+  for (const k of FORMAT_KINDS) if (k.re) for (const m of marks.matchAll(k.re)) add(k, m.index, m.index + m[0].length);
   found.sort((a, b) => a.outerStart - b.outerStart || (b.outerEnd - b.outerStart) - (a.outerEnd - a.outerStart));
   const out: FormatSpan[] = [];
   let lastEnd = -1;
@@ -375,10 +357,7 @@ export function renderFormattingToolbar(
     const text = expandSnippet(app, sn.value, { title: opts.titleFor?.() });
     const s = ta.selectionStart ?? ta.value.length;
     const e = ta.selectionEnd ?? s;
-    ta.value = ta.value.slice(0, s) + text + ta.value.slice(e);
-    const c = s + text.length;
-    ta.setSelectionRange(c, c);
-    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    editText(ta, s, e, text, s + text.length);
     ta.focus();
   };
   const snippetBtn = (sn: Snippet): void => {

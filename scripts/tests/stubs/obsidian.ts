@@ -56,17 +56,19 @@ export class Component extends Empty {
 }
 export class ItemView extends Empty {}
 export class Menu extends Empty {}
+export class TextFileView extends Empty {}
 export class MarkdownView extends Empty {}
 export class Plugin extends Empty {}
 export class WorkspaceLeaf extends Empty {}
 export class App extends Empty {}
 export class SettingPage extends Empty {}
-export const htmlToMarkdown = (html: string): string => html;
+export const htmlToMarkdown = (html: string | { innerHTML: string }): string => (typeof html === "string" ? html : html.innerHTML);
 export const MarkdownRenderer = { render: async (): Promise<void> => { /* nothing */ } };
 export const getIconIds = (): string[] => [];
 export const getAllTags = (): string[] => [];
 export const setIcon = (): void => { /* nothing */ };
-export const debounce = (fn: unknown): unknown => fn;
+// A test of what waits gives its own (0.712.0).
+export const debounce = (fn: unknown, ms: number): unknown => (globalThis as { __debounce?: (fn: unknown, ms: number) => unknown }).__debounce?.(fn, ms) ?? fn;
 export const moment = (): { format(): string } => ({ format: () => "" });
 // 0.653.60: for tests that load view.ts and main.ts.
 export class FileSystemAdapter extends Empty {}

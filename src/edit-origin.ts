@@ -18,6 +18,14 @@ export function beingSynced(app: object, path: string): boolean {
   return !!sync && sync.syncingPath === path && typeof sync.syncStatus === "string" && /^(Downloading|Merging) /.test(sync.syncStatus);
 }
 
+/** Settles when Obsidian is through with the links to what was just renamed, its
+ *  question about them included. Not in the typings; without it there's nothing
+ *  to wait for. */
+export function linkUpdates(app: object): Promise<unknown> | undefined {
+  const p = (app as { fileManager?: { updateQueue?: { promise?: unknown } } }).fileManager?.updateQueue?.promise;
+  return p instanceof Promise ? p : undefined;
+}
+
 /** True when two texts differ at most in what their links point to. */
 export function onlyLinksDiffer(a: string, b: string): boolean {
   const plain = (s: string): string => s.replace(/\[\[[^\]\n]*\]\]/g, "[[]]").replace(/\]\([^)\n]*\)/g, "]()").replace(/\s+$/, "");
@@ -36,9 +44,22 @@ export class RecentRenames {
   /** Short name → until when. While a rename is under way Obsidian lists a link
    *  to the note as unresolved, as written: usually just its name. */
   private names = new Map<string, number>();
+  /** Renames whose links aren't rewritten yet: nothing runs out until they are. */
+  private waiting = new Set<object>();
 
-  add(oldPath: string, newPath: string): void {
+  /** `linksDone`: settles when Obsidian has rewritten the links, or won't. 0.707.0:
+   *  the seconds count from there. It can ask first ("Update links?"), and an
+   *  answer a minute later came too late: the rewrite was taken for an edit. */
+  add(oldPath: string, newPath: string, linksDone?: Promise<unknown>): void {
     this.prune();
+    this.keep(oldPath, newPath);
+    if (!linksDone) return;
+    const mine = {};
+    this.waiting.add(mine);
+    const done = (): void => { this.waiting.delete(mine); this.keep(oldPath, newPath); };
+    linksDone.then(done, done);
+  }
+  private keep(oldPath: string, newPath: string): void {
     const t = Date.now() + RecentRenames.KEEP_MS;
     for (const p of [oldPath, newPath]) {
       this.until.delete(p); this.until.set(p, t);
@@ -60,6 +81,7 @@ export class RecentRenames {
   }
 
   private prune(): void { // oldest first, so it stops at the first one still fresh
+    if (this.waiting.size) return;
     const now = Date.now();
     for (const [p, t] of this.until) { if (t > now) break; this.until.delete(p); this.from.delete(p); }
     for (const [n, t] of this.names) { if (t > now) break; this.names.delete(n); }

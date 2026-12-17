@@ -20,6 +20,8 @@
  *  every function degrades to a no-op/null when the clipboard APIs aren't
  *  available. */
 
+import { notify } from "./notify";
+
 export interface XvMeta {
   v: 1;
   mode: "cut" | "copy";
@@ -109,6 +111,14 @@ export async function writeClipboardText(text: string): Promise<boolean> {
     try { ec.writeText(text); return true; } catch { /* fall through */ }
   }
   try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+}
+
+/** 0.677.1: for a copy the person asked for: says so when it didn't happen.
+ *  The caller says "Copied …" (and does what belongs to a copy) only on true. */
+export async function copyText(text: string): Promise<boolean> {
+  if (await writeClipboardText(text)) return true;
+  notify("Couldn't copy: the clipboard isn't available right now. Click in Obsidian and try again.", 6000);
+  return false;
 }
 
 /** Write plain text + the hidden cross-vault payload to the OS clipboard.

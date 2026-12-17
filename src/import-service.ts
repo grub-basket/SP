@@ -1,19 +1,26 @@
+import { exportSubfolderName } from "./export-folder";
 import { isConverting } from "./convert-busy";
 import { markMadeHere } from "./local-arrivals";
 import { trashVaultFile } from "./trash";
 import { TFile, TFolder, type TAbstractFile } from "obsidian";
+import { noPlainReason } from "./secure-write-guard";
 import { notify } from "./notify";
 import type StashpadPlugin from "./main";
-import { ROOT_ID, RESERVED_FRONTMATTER, toAttachmentLink, yamlQuote } from "./types";
+import { ROOT_ID, RESERVED_FRONTMATTER, STASHPAD_SIDECAR_FILES, inNoteTree, toAttachmentLink, yamlQuote } from "./types";
 import { readId, frontmatterHasIdLine } from "./id-service";
 import { formatDateOnly } from "./format";
 import { movedPathOf, remapMovedLinks, type MovedFiles } from "./moved-links";
 import { planInboxAdoption, type InboxNote } from "./inbox-adopt";
 import { bodyToSlug, buildFilename, datePrefixFor, createdMsOf, parseIdFromFilename } from "./slug-service";
-import { indexByPath } from "./structure-snapshot";
 import { LeftAlone } from "./left-alone";
-import { isOkfIndexText } from "./secure-leftovers";
-import { splitForImport, splitFrontmatter, serializeNote, importStashZip, STASH_EXT } from "./stash-package";
+import { isOkfOwnFile } from "./secure-leftovers";
+import { ClaimedIds, claimLanded } from "./claimed-ids";
+import { attachmentList } from "./attachment-refs";
+import { splitForImport, splitFrontmatter, serializeNote, importStashZip, importTurn, liveNotesById, ImportRefused, STASH_EXT, type StashImportOptions } from "./stash-package";
+import { adoptOrder } from "./order-store";
+import { followFolders, importUndoPlan } from "./import-undo";
+import { lockedIds, lockedUnder } from "./locked-along";
+import { fsCodeWords } from "./fs-error-words";
 import { SECURE_NOTE_EXT } from "./secure-note-format";
 import { SECURE_FILE_EXT } from "./secure-file-format";
 import { resolveStashBytes, isEncryptedStash } from "./stash-crypto";
@@ -28,14 +35,6 @@ const RESERVED_SUBFOLDERS = new Set([
   "archive", "trash", // 0.136.0: per-folder archive/trash subfolders
   "_locked", "_old-bundles", // 0.636.0: split locked notes' sealed parts; parked old bundles
 ]);
-
-/** 0.584.1: the export folder is a setting ("_exports" by default), and a renamed
- *  one must stay reserved too — otherwise a loose-folder sweep imports export
- *  files (HTML exports, OKF, the mobile PDF hand-off note) as notes. Returns the
- *  configured subfolder's FIRST segment, or "" when unset. */
-export function exportSubfolderName(exportFolder: string | undefined): string {
-  return (exportFolder || "_exports").trim().replace(/^\/+|\/+$/g, "").split("/")[0] ?? "";
-}
 
 /** Extensions that must NEVER be turned into a note/attachment by any import
  *  path. `.stash` is handled by the dedicated stash-import path (not a note);
@@ -65,13 +64,25 @@ const NON_NOTE_EXTENSIONS = new Set([STASH_EXT, "edtz", "stashenc", "stashmeta",
 export interface SweepGuard {
   skip?: (f: TAbstractFile) => boolean;
   made?: Set<string>;
+  /** Filled in by the sweep: names that couldn't be imported, and how many
+   *  notes that had lost their properties were put right (0.677.2). */
+  failed?: { name: string; path: string }[];
+  adopted?: { n: number };
 }
 
 /** One processed import, kept so the batch can be undone. */
 type ImportRecord =
   | { kind: "md"; folder: string; archivePath: string; notePath: string; originalName: string; inboxPath?: string }
   | { kind: "file"; folder: string; attachmentPath: string; notePath: string; originalName: string; inboxPath?: string }
-  | { kind: "folder"; folder: string; archivePath: string; notePaths: string[]; attachmentPaths: string[]; originalName: string };
+  | { kind: "folder"; folder: string; archivePath: string; notePaths: string[]; movedFiles: FolderMove[]; originalName: string };
+
+/** What became of a batch of dropped or picked files. `refused`: not touched,
+ *  because the folder is a secure one. */
+interface RoutedDrop { imported: number; parked: number; attached: number; failed: number; refused: number; links: string[]; root: string; keptAt: string[] }
+
+/** A file moved out of a dropped folder (its own _attachments and the like) into
+ *  the Stashpad folder's: where it was in the archived original, and is now. */
+type FolderMove = { from: string; to: string };
 
 /** 0.79.1: auto-import engine. Watches files appearing directly in a
  *  Stashpad folder root and turns them into navigable notes:
@@ -90,11 +101,11 @@ export class ImportService {
    *  cache lags fresh writes, so without this two bundles with the same ids
    *  imported back to back (x.stash + x (1).stash, two drops) wrote duplicate
    *  ids. Small: one string per imported note. */
-  private claimedIds = new Map<string, Set<string>>();
-  claimRegistry(root: string): Set<string> {
+  private claimedIds = new Map<string, ClaimedIds>();
+  claimRegistry(root: string): ClaimedIds {
     const key = root.replace(/\/+$/, "");
     let s = this.claimedIds.get(key);
-    if (!s) { s = new Set<string>(); this.claimedIds.set(key, s); }
+    if (!s) { s = new ClaimedIds(); this.claimedIds.set(key, s); }
     return s;
   }
   private pending = new Map<string, number>();
@@ -137,6 +148,14 @@ export class ImportService {
   /** True while a bulk operation has the watcher suspended. */
   isSuspended(): boolean { return this.suspendDepth > 0; }
 
+  private onResume: Array<() => void> = [];
+  /** Run `fn` once the bulk operation that has the watcher suspended is over.
+   *  0.666.3: a file put in the import folder during one stayed there until
+   *  Obsidian was restarted. */
+  whenResumed(fn: () => void): void {
+    if (this.suspendDepth > 0) this.onResume.push(fn); else fn();
+  }
+
   /** Run `fn` with the drop-watcher disarmed, restoring it afterwards even if
    *  `fn` throws — an import that fails half way must not leave auto-import off.
    *  Nestable, so callers do not have to know about each other. */
@@ -146,6 +165,7 @@ export class ImportService {
       return await fn();
     } finally {
       this.suspendDepth = Math.max(0, this.suspendDepth - 1);
+      if (!this.suspendDepth) for (const run of this.onResume.splice(0)) run();
     }
   }
   private drainTimer: number | null = null;
@@ -305,8 +325,11 @@ export class ImportService {
   async importDropInboxFile(file: TFile): Promise<void> {
     const grand = file.parent?.parent?.path?.replace(/\/+$/, "") ?? "";
     if (!grand) return;
-    const dest = this.uniqueVaultPath(`${grand}/${file.name}`);
     const home = file.path;
+    if (await this.isOwnFile(file)) return; // it stays there
+    // Read meanwhile: a second event may have taken it, or its folder became secure.
+    if (file.path !== home || !this.isDropInboxLooseFile(file)) return;
+    const dest = this.uniqueVaultPath(`${grand}/${file.name}`);
     try {
       // Suppress the ORIGINAL path only; the moved file must stay importable.
       this.suppress(home, 60000);
@@ -429,6 +452,25 @@ export class ImportService {
     await this.app.vault.create(path, content);
   }
 
+  /** createNote for a file that was moved away to be imported: when the note can't
+   *  be written, the file goes back where it was (0.666.1, L96). It stayed in the
+   *  archive or _attachments, with a notice saying it was where it was dropped. */
+  private async createNoteOr(path: string, content: string, file: TFile, was: string): Promise<void> {
+    try { await this.createNote(path, content); }
+    catch (e) { await this.putBack(file, was); throw e; }
+  }
+
+  /** Back where it was dropped, and left alone there: the move would start the
+   *  same import again. Never throws. */
+  private async putBack(f: TAbstractFile, was: string): Promise<void> {
+    try {
+      if (this.app.vault.getAbstractFileByPath(was)) return;
+      this.suppress(was, 60000);
+      this.leftAlone.add([was]);
+      await this.move(f, was);
+    } catch (e) { console.warn("[Stashpad] couldn't put back after a failed import", was, e); }
+  }
+
   private isEligiblePath(file: TFile): boolean {
     if (this.suppressed.has(file.path)) return false;
     if (NON_NOTE_EXTENSIONS.has(file.extension)) return false;
@@ -466,23 +508,32 @@ export class ImportService {
         // at the top level under a fresh id, orphaning its children, and the
         // snapshot repair (keyed by path) couldn't find it any more.
         if (fm && ("id" in fm || "parent" in fm || "created" in fm)) return false;
-        // Phase 2 review (n) round 3 H2: the OKF `index.md` Stashpad writes
-        // itself. Imported, its new note triggered another OKF rebuild, which
-        // wrote index.md again — a new note every few seconds, forever.
-        if (file.name === "index.md" && isOkfIndexText(text)) return false;
-        if (parseIdFromFilename(file.basename) && await this.snapshotKnows(file)) return false;
+        if (isOkfOwnFile(file.name, text)) return false; // see isOwnFile
+        if (await this.snapshotKnows(file)) return false;
       } catch { /* unreadable — fall through and let the import try */ }
     }
     return true;
+  }
+
+  /** A file Stashpad writes itself, untouched: never a note, whichever way it
+   *  comes in. Phase 2 review (n) round 3 H2: the OKF `index.md`; imported, its
+   *  new note triggered another OKF rebuild, which wrote index.md again, a new
+   *  note every few seconds, forever. 0.695.2: the `_okf.md` of an OKF export.
+   *  0.695.3: also asked by the import folder and the file picker. */
+  private async isOwnFile(file: TFile): Promise<boolean> {
+    if (file.extension !== "md") return false;
+    try { return isOkfOwnFile(file.name, await this.app.vault.read(file)); } catch { return false; }
   }
 
   /** 0.653.41 (review (n) r12 M1): a markdown file the import declined because
    *  it carries note properties but no id (a web clipping with `created`). It is
    *  given its id in place, as with auto-import off: the orphan fix had skipped
    *  it because the importer owned it, so it never became a note and nothing
-   *  said so. A damaged note the folder's snapshot knows is left for the
-   *  snapshot repair, which still has its real id. */
-  private async adoptDeclined(files: TFile[]): Promise<void> {
+   *  said so. A damaged note the folder's snapshot knows gets its real id
+   *  back the same way (0.659.5; it was left for the repair command). */
+  /** Returns how many have an id again. */
+  private async adoptDeclined(files: TFile[]): Promise<number> {
+    let n = 0;
     for (const f of files) {
       try {
         if (f.extension !== "md" || this.owns(f)) continue;
@@ -490,18 +541,21 @@ export class ImportService {
         if (readId(this.app.metadataCache.getFileCache(f)?.frontmatter?.id)) continue; // an ordinary note: no read
         const text = await this.app.vault.read(f);
         const { fm } = splitFrontmatter(text);
-        if (!fm || readId(fm.id) || !("id" in fm || "parent" in fm || "created" in fm)) continue;
-        if (await this.snapshotKnows(f)) continue;
+        if (readId(fm?.id)) continue;
+        // 0.659.5: one the snapshot knows goes to the fix too, which puts its own id back.
+        if (!(fm && ("id" in fm || "parent" in fm || "created" in fm)) && !(await this.snapshotKnows(f))) continue;
         await this.plugin.fixOrphanParentForFile(f);
+        if (readId(splitFrontmatter(await this.app.vault.read(f)).fm?.id)) n++;
       } catch (e) { console.warn("[Stashpad] couldn't adopt", f.path, e); }
     }
+    return n;
   }
 
-  /** True when the file's folder has a structure snapshot that lists this path. */
+  /** True when a structure snapshot says this file is a note that lost its
+   *  properties (not a new file that took a deleted note's name). */
   private async snapshotKnows(file: TFile): Promise<boolean> {
     try {
-      const snap = await this.plugin.structureStore.load(file.parent?.path ?? "");
-      return !!snap && indexByPath(snap).has(file.path);
+      return !!(await this.plugin.lostIdentityOf(file));
     } catch { return false; }
   }
 
@@ -611,9 +665,10 @@ export class ImportService {
           if (!np.startsWith(`${folder}/`)) continue;
           const ex = this.app.vault.getAbstractFileByPath(np);
           if (!(ex instanceof TFile)) continue;
-          if (this.hasChildrenIn(folder, ex)) { keptWithChildren++; continue; }
           try {
-            replaced.push({ path: np, content: await this.app.vault.read(ex) });
+            const content = await this.app.vault.read(ex);
+            if (await this.hasChildrenIn(folder, ex, content)) { keptWithChildren++; continue; }
+            replaced.push({ path: np, content });
             await trashVaultFile(this.app, ex);
           } catch (e) { console.warn("[Stashpad] replace: couldn't remove prior note", np, e); }
         }
@@ -632,6 +687,7 @@ export class ImportService {
         // sweep (Import loose files, Rebootstrap) may have taken it while a
         // dialog above waited — importing it again made a second note.
         if (this.app.vault.getAbstractFileByPath(f.path) !== f || !this.isEligiblePath(f)) continue;
+        const at = f.path;
         try {
           const size = f.stat?.size ?? null;
           const rec = f.extension === "md"
@@ -652,9 +708,11 @@ export class ImportService {
           failedNames.push(f.name);
           // Still where it was moved up to: not left there as a live note.
           const home = this.homeOf(f, homes);
-          if (home && this.isEligiblePath(f)) await this.returnToInbox(f, home);
+          if (home && f.path === at) await this.returnToInbox(f, home);
         }
       }
+      // An id kept free for a note that then wasn't imported.
+      for (const [path, plan] of adopt) this.claimRegistry(path.slice(0, Math.max(0, path.lastIndexOf("/")))).release(plan.id);
       for (const { folder } of folders) {
         // 0.629.0: checked once more right before the import: a confirm or a
         // duplicate question above can wait on the user while a slow copy's
@@ -728,16 +786,17 @@ export class ImportService {
     }
     const dropped = new Set(files.map((f) => f.path));
     for (const [root, notes] of byRoot) {
+      const locked = await lockedIds(this.plugin, root);
       const live = new Map<string, string | null>();
-      for (const c of this.app.vault.getFolderByPath(root)?.children ?? []) {
-        if (!(c instanceof TFile) || c.extension !== "md" || dropped.has(c.path)) continue;
+      for (const c of this.app.vault.getMarkdownFiles()) {
+        if (!inNoteTree(root, c.path) || dropped.has(c.path)) continue;
         const fm = this.app.metadataCache.getFileCache(c)?.frontmatter;
         // The name carries the id too, for a note the cache hasn't read yet.
         const id = readId(fm?.id) ?? parseIdFromFilename(c.basename);
         if (id) live.set(id, readId(fm?.parent));
       }
       const registry = this.claimRegistry(root);
-      for (const [path, plan] of planInboxAdoption(notes, live, () => this.plugin.mintNoteId())) {
+      for (const [path, plan] of planInboxAdoption(notes, live, () => this.plugin.mintNoteId(), locked)) {
         registry.add(plan.id);
         out.set(path, plan);
       }
@@ -755,7 +814,7 @@ export class ImportService {
     // date-format preference, path-sanitized.
     const archiveDir = this.importedOriginalsDir(folder);
     await this.ensureFolder(archiveDir);
-    const archivePath = await this.uniquePath(archiveDir, file.name);
+    const archivePath = await this.uniquePath(archiveDir, file.name), was = file.path;
     await this.move(file, archivePath);
     // 0.79.21: conflict guard — if the archive move didn't actually land,
     // ABORT before creating the clone. Otherwise we'd produce a clone while
@@ -777,7 +836,7 @@ export class ImportService {
     const t = this.preservedTimes(fm, file);
     cloneFm.created = t.created;
     if (t.modified) cloneFm.modified = t.modified;
-    cloneFm.attachments = Array.isArray(fm.attachments) ? fm.attachments : [];
+    cloneFm.attachments = attachmentList(fm.attachments);
     // 0.88.0: RETAIN the source's authorship on import. `author`/`contributors`
     // are normally reserved/stripped, but an imported note should keep WHO
     // wrote it — the importer only becomes a contributor once they edit it.
@@ -790,7 +849,8 @@ export class ImportService {
     const finalBody = readId(fm.id) ? body : this.withTitleHeading(file.basename, body);
     const slug = bodyToSlug(finalBody) || file.basename;
     const notePath = await this.uniquePath(folder, buildFilename(slug, cloneFm.id, this.datePrefix(cloneFm.created)));
-    await this.createNote(notePath, serializeNote(cloneFm, finalBody));
+    await this.createNoteOr(notePath, serializeNote(cloneFm, finalBody), file, was);
+    claimLanded(this.app, this.claimRegistry(folder), folder, cloneFm.id, this.app.vault.getAbstractFileByPath(notePath));
     return { kind: "md", folder, archivePath, notePath, originalName: file.name };
   }
 
@@ -801,7 +861,7 @@ export class ImportService {
     const folder = file.parent!.path.replace(/\/+$/, "");
     const attachDir = `${folder}/_attachments`;
     await this.ensureFolder(attachDir);
-    const attachmentPath = await this.uniquePath(attachDir, file.name);
+    const attachmentPath = await this.uniquePath(attachDir, file.name), was = file.path;
     await this.move(file, attachmentPath);
 
     const title = file.basename;
@@ -818,7 +878,7 @@ export class ImportService {
     const body = `${title}\n\n![[${attachmentPath}]]\n`;
     const slug = bodyToSlug(title) || title;
     const notePath = await this.uniquePath(folder, buildFilename(slug, id, this.datePrefix(fm.created)));
-    await this.createNote(notePath, serializeNote(fm, body));
+    await this.createNoteOr(notePath, serializeNote(fm, body), file, was);
     return { kind: "file", folder, attachmentPath, notePath, originalName: file.name };
   }
 
@@ -848,8 +908,16 @@ export class ImportService {
    *  `_archive` first (no `_attachments` copying — non-md notes link to the
    *  archived file), so the original tree is preserved verbatim while the
    *  rebuilt note tree mirrors it. */
-  private async importFolder(folder: TFolder): Promise<ImportRecord | null> {
+  private importFolder(folder: TFolder): Promise<ImportRecord | null> {
     const root = folder.parent!.path.replace(/\/+$/, "");
+    const at = folder.path;
+    return importTurn(this.app, root, async () =>
+      // Deleted or moved elsewhere while it waited its turn: not ours to take.
+      this.app.vault.getAbstractFileByPath(at) === folder ? this.importFolderNow(folder, root) : null);
+  }
+  private async importFolderNow(folder: TFolder, root: string): Promise<ImportRecord | null> {
+    // Asked again: either can have become a secure folder while this waited.
+    if (this.refusesSecure(folder) || this.plugin.secureOrConvertingFolderOf(root)) return null;
     const name = folder.name;
     // Move the whole folder into archive/_imported/<date>/ first; we then
     // build notes by reading from its archived location, so non-md notes link
@@ -866,16 +934,7 @@ export class ImportService {
     // re-id'd as a copy. Seeded from disk-backed notes in `root`; ids we create
     // during this import are added as we go so the imported set is internally
     // collision-free too.
-    const existingIds = new Set<string>();
-    for (const f of this.app.vault.getMarkdownFiles()) {
-      // Live Stashpad notes are flat at the folder root — only those count as
-      // "existing". Excludes the just-archived original (now under _archive/)
-      // and anything in reserved subfolders, so an adopted note's own id isn't
-      // mistaken for a collision against its archived copy.
-      if ((f.parent?.path?.replace(/\/+$/, "") ?? "") !== root) continue;
-      const id = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
-      { const r = readId(id); if (r) existingIds.add(r); } // (n) r3 M1: all-digit ids too
-    }
+    const existingIds = new Set<string>([...(await liveNotesById(this.app, root, true)).keys(), ...await lockedIds(this.plugin, root)]);
     // 0.653.20 (review (n) r4 M1): + ids another import into this folder took
     // moments ago (the metadata cache hasn't parsed those notes yet), and the
     // ids this one keeps go into the shared registry. Two copies of one folder
@@ -886,15 +945,24 @@ export class ImportService {
     const renames: string[] = []; // reserved-folder merge collisions (link risk)
 
     const notePaths: string[] = [];
-    // Top parent note represents the dropped folder itself.
-    const rootNoteId = await this.createFolderNote(root, name, ROOT_ID, notePaths, existingIds);
+    const moved: FolderMove[] = [];
+    let cutShort: unknown = null;
     try {
+      // Top parent note represents the dropped folder itself.
+      const rootNoteId = await this.createFolderNote(root, name, ROOT_ID, notePaths, existingIds);
       if (archived instanceof TFolder) {
-        await this.buildNotesFromArchive(archived, root, rootNoteId, notePaths, existingIds, renames);
+        await this.buildNotesFromArchive(archived, root, rootNoteId, notePaths, existingIds, renames, moved);
       }
+    } catch (e) {
+      console.warn("[Stashpad] folder import cut short", name, e);
+      if (!notePaths.length) { await this.putBack(folder, `${root}/${name}`); throw e; }
+      cutShort = e;
     } finally {
-      for (const r of existingIds) if (!before.has(r)) registry.add(r);
+      for (const r of existingIds) if (!before.has(r)) registry.release(r); // planned, never written
     }
+    // 0.666.1 (L144, L186): what was made stays, with its Undo. It ended without
+    // either, and the notice said the folder was still where it was dropped.
+    if (cutShort) notify(`“${name}” was imported only in part${fsCodeWords(cutShort)}. The notes that are missing are in the original folder, kept in \`${archivePath}\`. “Undo import” takes it all back.`, 0);
     // 0.84.5: warn if merging a pasted folder's reserved subfolders into the
     // destination's reserved folders had to rename on a name collision — a
     // renamed attachment can leave a note's ![[link]] pointing at the wrong
@@ -902,7 +970,10 @@ export class ImportService {
     if (renames.length) {
       notify(`Stashpad: ${renames.length} attachment name collision(s) renamed on import — check ![[links]] in the imported notes.`);
     }
-    return { kind: "folder", folder: root, archivePath, notePaths, attachmentPaths: [], originalName: name };
+    // 0.666.1 (L253): locked notes can't be read here, so they aren't imported.
+    const locked = this.filesUnder(archivePath).filter((f) => f.extension === "stashenc").length;
+    if (locked) notify(`${locked} locked note${locked === 1 ? "" : "s"} in “${name}” ${locked === 1 ? "wasn't" : "weren't"} imported: ${locked === 1 ? "it's" : "they're"} still locked, in \`${archivePath}\`. Unlock before copying a folder to bring everything along.`, 0);
+    return { kind: "folder", folder: root, archivePath, notePaths, movedFiles: moved, originalName: name };
   }
 
   /** Create a "parent note" for a folder (a titled Stashpad note under
@@ -916,6 +987,7 @@ export class ImportService {
     const slug = bodyToSlug(title) || title;
     const notePath = await this.uniquePath(root, buildFilename(slug, id, this.datePrefix(fm.created)));
     await this.createNote(notePath, serializeNote(fm, `${title}\n`));
+    claimLanded(this.app, this.claimRegistry(root), root, id, this.app.vault.getAbstractFileByPath(notePath));
     notePaths.push(notePath);
     return id;
   }
@@ -925,11 +997,11 @@ export class ImportService {
    *  reserved folder, preserving any sub-structure. Keeps original filenames;
    *  suffixes only on a true collision (recorded in `renames`, since a rename
    *  can break a note's ![[link]] to that file). 0.84.5. */
-  private async mergeReservedFolder(src: TFolder, destDir: string, renames: string[], moved: Map<string, string>, key: string): Promise<void> {
+  private async mergeReservedFolder(src: TFolder, destDir: string, renames: string[], moved: Map<string, string>, key: string, log: FolderMove[]): Promise<void> {
     await this.ensureFolder(destDir);
     for (const child of [...src.children]) {
       if (child instanceof TFolder) {
-        await this.mergeReservedFolder(child, `${destDir}/${child.name}`, renames, moved, `${key}/${child.name}`);
+        await this.mergeReservedFolder(child, `${destDir}/${child.name}`, renames, moved, `${key}/${child.name}`, log);
       } else if (child instanceof TFile) {
         let target = `${destDir}/${child.name}`;
         if (await this.app.vault.adapter.exists(target)) {
@@ -937,7 +1009,9 @@ export class ImportService {
           renames.push(`${child.name} → ${target.split("/").pop()}`);
         }
         const from = `${key}/${child.name}`; // before the move changes child.name
+        const was = child.path;
         await this.move(child, target);
+        log.push({ from: was, to: target });
         moved.set(from, target);
       }
     }
@@ -947,7 +1021,7 @@ export class ImportService {
    *  reserved-named subfolders → merged into the destination reserved folder;
    *  other subfolders → nested parent notes (recursed); markdown → adopted
    *  (keeps a pre-existing Stashpad id) or cloned; other files → a linking note. */
-  private async buildNotesFromArchive(archivedFolder: TFolder, root: string, parentId: string, notePaths: string[], existingIds: Set<string>, renames: string[], movedAbove: MovedFiles = new Map()): Promise<void> {
+  private async buildNotesFromArchive(archivedFolder: TFolder, root: string, parentId: string, notePaths: string[], existingIds: Set<string>, renames: string[], log: FolderMove[], movedAbove: MovedFiles = new Map()): Promise<void> {
     // Phase 2 review (n) round 3 M3: a dropped copy of a Stashpad folder keeps
     // its nesting. Ids are assigned for every note at this level first, so a
     // note whose `parent` is another note dropped with it goes under that
@@ -957,7 +1031,11 @@ export class ImportService {
     const idMap = new Map<string, string>();   // incoming id → id in the destination
     for (const child of archivedFolder.children) {
       if (!(child instanceof TFile) || child.extension !== "md") continue;
-      const { fm, body } = splitForImport(await this.app.vault.read(child));
+      const text = await this.app.vault.read(child);
+      // 0.695.2 (T3173): an unpacked OKF export's own files became notes. They
+      // stay in the archived original.
+      if (isOkfOwnFile(child.name, text)) continue;
+      const { fm, body } = splitForImport(text);
       const incomingId = readId(fm.id); // (n) r3 M1
       const id = incomingId && !existingIds.has(incomingId) ? incomingId : this.plugin.mintNoteId();
       existingIds.add(id);
@@ -994,15 +1072,16 @@ export class ImportService {
     const moved = new Map<string, string>(movedAbove);
     for (const child of [...archivedFolder.children]) {
       if (child instanceof TFolder && mergeAsReserved(child.name)) {
-        await this.mergeReservedFolder(child, `${root}/${child.name}`, renames, moved, child.name);
+        await this.mergeReservedFolder(child, `${root}/${child.name}`, renames, moved, child.name, log);
       }
     }
     const there = (p: string): boolean => this.app.vault.getAbstractFileByPath(p) instanceof TFile;
+    const made = new Set<string>([parentId]);
     for (const child of [...archivedFolder.children]) {
       if (child instanceof TFolder) {
         if (!mergeAsReserved(child.name)) {
           const childId = await this.createFolderNote(root, child.name, parentId, notePaths, existingIds);
-          await this.buildNotesFromArchive(child, root, childId, notePaths, existingIds, renames, moved);
+          await this.buildNotesFromArchive(child, root, childId, notePaths, existingIds, renames, log, moved);
         }
       } else if (child instanceof TFile) {
         if (child.extension === "md") {
@@ -1021,7 +1100,7 @@ export class ImportService {
           const t = this.preservedTimes(fm, child);
           cloneFm.created = t.created;
           if (t.modified) cloneFm.modified = t.modified;
-          cloneFm.attachments = (Array.isArray(fm.attachments) ? fm.attachments as unknown[] : []).map((a) =>
+          cloneFm.attachments = attachmentList(fm.attachments).map((a) =>
             typeof a !== "string" ? a : a.includes("[[") ? remapMovedLinks(a, moved, there) : movedPathOf(a, moved, there) ?? a);
           // 0.199.5: same filename-preserving H1 as importMarkdown; skipped
           // for Stashpad-origin notes (incomingId — filename is slug+id).
@@ -1030,7 +1109,9 @@ export class ImportService {
           const slug = bodyToSlug(finalBody) || child.basename;
           const notePath = await this.uniquePath(root, buildFilename(slug, cloneFm.id, this.datePrefix(cloneFm.created)));
           await this.createNote(notePath, serializeNote(cloneFm, finalBody));
+          claimLanded(this.app, this.claimRegistry(root), root, id, this.app.vault.getAbstractFileByPath(notePath));
           notePaths.push(notePath);
+          made.add(id);
         } else if (NON_NOTE_EXTENSIONS.has(child.extension)) {
           // 0.84.9: never turn a nested .edtz / .stash into a linking note —
           // leave it in the archived copy. .edtz must always be skipped.
@@ -1050,6 +1131,17 @@ export class ImportService {
         }
       }
     }
+    if (isStashpadFolder) await this.adoptDroppedOrder(archivedFolder.path, root, (old) => idMap.get(old) ?? (old === ROOT_ID ? parentId : undefined), made);
+  }
+
+  /** 0.666.1 (L63): a dropped Stashpad folder's manual order, from its own
+   *  hidden order file, for the notes made from it. */
+  private async adoptDroppedOrder(from: string, root: string, newId: (old: string) => string | undefined, made: ReadonlySet<string>): Promise<void> {
+    const path = `${from}/${STASHPAD_SIDECAR_FILES[0]}`;
+    try {
+      if (!(await this.app.vault.adapter.exists(path))) return;
+      await adoptOrder(this.app, root, JSON.parse(await this.app.vault.adapter.read(path)), newId, made);
+    } catch (e) { console.warn("[Stashpad] couldn't read a dropped folder's order", path, e); }
   }
 
   /** Note path(s) a record produced. */
@@ -1059,10 +1151,25 @@ export class ImportService {
 
   /** Summary notification + an Undo that reverses the whole batch
    *  (including any notes replaced via the de-dupe "Replace existing"). */
+  /** Files the periodic sweep said it couldn't import, this session. */
+  private failedTold = new Set<string>();
   /** 0.653.16 (review (n) r2 M3): files that could not be imported. */
-  private reportFailed(names: string[]): void {
+  private reportFailed(names: string[], picked = false): void {
     const list = names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "");
-    notify(`Couldn't import ${names.length} file${names.length === 1 ? "" : "s"}: ${list}. ${names.length === 1 ? "It was" : "They were"} left where you dropped ${names.length === 1 ? "it" : "them"} where possible; the developer console has the details.`, 0);
+    notify(`Couldn't import ${names.length} file${names.length === 1 ? "" : "s"}: ${list}. ${picked ? "The originals are untouched" : `${names.length === 1 ? "It was" : "They were"} left where you dropped ${names.length === 1 ? "it" : "them"} where possible`}; the developer console has the details.`, 0);
+  }
+
+  /** 0.695.0 (T3131): a file or folder was renamed. True when it's one the import
+   *  was told to leave alone and only its name, or a folder above it, changed: it
+   *  hasn't arrived anywhere. A secure folder's file names are never kept. */
+  followRename(file: TAbstractFile, oldPath: string): boolean {
+    if (this.plugin.secureFolderOf(file.path)) {
+      this.leftAlone.forget(oldPath);
+      this.leftAlone.forgetFolder(oldPath);
+      return false;
+    }
+    const dir = oldPath.slice(0, Math.max(0, oldPath.lastIndexOf("/")));
+    return this.leftAlone.moved(oldPath, file.path, !!dir && !(this.app.vault.getAbstractFileByPath(dir) instanceof TFolder));
   }
 
   private announce(records: ImportRecord[], replaced: Array<{ path: string; content: string }> = [], failedNames: string[] = [], replaceFolder: string | null = null): void {
@@ -1075,7 +1182,20 @@ export class ImportService {
     // Undo once, whether triggered by the button or Mod+Z — guard so a
     // double-fire (button + undo stack) is a no-op the second time.
     let undone = false;
-    const doUndo = async () => { if (undone) return; undone = true; await this.undo(records, replaced); };
+    const asImported = this.readImported(records);
+    // 0.695.0 (T3136): the folders as objects, which follow a rename. The Undo
+    // looked for everything at the old paths, found nothing and said it was done.
+    const homes = new Map<string, TFolder>();
+    for (const dir of new Set([...records.map((r) => r.folder), ...(replaceFolder ? [replaceFolder] : [])])) {
+      const at = this.app.vault.getAbstractFileByPath(dir);
+      if (at instanceof TFolder) homes.set(dir, at);
+    }
+    const doUndo = async () => {
+      if (undone) return;
+      undone = true;
+      const went = [...homes].filter(([was, f]) => f.path !== was && this.app.vault.getAbstractFileByPath(f.path) instanceof TFolder).map(([from, f]) => ({ from, to: f.path }));
+      await this.undo(followFolders(records, went), followFolders(replaced, went), followFolders(await asImported, went), went);
+    };
     // 0.79.10: persistent (duration 0) so the user can actually click
     // Undo — the prior toast auto-dismissed before they could react.
     this.plugin.notifications.show({
@@ -1103,7 +1223,7 @@ export class ImportService {
   /** Reverse a batch: trash the created notes, restore each original (move
    *  the archived markdown / file / folder back), and recreate any notes
    *  that "Replace existing" removed. */
-  private async undo(records: ImportRecord[], replaced: Array<{ path: string; content: string }> = []): Promise<void> {
+  private async undo(records: ImportRecord[], replaced: Array<{ path: string; content: string }>, asImported: ReadonlyArray<{ path: string; content: string }>, went: readonly { from: string; to: string }[] = []): Promise<void> {
     // 0.637.0 (blind review round 50): nothing goes back into a folder that
     // was made a secure folder since (or is being converted). The import's
     // notice stays on screen, and another folder's undo history can hold an
@@ -1121,73 +1241,127 @@ export class ImportService {
       }
       return false;
     };
-    let skipped = 0;
+    let skipped = 0, did = 0;
+    /** What couldn't be put back, where it is now (0.666.3: it said "Undid"). */
+    const stuck: string[] = [];
+    /** Originals that stay archived because part of the import was kept. */
+    const archivedStill: string[] = [];
     // Phase 2 review (n) round 3 M4: the Undo stays on screen, so by the time
     // it's clicked the person may have put notes under an imported one.
     // Those imported notes (and the imported notes above them) stay; only the
-    // rest of the import is undone.
-    const keep = this.importedNotesToKeep(records.flatMap((r) => this.recordNotePaths(r)));
+    // rest of the import is undone. 0.674.0: so do the ones edited since, and
+    // one renamed since is found by its id.
+    const { live, keep: keepNow, why } = await importUndoPlan(this.app, asImported, (id, path) => this.importedNoteNow(id, path), (paths) => this.importedNotesToKeep(paths), went);
+    const nowAt = new Map(live.map((n) => [n.was, n.file]));
+    const keep = new Set(live.filter((n) => keepNow.has(n.file.path)).map((n) => n.was)); // as imported
     let kept = 0;
     for (const r of records) {
       if (intoSecure(r.folder)) { skipped++; continue; }
-      if (r.kind !== "folder" && keep.has(r.notePath)) { kept++; continue; }
+      if (r.kind !== "folder" && keep.has(r.notePath)) { kept++; if (r.kind === "md" && this.app.vault.getAbstractFileByPath(r.archivePath)) archivedStill.push(r.archivePath); continue; }
       try {
         if (r.kind === "md") {
-          const note = this.app.vault.getAbstractFileByPath(r.notePath);
-          if (note instanceof TFile) await trashVaultFile(this.app, note);
+          const note = nowAt.get(r.notePath);
+          if (note) { await trashVaultFile(this.app, note); did++; }
           const archived = this.app.vault.getAbstractFileByPath(r.archivePath);
-          if (archived instanceof TFile) await this.restoreOriginal(archived, r.folder, r.originalName, r.inboxPath);
+          if (archived instanceof TFile) { await this.restoreOriginal(archived, r.folder, r.originalName, r.inboxPath); did++; }
         } else if (r.kind === "file") {
-          const note = this.app.vault.getAbstractFileByPath(r.notePath);
-          if (note instanceof TFile) await trashVaultFile(this.app, note);
+          const note = nowAt.get(r.notePath);
+          if (note) { await trashVaultFile(this.app, note); did++; }
           const moved = this.app.vault.getAbstractFileByPath(r.attachmentPath);
-          if (moved instanceof TFile) await this.restoreOriginal(moved, r.folder, r.originalName, r.inboxPath);
+          if (moved instanceof TFile) { await this.restoreOriginal(moved, r.folder, r.originalName, r.inboxPath); did++; }
         } else {
-          // folder: trash the created notes + copied attachments, then
+          // folder: trash the created notes, then
           // move the archived folder back to the root.
           const keepHere = r.notePaths.filter((np) => keep.has(np));
           kept += keepHere.length;
           for (const np of r.notePaths) {
             if (keep.has(np)) continue;
-            const n = this.app.vault.getAbstractFileByPath(np);
-            if (n instanceof TFile) await trashVaultFile(this.app, n);
+            const n = nowAt.get(np);
+            if (n) { await trashVaultFile(this.app, n); did++; }
           }
-          for (const ap of r.attachmentPaths) {
-            const a = this.app.vault.getAbstractFileByPath(ap);
-            if (a instanceof TFile) await trashVaultFile(this.app, a);
+          // Its own attachments go back into it (0.666.1, L186), unless a note
+          // that stays may still show them.
+          if (!keepHere.length) for (const { from, to } of r.movedFiles) {
+            const f = this.app.vault.getAbstractFileByPath(to);
+            if (f instanceof TFile && !this.app.vault.getAbstractFileByPath(from)) {
+              // One that can't go back doesn't keep the folder from going back.
+              try {
+                await this.ensureFolder(from.slice(0, from.lastIndexOf("/")));
+                await this.move(f, from);
+                did++;
+              } catch (e) { console.warn("[Stashpad] import undo: attachment not moved back", to, e); stuck.push(to); }
+            }
           }
           const archived = this.app.vault.getAbstractFileByPath(r.archivePath);
           // Part of it is still in use: the original stays archived, so the
           // kept notes aren't there twice.
-          if (archived instanceof TFolder && !keepHere.length) {
+          if (archived instanceof TFolder && keepHere.length) archivedStill.push(r.archivePath);
+          else if (archived instanceof TFolder) {
             const back = await this.uniquePath(r.folder, r.originalName);
             this.suppress(back);
             this.leftAlone.add([back]);
             await this.move(archived, back);
+            did++;
           }
         }
       } catch (e) {
         console.warn("[Stashpad] import undo failed", r, e);
+        stuck.push(r.kind === "file" ? r.attachmentPath : r.archivePath);
       }
     }
     // Recreate any notes that "Replace existing" removed.
+    const notBack: string[] = [];
     for (const rep of replaced) {
       if (intoSecure(rep.path)) { skipped++; continue; }
       try {
         if (!(await this.app.vault.adapter.exists(rep.path))) {
           markMadeHere(rep.path);
           await this.app.vault.create(rep.path, rep.content);
+          did++;
         }
       } catch (e) {
         console.warn("[Stashpad] import undo: couldn't restore replaced note", rep.path, e);
+        notBack.push(rep.path);
       }
     }
-    const keptNote = kept ? ` ${kept} imported note${kept === 1 ? " has" : "s have"} notes you added under ${kept === 1 ? "it" : "them"} since, so ${kept === 1 ? "it was" : "they were"} kept.` : "";
+    if (notBack.length) notify(`${notBack.length === 1 ? "A note" : `${notBack.length} notes`} the import replaced couldn't be put back: ${notBack.slice(0, 5).join(", ")}${notBack.length > 5 ? ", …" : ""}. ${notBack.length === 1 ? "It's" : "They're"} in the trash your vault uses for deleted files.`, 0);
+    const keptNote = kept ? ` ${kept} imported note${kept === 1 ? " was" : "s were"} kept: ${why}.${archivedStill.length ? ` ${archivedStill.length === 1 ? "The original is" : "The originals are"} still at: ${archivedStill.slice(0, 5).join(", ")}${archivedStill.length > 5 ? ", …" : ""}` : ""}` : "";
+    const there = stuck.filter((x) => this.app.vault.getAbstractFileByPath(x));
+    if (stuck.length) {
+      notify(`The import is only partly undone.${there.length ? ` Still at: ${there.slice(0, 5).join(", ")}${there.length > 5 ? ", …" : ""}` : ""}`, 0);
+    }
+    if ((stuck.length || notBack.length) && !skipped) { if (keptNote) notify(keptNote.trim(), 10000); return; }
+    if (!did && !kept && !skipped) {
+      notify("Nothing was undone: the imported notes and their originals aren't where the import put them any more.", 10000);
+      return;
+    }
     if (!skipped) { notify(`Undid import of ${records.length} file(s).${keptNote}`, kept ? 10000 : undefined); return; }
     const names = [...sealedFolders].map((x) => `“${x.split("/").pop() ?? x}”`).join(", ");
     notify(skipped === records.length + replaced.length
       ? `Nothing to undo: ${names} ${sealedFolders.size === 1 ? "is a secure folder now" : "are secure folders now"}.`
-      : `Undid the import, except ${skipped} part${skipped === 1 ? "" : "s"} in ${names}, which ${sealedFolders.size === 1 ? "is a secure folder now" : "are secure folders now"} (left as ${skipped === 1 ? "it is" : "they are"}).`, 10000);
+      : `Undid the import, except ${skipped} part${skipped === 1 ? "" : "s"} in ${names}, which ${sealedFolders.size === 1 ? "is a secure folder now" : "are secure folders now"} (left as ${skipped === 1 ? "it is" : "they are"}).${keptNote}`, 10000);
+  }
+
+  /** Each imported note as it was written, for the Undo's edited-since check. */
+  private async readImported(records: ImportRecord[]): Promise<Array<{ path: string; content: string }>> {
+    const out: Array<{ path: string; content: string }> = [];
+    for (const path of records.flatMap((r) => this.recordNotePaths(r))) {
+      const f = this.app.vault.getAbstractFileByPath(path);
+      if (f instanceof TFile) try { out.push({ path, content: await this.app.vault.read(f) }); } catch (e) { console.warn("[Stashpad] couldn't read a note just imported", path, e); out.push({ path, content: "" }); }
+    }
+    return out;
+  }
+
+  /** An imported note where it is now: its path, or the note in that folder with
+   *  its id. Another note at the path isn't it. */
+  private importedNoteNow(id: string | null, path: string): TFile | null {
+    const idOf = (f: TFile): string | null => readId(this.app.metadataCache.getFileCache(f)?.frontmatter?.id);
+    const at = this.app.vault.getAbstractFileByPath(path);
+    if (at instanceof TFile && (!id || (idOf(at) ?? id) === id)) return at;
+    if (!id) return null;
+    const dir = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+    const hits = this.app.vault.getMarkdownFiles().filter((f) => f.path.slice(0, Math.max(0, f.path.lastIndexOf("/"))) === dir && idOf(f) === id);
+    return hits.length === 1 ? hits[0] : null;
   }
 
   /** Undo: the untouched original back where it was dropped, and left alone there
@@ -1224,10 +1398,20 @@ export class ImportService {
       if (picked.length === 0 || refused()) return;
       // 1) write each picked file into the folder root (suppressed so the
       //    watcher, if armed, doesn't ALSO process it — we import below).
-      const written: TFile[] = [];
+      const written: TFile[] = [], failed: string[] = [];
+      // A picked bundle is imported, as one dropped on the composer is (0.666.1,
+      // L103). It was wrapped in a note as an attached file.
+      const bundles = picked.filter((f) => /\.stash$/i.test(f.name));
+      if (bundles.length) this.announceRouted(await this.routeDroppedFiles(bundles, folder, () => Promise.resolve(null)));
+      const secure = (): boolean => !!this.plugin.secureOrConvertingFolderOf(folder);
+      let held = 0; // not imported: the folder became a secure folder meanwhile
+      const own: string[] = []; // what Stashpad adds to an export (isOwnFile)
       for (const file of picked) {
+        if (bundles.includes(file)) continue;
         try {
           const buf = await file.arrayBuffer();
+          if (/\.md$/i.test(file.name) && isOkfOwnFile(file.name, new TextDecoder().decode(buf))) { own.push(file.name); continue; }
+          if (secure()) { held++; continue; }
           const dest = await this.uniquePath(folder, file.name);
           this.suppress(dest, 60000);
           await this.app.vault.createBinary(dest, buf);
@@ -1235,13 +1419,16 @@ export class ImportService {
           if (tf instanceof TFile) written.push(tf);
         } catch (e) {
           console.warn("[Stashpad] file-picker write failed", file.name, e);
+          failed.push(file.name);
         }
       }
-      if (written.length === 0) return;
+      if (own.length) notify(`${own.map((n) => `“${n}”`).join(" and ")} ${own.length === 1 ? "wasn't" : "weren't"} imported: Stashpad adds ${own.length === 1 ? "this file" : "these files"} to an export to describe it. ${own.length === 1 ? "It isn't a note" : "They aren't notes"}.`, 8000);
+      if (written.length === 0) { this.sayHeld(held, folder); if (failed.length) this.reportFailed(failed, true); return; }
       // 2) import the written files directly.
       await this.plugin.importLog.load();
       const records: ImportRecord[] = [];
       for (const f of written) {
+        if (secure()) { held++; await this.dropCopy(f); continue; }
         try {
           const size = f.stat?.size ?? null;
           const rec = f.extension === "md" ? await this.importMarkdown(f) : await this.importOtherFile(f);
@@ -1255,9 +1442,12 @@ export class ImportService {
           }
         } catch (e) {
           console.warn("[Stashpad] file-picker import failed", f.path, e);
+          failed.push(f.name);
         }
       }
-      if (records.length > 0) this.announce(records, []);
+      this.sayHeld(held, folder);
+      if (records.length > 0) this.announce(records, [], failed);
+      else if (failed.length) this.reportFailed(failed, true);
     };
     document.body.appendChild(input);
     input.click();
@@ -1283,8 +1473,24 @@ export class ImportService {
     }
     // Only the manual command: the rebootstrap does its own frontmatter pass,
     // and the automatic sweep runs unasked over every folder.
-    if (!guard.auto && !guard.made) await this.adoptDeclined(declined);
-    if (guard.auto) this.leftAlone.prune(root, (p) => !!this.app.vault.getAbstractFileByPath(p));
+    if (!guard.auto && !guard.made) {
+      const n = await this.adoptDeclined(declined);
+      if (guard.adopted) guard.adopted.n += n;
+    }
+    // 0.659.6: except one a snapshot knows. It was wiped while Obsidian was
+    // closed, so no event brings it to the recovery.
+    if (guard.auto) for (const f of declined) {
+      if (f.extension !== "md" || readId(this.app.metadataCache.getFileCache(f)?.frontmatter?.id)) continue;
+      try {
+        if (readId(splitFrontmatter(await this.app.vault.read(f)).fm?.id)) continue;   // a healthy note the cache hasn't parsed
+        if (await this.snapshotKnows(f)) await this.plugin.fixOrphanParentForFile(f);
+      } catch (e) { console.warn("[Stashpad] couldn't recover", f.path, e); }
+    }
+    if (guard.auto) {
+      // 0.677.2: also its import folder, where an Undo can have put one back.
+      const inbox = (this.plugin.settings.importDropFolder || "").trim().replace(/^\/+|\/+$/g, "");
+      for (const at of inbox ? [root, `${root}/${inbox}`] : [root]) this.leftAlone.prune(at, (p) => !!this.app.vault.getAbstractFileByPath(p));
+    }
     if (files.length === 0) return 0;
     await this.plugin.importLog.load();
     // 0.653.43 (review (n) r13 M1): a drop asks about a file that looks imported
@@ -1316,6 +1522,7 @@ export class ImportService {
           });
         }
       } catch (e) {
+        guard.failed?.push({ name: f.name, path: f.path });
         console.warn("[Stashpad] loose-file import failed", f.path, e);
       }
     }
@@ -1360,6 +1567,7 @@ export class ImportService {
           });
         }
       } catch (e) {
+        guard.failed?.push({ name: sub.name, path: sourcePath });
         console.warn("[Stashpad] loose-folder import failed", sourcePath, e);
       }
     }
@@ -1424,6 +1632,7 @@ export class ImportService {
   async importPendingEncrypted(): Promise<{ imported: number; rescheduled: boolean }> {
     let imported = 0;
     let rescheduled = false;
+    const keptAt: string[] = [];
     for (const p of this.pendingEncryptedPaths()) {
       const file = this.app.vault.getAbstractFileByPath(p);
       if (!(file instanceof TFile)) continue;
@@ -1431,19 +1640,65 @@ export class ImportService {
       const ok = await this.importOneStash(file, root, this.liveRootIds(root), false, {
         allowLater: true,
         onLater: () => { rescheduled = true; this.snoozeEncryptedNotify(60 * 60 * 1000); },
-      });
+      }, undefined, keptAt);
       if (ok) imported++;
       if (rescheduled) break;
     }
+    this.sayKept(keptAt);
     return { imported, rescheduled };
   }
 
-  /** Live-note ids flat at a folder root (so importStashZip renames id
+  /** 0.666.1 (L218): wait until a file that is being copied in has stopped
+   *  growing. A bundle read half-way failed and was set aside as unreadable.
+   *  False when it's gone. */
+  async arrived(file: TFile): Promise<boolean> {
+    let last = "";
+    for (let i = 0; i < 600; i++) {
+      const st = await this.app.vault.adapter.stat(file.path);
+      if (!st) return false;
+      const now = `${st.size}:${st.mtime}`;
+      if (now === last && (st.size > 0 || i > 10)) return true;
+      last = now;
+      await new Promise((r) => window.setTimeout(r, 1000));
+    }
+    return true;
+  }
+
+  /** `refuses` for importing the bundle `file`, as it lies now, into `root`. */
+  private refusesBundle(file: TFile, root: string): () => string | null {
+    const at = file.path;
+    return () => this.plugin.secureOrConvertingFolderOf(root) ? `“${root.split("/").pop() || root}” ${noPlainReason(root)}`
+      : this.app.vault.getAbstractFileByPath(at) !== file ? "it was moved or deleted before its turn came" : null;
+  }
+  /** 0.695.3: how every bundle from outside is imported, whichever way it came. */
+  bundleOptions(file: TFile, root: string): StashImportOptions {
+    return {
+      stripReserved: true, skipUnchanged: true, claimInto: this.claimRegistry(root),
+      lockedIds: () => lockedIds(this.plugin, root), refuses: this.refusesBundle(file, root),
+    };
+  }
+  async sayRefused(file: TFile, why: ImportRefused): Promise<void> {
+    const at = await this.whereLeft(file);
+    const n = why.leftBehind;
+    const rest = n ? ` ${n === 1 ? "One file" : `${n} files`} it had already written couldn't be removed again and ${n === 1 ? "is" : "are"} still there unencrypted (listed in the developer console).` : "";
+    notify(`“${file.name}” wasn't imported: ${why.message}.${rest}${at}`, at || n ? 0 : 8000);
+  }
+
+  /** " The bundle is still there…", for one left in a secure folder; "" when it
+   *  isn't in one, is gone, or is a copy made here that is removed right after. */
+  private async whereLeft(file: TFile): Promise<string> {
+    if (this.staged.has(file) || !this.plugin.secureOrConvertingFolderOf(file.path) || this.app.vault.getAbstractFileByPath(file.path) !== file) return "";
+    let sealed = false;
+    try { sealed = isEncryptedStash(new Uint8Array(await this.app.vault.readBinary(file))); } catch { /* unreadable: say the worse */ }
+    return sealed ? ` The bundle is still there, encrypted with its own password: ${file.path}` : ` The bundle is still there, unencrypted: ${file.path}`;
+  }
+
+  /** Ids of the notes in a folder's tree (so importStashZip renames id
    *  collisions). Excludes archived / reserved-subfolder copies. */
-  private liveRootIds(root: string): Set<string> {
+  liveRootIds(root: string): Set<string> {
     const ids = new Set<string>();
     for (const f of this.app.vault.getMarkdownFiles()) {
-      if ((f.parent?.path?.replace(/\/+$/, "") ?? "") !== root) continue;
+      if (!inNoteTree(root, f.path)) continue;
       const id = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
       { const r = readId(id); if (r) ids.add(r); } // (n) r3 M1
     }
@@ -1457,19 +1712,20 @@ export class ImportService {
   private async importOneStash(
     file: TFile, root: string, existingIds: Set<string>, auto: boolean,
     promptOpts: { allowLater?: boolean; onLater?: () => void } = {},
-    made?: Set<string>,
+    made?: Set<string>, keptAt?: string[],
   ): Promise<boolean> {
     const path = file.path; // moving the bundle aside changes file.path
     if (!this.claimStash(path)) return false;
-    try { return await this.importOneStashClaimed(file, root, existingIds, auto, promptOpts, made); }
+    try { return await this.importOneStashClaimed(file, root, existingIds, auto, promptOpts, made, keptAt); }
     finally { this.releaseStash(path); }
   }
 
   private async importOneStashClaimed(
     file: TFile, root: string, existingIds: Set<string>, auto: boolean,
     promptOpts: { allowLater?: boolean; onLater?: () => void },
-    made?: Set<string>,
+    made?: Set<string>, keptAt?: string[],
   ): Promise<boolean> {
+    const options = this.bundleOptions(file, root);
     try {
       const rawBytes = new Uint8Array(await this.app.vault.readBinary(file));
       if (auto && isEncryptedStash(rawBytes)) {
@@ -1479,7 +1735,7 @@ export class ImportService {
       // 0.85.4: try a passphrase remembered for this filename before prompting.
       const buf = await resolveStashBytes(this.app, rawBytes, { ...promptOpts, secretId: secretIdForStashName(file.basename) });
       if (!buf) return false; // cancelled / "remind me later" — leave the file
-      const summary = await importStashZip(this.app, buf, root, existingIds, { stripReserved: true, skipUnchanged: true, claimInto: this.claimRegistry(root) });
+      const summary = await importStashZip(this.app, buf, root, existingIds, options);
       for (const p of summary.notePaths) made?.add(p); // 0.605.2
       // Merge any hex→name color aliases the bundle carried (e.g. from the web
       // importer) into the destination folder, so the names show in the color UI.
@@ -1508,8 +1764,14 @@ export class ImportService {
       } catch { /* ignore */ }
       return true;
     } catch (e) {
+      if (e instanceof ImportRefused) { await this.sayRefused(file, e); return false; }
       console.warn("[Stashpad] loose .stash import failed", file.path, e);
-      await this.quarantineFailedImport(file, root, e);
+      const q = await this.quarantineFailedImport(file, root, e);
+      // 0.676.0: one that couldn't be moved aside is found again by every sweep:
+      // said once, until it changes or someone asks for the import.
+      const stuck = `${q.at}|${file.stat?.mtime}`;
+      if (!q.told && !(auto && !q.moved && this.stuckTold.has(stuck))) keptAt?.push(q.at);
+      if (!q.moved) this.stuckTold.add(stuck);
       return false;
     }
   }
@@ -1536,21 +1798,22 @@ export class ImportService {
    *  by the loose sweep, the drop-watcher and the Import command. */
   async keepPartialImport(file: TFile, root: string, warnings: string[], written: number): Promise<void> {
     const shown = warnings.slice(0, 5).join("; ") + (warnings.length > 5 ? `; and ${warnings.length - 5} more` : "");
-    await this.quarantineFailedImport(file, root, new Error(
+    const { at, told } = await this.quarantineFailedImport(file, root, new Error(
       `Imported ${written} note${written === 1 ? "" : "s"}, but ${warnings.length} problem${warnings.length === 1 ? "" : "s"}: ${shown}`,
     ), true);
+    if (told) return;
     this.plugin.notifications.show({
-      message: `Imported ${written} note${written === 1 ? "" : "s"} from ${file.name}, but ${warnings.length} item${warnings.length === 1 ? "" : "s"} could not be brought in. The bundle was kept in “_failed-imports” with the details.`,
+      message: `Imported ${written} note${written === 1 ? "" : "s"} from ${file.name}, but ${warnings.length} item${warnings.length === 1 ? "" : "s"} could not be brought in. ${at.includes("_failed-imports/") ? "The bundle was kept in “_failed-imports” with the details." : `The bundle is still at ${at}.`}`,
       kind: "warning",
       category: "import",
       folder: root,
     });
   }
 
-  /** True when some note in `folder` names `file`'s id as its parent. */
   /** Imported note paths to keep on undo: any with a child that this import
-   *  didn't create, plus the imported notes above those. */
-  importedNotesToKeep(paths: string[]): Set<string> {
+   *  didn't create (0.695.0: a locked one too), plus the imported notes above
+   *  those. */
+  async importedNotesToKeep(paths: string[]): Promise<Set<string>> {
     const batch = new Set(paths);
     const dirOf = (p: string): string => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
     const key = (dir: string, id: string): string => `${dir}\u0000${id}`; // ids are per folder
@@ -1566,23 +1829,32 @@ export class ImportService {
     }
     const keep = new Set<string>();
     if (!idOf.size) return keep;
-    for (const f of this.app.vault.getMarkdownFiles()) {
-      if (batch.has(f.path)) continue;
-      const par = readId(this.app.metadataCache.getFileCache(f)?.frontmatter?.parent);
-      const dir = dirOf(f.path);
+    const keepUnder = (dir: string, par: string | null): void => {
       let at = par ? idOf.get(key(dir, par)) : undefined;
       while (at && !keep.has(at)) {
         keep.add(at);
         const up = parentOf.get(at);
         at = up ? idOf.get(key(dir, up)) : undefined;
       }
+    };
+    for (const f of this.app.vault.getMarkdownFiles()) {
+      if (batch.has(f.path)) continue;
+      keepUnder(dirOf(f.path), readId(this.app.metadataCache.getFileCache(f)?.frontmatter?.parent));
+    }
+    for (const dir of new Set(paths.map(dirOf))) {
+      const ids = [...idOf.keys()].filter((k) => k.startsWith(key(dir, ""))).map((k) => k.slice(dir.length + 1));
+      for (const l of await lockedUnder(this.plugin, dir, ids, true)) keepUnder(dir, l.parentId);
     }
     return keep;
   }
 
-  private hasChildrenIn(folder: string, file: TFile): boolean {
-    const id = readId(this.app.metadataCache.getFileCache(file)?.frontmatter?.id);
+  /** True when some note in `folder` names the id of `file` (its text: `content`)
+   *  as its parent. 0.695.0 (T3169): a locked one counts. It's a `.stashenc` file,
+   *  not a note, so "Replace existing" trashed the note above it. */
+  private async hasChildrenIn(folder: string, file: TFile, content: string): Promise<boolean> {
+    const id = readId(splitFrontmatter(content).fm.id) ?? parseIdFromFilename(file.basename);
     if (!id) return false;
+    if ((await lockedUnder(this.plugin, folder, [id], true)).length) return true;
     const prefix = `${folder}/`;
     for (const f of this.app.vault.getMarkdownFiles()) {
       if (f === file || !f.path.startsWith(prefix)) continue;
@@ -1591,18 +1863,32 @@ export class ImportService {
     return false;
   }
 
-  /** Returns where the bundle is now. */
-  async quarantineFailedImport(file: TFile, root: string, err: unknown, partial = false): Promise<string> {
+  /** Bundles that can't be read nor moved aside, already told about. */
+  private stuckTold = new Set<string>();
+
+  /** Returns where the bundle is now, whether it was moved aside, and whether the user was told about it here. */
+  async quarantineFailedImport(file: TFile, root: string, err: unknown, partial = false): Promise<{ at: string; told: boolean; moved: boolean }> {
+    const was = file.path;
+    // Never a plain bundle and a plain report into a secure folder. Asked again
+    // after each step: it can become one meanwhile (0.672.0).
+    const held = (): boolean => !!this.plugin.secureOrConvertingFolderOf(root);
+    const sayHeld = async (): Promise<{ at: string; told: boolean; moved: boolean }> => {
+      notify(`“${file.name}” wasn't fully imported: ${err instanceof Error ? err.message : String(err)}\n“${root.split("/").pop() || root}” ${noPlainReason(root)}.${await this.whereLeft(file)}`, 0);
+      return { at: file.path, told: true, moved: file.path !== was };
+    };
+    if (held()) return sayHeld();
     try {
       const dir = root ? `${root}/_failed-imports` : "_failed-imports";
       if (!(this.app.vault.getAbstractFileByPath(dir) instanceof TFolder)) {
         await this.app.vault.createFolder(dir).catch(() => { /* raced or exists */ });
+        if (held()) return await sayHeld();
       }
       let dest = `${dir}/${file.name}`;
       for (let i = 2; this.app.vault.getAbstractFileByPath(dest); i++) {
         dest = `${dir}/${file.basename}-${i}.${file.extension}`;
       }
       await this.move(file, dest);
+      if (held()) return await sayHeld();
       // A sibling MARKDOWN file with real frontmatter, not a .txt.
       //
       // The trade-off, decided deliberately: `_failed-imports` is reserved to
@@ -1623,7 +1909,7 @@ export class ImportService {
       // 0.532.0: the shared escape — an error message can carry a Windows path
       // (backslashes) or a newline, which the old quote-only escape broke on.
       const yaml = yamlQuote;
-      await this.app.vault.create(noteName,
+      const record = await this.app.vault.create(noteName,
         [
           `---`,
           `type: stashpad-failed-import`,
@@ -1642,8 +1928,8 @@ export class ImportService {
             ``,
             `**What happened:** ${reason}`,
             ``,
-            `Moving the \`.stash\` file back imports every note again, including`,
-            `the ones already there (as renamed copies).`,
+            `Moving the \`.stash\` file back tries again: notes already here as they`,
+            `are in the bundle are skipped, ones you changed since come in as copies.`,
           ] : [
             `# Could not import ${file.name}`,
             ``,
@@ -1656,13 +1942,17 @@ export class ImportService {
             `again, or delete both files if you no longer need it.`,
           ]),
         ].join("\n"),
-      ).catch(() => { /* the move is what matters; the record is a courtesy */ });
+      ).catch(() => null); // the move is what matters; the record is a courtesy
+      if (held()) {
+        if (record) await this.dropCopy(record);
+        return await sayHeld();
+      }
     } catch (e2) {
       // Quarantine failing must never turn a failed import into a crash. The
       // file simply stays where it was, which is the old behaviour.
       console.warn("[Stashpad] could not quarantine a failed import", file.path, e2);
     }
-    return file.path; // a rename updates it
+    return { at: file.path, told: false, moved: file.path !== was }; // a rename updates the path
   }
 
   /** 0.268.1: route a batch of DROPPED files.
@@ -1692,35 +1982,93 @@ export class ImportService {
     files: File[],
     folder: string,
     attach: (f: File) => Promise<string | null>,
-  ): Promise<{ imported: number; parked: number; attached: number; failed: number; links: string[] }> {
+  ): Promise<RoutedDrop> {
     const root = (folder || "").replace(/\/+$/, "");
-    const out = { imported: 0, parked: 0, attached: 0, failed: 0, links: [] as string[] };
+    const out: RoutedDrop = { imported: 0, parked: 0, attached: 0, failed: 0, refused: 0, links: [], root, keptAt: [] };
     const existingIds = this.liveRootIds(root);
 
     for (const f of files) {
+      // Asked for each one: the folder can become a secure folder while an
+      // earlier bundle of the batch is imported.
+      if (this.plugin.secureOrConvertingFolderOf(root)) { out.refused++; continue; }
       if (!/\.stash$/i.test(f.name)) {
         const link = await attach(f);
-        if (link) { out.links.push(link); out.attached++; } else out.failed++;
+        if (link) { out.links.push(link); out.attached++; }
+        else if (!this.plugin.secureOrConvertingFolderOf(root)) out.failed++; // else importAttachment said why
         continue;
       }
+      let staged: TFile | null = null;
       try {
         const bytes = new Uint8Array(await f.arrayBuffer());
-        const staged = await this.stageBundle(root, f.name, bytes);
+        staged = await this.stageBundle(root, f.name, bytes);
+        if (staged) this.staged.add(staged);
         if (!staged) { out.failed++; continue; }
         if (isEncryptedStash(bytes)) {
           this.parkEncrypted(staged.path, root);
+          this.staged.delete(staged); // it stays, so a message about it says where
           out.parked++;
+          staged = null; // encrypted, and kept until the password is given
           continue;
         }
-        const ok = await this.importOneStash(staged, root, existingIds, false);
+        const ok = await this.importOneStash(staged, root, existingIds, false, {}, undefined, out.keptAt);
         if (ok) out.imported++; else out.failed++;
       } catch (e) {
         console.warn("[Stashpad] dropped .stash could not be routed", f.name, e);
         out.failed++;
+      } finally {
+        // The copy made above doesn't stay in a secure folder unencrypted, however
+        // the import went; the dropped file itself is still where the user has it.
+        if (staged && this.plugin.secureOrConvertingFolderOf(root)) await this.dropCopy(staged);
       }
     }
     return out;
   }
+
+  /** Copies this class made of dropped bundles (the user has the original). */
+  private staged = new WeakSet<TFile>();
+
+  /** Remove a copy made here of a dropped or picked file from a folder that
+   *  became a secure folder: it's unencrypted. */
+  async dropCopy(copy: TFile): Promise<void> {
+    if (this.app.vault.getAbstractFileByPath(copy.path) !== copy) return;
+    try { await trashVaultFile(this.app, copy); } catch (e) {
+      console.warn("[Stashpad] couldn't remove a copy from a secure folder", copy.path, e);
+      notify(`Stashpad's copy of “${copy.name}” is still in the secure folder, unencrypted: ${copy.path}. Please delete it.`, 0);
+    }
+  }
+
+  /** `n` dropped or picked files weren't added, because `folder` is secure. */
+  sayHeld(n: number, folder: string, why = noPlainReason(folder)): void {
+    if (n) notify(`${n} file${n === 1 ? " wasn't" : "s weren't"} added: “${folder.split("/").pop() || folder}” ${why}, and ${n === 1 ? "it" : "they"} would be stored unencrypted.`, 8000);
+  }
+
+  /** What became of a routed batch, in ONE notice, never one per file (nothing to
+   *  say when everything was only attached). */
+  announceRouted(r: RoutedDrop): void {
+    this.sayHeld(r.refused, r.root);
+    if (!r.imported && !r.parked && !r.failed) return;
+    const bits: string[] = [];
+    if (r.imported) bits.push(`imported ${r.imported} bundle${r.imported === 1 ? "" : "s"}`);
+    if (r.attached) bits.push(`attached ${r.attached} file${r.attached === 1 ? "" : "s"}`);
+    if (r.parked) bits.push(`${r.parked} encrypted bundle${r.parked === 1 ? "" : "s"} waiting for a password`);
+    if (r.failed) bits.push(`${r.failed} failed`);
+    const msg = `Stashpad: ${bits.join(", ")}.${this.keptBundles(r.keptAt)}`;
+    if (!r.parked) { notify(msg, r.keptAt.length ? 0 : 6000); return; }
+    this.plugin.notifications.show({
+      message: msg, kind: "info", category: "system",
+      actions: [{ label: "Import now", onClick: () => void this.importPendingEncrypted() }],
+    });
+  }
+
+  /** " Couldn't be read, kept at …", for bundles moved to `_failed-imports`, and
+   *  for ones that couldn't be moved there (no reason was written then). */
+  private keptBundles(at: string[]): string {
+    const aside = at.filter((p) => p.includes("_failed-imports/")), stuck = at.filter((p) => !aside.includes(p));
+    const say = (ps: string[], where: string): string => ps.length
+      ? ` ${ps.length === 1 ? "A bundle that couldn't be read is" : `${ps.length} bundles that couldn't be read are`} ${where}: ${ps.slice(0, 5).join(", ")}${ps.length > 5 ? ", …" : ""}` : "";
+    return [say(aside, "kept, with the reason, at"), say(stuck, "still where it was, since it couldn't be moved aside")].filter(Boolean).join(".");
+  }
+  private sayKept(at: string[]): void { if (at.length) notify(this.keptBundles(at).trim(), 0); }
 
   /** Write dropped bundle bytes into the folder root under a free name.
    *
@@ -1739,18 +2087,20 @@ export class ImportService {
     return f instanceof TFile ? f : null;
   }
 
-  async importLooseStashesIn(folder: string, opts: { auto?: boolean } & SweepGuard = {}): Promise<number> {
+  async importLooseStashesIn(folder: string, opts: { auto?: boolean } & SweepGuard = {}): Promise<{ stashes: number; stashesLeft: number }> {
     const root = folder.replace(/\/+$/, "");
     const stashes = this.app.vault.getFiles().filter(
       (f) => (f.parent?.path?.replace(/\/+$/, "") ?? "") === root && f.extension === STASH_EXT && !opts.skip?.(f),
     );
-    if (stashes.length === 0) return 0;
+    if (stashes.length === 0) return { stashes: 0, stashesLeft: 0 };
     const existingIds = this.liveRootIds(root);
     let n = 0;
+    const keptAt: string[] = [];
     for (const file of stashes) {
-      if (await this.importOneStash(file, root, existingIds, !!opts.auto, {}, opts.made)) n++;
+      if (await this.importOneStash(file, root, existingIds, !!opts.auto, {}, opts.made, keptAt)) n++;
     }
-    return n;
+    this.sayKept(keptAt);
+    return { stashes: n, stashesLeft: stashes.length - n };
   }
 
   /** 0.84.7: single definition of "sweep all loose content in a folder" —
@@ -1758,15 +2108,17 @@ export class ImportService {
    *  note trees, and loose `.stash` files → stash-import. Both the manual
    *  "import loose files & folders" command and rebootstrap's provisioning step
    *  call this, so the import behavior (and any fix to it) stays in ONE place
-   *  for both. Returns per-kind counts. */
-  async importLooseInto(folder: string, opts: { auto?: boolean } & SweepGuard = {}): Promise<{ files: number; folders: number; stashes: number }> {
+   *  for both. Returns per-kind counts; `stashesLeft`: bundles there that
+   *  weren't imported (each was said on its own, or the password was declined). */
+  async importLooseInto(folder: string, opts: { auto?: boolean } & SweepGuard = {}): Promise<{ files: number; folders: number; stashes: number; stashesLeft: number; failed: number; adopted: number }> {
+    const none = { files: 0, folders: 0, stashes: 0, stashesLeft: 0, failed: 0, adopted: 0 };
     // 0.618.0: nothing is imported into a secure folder before step 4 (rebootstrap,
     // the manual import and the periodic sweep all come through here).
-    if (this.plugin.secureFolderOf(folder)) return { files: 0, folders: 0, stashes: 0 };
+    if (this.plugin.secureFolderOf(folder)) return none;
     // 0.653.26 (review (n) r6 M2): the periodic sweep waits for a drop import
     // that is pending or running (its dialog may be open); the next sweep
     // picks up whatever that import leaves.
-    if (opts.auto && (this.draining || this.pending.size > 0 || this.pendingFolders.size > 0)) return { files: 0, folders: 0, stashes: 0 };
+    if (opts.auto && (this.draining || this.pending.size > 0 || this.pendingFolders.size > 0)) return none;
     // 0.653.29 (review (n) r7 M1): a manual sweep (the command, Rebootstrap)
     // waits for a running drop import (its dialog may be open), so the two
     // never import the same files. A queued one re-arms after the sweep.
@@ -1776,10 +2128,14 @@ export class ImportService {
     }
     this.sweeping++;
     try {
-      const files = await this.importLooseFilesIn(folder, opts);
-      const folders = await this.importLooseFoldersIn(folder, opts);
-      const stashes = await this.importLooseStashesIn(folder, opts);
-      return { files, folders, stashes };
+      const guard = { ...opts, failed: [] as { name: string; path: string }[], adopted: { n: 0 } };
+      const files = await this.importLooseFilesIn(folder, guard);
+      const folders = await this.importLooseFoldersIn(folder, guard);
+      // 0.677.2: said (only the console had it); by the periodic sweep once per file.
+      const tell = opts.auto ? guard.failed.filter((f) => !this.failedTold.has(f.path)) : guard.failed;
+      for (const f of tell) this.failedTold.add(f.path);
+      if (tell.length) this.reportFailed(tell.map((f) => f.name));
+      return { files, folders, failed: guard.failed.length, adopted: guard.adopted.n, ...await this.importLooseStashesIn(folder, guard) };
     } finally { this.sweeping--; }
   }
 

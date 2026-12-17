@@ -100,8 +100,8 @@ export class EngineState {
   readonly missingSince = new Map<string, number>();
   /** Failed attempts to add a path that is on disk. */
   readonly addAttempts = new Map<string, number>();
-  /** Paths Obsidian won't add however often it's asked (a name it can't use, say). */
-  readonly unresolvable = new Set<string>();
+  /** Paths Obsidian won't add however often it's asked (a name it can't use, say), with when that was given up. Asked once more at each full listing: a busy share is over by then. */
+  readonly unresolvable = new Map<string, number>();
   /**
    * Each folder's own modified time when it was last listed and fully dealt
    * with, and when that was. `settled`: listed twice with this same time,
@@ -387,9 +387,15 @@ export async function runCheck(
         if (deep) enqueue({ folder: path, real: realPath, deep: true });
       } else if (kind === "file" && had?.kind === "file") {
         if (opts.checkEdits(path)) toStat.push({ path, real: realPath, mtime: had.mtime, size: had.size });
-      } else if (!state.unresolvable.has(path)) {
+      } else if (checkStart - (state.unresolvable.get(path) ?? -Infinity) >= relistMs) {
         toAdd.set(path, realPath); // new, or a file that became a folder (or the reverse)
       }
+    }
+    // Gone from the disk: a later file of that name starts over.
+    for (const path of [...state.unresolvable.keys(), ...state.addAttempts.keys()]) {
+      if (parentOf(path) !== folder || present.has(path)) continue;
+      state.unresolvable.delete(path);
+      state.addAttempts.delete(path);
     }
     const children = vault.childrenOf(folder);
     const gone = children.filter((child) => !present.has(child) && !leaveAlone(child));
@@ -542,11 +548,12 @@ export async function runCheck(
       result.added++;
       result.activeFolders.add(parent);
       state.addAttempts.delete(path);
+      state.unresolvable.delete(path);
     } else if (!after) {
       unsettled.add(parent); // try again from a fresh listing
       const tries = (state.addAttempts.get(path) ?? 0) + 1;
       state.addAttempts.set(path, tries);
-      if (tries >= MAX_ADD_ATTEMPTS) state.unresolvable.add(path);
+      if (tries >= MAX_ADD_ATTEMPTS) state.unresolvable.set(path, checkStart);
     }
   }
 

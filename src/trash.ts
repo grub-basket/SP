@@ -101,7 +101,7 @@ export async function trashPath(app: App, p: string): Promise<boolean> {
 export function linkedFromOutside(
   resolved: Record<string, Record<string, number> | undefined>,
   targets: Iterable<string>,
-  excludingNotes: ReadonlySet<string>,
+  excludingNotes: Pick<ReadonlySet<string>, "has">,
 ): Set<string> {
   const want = new Set(targets);
   const out = new Set<string>();

@@ -28,6 +28,7 @@ import {
 } from "./slug-service";
 import { readId } from "./id-service";
 import { stripFsDetail } from "./fs-error-words";
+import { writeOwnProps } from "./own-props-write";
 
 export type DatePrefixMode = "add" | "remove";
 
@@ -290,27 +291,46 @@ export async function executeDatePrefixRenames(
  *  frontmatter entry can be a PLAIN string (the embed's link text), which it
  *  leaves alone. Point those at the new names so the attachment list and the
  *  "everything" views don't treat the renamed files as strays. */
+/** The new name for a plain `attachments` entry of a note in `noteDir`, or the
+ *  entry as it is. 0.663.2 (L36): going by the file name alone gave a note the
+ *  new name of a same-named file in another folder. The entry's own path has to
+ *  fit. A renamed file in the note's own folder wins; else the entry stays if
+ *  `stillThere` finds a file for it, and all that fit must agree. */
+export function renamedEntry(
+  e: string, renames: { from: string; to: string }[], noteDir: string, stillThere: (e: string) => boolean,
+): string {
+  const base = (p: string): string => p.split("/").pop() ?? p;
+  const fit = renames.filter((r) => r.from === e || r.from.endsWith(`/${e}`));
+  const own = fit.filter((r) => r.from === e || r.from.startsWith(noteDir ? `${noteDir}/` : ""));
+  if (!fit.length || (!own.length && stillThere(e))) return e;
+  const names = new Set((own.length ? own : fit).map((r) => base(r.to)));
+  return names.size === 1 ? e.slice(0, e.length - base(e).length) + [...names][0] : e;
+}
+
 async function fixAttachmentLists(
   plugin: StashpadPlugin, folders: string[], renames: { from: string; to: string }[],
 ): Promise<number> {
   const app = plugin.app;
-  const map = new Map<string, string>();
-  const base = (p: string): string => p.split("/").pop() ?? p;
-  for (const r of renames) { map.set(r.from, r.to); map.set(base(r.from), base(r.to)); }
-  const mapEntry = (e: unknown): unknown => {
-    if (typeof e !== "string" || /^!?\[\[/.test(e)) return e;
-    if (map.has(e)) return map.get(e);
-    const tail = base(e);
-    return tail !== e && map.has(tail) ? `${e.slice(0, e.length - tail.length)}${map.get(tail)}` : e;
-  };
+  const byName = new Map<string, { from: string; to: string }[]>();
+  for (const r of renames) {
+    const name = r.from.split("/").pop() ?? r.from;
+    const list = byName.get(name);
+    if (list) list.push(r); else byName.set(name, [r]);
+  }
   const folderSet = new Set(folders);
   let fixed = 0;
   for (const file of app.vault.getMarkdownFiles()) {
-    if (!folderSet.has(file.parent?.path?.replace(/\/+$/, "") ?? "")) continue;
+    const dir = file.parent?.path?.replace(/\/+$/, "") ?? "";
+    if (!folderSet.has(dir)) continue;
+    const mapEntry = (e: unknown): unknown => {
+      if (typeof e !== "string" || /^!?\[\[/.test(e)) return e;
+      const same = byName.get(e.split("/").pop() ?? e);
+      return same ? renamedEntry(e, same, dir, (x) => !!app.metadataCache.getFirstLinkpathDest(x, file.path)) : e;
+    };
     const list = app.metadataCache.getFileCache(file)?.frontmatter?.attachments;
     if (!Array.isArray(list) || !list.some((e) => mapEntry(e) !== e)) continue;
     try {
-      await app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+      await writeOwnProps(app, file, (fm: Record<string, unknown>) => {
         if (Array.isArray(fm.attachments)) fm.attachments = fm.attachments.map(mapEntry);
       });
       fixed++;

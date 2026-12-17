@@ -22,6 +22,14 @@
 // At every moment each file opens with one of the keys the new key carries.
 // The to-do list is simply every file whose prefix names an older key, so a
 // stopped or interrupted run is continued by running again.
+//
+// A damaged file (0.682.0, RL-6): empty, cut short or half rewritten, it may be
+// another device's version still syncing in. The first run that finds it only
+// keeps this device's older copy in `_old-key/` and leaves the file. A later
+// run that finds it unchanged puts the older copy back and keeps the damaged
+// bytes ("… (conflicted copy, damaged)"); one that finds the whole newer
+// version keeps the older one as a note of its own ("… (conflicted copy
+// 2026-12-16)"). Neither version is dropped.
 import {
   decodeSecureNote, encodeSecureNote, parseSecureFile, secureKeyFor, secureNoteIdFromPath,
   SECURE_TRASH_DIR, type SecureKey,
@@ -29,6 +37,9 @@ import {
 import {
   decodeSecureFile, encodeSecureFile, inspectSecureFile, secureFileIdFromPath, SECURE_FILES_DIR,
 } from "./secure-file-format";
+import { isBackupReason } from "./secure-note-store";
+import { sealConflictCopy } from "./secure-conflict-note";
+import type { RekeyWaits } from "./secure-rekey-waits";
 
 /** The reserved subfolder of a secure folder that keeps the old copies (and
  *  the old key file) after Replace key, one subfolder per old key, until
@@ -136,49 +147,65 @@ export interface RekeyDeps {
    *  not another device's version arriving (as the note store's own
    *  broken-off saves). In memory only; absent = none. */
   ownCutShort?(path: string, saveId: string): boolean;
+  /** 0.661.3: remove the hidden `.bak` next to `path`, if it still holds
+   *  exactly `bytes` (clearOldKeyBackup). Absent = never removed. */
+  dropBackup?(path: string, bytes: Uint8Array): Promise<void>;
+  /** 0.682.2: remove a file of the old copy, if it still holds exactly `bytes`
+   *  (unmarkOlder). Absent = never removed. */
+  dropKept?(path: string, bytes: Uint8Array): Promise<void>;
 }
 
-/** Confirming round 6 (e), 0.648.16: the note file is cut short and names a
- *  version (a save id) its backup doesn't: a version that came after the
- *  backup, most likely another device's still arriving by sync. The note
- *  store refuses a save from the backup's version over it (a conflict for the
- *  person); re-sealing from the backup would write that older version over
- *  it with no conflict, the arriving one left only cut short in the old copy.
- *  This run's own broken-off re-seal (ownCutShort) is not arriving: its
- *  backup holds the same text. Notes only (the store's rule is for notes). */
-function arrivingOverBackup(item: RekeyItem, b0: Uint8Array, bb: Uint8Array, deps: RekeyDeps): boolean {
+/** The file is damaged but names the very version `older` holds whole: nothing
+ *  newer can be arriving. Notes only (an attached file names no version). */
+function namesSameVersion(item: RekeyItem, b0: Uint8Array, older: Uint8Array): boolean {
   if (item.kind !== "note") return false;
-  const p = parseSecureFile(b0);
-  if (p.ok || p.reason !== "truncated") return false;
-  const named = p.prefix?.saveId ?? null;
-  if (named === null) return false;
-  const q = parseSecureFile(bb);
-  if (q.ok && q.value.prefix.saveId === named) return false;
-  return !(deps.ownCutShort?.(item.path, named) ?? false);
+  const p = parseSecureFile(b0), q = parseSecureFile(older);
+  const named = p.ok ? p.value.prefix.saveId : p.prefix?.saveId ?? null;
+  return named !== null && q.ok && q.value.prefix.saveId === named;
 }
 
-/** The name a damaged file's own bytes are kept under in the old copy when
- *  it's re-sealed from its backup: `<name>.damaged<ext>`. */
-export function keptDamagedName(name: string): string {
-  const dot = name.lastIndexOf(".");
-  return dot > 0 ? `${name.slice(0, dot)}.damaged${name.slice(dot)}` : `${name}.damaged`;
+/** The version a note file that was cut short names; null when it names none,
+ *  isn't cut short, or isn't a note. */
+function cutShortSaveId(item: RekeyItem, b0: Uint8Array): string | null {
+  if (item.kind !== "note") return null;
+  const p = parseSecureFile(b0);
+  // 0.661.1: "malformed" too, as the store: a rewrite in place that doesn't
+  // empty the file first leaves the old version's tail until it's done.
+  if (p.ok || (p.reason !== "truncated" && p.reason !== "malformed")) return null;
+  return p.prefix?.saveId ?? null;
 }
-/** Fix review 7: a path in the old copy that is such a kept damaged file.
+
+/** The name a version that couldn't stay in place is kept under in the old
+ *  copy: `<name> (conflicted copy, damaged)<ext>`, or without "damaged" for a
+ *  whole one. 0.682.0: was `<name>.damaged<ext>`. */
+export function keptConflictName(name: string, damaged = true): string {
+  const dot = name.lastIndexOf(".");
+  const mark = damaged ? " (conflicted copy, damaged)" : " (conflicted copy)";
+  return dot > 0 ? `${name.slice(0, dot)}${mark}${name.slice(dot)}` : `${name}${mark}`;
+}
+function conflictItem(item: RekeyItem, damaged = true): RekeyItem {
+  const cut = item.rel.lastIndexOf("/") + 1;
+  return { ...item, rel: item.rel.slice(0, cut) + keptConflictName(item.rel.slice(cut), damaged) };
+}
+/** Fix review 7: a path in the old copy that is such a kept version.
  *  A "restored" file isn't recorded anywhere else, and on a later run it
  *  opens (it's counted as current), so the old copy's own files are what
  *  tell Replace key and "Remove the old copy" that it holds the only copy of
  *  a damaged, possibly newer, version. */
-export function isKeptDamagedPath(path: string): boolean {
+export function isKeptConflictPath(path: string): boolean {
   // Fix review 8: and the numbered names keepOldCopy picks when the name is
   // taken (`abc.damaged~2.stashsec`; `noext~2.damaged` already ends so).
-  return /\.damaged(~\d+)?(\.[^./]*)?$/.test(path.slice(path.lastIndexOf("/") + 1));
+  return /(\.damaged| \(conflicted copy(, damaged)?\))(~\d+)?(\.[^./]*)?$/.test(path.slice(path.lastIndexOf("/") + 1));
 }
+
+/** Why a damaged file is left for a later run (counted in the report). */
+const REKEY_ARRIVING = "another version of this file may still be arriving";
 
 export type RekeyOutcome =
   | "done"        // re-sealed with the current key, old copy kept
   | "restored"    // confirming round (g): the file was damaged and was re-sealed
                   // from its backup (an earlier version); the damaged bytes are
-                  // kept in the old copy as `.damaged`
+                  // kept in the old copy (keptConflictName)
   | "current"     // already sealed with the current key
   | "gone"        // not there any more
   | "changed"     // changed while it was being re-sealed; the next run retries
@@ -233,7 +260,7 @@ export function rekeyStagingPath(path: string): string {
  *  the file names that version, so the staged copy IS it (the store answers
  *  it as the file); otherwise it only stands in (the store shows it as a
  *  stand-in, like the backup). Null when nothing stands in. */
-async function stagedStandIn(item: RekeyItem, b0: Uint8Array, deps: RekeyDeps): Promise<{ bytes: Uint8Array; whole: boolean } | null> {
+async function stagedStandIn(item: RekeyItem, b0: Uint8Array, deps: RekeyDeps): Promise<{ bytes: Uint8Array; whole: boolean } | "unreadable" | null> {
   if (item.kind !== "note") return null;
   const p = parseSecureFile(b0);
   if (p.ok || p.reason !== "truncated") return null;
@@ -241,6 +268,9 @@ async function stagedStandIn(item: RekeyItem, b0: Uint8Array, deps: RekeyDeps): 
   const staged = await deps.read(rekeyStagingPath(item.path));
   if (!staged) return null;
   const q = parseSecureFile(staged);
+  // 0.661.2: in a format this version can't read: it may be the only copy of
+  // a newer version, so nothing is staged over it.
+  if (!q.ok && named === null && !isBackupReason(q.reason)) return "unreadable";
   if (!q.ok || q.value.prefix.noteId !== secureNoteIdFromPath(item.path)) return null;
   if (named !== null && q.value.prefix.saveId !== named) return null;
   return { bytes: staged, whole: named !== null };
@@ -256,25 +286,26 @@ export function rekeyBackupPath(path: string): string {
 
 type Resealed =
   | { kind: "ok"; keyId: string; b1: Uint8Array }
-  | { kind: "current" | "other-key" | "damaged" | "failed"; detail?: string };
+  | { kind: "current" | "other-key" | "damaged" | "failed"; detail?: string; keyId?: string };
 
 /** Open `src` (a note's or a file's bytes) with the ring and seal the same
  *  content with the CURRENT key only, checked by opening it again in memory.
- *  Writes nothing. */
-async function resealFrom(item: RekeyItem, src: Uint8Array, key: SecureKey): Promise<Resealed> {
+ *  Writes nothing. `keyId` when it isn't ok: the key it names, if it still
+ *  names one. Also how "Open the old copy" moves files to another key. */
+export async function resealFrom(item: RekeyItem, src: Uint8Array, key: SecureKey): Promise<Resealed> {
   // Seal with the current key only (never let a ring slip into a write).
   const current: SecureKey = { keyId: key.keyId, dek: key.dek };
   if (item.kind === "note") {
     const p = parseSecureFile(src);
-    if (!p.ok) return { kind: "damaged", detail: p.reason };
+    if (!p.ok) return { kind: "damaged", detail: p.reason, keyId: p.prefix?.keyId };
     const keyId = p.value.prefix.keyId;
     if (keyId === key.keyId) return { kind: "current" };
-    if (!secureKeyFor(key, keyId)) return { kind: "other-key" };
+    if (!secureKeyFor(key, keyId)) return { kind: "other-key", keyId };
     // A sync conflict copy's name isn't a note id: re-sealed as it is,
     // without the name check (it was listed as a problem before and stays one).
     const named = secureNoteIdFromPath(item.path);
     const r = await decodeSecureNote(src, key, named === null ? {} : { expectedNoteId: named });
-    if (!r.ok) return { kind: "damaged", detail: r.reason };
+    if (!r.ok) return { kind: "damaged", detail: r.reason, keyId };
     const b1 = await encodeSecureNote({ header: r.value.header, body: r.value.body, extensions: r.value.prefix.extensions }, current);
     const check = await decodeSecureNote(b1, current, { expectedNoteId: r.value.prefix.noteId });
     const enc = new TextEncoder();
@@ -289,12 +320,12 @@ async function resealFrom(item: RekeyItem, src: Uint8Array, key: SecureKey): Pro
   if (!p.ok) return { kind: "damaged", detail: p.reason };
   const keyId = p.value.keyId;
   if (keyId === key.keyId) return { kind: "current" };
-  if (!secureKeyFor(key, keyId)) return { kind: "other-key" };
+  if (!secureKeyFor(key, keyId)) return { kind: "other-key", keyId };
   // As for notes (review round 1): a sync conflict copy's name isn't a file
   // id, so it's re-sealed without the name check rather than left behind.
   const namedFile = secureFileIdFromPath(item.path);
   const r = await decodeSecureFile(src, key, namedFile === null ? {} : { expectedFileId: namedFile });
-  if (!r.ok) return { kind: "damaged", detail: r.reason };
+  if (!r.ok) return { kind: "damaged", detail: r.reason, keyId };
   // A file can be 100 MB: keep only a hash of its bytes for the check, not
   // a second copy.
   const info = r.value.info;
@@ -307,21 +338,78 @@ async function resealFrom(item: RekeyItem, src: Uint8Array, key: SecureKey): Pro
   return { kind: "ok", keyId, b1 };
 }
 
+/** 0.661.3: a note already on the current key can still have a hidden backup
+ *  on an older one (kept by an earlier run while another device's version was
+ *  arriving). It stayed readable with the replaced key until the note's next
+ *  save. Once the note itself opens, the backup joins the old copies and
+ *  goes. Best effort; the next run looks again. */
+async function clearOldKeyBackup(folder: string, item: RekeyItem, b0: Uint8Array, key: SecureKey, deps: RekeyDeps): Promise<void> {
+  if (!deps.dropBackup) return;
+  try {
+    const bak = await deps.read(rekeyBackupPath(item.path));
+    if (!bak) return;
+    // 0.675.0: attachments and sync conflict copies too. A conflict copy isn't
+    // named by its id: the file itself says which note it is.
+    let bakKey: string;
+    let opens: () => Promise<boolean>;
+    if (item.kind === "note") {
+      const p = parseSecureFile(bak), cur = parseSecureFile(b0);
+      if (!p.ok || !cur.ok) return;
+      const id = secureNoteIdFromPath(item.path) ?? cur.value.prefix.noteId;
+      if (p.value.prefix.noteId !== id) return;
+      bakKey = p.value.prefix.keyId;
+      opens = async () => (await decodeSecureNote(b0, key, { expectedNoteId: id })).ok;
+    } else {
+      const p = inspectSecureFile(bak);
+      if (!p.ok) return;
+      const id = secureFileIdFromPath(item.path);
+      bakKey = p.value.keyId;
+      opens = async () => (await decodeSecureFile(b0, key, id === null ? {} : { expectedFileId: id })).ok;
+    }
+    if (bakKey === key.keyId || !secureKeyFor(key, bakKey) || !(await opens())) return;
+    await keepOldCopy(folder, bakKey, item, bak, deps);
+    await deps.dropBackup(item.path, bak);
+  } catch { /* left for the next run */ }
+}
+
 /** Go through one file (the steps at the top of this module). Never throws:
  *  every problem is an outcome, and a "failed" one leaves the file as it was.
  *  Review round 1: a file that won't open but whose hidden backup holds an
  *  older-key version that does (a re-seal or a save cut short by a crash) is
  *  re-sealed from the backup, and the backup's bytes are the old copy kept. */
-export async function rekeyOne(folder: string, item: RekeyItem, key: SecureKey, deps: RekeyDeps): Promise<{ outcome: RekeyOutcome; detail?: string }> {
+export async function rekeyOne(folder: string, item: RekeyItem, key: SecureKey, deps: RekeyDeps, waits: RekeyWaits): Promise<{ outcome: RekeyOutcome; detail?: string; copied?: boolean }> {
+  let copied = false;
+  /** Repairing `b0` from `older` waits one round (see the top); true: wait. */
+  const mustWait = async (b0: Uint8Array, older: Uint8Array, keyId: string): Promise<boolean> => {
+    if (await waits.unchanged(item.rel, b0)) return false;
+    const kept = await keepOldCopy(folder, keyId, conflictItem(item, false), older, deps);
+    await keepStaged(folder, keyId, item, older, key, deps);
+    await waits.wait(item.rel, b0, kept.slice(clean(folder).length + 1));
+    return true;
+  };
   try {
     let b0 = await deps.read(item.path);
     if (!b0) return { outcome: "gone" };
     let src = b0;
     let r = await resealFrom(item, b0, key);
+    // 0.682.1: a file being waited for counts as there once it OPENS: one of
+    // its full length can still be missing its end.
+    const waited = await waits.olderOf(item.rel);
+    if (r.kind === "current" && waited !== null) {
+      const why = await wontOpen(item, b0, key);
+      if (why) r = { kind: "damaged", detail: why };
+    }
     /** The staged copy was put in place as a stand-in (the cut-short file
      *  named no version): the note now holds an earlier version. */
     let restoredFromStaged = false;
-    if (r.kind === "damaged") {
+    // 0.655.1 (pair e, round 7): only real damage is answered from the staged
+    // copy or the backup, as the note store does (BACKUP_REASONS). A newer
+    // format, an unknown critical extension or a name mismatch is a file this
+    // version can't read; restoring the backup would put an older version
+    // over another device's newer one. Left as it is, reported "damaged".
+    const repairable = r.kind === "damaged" && isBackupReason(r.detail);
+    if (r.kind === "ok" || r.kind === "current") copied = await keepBeside(folder, item, b0, key, deps, waits);
+    if (repairable) {
       // Confirming round 4 (e), 0.648.13: first the staged copy that stands
       // for the cut-short file (as the store reads it): a save cut short in
       // its first bytes leaves the newest version only there, and the backup
@@ -338,16 +426,23 @@ export async function rekeyOne(folder: string, item: RekeyItem, key: SecureKey, 
       // place that broke off, with the old bytes put back, then removed the
       // `.tmp`. Either way the note went back to its older text.
       const staged = await stagedStandIn(item, b0, deps);
+      if (staged === "unreadable") return { outcome: "damaged", detail: "a newer copy next to it can't be read by this version of Stashpad" };
       if (staged) {
         const rs = await resealFrom(item, staged.bytes, key);
-        if (rs.kind === "current") return { outcome: "current" };
+        if (rs.kind === "current") {
+          if (waited !== null) await waits.done(item.rel);
+          return { outcome: "current" };
+        }
+        // 0.661.1: whole, but it can't be re-sealed here (another device's
+        // key, or the check failed): it stays. Going on to the backup staged
+        // over it, and it may be the only copy of its version.
+        if (rs.kind === "other-key" || rs.kind === "failed") return { outcome: rs.kind, detail: rs.detail };
         if (rs.kind === "ok") {
           // A file cut short before naming any version may be a newer save cut
           // short: kept as the damaged copy (as from the backup) first.
           if (!staged.whole) {
-            const cut = item.rel.lastIndexOf("/") + 1;
-            const rel = item.rel.slice(0, cut) + keptDamagedName(item.rel.slice(cut));
-            await keepOldCopy(folder, rs.keyId, { ...item, rel }, b0, deps);
+            if (await mustWait(b0, staged.bytes, rs.keyId)) return { outcome: "changed", detail: REKEY_ARRIVING };
+            if (b0.length) await keepOldCopy(folder, rs.keyId, conflictItem(item), b0, deps);
           }
           const placed = await deps.place(item.path, staged.bytes, b0);
           if (placed === "changed") return { outcome: "changed" };
@@ -356,38 +451,130 @@ export async function rekeyOne(folder: string, item: RekeyItem, key: SecureKey, 
         }
       }
     }
-    if (r.kind === "damaged") {
-      const bb = await deps.read(rekeyBackupPath(item.path));
+    // 0.671.0: this run's own re-seal that broke off: the backup is what it was
+    // made from, so nothing is lost or put back to an earlier text.
+    const cutId = cutShortSaveId(item, b0);
+    const own = cutId !== null && (deps.ownCutShort?.(item.path, cutId) ?? false);
+    if (repairable && r.kind === "damaged") {
+      // 0.682.1: or the older copy kept when the wait began (the backup can be
+      // gone: the note was whole in between).
+      const bb = await deps.read(rekeyBackupPath(item.path)) ?? (waited !== null ? await readOlder(clean(folder), waited, deps) : null);
       if (bb) {
         const rb = await resealFrom(item, bb, key);
         if (rb.kind === "ok") {
-          // Confirming round 6 (e), 0.648.16: never the backup's older
-          // version over one still arriving (as the store refuses a save
-          // from it): left for a later run, nothing written.
-          if (arrivingOverBackup(item, b0, bb, deps)) return { outcome: "changed", detail: "another version of this note is still arriving" };
+          // Confirming round 6 (e), 0.648.16: never at once over a version that
+          // may still be arriving.
+          if (!own && !namesSameVersion(item, b0, bb) && await mustWait(b0, bb, rb.keyId)) return { outcome: "changed", detail: REKEY_ARRIVING };
           src = bb; r = rb;
         }
       }
     }
-    if (r.kind !== "ok") return { outcome: r.kind, detail: r.detail };
+    if (r.kind === "current") await clearOldKeyBackup(folder, item, b0, key, deps);
+    if (r.kind !== "ok") {
+      // Left as it is for good: the older version stays marked in the old copy.
+      if (waited !== null && (r.kind === "damaged" || r.kind === "other-key")) await waits.done(item.rel);
+      return { outcome: r.kind, detail: r.detail, copied };
+    }
     // The old version, unchanged, verified on disk BEFORE anything is
     // overwritten.
     await keepOldCopy(folder, r.keyId, item, src, deps);
+    await keepStaged(folder, r.keyId, item, src, key, deps);
     // Round 2 (g): re-sealed from the backup, the damaged file itself is kept
-    // too (`<name>.damaged<ext>` next to that copy). The first screen promises
+    // too (keptConflictName, next to that copy). The first screen promises
     // a copy of each file as it was, and the damage can be a newer edit cut
     // short by sync that only these bytes still hold. Not kept = not changed.
     // From a staged copy, the damaged file was kept above (when it named no
     // version) before the staged copy was put in place.
-    if (src !== b0) {
-      const cut = item.rel.lastIndexOf("/") + 1;
-      const rel = item.rel.slice(0, cut) + keptDamagedName(item.rel.slice(cut));
-      await keepOldCopy(folder, r.keyId, { ...item, rel }, b0, deps);
+    // An empty file holds nothing to keep.
+    if (src !== b0 && !own && b0.length) await keepOldCopy(folder, r.keyId, conflictItem(item), b0, deps);
+    const res = await putInPlace(item, b0, r.b1, deps, src !== b0, restoredFromStaged ? "restored" : own ? "done" : undefined);
+    if (res.outcome !== "changed" && res.outcome !== "gone") {
+      if (waited !== null && (res.outcome === "restored" || res.outcome === "done")) {
+        const older = await readOlder(clean(folder), waited, deps);
+        if (older && same(older, src)) await unmarkOlder(clean(folder), waited, deps);
+      }
+      await waits.done(item.rel);
     }
-    return await putInPlace(item, b0, r.b1, deps, src !== b0, restoredFromStaged ? "restored" : undefined);
+    return { ...res, copied };
   } catch (e) {
-    return { outcome: "failed", detail: (e as Error)?.message || "error" };
+    return { outcome: "failed", detail: (e as Error)?.message || "error", copied };
   }
+}
+
+/** 0.682.1: the version staged next to the note (`.tmp`), kept in the old copy
+ *  before anything is staged over it, unless it says the same as `src`. It can
+ *  be the only copy of a version (the store leaves another version's there). */
+async function keepStaged(folder: string, keyId: string, item: RekeyItem, src: Uint8Array, key: SecureKey, deps: RekeyDeps): Promise<void> {
+  if (item.kind !== "note") return;
+  const left = await deps.read(rekeyStagingPath(item.path));
+  if (!left || same(left, src)) return;
+  const q = parseSecureFile(left), p = parseSecureFile(src);
+  if (!q.ok && isBackupReason(q.reason)) return;          // cut short itself: nothing to keep
+  if (q.ok && p.ok) {
+    if (q.value.prefix.saveId === p.value.prefix.saveId) return;
+    const a = await decodeSecureNote(left, key), b = await decodeSecureNote(src, key);
+    if (a.ok && b.ok && a.value.body === b.value.body && JSON.stringify(a.value.header) === JSON.stringify(b.value.header)) return;
+  }
+  await keepOldCopy(folder, keyId, conflictItem(item, false), left, deps);
+}
+
+/** 0.682.2: the older version kept when a wait began is marked "(conflicted
+ *  copy)" from the start, so a run that breaks off, or "Remove the old copy"
+ *  meanwhile, always knows it's there. This takes the marked copy away once the
+ *  same text is safe elsewhere: back in place, or in a note of its own. */
+async function unmarkOlder(f: string, at: string, deps: RekeyDeps): Promise<void> {
+  const bytes = await readOlder(f, at, deps);
+  if (!bytes || !isKeptConflictPath(at)) return;
+  try { await deps.dropKept?.(`${f}/${at}`, bytes); } catch { /* it stays: one warning too many */ }
+}
+async function readOlder(f: string, at: string, deps: RekeyDeps): Promise<Uint8Array | null> {
+  return inOldKeyDir(f, `${f}/${at}`) && !at.split("/").includes("..") ? deps.read(`${f}/${at}`) : null;
+}
+
+/** Why `b0` doesn't open, or null when it does. */
+async function wontOpen(item: RekeyItem, b0: Uint8Array, key: SecureKey): Promise<string | null> {
+  const id = item.kind === "note" ? secureNoteIdFromPath(item.path) : secureFileIdFromPath(item.path);
+  const r = item.kind === "note" ? await decodeSecureNote(b0, key, id === null ? {} : { expectedNoteId: id })
+    : await decodeSecureFile(b0, key, id === null ? {} : { expectedFileId: id });
+  return r.ok ? null : r.reason;
+}
+
+/** 0.682.0: the file is whole and opens. Had a run been waiting for it, the
+ *  older version kept then becomes a note next to it, when it says something
+ *  else. A trashed note's or an attached file's stays marked in the old copy.
+ *  Returns whether a note was made. */
+async function keepBeside(folder: string, item: RekeyItem, b0: Uint8Array, key: SecureKey, deps: RekeyDeps, waits: RekeyWaits): Promise<boolean> {
+  const at = await waits.olderOf(item.rel);
+  if (at === null) return false;
+  const f = clean(folder), id = secureNoteIdFromPath(item.path);
+  // 0.682.2: the old copy can have been removed meanwhile; the backup next to
+  // the file may still hold it.
+  const kept = await readOlder(f, at, deps), older = kept ?? await deps.read(rekeyBackupPath(item.path));
+  let made = false, safe = false;
+  if (older && item.kind === "note" && id !== null) {
+    const d = new Date(), two = (n: number): string => String(n).padStart(2, "0");
+    const copy = await sealConflictCopy(older, b0, id, key, `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`);
+    if (!copy) safe = true;
+    else if (copy !== "unopened" && !item.rel.includes("/")) {
+      const name = `${copy.id}.stashsec`, path = `${f}/${name}`;
+      const there = await deps.read(path);
+      // 0.682.1: one that doesn't open is this copy, cut short by a crash.
+      if (there && await wontOpen({ path, rel: name, kind: "note" }, there, key)) { await deps.replace(path, copy.bytes, there, { fromBackup: true }); made = true; }
+      else if (!there && !(await deps.exists(path)) && !(await deps.exists(`${f}/${SECURE_TRASH_DIR}/${name}`))) { await deps.keep(path, copy.bytes); made = true; }
+      safe = true;
+    }
+  } else if (older && item.kind === "file") safe = await sameFile(older, b0, key);
+  if (safe) await unmarkOlder(f, at, deps);
+  // 0.682.3: only the backup has it, and putting the new version in place writes
+  // over that: back into the old copy, marked.
+  else if (older && !kept) await keepOldCopy(folder, at.split("/")[1], conflictItem(item, false), older, deps);
+  await waits.done(item.rel);
+  return made;
+}
+
+async function sameFile(a: Uint8Array, b: Uint8Array, key: SecureKey): Promise<boolean> {
+  const x = await decodeSecureFile(a, key, {}), y = await decodeSecureFile(b, key, {});
+  return x.ok && y.ok && same(x.value.data, y.value.data);
 }
 
 async function putInPlace(item: RekeyItem, b0: Uint8Array, b1: Uint8Array, deps: RekeyDeps, fromBackup: boolean, outcome?: RekeyOutcome): Promise<{ outcome: RekeyOutcome; detail?: string }> {
@@ -408,6 +595,14 @@ export interface RekeyReport {
   seen: number;
   total: number;
   counts: Record<RekeyOutcome, number>;
+  /** Of `counts.changed`: damaged files left for one round, in case a newer
+   *  version is still arriving (0.682.0). */
+  arriving: number;
+  /** Files waited for that aren't there just now (sync can replace a file by
+   *  deleting it first): looked for again by a later run (0.682.1). */
+  missing: number;
+  /** Older versions kept as notes of their own, next to one that arrived. */
+  copies: number;
   /** True when the run ended early (shouldStop). */
   stopped: boolean;
 }
@@ -415,26 +610,32 @@ export interface RekeyReport {
 /** Files that still need a later run: changed meanwhile, or failed. Damaged
  *  and other-key files are left for good (they never opened here). */
 export function rekeyLeft(r: RekeyReport): number {
-  return r.counts.changed + r.counts.failed;
+  return r.counts.changed + r.counts.failed + r.missing;
 }
 
 /** Go through `items` one at a time. `shouldStop` is asked before each file
  *  (the person pressed Stop, or the folder locked). */
 export async function runRekey(
-  folder: string, items: readonly RekeyItem[], key: SecureKey, deps: RekeyDeps,
+  folder: string, items: readonly RekeyItem[], key: SecureKey, deps: RekeyDeps, waits: RekeyWaits,
   opts: { shouldStop?: () => boolean; onProgress?: (r: RekeyReport) => void } = {},
 ): Promise<RekeyReport> {
   const counts: Record<RekeyOutcome, number> = { done: 0, restored: 0, current: 0, gone: 0, changed: 0, "other-key": 0, damaged: 0, failed: 0 };
-  const report: RekeyReport = { seen: 0, total: items.length, counts, stopped: false };
+  const report: RekeyReport = { seen: 0, total: items.length, counts, arriving: 0, missing: 0, copies: 0, stopped: false };
   for (const item of items) {
     if (opts.shouldStop?.()) { report.stopped = true; break; }
-    const { outcome } = await rekeyOne(folder, item, key, deps);
+    const { outcome, detail, copied } = await rekeyOne(folder, item, key, deps, waits);
     counts[outcome]++;
+    if (detail === REKEY_ARRIVING) report.arriving++;
+    if (copied) report.copies++;
     // Kinds and counts only: never a path, a title, a key id or an error
     // message (which can carry a path) in a log.
     if (outcome === "failed") console.warn(`[Stashpad] re-encrypting a ${item.kind} in a secure folder failed; it was left as it was.`);
     report.seen++;
     opts.onProgress?.(report);
+  }
+  if (!report.stopped) {
+    // Deleted elsewhere: the version kept here stays marked in the old copy.
+    report.missing = await waits.absent(await Promise.all(items.map(async (i) => (await deps.exists(i.path)) ? i.rel : "")));
   }
   return report;
 }

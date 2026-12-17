@@ -5341,6 +5341,10 @@ body.is-mobile .stashpad-okf-cta {
 .stashpad-tagsec-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px 2px 8px; border-radius: 999px; background: var(--background-modifier-hover); font-size: var(--font-ui-smaller); }
 .stashpad-tagsec-chip-x { cursor: pointer; color: var(--text-faint); padding: 0 4px; border-radius: 999px; }
 .stashpad-tagsec-chip-x:hover { color: var(--text-normal); background: var(--background-modifier-border); }
+/* 0.696.0: a tag or person only some of the selected notes have. */
+.stashpad-assign-chip.is-partial, .stashpad-tagsec-chip.is-partial { background: transparent; outline: 1px dashed var(--background-modifier-border-hover); outline-offset: -1px; color: var(--text-muted); }
+.stashpad-partial-name { cursor: pointer; }
+.stashpad-partial-name:hover { color: var(--text-normal); }
 .stashpad-tagsec-quick { display: flex; flex-wrap: wrap; gap: 5px; }
 .stashpad-tagsec-quickchip { padding: 2px 9px; border-radius: 999px; border: 1px dashed var(--background-modifier-border); background: transparent; color: var(--text-muted); cursor: pointer; font-size: var(--font-ui-smaller); }
 .stashpad-tagsec-quickchip:hover { border-style: solid; color: var(--text-normal); background: var(--background-modifier-hover); }
@@ -6106,6 +6110,13 @@ body.is-hidden-frameless .stashpad-tiny-header .stashpad-folder-btn {
 .stashpad-confirm-file + .stashpad-confirm-file { border-top: 1px solid var(--background-modifier-border); }
 .stashpad-confirm-file-name { color: var(--text-normal); font-size: var(--font-ui-small); }
 .stashpad-confirm-file-path { color: var(--text-muted); font-size: var(--font-ui-smaller); word-break: break-all; }
+
+/* 0.688.0: the line that says how a typed value is read (typed-reading-line.ts). */
+.stashpad-typed-reading { font-size: var(--font-ui-smaller); color: var(--text-muted); overflow-wrap: anywhere; }
+.stashpad-typed-reading:empty { display: none; }
+.stashpad-typed-reading.is-bad { color: var(--text-error); }
+.setting-item-description .stashpad-typed-reading { margin-top: 4px; }
+.stashpad-search-reading { padding: 6px 12px; }
 
 /* 0.64.0: advanced search filter chips. */
 .stashpad-search-filter-row {
@@ -8008,6 +8019,15 @@ button.stashpad-btn-loading::after {
 .stashpad-due-failrow { display: flex; flex-direction: column; gap: 5px; margin: 14px 0 2px; padding-top: 12px; border-top: 1px solid var(--background-modifier-border); }
 .stashpad-due-failrow-label { display: flex; align-items: center; gap: 8px; white-space: nowrap; cursor: pointer; font-size: var(--font-ui-small); font-weight: 600; color: var(--text-normal); }
 .stashpad-due-failrow-label input { flex: 0 0 auto; margin: 0; }
+.stashpad-due-children { align-items: flex-start; }
+.stashpad-due-children-title { flex: 0 0 130px; font-size: var(--font-ui-small); color: var(--text-muted); }
+body.is-mobile .stashpad-due-children-title { flex-basis: 96px; }
+.stashpad-due-children-opts { flex: 1; display: flex; flex-direction: column; gap: 6px; }
+.stashpad-due-recur-row .stashpad-due-children-opts label { flex: none; display: flex; align-items: center; gap: 8px; color: var(--text-normal); cursor: pointer; }
+.stashpad-due-recur-row .stashpad-due-children-opts label.is-hidden { display: none; }
+.stashpad-due-recur-row .stashpad-due-children-opts input { flex: none; margin: 0; }
+.stashpad-due-failrow .stashpad-due-recur-row { margin: 2px 0 0; }
+.stashpad-due-failrow .is-hidden { display: none; }
 .stashpad-due-failrow-help { font-size: var(--font-ui-smaller); color: var(--text-muted); line-height: 1.4; }
 
 /* ---------------------------------------------------------------------------
@@ -13278,6 +13298,57 @@ body.is-mobile .stashpad-showcase .stashpad-showcase-att-pin { min-height: 32px;
   border-bottom: 1px solid var(--background-modifier-border);
   flex: 0 0 auto;
 }
+/* 0.681.0: files in a secure folder that aren't encrypted (src/secure-plain-list.ts). */
+.stashpad-secure-plain-list button {
+  flex: 0 0 auto;
+}
+.stashpad-secure-plain-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.stashpad-secure-plain-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-top: 1px solid var(--background-modifier-border);
+}
+/* 0.709.0: readable content that belongs to something encrypted (src/readable/). */
+.stashpad-readable.is-busy {
+  opacity: 0.6;
+  pointer-events: none;
+}
+.stashpad-readable > p {
+  padding: 0 14px;
+}
+.stashpad-readable-item {
+  margin-inline-start: 14px;
+}
+.stashpad-readable-item .setting-item-control {
+  flex-wrap: wrap;
+}
+.stashpad-readable-versions pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow: auto;
+  user-select: text;
+}
+/* 0.689.0: the list of what was just encrypted (src/secure-plain-encrypt.ts). */
+.stashpad-secure-plain-list li > .stashpad-secure-review-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 32px;
+}
+.stashpad-secure-plain-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .stashpad-secure-problems-list code {
   font-size: var(--font-ui-small);
 }
@@ -13934,3 +14005,6 @@ body.is-mobile .stashpad-secure-file-remove {
 .stashpad-undo-running .view-content {
   pointer-events: none;
 }
+
+/* 0.692.1: what stands where a covered note is embedded. */
+.stashpad-covered-embed { color: var(--text-muted); font-style: italic; text-decoration: none; }

@@ -1,6 +1,7 @@
-import { ItemView, Menu, Platform, TFile, WorkspaceLeaf, moment, setIcon, type ViewStateResult } from "obsidian";
+import { ItemView, Menu, Platform, TFile, type TAbstractFile, WorkspaceLeaf, moment, setIcon, type ViewStateResult } from "obsidian";
 import { addCopyTabLinkItem } from "./tab-link-menu";
 import { notify } from "./notify";
+import { copyText } from "./cross-vault-clipboard";
 import type StashpadPlugin from "./main";
 import { perf } from "./perf";
 import { populateLockedMenu } from "./locked-menu";
@@ -115,9 +116,9 @@ export class StashpadAggregateView extends ItemView {
     // render, so it stays on the discrete create/delete/rename triggers + the
     // manual refresh button rather than firing on every keystroke-debounced edit.
     // 0.518.8 (perf): an edit to a note OUTSIDE every Stashpad folder can't
-    // change these tabs — collectIndexRows / collectTasks only read notes whose
-    // own folder is a discovered Stashpad folder (exact match, so archive/ and
-    // other subfolders are out too) — yet typing in an ordinary note next to a
+    // change these tabs — collectIndexRows only reads notes whose own folder is a
+    // discovered Stashpad folder (exact match, so archive/ and other subfolders are
+    // out too), collectTasks those in its plain subfolders as well (0.710.0) — yet typing in an ordinary note next to a
     // visible tab re-swept the whole vault on every save. Skip it, but only on
     // a definite "not listed" from the warm discovery memo: a cold memo
     // (`null`) falls through to the old render rather than walking the vault
@@ -125,10 +126,15 @@ export class StashpadAggregateView extends ItemView {
     // signature is still unlisted at this point (the memo updates on the
     // metadata "changed" that follows), so its brand-new folder shows on the
     // next refresh or vault change instead.
-    this.registerEvent(this.app.vault.on("modify", (f) => {
+    const edited = (f: TAbstractFile): void => {
       if ((this.mode === "index" || this.mode === "timeline" || this.mode === "calendar" || this.mode === "tasks") && f.path.endsWith(".md")
-          && this.plugin.stashpadFolderMemoHas(f.parent?.path ?? "") !== false) this.scheduleRender();
-    }));
+          && (this.mode === "index" ? this.plugin.stashpadFolderMemoHas(f.parent?.path ?? "") : this.plugin.stashpadFolderMemoCovers(f.parent?.path ?? "")) !== false) this.scheduleRender();
+    };
+    this.registerEvent(this.app.vault.on("modify", edited));
+    // 0.696.1 (T3148): these tabs read the metadata cache, and the file event
+    // comes before it. When reading the note took longer than the wait below,
+    // the tab drew the old text and stayed that way until the next change.
+    this.registerEvent(this.app.metadataCache.on("changed", edited));
     // 0.274.3 (perf): when this aggregate tab is in the BACKGROUND, a vault
     // mutation only marks it dirty — it does NOT recompute. The index/calendar/
     // heatmap each do a vault-wide sweep (cachedRead of every note; the heatmap
@@ -411,8 +417,7 @@ export class StashpadAggregateView extends ItemView {
         if (!Platform.isMobile) {
           try { path = (this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string })?.getFullPath?.(f.path) || f.path; } catch { /* keep relative */ }
         }
-        void navigator.clipboard.writeText(path);
-        notify("Path copied.");
+        void copyText(path).then((ok) => { if (ok) notify("Path copied."); });
       }));
       return menu;
     };
@@ -551,7 +556,7 @@ export class StashpadAggregateView extends ItemView {
         relock.onclick = async () => {
           relock.disabled = true;
           // 0.648.0 (review round 1): a hidden name stays hidden.
-          const ok = await this.plugin.lockNoteSubtree(w.folder, w.rootId, null, w.title === "" ? { hideTitle: true } : {});
+          const ok = await this.plugin.lockNoteSubtree(w.folder, w.rootId, null, { leaveElsewhere: true, ...(w.title === "" ? { hideTitle: true } : {}) });
           // Success clears the entry via the lock hook; either way, repaint truth.
           if (!ok) relock.disabled = false;
           void this.render();

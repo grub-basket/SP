@@ -7,7 +7,8 @@
 import { fakeApp } from "./fake-app";
 import { EncryptionService } from "../../src/encryption-service";
 import { markerKeyIdOf } from "../../src/secure-home-mark";
-import { settleRenamedEncPrefs } from "../../src/secure-folder-rules";
+import { EncPrefsMoves } from "../../src/enc-prefs-moves";
+import { movedMarkerPath } from "../../src/folder-remap";
 
 (globalThis as any).window ??= { setTimeout, clearTimeout };
 const assert = (globalThis as any).__assert as (c: boolean, m: string) => void;
@@ -22,19 +23,11 @@ const deleteFolder = (f: ReturnType<typeof fakeApp>, folder: string) => {
   for (const p of [...f.files.keys()]) if (p === folder || p.startsWith(`${folder}/`)) f.files.delete(p);
   for (const d of [...f.dirs]) if (d === folder || d.startsWith(`${folder}/`)) f.dirs.delete(d);
 };
-/** remapFolderPathInSettings' folderEncPrefs step, as main.ts runs it: the key
- *  lines for colliding paths read from the disk first, then the remap. */
+/** remapFolderPathInSettings' folderEncPrefs step, as main.ts runs it. */
 async function remapPrefs(enc: EncryptionService, prefs: Record<string, any>, from: string, to: string): Promise<Record<string, any>> {
-  const remapOne = (p: string) => (p === from ? to : p.startsWith(`${from}/`) ? to + p.slice(from.length) : p);
-  const keyLines = new Map<string, string[] | null>();
-  const seen = new Set<string>();
-  for (const k of Object.keys(prefs)) { const n = remapOne(k); if (seen.has(n) && !keyLines.has(n)) keyLines.set(n, null); seen.add(n); }
-  for (const n of [...keyLines.keys()]) keyLines.set(n, (await enc.keyFileLineOnDisk(n)) ?? null);
-  const out: Record<string, any> = {};
-  for (const [k, v] of Object.entries(prefs)) {
-    const n = remapOne(k);
-    out[n] = Object.prototype.hasOwnProperty.call(out, n) ? settleRenamedEncPrefs(out[n], v, keyLines.get(n) ?? null) : v;
-  }
+  const moves = new EncPrefsMoves<any>();
+  let out = moves.remap(prefs, (p) => movedMarkerPath(p, from, to, () => false) ?? p);
+  await moves.settle(async (p) => (await enc.keyFileLineOnDisk(p)) ?? null, () => out, (n) => { out = n; });
   return out;
 }
 const idx = (enc: EncryptionService, folder: string): string | null => ((enc as any).folderKeyFiles.get(folder)?.keyId ?? null);
@@ -463,4 +456,39 @@ for (const order of ["old-first", "own-first"] as const) {
   } finally { ad.list = savedList; }
   eq(idx(enc, "B"), null, "keyless folder onto a deleted one: the deleted folder's key is dropped");
   eq(idx(enc, "B/sub"), null, "keyless folder onto a deleted one: the deleted subfolder's key, with no folder there, is dropped too");
+}
+
+// ---- 0.669.2: sync makes the old outer folder again between Obsidian's outer and inner rename events ----
+{
+  const f = fakeApp();
+  putKey(f, "A/S", "kinner00");
+  const enc = new EncryptionService(f.app, () => ({}) as any, async () => undefined, () => false);
+  await enc.whenKeysReady();
+  (enc as any).folderSessionKeys.set("A/S", new Uint8Array(32).fill(7));
+  (enc as any).folderSessionKeyIds.set("A/S", "kinner00");
+  await f.app.vault.adapter.rename("A", "B");
+  (f.app as any).vault.getAbstractFileByPath = (p: string) => ({ path: p, children: [] });   // "A" is listed again
+  enc.renameFolderPath("A", "B");
+  enc.renameFolderPath("A/S", "B/S");                    // the inner event
+  eq([idx(enc, "B/S"), (enc as any).folderSessionKeys.get("B/S")?.[0]], ["kinner00", 7], "the inner folder keeps its key, unlocked");
+  enc.renameFolderPath("B/S", "B/T");
+  eq([idx(enc, "B/T"), (enc as any).folderSessionKeys.get("B/T")?.[0]], ["kinner00", 7], "a real rename right after still moves it");
+}
+
+// ---- 0.693.3 (T3198): the names of the passwords saved on this device. The
+// list in the settings syncs; another device's replaced it, and a saved
+// password was no longer tried.
+{
+  const f = fakeApp(), local = new Map<string, unknown>();
+  Object.assign(f.app, { loadLocalStorage: (k: string) => local.get(k) ?? null, saveLocalStorage: (k: string, v: unknown) => { local.set(k, v); } });
+  let cfg: { knownKeychainIds?: string[] } = { knownKeychainIds: ["before-update"] };
+  const open = () => new EncryptionService(f.app, () => cfg as any, async (c) => { cfg = c; }, () => false);
+  const tried = (e: EncryptionService): string[] => [...(e as any).keychainCandidateIds()].sort();
+  const enc = open();
+  await enc.init();
+  await (enc as any).recordKeychainIds(["saved-here"]);
+  eq([...(cfg.knownKeychainIds ?? [])].sort(), ["before-update", "saved-here"], "still in the settings too");
+  cfg = { knownKeychainIds: ["other-device"] };
+  eq(tried(enc), ["before-update", "other-device", "saved-here"], "another device's list: ours are still tried, theirs too");
+  eq(tried(open()), ["before-update", "other-device", "saved-here"], "also after a restart");
 }

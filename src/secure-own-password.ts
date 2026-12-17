@@ -93,7 +93,7 @@ function offerRewrite(plugin: StashpadPlugin, folder: string, name: string, made
           offerRewrite(plugin, folder, name, made);
           return;
         }
-        openFor.add(at);
+        const release = openFor.hold(at);
         try {
           const r = await plugin.encryption.rewriteKeyFile(made);
           notify(r === "current"
@@ -107,7 +107,7 @@ function offerRewrite(plugin: StashpadPlugin, folder: string, name: string, made
           // Round 41: a failed write may have changed the copy; offer again
           // only while it's still what Make left (else "changed since").
           offerRewrite(plugin, folder, name, made);
-        } finally { openFor.delete(at); }
+        } finally { release(); }
       },
     }],
   });
@@ -130,19 +130,19 @@ export async function openSecureOwnPassword(plugin: StashpadPlugin, folder: stri
   // rollback alone; a password change that meets a Replace key is refused
   // by write(). And Continue holds the Replace key mark while its unlock
   // window's "Forgot your password?" follow-up opens this window.)
-  openFor.add(f);
+  const release = openFor.hold(f);
   let words: ReturnType<typeof ownPasswordWords>;
   try {
     // Async since review round 6: an entry under the folder's old name counts
     // only if it still opens the key (one Argon2id run, only when one exists).
     words = ownPasswordWords(reason, name, opts.keepSaved ? "kept" : await plugin.encryption.secureKeychainKeeps(f, opts));
-  } catch (e) { openFor.delete(f); notify((e as Error).message); return; }
+  } catch (e) { release(); notify((e as Error).message); return; }
   // Review round 8: the window can be closed (Cancel, Esc, the backdrop)
   // while a save is still running ("Working…"); the mark is then released
   // only when that save ends, so a second window can't open mid-save.
   let saving = false, closed = false;
   new EncryptionPasswordModal(plugin.app, {
-    onCancel: () => { closed = true; if (!saving) openFor.delete(f); },
+    onCancel: () => { closed = true; if (!saving) release(); },
     mode: "setup",
     offerKeychain: false,          // follows what this device already does (see setSecureFolderPassword)
     title: words.title,
@@ -179,7 +179,7 @@ export async function openSecureOwnPassword(plugin: StashpadPlugin, folder: stri
         if (closed) notify(`“${name}”: ${msg}`, 0);
         return msg;
       }
-      finally { saving = false; if (closed) openFor.delete(f); }
+      finally { saving = false; if (closed) release(); }
       // 0.639.0: a folder with no recovery key says so instead.
       const lines = [r.noRecoveryKey
         ? `Password for “${name}” changed. It's the only way to open this folder: keep it safe, or make a recovery key in Encryption settings.`
@@ -197,8 +197,12 @@ export async function openSecureOwnPassword(plugin: StashpadPlugin, folder: stri
       if (!r.copyCurrent) lines.push(r.copyElsewhere
         ? `But the folder's synced key file holds a change made on another device, so your other devices don't get this password, and this device may switch to that change after a restart${r.noRecoveryKey ? " (keep the old password until this is settled)" : ""}. Once sync has finished on all of them, check which password opens the folder on each before changing it again.`
         : `But the folder's synced key file couldn't be updated, so your other devices still open it with the old password${r.noRecoveryKey ? " (keep it until this is fixed)" : ""}. Set the new password again once this device can save to the folder.`);
-      notify(lines.join(" "), !r.copyCurrent ? 0 : lines.length > 1 ? 15000 : 6000);
-      openFor.delete(f);
+      notify(lines.join(" "), {
+        duration: !r.copyCurrent ? 0 : lines.length > 1 || r.noRecoveryKey ? 15000 : 6000,
+        // 0.684.0: the offer, not only the words.
+        actions: r.noRecoveryKey ? [{ label: "Make a recovery key…", onClick: () => { void openMakeRecoveryKey(plugin, f); } }] : undefined,
+      });
+      release();
       onDone?.();
       return null;
     },
@@ -245,7 +249,7 @@ export async function openMakeRecoveryKey(plugin: StashpadPlugin, folder: string
   // Round 17: opened here only to make the key → locked again on the way out
   // (when no secure session has it open), or it would stay unlocked with no
   // idle lock.
-  let openedHere = false, marked = false;
+  let openedHere = false, release: (() => void) | null = null;
   let prog: { hide(): void } | null = null;
   // Review round 33: by the key opened here, at wherever it is now: a rename
   // meanwhile (here or by sync) moves the unlocked key to the new path, and
@@ -285,7 +289,8 @@ export async function openMakeRecoveryKey(plugin: StashpadPlugin, folder: string
         // opened in a view meanwhile isn't locked (lockKeyIfNoSession).
         let tries = 0;
         const tick = (): void => {
-          if (!openFor.has(f)) { relock(); return; }
+          // 0.669.1: at wherever the folder is now (the mark moves with it).
+          if (!openFor.has((openedKeyId && plugin.encryption.unlockedPathOfKey(openedKeyId)) || f)) { relock(); return; }
           if (++tries < 1800) window.setTimeout(tick, 1000);
         };
         window.setTimeout(tick, 0);
@@ -300,8 +305,7 @@ export async function openMakeRecoveryKey(plugin: StashpadPlugin, folder: string
     // up). Left open for it, as round 19 leaves it for another window (it
     // needs the folder open); Known: nothing locks it after that window closes.
     if (replaceKeyBusy.has(f)) { notify(`“${name}” is having its key replaced. Make the recovery key once that's done.`); return; }
-    openFor.add(f);
-    marked = true;
+    release = openFor.hold(f);
     // Round 31: making the key can take a while (one Argon2id run per value
     // saved on this device, to answer as auto-unlock would): say so, as
     // Replace key does, until the save screen (or an error) replaces it.
@@ -345,7 +349,7 @@ export async function openMakeRecoveryKey(plugin: StashpadPlugin, folder: string
     });
   } catch (e) {
     prog?.hide();
-    if (marked) openFor.delete(f);                    // never another window's mark
+    release?.();                  // never another window's mark
     // Round 15: an unknown outcome isn't a failure; it's shown as it is.
     const msg = (e as Error)?.message ?? "error";
     notify(msg === MAKE_RK_UNKNOWN ? `“${name}”: ${msg}` : `Couldn't make a recovery key for “${name}”: ${msg}`, msg === MAKE_RK_UNKNOWN ? 20000 : 12000);
@@ -381,7 +385,7 @@ export async function openMakeRecoveryKey(plugin: StashpadPlugin, folder: string
     firstKey: true,
     onChoice: (c) => {
       r.recoveryKey = "";
-      openFor.delete(f);
+      release?.();
       relock();
       // Review round 32: the answer is about the key made here. If the folder
       // has another key by now (Replace key on another device, while this

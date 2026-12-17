@@ -1,6 +1,7 @@
 import type { App, TFile } from "obsidian";
 import { stripInlineMarkdown, titleFromBasename } from "./slug-service";
 import { frontmatterParts } from "./frontmatter-patch";
+import { writeOwnProps } from "./own-props-write";
 
 /** 0.271.7: aliases for Stashpad notes.
  *
@@ -51,7 +52,7 @@ export async function appendAliasIfMissing(app: App, file: TFile, alias: string)
   const clean = alias.trim();
   if (!clean) return false;
   let wrote = false;
-  await app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+  await writeOwnProps(app, file, (fm: Record<string, unknown>) => {
     const cur = fm.aliases;
     const list: string[] = Array.isArray(cur)
       ? cur.filter((x): x is string => typeof x === "string")

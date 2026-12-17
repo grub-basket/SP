@@ -27,6 +27,7 @@ import { FuzzySuggestModal, Modal, Platform, TFile, type App, type TAbstractFile
 import type StashpadPlugin from "./main";
 import { ConfirmModal, TypeToConfirmModal } from "./modals";
 import { notify } from "./notify";
+import { forgetRecentFiles } from "./recent-files";
 import { RESERVED_FRONTMATTER, ROOT_ID, STASHPAD_SIDECAR_FILES, STASHPAD_VIEW_TYPE, isStashpadSidecar, type StashpadId } from "./types";
 import { newId } from "./id-service";
 import { readId } from "./id-service";
@@ -56,7 +57,7 @@ import {
   LOCKED_PARTS_DIR, OLD_BUNDLES_DIR, SPLIT_TMP_EXT, groupDirOf, isGroupIndex, readLockedEntries,
 } from "./locked-group";
 import { decryptWithKey, encryptWithKey, isEncryptedStash } from "./stash-crypto";
-import { buildStashEntries, resolveNoteAttachmentFiles, splitFrontmatter } from "./stash-package";
+import { buildStashEntries, ownDocumentsShown, resolveNoteAttachmentFiles, splitFrontmatter } from "./stash-package";
 import { OWN_BUNDLE_CAPS, unzipFiles, zipFiles } from "./zip";
 import { isKeystoreFile } from "./folder-keystore";
 import { SORT_MODES_ORDER } from "./sort-store";
@@ -228,12 +229,12 @@ export async function scanConvert(plugin: StashpadPlugin, folder: string): Promi
   }
   const drafts = Object.values(plugin.settings.composerDrafts ?? {}).filter((d) => {
     const df = clean((d as { folder?: string }).folder ?? "");
-    return (df === f || df.startsWith(`${f}/`)) && typeof (d as { text?: string }).text === "string" && !!(d as { text: string }).text.trim();
+    return (df === f || df.startsWith(`${f}/`)) && (!!(d as { sealed?: unknown }).sealed || (typeof (d as { text?: string }).text === "string" && !!(d as { text: string }).text.trim()));
   });
-  if (drafts.length) block(`It has unsent text (${drafts.length === 1 ? "1 draft" : `${drafts.length} drafts`}), kept in plain text. Send or discard it first.`);
+  if (drafts.length) block(`It has unsent text (${drafts.length === 1 ? "1 draft" : `${drafts.length} drafts`}). Send or discard it first.`);
 
   // Notes, the Home note, attachments and companions.
-  const all = await readFolderSubtreeNodes(app, f);
+  const all = await readFolderSubtreeNodes(app, f, "folder");
   const homes = all.filter((n) => n.id === ROOT_ID);
   if (homes.length > 1) block("It has two Home notes. Remove one first.");
   const home = homes[0]?.file ?? null;
@@ -302,6 +303,11 @@ export async function scanConvert(plugin: StashpadPlugin, folder: string): Promi
       if (af.stat.size > SECURE_FILE_MAX_BYTES) block("An attached file is bigger than 100 MB, the limit for a secure folder. Move it to a normal folder first.", af.path.startsWith(`${f}/`) ? rel(af.path) : af.name);
     }
     noteBytes.set(n.id, (noteBytes.get(n.id) ?? 0) + own);
+  }
+  const documentsOutside = new Set<string>();
+  for (const n of all) {
+    try { for (const p of await ownDocumentsShown(app, n.file)) if (!p.startsWith(`${f}/`)) documentsOutside.add(p); }
+    catch { /* unreadable: a blocker already */ }
   }
   for (const p of companionPaths) {
     const tf = app.vault.getAbstractFileByPath(p);
@@ -532,7 +538,7 @@ export async function scanConvert(plugin: StashpadPlugin, folder: string): Promi
   return {
     analysis: {
       notes: nodes.length, locked: locked.length, lockedSplit, trashSealed: trashSealed.length, trashPlain: trashPlain.length,
-      files: attPaths.size, totalBytes, largestBytes, freeBytes, homeText: homeText !== null, linksIn, templatesIn, leftovers: leftovers.length, history: historyFiles.length,
+      files: attPaths.size, totalBytes, largestBytes, freeBytes, homeText: homeText !== null, linksIn, templatesIn, documentsOutside: documentsOutside.size, leftovers: leftovers.length, history: historyFiles.length,
       blockers, blockerNames: [...names].sort(),
     },
     keyId: info.keyId, nodes, home, homeText, locked: locked.sort(), trashSealed: trashSealed.sort(), trashPlain: trashPlain.sort(),
@@ -581,6 +587,14 @@ async function hashOf(a: Adapter, p: string): Promise<string | null> {
   try { return await hashBytes(new Uint8Array(await a.readBinary(p))); } catch { return null; }
 }
 
+/** 0.669.3: is the locked file at `p` still the one converted? By its time and
+ *  size (`stat`), and when those differ by its bytes: sync tools rewrite times.
+ *  Without a `hash` (couldn't be read, or an older record) the times decide. */
+export async function sameLockedFile(a: Adapter, p: string, stat: string, hash?: string | null): Promise<boolean> {
+  if (await statOf(a, p) === stat) return true;
+  return !!hash && await hashOf(a, p) === hash;
+}
+
 /** What's left to do after the switch (sealed in the journal; paths as relOf). */
 interface CleanupPlan {
   /** Blind review round 36: the folder's path when it was converted (a
@@ -591,12 +605,13 @@ interface CleanupPlan {
   noteCompanions: string[];
   attachmentCompanions: [string, string][];
   bundled: string[];
-  /** Plain trash bundles and their size + mtime when they were converted. */
-  trashPlain: [string, string][];
+  /** Plain trash bundles, their size + mtime when they were converted, and
+   *  (0.669.3) a hash of their bytes. */
+  trashPlain: [string, string, (string | null)?][];
   sealed: string[];
   /** Round 10: each sealed file's size and time when it was converted (relOf
-   *  path → statOf): one changed since isn't moved aside with the old copy. */
-  sealedStat?: [string, string][];
+   *  path → statOf, and since 0.669.3 a hash): one changed since isn't moved aside with the old copy. */
+  sealedStat?: [string, string, (string | null)?][];
   /** Round 16: the split's kept old copies in `_old-bundles` the look saw. */
   oldBundles?: string[];
   bookkeeping: string[];
@@ -605,7 +620,7 @@ interface CleanupPlan {
   history: string[];
   home: string | null;
   homeText: string | null;
-  counts: { notes: number; trashed: number; files: number };
+  counts: { notes: number; trashed: number; files: number; history?: boolean };
   /** The converted notes' titles and old file names (sealed here): notices
    *  that name one but carry no folder are dropped from the history too. */
   titles?: string[];
@@ -833,7 +848,7 @@ async function convertWithKey(
     plainKids: (parent) => plainKids.get(parent) ?? [],
     lockedRoots,
   });
-  let noteCount = 0, trashCount = 0, fileCount = 0;
+  let noteCount = 0, trashCount = 0, fileCount = 0, history = scan.historyFiles.length > 0;
 
   /** Round 12: what of `written` the log already has. */
   const logged = new Map<string, string | null>();
@@ -909,6 +924,7 @@ async function convertWithKey(
     try { bundle = parseBundle(entries, (t) => splitFrontmatter(t)); }
     catch { throw new ConvertRefusal("A locked file in it isn't a locked group of notes (a locked single file or folder?). Unlock it or move it out first. Nothing was changed."); }
     if (!bundle.notes.length) return;
+    if (bundle.history) history = true;
     // Round 31: a plain note's frontmatter comments, from its file as read
     // (the bundle's copy was rewritten without them). Blind review round 55:
     // for a plain note its own file always decides: the bundle's rewritten
@@ -1154,7 +1170,7 @@ async function convertWithKey(
   };
   const exts = plugin.settings.encryptCompanionExts ?? [];
   let gathered!: Awaited<ReturnType<typeof gatherSubtreeCompanions>>;
-  const blobStats = new Map<string, string>();
+  const blobStats = new Map<string, string>(), blobHashes = new Map<string, string | null>();
   // Blind review round 4: the journal is already down, so a failure here
   // (a note removed or unreadable right now) takes it back too.
   try {
@@ -1164,7 +1180,11 @@ async function convertWithKey(
     // Notes in a parent cycle (no top note above them): each such loop as its own group.
     for (const n of nodes) if (!covered.has(n.file.path)) await addGroup(n);
     gathered = await gatherSubtreeCompanions(app, nodes.map((n) => ({ file: n.file })), exts);
-    for (const p of [...scan.locked, ...scan.trashSealed, ...scan.trashPlain]) blobStats.set(p, await statOf(a, p));
+    for (const p of [...scan.locked, ...scan.trashSealed, ...scan.trashPlain]) {
+      // The time first: a change between the two fails the last look before the switch.
+      blobStats.set(p, await statOf(a, p));
+      blobHashes.set(p, await hashOf(a, p));
+    }
   } catch (e) { await failWith(e); }
   const bundled = new Set<string>();
   const startNotes = new Map(nodes.map((n) => [n.file.path, n.id]));
@@ -1262,7 +1282,7 @@ async function convertWithKey(
     // Nothing may have changed meanwhile: the same notes, unchanged, and the
     // same locked files.
     const changed = async (): Promise<boolean> => {
-      const now2 = await readFolderSubtreeNodes(app, f);
+      const now2 = await readFolderSubtreeNodes(app, f, "folder");
       const plainNow = now2.filter((n) => n.id !== ROOT_ID);
       if (plainNow.length !== startNotes.size) return true;
       for (const n of plainNow) if (startNotes.get(n.file.path) !== n.id) return true;
@@ -1351,15 +1371,15 @@ async function convertWithKey(
       noteCompanions: gathered.noteCompanions.map((c) => R(c.path)),
       attachmentCompanions: gathered.attachmentCompanions.map((c) => [R(c.file.path), R(c.attPath)] as [string, string]),
       bundled: [...bundled].map(R),
-      trashPlain: scan.trashPlain.map((p) => [R(p), blobStats.get(p) ?? "gone"] as [string, string]),
+      trashPlain: scan.trashPlain.map((p) => [R(p), blobStats.get(p) ?? "gone", blobHashes.get(p)] as [string, string, (string | null)?]),
       sealed: [...scan.locked, ...scan.trashSealed].map(R),
-      sealedStat: [...scan.locked, ...scan.trashSealed].map((p) => [R(p), blobStats.get(p) ?? "gone"] as [string, string]),
+      sealedStat: [...scan.locked, ...scan.trashSealed].map((p) => [R(p), blobStats.get(p) ?? "gone", blobHashes.get(p)] as [string, string, (string | null)?]),
       oldBundles: scan.oldBundleFiles.map(R),
       bookkeeping: [...new Set([...scan.bookkeeping, ...lastBookkeeping])].map(R),
       history: scan.historyFiles.map(R),
       home: scan.home ? R(scan.home.path) : null, homeText: scan.homeText,
       folder: f,
-      counts: { notes: noteCount, trashed: trashCount, files: fileCount },
+      counts: { notes: noteCount, trashed: trashCount, files: fileCount, history },
       kcBefore: plugin.encryption.keychainIdNow(f),
       titles: [...titles, ...[...scan.locked, ...scan.trashSealed, ...scan.trashPlain].map((p) => p.slice(p.lastIndexOf("/") + 1).replace(/\.(stashenc|stashpack)$/, ""))],
     };
@@ -1427,7 +1447,7 @@ async function convertWithKey(
   plugin.settings.composerDrafts = Object.fromEntries(Object.entries(prevDrafts ?? {}).filter(([, d]) => {
     const df = clean((d as { folder?: string } | undefined)?.folder ?? "");
     const text = (d as { text?: unknown } | undefined)?.text;
-    return (df !== f && !df.startsWith(`${f}/`)) || (typeof text === "string" && !!text.trim());
+    return (df !== f && !df.startsWith(`${f}/`)) || !!d?.sealed || (typeof text === "string" && !!text.trim());
   })) as typeof prevDrafts;
   // Blind review round 4: a folder moved or renamed waits here for "Encrypt
   // again" (folder-encryption-move.ts); that would write lockable switches
@@ -1535,7 +1555,7 @@ async function convertWithKey(
   catch (e) { console.warn("[Stashpad] convert: the Home mark couldn't be saved", errKind(e)); }
   try { await plugin.encryption.carrySavedPasswordToSecure(f, kcBefore); }
   catch (e) { console.warn("[Stashpad] convert: the saved password couldn't be moved to the secure name", errKind(e)); }
-  const counts = { notes: noteCount, trashed: trashCount, files: fileCount };
+  const counts = { notes: noteCount, trashed: trashCount, files: fileCount, history };
   try {
     const r = await finishCleanup(plugin, f, plan, key.dek);
     // Round 22: a record that stays (something failed, said or not) means
@@ -1583,7 +1603,7 @@ function vaultIndexedWithin(plugin: StashpadPlugin, ms: number): Promise<boolean
 /** Everything after the switch (best effort, counted), from the plan: the
  *  run's own last part, and "Finish converting" after a run cut short there.
  *  Removes the journal at the end. */
-async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPlan, dek: Uint8Array, finishing?: { switchedAt?: number }): Promise<{ unpurged: number; parked: number; unparked: number; unpurgedOutside: number; changedAfter: number; trashedOutside: number }> {
+async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPlan, dek: Uint8Array, finishing?: { switchedAt?: number }): Promise<{ unpurged: number; parked: number; unparked: number; unpurgedOutside: number; changedOutside: number; changedAfter: number; trashedOutside: number }> {
   const app = plugin.app;
   const a = app.vault.adapter;
   // The plain list's undo history holds snapshots of the plain notes; an undo
@@ -1637,6 +1657,9 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
    *  said, but doesn't keep the journal (a retry can't fix permissions, and
    *  the journal held would refuse Replace key for good). */
   const outsideLeft = new Set<string>();
+  /** Kept outside the folder because they changed after they were sealed (not
+   *  the ones another note uses): said, 0.671.0. */
+  const changedOutside = new Set<string>();
   const fail = (p: string): void => { if (p === f || p.startsWith(`${f}/`)) failed++; else outsideLeft.add(p); };
   const oldDir = `${f}/${SECURE_OLD_KEY_DIR}/${CONVERT_OLD_DIR}`;
   // Blind review round 4: Stashpad's note history (past versions of the
@@ -1705,9 +1728,12 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
   for (const { file } of all) {
     for (const c of companionFilesFor(app, file, plugin.settings.encryptCompanionExts ?? [])) if (planCompanions.has(c.path)) companionOwner.set(c.path, file.path);
   }
-  const { unpurged } = await purgeBundledPlaintext(app, all, baseline, plan.noteCompanions.map(fileOf).filter((x): x is TFile => !!x),
+  // 0.709.2: replies elsewhere to these notes keep their titles and first lines.
+  const went = plugin.replies.namesOf(all.map(({ file }) => file));
+  const { unpurged, trashed } = await purgeBundledPlaintext(app, all, baseline, plan.noteCompanions.map(fileOf).filter((x): x is TFile => !!x),
     plan.attachmentCompanions.map(([p, att]) => ({ file: fileOf(p), attPath: A(att) })).filter((x): x is { file: TFile; attPath: string } => !!x.file),
-    new Set(plan.bundled.map(A)), companionOwner);
+    new Set(plan.bundled.map(A)), companionOwner, f);
+  plugin.replies.wentAway(went);
   // Blind review round 2: the purge finds attachments through the notes still
   // on disk, so after a run cut short mid-purge, "Finish converting" would
   // never reach the attachments of notes already removed. Every bundled file
@@ -1737,17 +1763,17 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
     stillThere.add(p);
     // Round 15: "used by a note outside" keeps an attached file, never a note
     // (notes are always removed): an unchanged note still here is a failure.
-    try { const st = await a.stat(p); if (st && baseline.get(p) === st.mtime && (noteSet.has(p) || !usedOutside(p))) fail(p); } catch { /* unreadable: counted above */ }
+    try { const st = await a.stat(p); if (st && baseline.get(p) === st.mtime && (noteSet.has(p) || !usedOutside(p))) fail(p); else if (st && !p.startsWith(`${f}/`) && !usedOutside(p)) changedOutside.add(p); } catch { /* unreadable: counted above */ }
   }
   /** 0.648.0 (blind review C2-4): plain files outside the folder the sweep
    *  moved to the trash (still readable there): counted for the notice. */
-  let trashedOutside = 0;
   const trashKeepsThem = deletedFilesGoTo(app) !== "none";
+  let trashedOutside = trashKeepsThem ? trashed : 0;   // 0.662.0: the purge's own count too
   const sweep = async (p: string): Promise<void> => {
     if (stillThere.has(p) || !(await a.exists(p))) return;
     let ok = false;
     try { const st = await a.stat(p); ok = !!st && baseline.get(p) === st.mtime && !usedOutside(p); } catch { ok = false; }
-    if (!ok) { stillThere.add(p); return; }
+    if (!ok) { stillThere.add(p); if (!p.startsWith(`${f}/`) && !usedOutside(p)) changedOutside.add(p); return; }
     // Round 38: a file outside the folder goes to the trash (another note's
     // link to it may not be known yet), one inside it is removed.
     const inside = p.startsWith(`${f}/`);
@@ -1789,16 +1815,16 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
       if (hf instanceof TFile) for (const c of companionFilesFor(app, hf, plugin.settings.encryptCompanionExts ?? [])) if (await a.exists(c.path)) stillThere.add(c.path);
     } catch { /* unreadable: the next open's repair warns */ }
   }
-  for (const [r, st] of plan.trashPlain) {
+  for (const [r, st, hash] of plan.trashPlain) {
     const p = A(r);
     if (!(await a.exists(p))) continue;
     // Converted as it was; a bundle changed since isn't removed.
-    if (await statOf(a, p) !== st) { stillThere.add(p); continue; }
+    if (!(await sameLockedFile(a, p, st, hash))) { stillThere.add(p); continue; }
     if (!(await removeQuiet(a, p))) { stillThere.add(p); failed++; continue; }
     await removeQuiet(a, p.replace(/\.stashpack$/, `.${STASHMETA_EXT}`));
   }
   let parked = 0, unparked = 0, changedAfter = 0;
-  const sealedStat = new Map(plan.sealedStat ?? []);
+  const sealedStat = new Map((plan.sealedStat ?? []).map(([r, stat, hash]) => [r, { stat, hash }]));
   for (const r of plan.sealed) {
     const p = A(r);
     if (!(await a.exists(p))) continue;                 // moved already (a finish after a cut-short clean-up)
@@ -1806,7 +1832,7 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
     // again before the switch reached it): it holds what the secure folder
     // doesn't, so it isn't put with the old copy (Remove would delete it).
     const was = sealedStat.get(r);
-    if (was !== undefined && await statOf(a, p) !== was) {
+    if (was !== undefined && !(await sameLockedFile(a, p, was.stat, was.hash))) {
       changedAfter++;
       // Its name is a title: it gets a random one where it is (a split
       // group's index finds its parts wherever it sits), and its parts stay.
@@ -1922,7 +1948,7 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
   // Done: the journal (and the plan in it) goes, unless a removal or a move
   // FAILED: then it stays, so "Finish converting" can try again.
   if (!failed && !unparked) await dropJournal(a, f);
-  return { unpurged: unpurgedCount, parked, unparked, unpurgedOutside: outsideLeft.size, changedAfter, trashedOutside };
+  return { unpurged: unpurgedCount, parked, unparked, unpurgedOutside: outsideLeft.size, changedOutside: changedOutside.size, changedAfter, trashedOutside };
 }
 
 /** Round 10: Stashpad's own records outside the folder that name its notes
@@ -1972,9 +1998,10 @@ function scrubPlainRecords(plugin: StashpadPlugin, f: string): Promise<void> {
 }
 async function scrubPlainRecordsNow(plugin: StashpadPlugin, f: string): Promise<void> {
   const a = plugin.app.vault.adapter;
-  try { await plugin.importLog.forgetFolder(f); } catch { /* best effort */ }
+  try { await plugin.importLog.forgetFolder(f); } catch { /* done later */ }
   try { plugin.importService.leftAlone.forgetFolder(f); } catch { /* best effort */ }
-  try { await plugin.linkLog.forgetFolder(f); } catch { /* best effort */ }
+  // 0.696.5: when its file can't be read or saved, it remembers that itself (both logs do).
+  try { await plugin.linkLog.forgetFolder(f); } catch { /* done later */ }
   const dir = plugin.pluginPrivatePath();
   let files: string[] = [];
   // Round 16: every file under it, subfolders too (the rename logs).
@@ -2197,38 +2224,18 @@ export async function openFinishConvert(plugin: StashpadPlugin, folder: string, 
   }
 }
 
-/** Obsidian's recent-files list (saved in `.obsidian/workspace.json`) keeps
- *  the path of every file it saw, deleted or not (its tracker handles
- *  renames, not deletes), and a lockable folder names its notes by title.
- *  Drop the folder's paths that are gone now, then save the layout. Internal
- *  (there is no public setter): best effort, never fatal. */
-async function scrubRecentFiles(app: App, f: string, secureNow = false): Promise<void> {
-  try {
-    const t = (app.workspace as unknown as { recentFileTracker?: { lastOpenFiles?: unknown } }).recentFileTracker;
-    const list = t?.lastOpenFiles;
-    if (!Array.isArray(list)) return;
-    const keep: unknown[] = [];
-    for (const p of list) {
-      if (typeof p === "string" && (p === f || p.startsWith(`${f}/`))) {
-        // Blind review round 32: on a device that only learns of the switch
-        // by sync, the plain files may not be gone yet (and this runs once):
-        // every entry there that isn't a sealed file, a key file, the Home or
-        // the old copy goes, whether or not it's still on disk.
-        if (secureNow) {
-          const name = p.slice(p.lastIndexOf("/") + 1);
-          const ok = ["stashsec", "stashatt", "stashkey"].includes(extOf(p)) || /^Home-[A-Za-z0-9_-]+\.md$/.test(name)
-            || p.startsWith(`${f}/${SECURE_OLD_KEY_DIR}/`);
-          if (!ok) continue;
-        }
-        if (!(await app.vault.adapter.exists(p))) continue;
-      }
-      keep.push(p);
-    }
-    if (keep.length !== list.length) {
-      list.splice(0, list.length, ...keep);
-      app.workspace.requestSaveLayout();
-    }
-  } catch { /* Obsidian's own list; nothing of ours depends on it */ }
+/** The folder's paths that are gone now leave Obsidian's recent-files list
+ *  (recent-files.ts) and its bookmarks: a lockable folder names its notes by
+ *  title. Internal (there is no public setter): best effort, never fatal. */
+export async function scrubRecentFiles(app: App, f: string, secureNow = false): Promise<void> {
+  const ours = (p: string): boolean => p === f || p.startsWith(`${f}/`);
+  // Blind review round 32: on a device that only learns of the switch by
+  // sync, the plain files may not be gone yet (and this runs once): every
+  // entry there that isn't a sealed file, a key file, the Home or the old
+  // copy goes, whether or not it's still on disk.
+  const always = (p: string): boolean => secureNow && !(["stashsec", "stashatt", "stashkey"].includes(extOf(p))
+    || /^Home-[A-Za-z0-9_-]+\.md$/.test(p.slice(p.lastIndexOf("/") + 1)) || p.startsWith(`${f}/${SECURE_OLD_KEY_DIR}/`));
+  await forgetRecentFiles(app, ours, always);
   // Blind review round 44: Obsidian's Bookmarks keep a removed note's path
   // (it follows renames, not deletes): the same rule as the recent files.
   try {
@@ -2241,14 +2248,8 @@ async function scrubRecentFiles(app: App, f: string, secureNow = false): Promise
       for (const it of items ?? []) {
         if (it?.type === "group") { await walk(it.items); continue; }
         const p = typeof it?.path === "string" ? it.path : null;
-        if (it?.type !== "file" || !p || !(p === f || p.startsWith(`${f}/`))) continue;
-        if (secureNow) {
-          const name = p.slice(p.lastIndexOf("/") + 1);
-          const ok = ["stashsec", "stashatt", "stashkey"].includes(extOf(p)) || /^Home-[A-Za-z0-9_-]+\.md$/.test(name)
-            || p.startsWith(`${f}/${SECURE_OLD_KEY_DIR}/`);
-          if (!ok) { drop.push(it); continue; }
-        }
-        if (!(await app.vault.adapter.exists(p))) drop.push(it);
+        if (it?.type !== "file" || !p || !ours(p)) continue;
+        if (always(p) || !(await app.vault.adapter.exists(p))) drop.push(it);
       }
     };
     await walk(inst.items);
@@ -2590,7 +2591,7 @@ export async function openUnlockChanged(plugin: StashpadPlugin, folder: string, 
             // (a split group's index isn't a bundle): the notes path reads
             // split groups, and says "couldn't be unlocked" only when no key
             // opens it there either.
-            if (r && r !== "notes") { rawOk++; continue; }
+            if (r && r !== "notes") { rawOk++; await plugin.versions.unpackFrom(r.folder); continue; }
           }
           // One from the folder's trash holds deleted notes: they come back
           // as notes (said, so they can be deleted again there).

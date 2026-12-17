@@ -1,12 +1,13 @@
 import { Component, ItemView, Keymap, MarkdownRenderer, Menu, Platform, Scope, TFile, WorkspaceLeaf, loadPdfJs, moment, setIcon, type App, type ViewStateResult } from "obsidian";
+import { exportTarget } from "./export-folder";
 import { addCopyTabLinkItem } from "./tab-link-menu";
 import type StashpadPlugin from "./main";
 import type { StashpadView } from "./view";
 import { ROOT_ID, STASHPAD_SHOWCASE_VIEW_TYPE, attachmentLinkPath, parseAuthorRef, type StashpadId, type TreeNode } from "./types";
-import { anyStashpadLeafOnFolder, stashpadLeafOnFolderIncludingDeferred } from "./leaf-lookup";
+import { stashpadLeafOnFolderIncludingDeferred } from "./leaf-lookup";
 import { MediaViewerModal, mediaItemsFor, type SpotComments } from "./media-viewer";
 import { isImageExt } from "./file-kinds";
-import { myReactionId, openReactionPicker, readReactions, toggleReaction, type ReactionMap } from "./reactions";
+import { ensureReactionId, isMyReaction, myReactionIds, openReactionPicker, readReactions, toggleReaction, type ReactionMap } from "./reactions";
 import { returnToOriginOnClose } from "./leaf-return";
 import { settleNewTab } from "./view-helpers";
 import { notify } from "./notify";
@@ -14,6 +15,8 @@ import { safeFileName } from "./safe-filename";
 import { ShowcaseExportModal, buildShowcaseHtml, type ExportComment, type ExportSection } from "./showcase-export";
 import { appendShapeEl, formatFeedbackShape, paintShapeThumb, parseFeedbackShape, shapeAnchor, shapeFromDrag, type FeedbackShape, type ShapeKind } from "./showcase-shapes";
 import { inSecureFolder } from "./secure-write-guard";
+import { writeOwnProps } from "./own-props-write";
+import { EMBED_OR_COVERED, linkSource, renderWithCovers } from "./embed-sources";
 
 /** 0.530.0: SHOWCASE — one Stashpad level laid out as a single flat page for
  *  reviewing visual work (built for a brochure review between coworkers).
@@ -661,6 +664,8 @@ export class StashpadShowcaseView extends ItemView {
     // Veil state is part of both signatures, so only sections whose veil
     // actually flips rebuild — not every PDF on the page.
     this.revealed.clear();
+    // 0.692.1: a note embedded in a section may be covered now, or no longer.
+    for (const c of this.cache.values()) if (c.root.querySelector(EMBED_OR_COVERED)) c.mainSig = c.asideSig = "";
     this.scheduleRender(0);
   }
 
@@ -1377,7 +1382,7 @@ export class StashpadShowcaseView extends ItemView {
 
     if (s.text) {
       const cap = el.createDiv({ cls: "stashpad-showcase-caption markdown-rendered" });
-      void MarkdownRenderer.render(this.app, s.text, cap, s.file.path, c.mainComp);
+      void renderWithCovers(this.app, s.text, cap, s.file.path, c.mainComp);
       this.wireLinks(cap, s.file.path);
     }
 
@@ -1743,7 +1748,7 @@ export class StashpadShowcaseView extends ItemView {
       const href = a.getAttribute("data-href") ?? a.getAttribute("href") ?? "";
       // A new tab unless a modifier says otherwise: never replace the Showcase
       // (and lose its unsent drafts) by following a link in a caption.
-      if (href) void this.app.workspace.openLinkText(href, sourcePath, Keymap.isModEvent(e) || "tab");
+      if (href) void this.app.workspace.openLinkText(href, linkSource(a, sourcePath), Keymap.isModEvent(e) || "tab");
     });
   }
 
@@ -1833,7 +1838,7 @@ export class StashpadShowcaseView extends ItemView {
     host.empty();
     const view = this.host;
     if (!view) return;
-    const me = myReactionId(view);
+    const me = myReactionIds(view);
     // 0.551.1: the picker's forms ("✅️", U+FE0F) fold into the quick button,
     // so the bar and the decision chip agree; other emojis keep their own.
     const bare = (e: string): string => e.replace(/\uFE0F/g, "");
@@ -1841,7 +1846,7 @@ export class StashpadShowcaseView extends ItemView {
     for (const emoji of emojis) {
       const quick = SHOWCASE_REACTIONS.includes(emoji);
       const ids = quick ? reactorsOf(map, emoji) : (map[emoji] ?? []);
-      const mine = ids.includes(me);
+      const mine = isMyReaction(ids, me);
       const meaning = REACTION_MEANING[emoji];
       const word = meaning ? (key === "" ? meaning.section : meaning.option) : "";
       const b = host.createEl("button", { cls: "stashpad-showcase-react" + (mine ? " is-mine" : "") + (ids.length ? " has-count" : "") + (meaning?.word ? " has-word" : "") });
@@ -1856,7 +1861,7 @@ export class StashpadShowcaseView extends ItemView {
       b.onclick = () => {
         if (key !== "") { void this.toggleAttachmentReaction(view, s, key, emoji); return; }
         // Taking yours back removes whichever form you hold ("✅" or "✅️").
-        const held = quick && mine ? Object.keys(map).filter((k) => bare(k) === emoji && (map[k] ?? []).includes(me)) : [emoji];
+        const held = quick && mine ? Object.keys(map).filter((k) => bare(k) === emoji && isMyReaction(map[k] ?? [], me)) : [emoji];
         void (async () => { for (const k of held) await toggleReaction(view, s.node, k); })().then(() => this.scheduleRender(50));
       };
     }
@@ -1870,40 +1875,40 @@ export class StashpadShowcaseView extends ItemView {
   /** Toggle the current user's `emoji` on one attachment of a section. Undoable
    *  through the folder's normal undo stack; the toggle is its own inverse. */
   private async toggleAttachmentReaction(view: StashpadView, s: SectionData, key: string, emoji: string): Promise<void> {
-    const me = myReactionId(view);
     // 0.532.5: hold the FILES, not their paths. A TFile keeps its identity
     // (and updates its .path) through renames, so undo/redo after the image
     // was renamed — or after the section note's slug changed — still hits the
     // right note and the right entry; with captured paths it silently did
     // nothing.
     const noteFile = s.file;
+    const folder = view.noteFolder;
+    const me = await ensureReactionId(view);
     const attAbs = this.app.vault.getAbstractFileByPath(key);
     const attFile = attAbs instanceof TFile ? attAbs : null;
     const write = async (add: boolean): Promise<void> => {
       if (this.app.vault.getAbstractFileByPath(noteFile.path) !== noteFile) return; // note deleted
       const attPath = attFile && this.app.vault.getAbstractFileByPath(attFile.path) === attFile ? attFile.path : key;
-      view.markFmSelfWrite(noteFile.path, true);
-      await this.app.fileManager.processFrontMatter(noteFile, (fm: Record<string, unknown>) => {
+      await writeOwnProps(this.app, noteFile, (fm: Record<string, unknown>) => {
         // Read-modify-write of ONE entry: other people's entries (and other
         // files' entries) pass through untouched, so a coworker's concurrent
         // reaction survives unless both writes land on the same instant.
         const list = Array.isArray(fm.attachmentReactions) ? (fm.attachmentReactions as unknown[]).filter((e): e is string => typeof e === "string") : [];
-        const entry = `${emoji}:${me}:${attPath}`;
-        const next = list.filter((e) => e !== entry);
-        if (add) next.push(entry);
+        const mine = me.map((id) => `${emoji}:${id}:${attPath}`);
+        const next = list.filter((e) => !mine.includes(e));
+        if (add) next.push(mine[0]);
         if (next.length) fm.attachmentReactions = next; else delete fm.attachmentReactions;
-      });
+      }, { view, painted: "view" });
     };
     const pendingKey = `${key}|${emoji}`;
     if (this.pendingReacts.has(pendingKey)) return;
     this.pendingReacts.add(pendingKey);
-    const had = (this.attachmentReactions(this.fmOf(s.file), key)[emoji] ?? []).includes(me);
+    const had = isMyReaction(this.attachmentReactions(this.fmOf(s.file), key)[emoji] ?? [], me);
     try { await write(!had); } catch (e) { this.pendingReacts.delete(pendingKey); notify(`Stashpad: couldn't save the reaction (${(e as Error).message})`); return; }
     // Hold the key until the cache has caught up (next render reads it fresh).
     window.setTimeout(() => this.pendingReacts.delete(pendingKey), 600);
     this.scheduleRender(50);
     const name = attFile?.name ?? key.split("/").pop() ?? key;
-    view.plugin.getUndoStack(view.noteFolder).push({
+    view.plugin.getUndoStack(folder).push({
       label: had ? `Remove ${emoji} on ${name}` : `React ${emoji} on ${name}`,
       undo: async () => { await write(had); this.scheduleRender(50); },
       redo: async () => { await write(!had); this.scheduleRender(50); },
@@ -2022,7 +2027,7 @@ export class StashpadShowcaseView extends ItemView {
     void this.app.vault.cachedRead(n.file!).then((raw) => {
       if (!body.isConnected) return;
       const text = stripFrontmatter(raw).replace(/^\s*\[[ xX]?\]\s*/, "").trim();
-      return MarkdownRenderer.render(this.app, text || "(empty)", body, n.file!.path, comp);
+      return renderWithCovers(this.app, text || "(empty)", body, n.file!.path, comp);
     }).catch(() => body.setText("Couldn't read this note."));
     this.wireLinks(body, n.file!.path);
 
@@ -2595,7 +2600,7 @@ export class StashpadShowcaseView extends ItemView {
   private reactionSummary(map: ReactionMap, option = false): string {
     const me = (this.plugin.settings.authorId ?? "").trim() || "local";
     const nameOf = (id: string): string => this.plugin.authorRegistry.get(id)?.name
-      || (id === me ? (this.plugin.settings.authorName || "me") : id);
+      || (id === me ? (this.plugin.settings.authorName || "me") : id === "local" ? "someone" : id);
     // 0.548.0: the exported page says what ✅ / ❌ mean too — the reader has
     // no hover text to ask.
     const word = (e: string): string => { const m = REACTION_MEANING[e]; return m?.word ? ` ${option ? m.option : m.section}` : ""; };
@@ -2653,14 +2658,10 @@ export class StashpadShowcaseView extends ItemView {
         includeFeedback,
         onProgress: (msg) => progress?.setMessage(`Stashpad: building the page… ${msg}`),
       });
-      const sub = (this.plugin.settings.exportFolder || "_exports").trim().replace(/^\/+|\/+$/g, "");
-      const folder = `${host.noteFolder}/${sub}`;
-      await host.ensureFolder(folder);
       const safe = safeFileName(title, { max: 80, fallback: "Showcase", linkSafe: true });
       const stamp = mo(new Date().toISOString()).format("YYYYMMDD-HHmmss");
-      const base = `${folder}/${safe} - page${includeFeedback ? " + feedback" : ""} - ${stamp}`;
-      let path = `${base}.html`;
-      for (let n = 2; this.app.vault.getAbstractFileByPath(path); n++) path = `${base} (${n}).html`;
+      const { folder, base } = await exportTarget(this.app, host.noteFolder, this.plugin.settings.exportFolder, `${safe} - page${includeFeedback ? " + feedback" : ""} - ${stamp}`, [".html"]);
+      const path = `${folder}/${base}.html`;
       await this.app.vault.create(path, html);
       progress?.hide();
       const mb = (html.length / 1048576).toFixed(1);
@@ -3132,11 +3133,8 @@ export function installAttachmentRenameSync(plugin: StashpadPlugin): void {
       const fbInner = fbRaw.trim().replace(/^\[\[/, "").replace(/\]\]$/, "");
       const hitFeedback = !!fbInner && moves.has(fbInner);
       if (!hitReactions && !hitFeedback) continue;
-      const leaf = anyStashpadLeafOnFolder(app, f.parent?.path ?? "", { normalize: true });
-      const markSelf = (): void => (leaf?.view as unknown as { markFmSelfWrite?: (p: string) => void } | undefined)?.markFmSelfWrite?.(f.path);
       try {
-        await app.fileManager.processFrontMatter(f, (m: Record<string, unknown>) => {
-          const before = JSON.stringify([m.attachmentReactions, m.feedbackOn]);
+        await writeOwnProps(app, f, (m: Record<string, unknown>) => {
           if (Array.isArray(m.attachmentReactions)) {
             const out: string[] = [];
             for (const e of m.attachmentReactions as unknown[]) {
@@ -3154,9 +3152,6 @@ export function installAttachmentRenameSync(plugin: StashpadPlugin): void {
             // rewritten this link, and mapping it again would mis-point it.
             if (moves.has(inner) && !app.vault.getAbstractFileByPath(inner)) m.feedbackOn = `[[${finalPath(inner)}]]`;
           }
-          // Mark it as our own write only when something actually changed — an
-          // unused marker would hide a real outside edit's log line for a while.
-          if (JSON.stringify([m.attachmentReactions, m.feedbackOn]) !== before) markSelf();
         });
       } catch (e) {
         console.warn("Stashpad showcase: couldn't move review state after a rename", f.path, e);

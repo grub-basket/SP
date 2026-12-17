@@ -29,6 +29,8 @@ export interface DroppedTree {
   dirs: DroppedDir[];
   /** Bare files dropped alongside the folders (handled by the plain path). */
   looseFiles: File[];
+  /** Paths of files and folders that couldn't be read, or not to the end. */
+  unread: string[];
 }
 
 /** Minimal shape of the entry objects `webkitGetAsEntry` returns — the DOM lib
@@ -81,32 +83,32 @@ function entryFile(entry: FSEntry): Promise<File | null> {
 /** Read ALL children of a directory entry. `readEntries` returns results in
  *  BATCHES and must be called repeatedly until it yields an empty array — a
  *  single call only returns the first ~100 entries. */
-function readDirEntries(entry: FSEntry): Promise<FSEntry[]> {
+function readDirEntries(entry: FSEntry, failed: () => void): Promise<FSEntry[]> {
   return new Promise((resolve) => {
     const reader = entry.createReader?.();
-    if (!reader) { resolve([]); return; }
+    if (!reader) { failed(); resolve([]); return; }
     const all: FSEntry[] = [];
     const pump = (): void => {
       reader.readEntries((batch) => {
         if (!batch.length) { resolve(all); return; }
         all.push(...batch);
         pump();
-      }, () => resolve(all));
+      }, () => { failed(); resolve(all); });
     };
     pump();
   });
 }
 
-async function readDir(entry: FSEntry): Promise<DroppedDir> {
-  const children = await readDirEntries(entry);
+async function readDir(entry: FSEntry, unread: string[], at = entry.name): Promise<DroppedDir> {
+  const children = await readDirEntries(entry, () => unread.push(at));
   const files: File[] = [];
   const dirs: DroppedDir[] = [];
   for (const child of children) {
     if (child.isDirectory) {
-      dirs.push(await readDir(child));
+      dirs.push(await readDir(child, unread, `${at}/${child.name}`));
     } else if (child.isFile) {
       const f = await entryFile(child);
-      if (f) files.push(f);
+      if (f) files.push(f); else unread.push(`${at}/${child.name}`);
     }
   }
   // Stable, human order — the OS reader returns entries in arbitrary order.
@@ -119,16 +121,17 @@ async function readDir(entry: FSEntry): Promise<DroppedDir> {
 export async function readDroppedTree(entries: FSEntry[]): Promise<DroppedTree> {
   const dirs: DroppedDir[] = [];
   const looseFiles: File[] = [];
+  const unread: string[] = [];
   for (const entry of entries) {
     if (entry.isDirectory) {
-      dirs.push(await readDir(entry));
+      dirs.push(await readDir(entry, unread));
     } else if (entry.isFile) {
       const f = await entryFile(entry);
-      if (f) looseFiles.push(f);
+      if (f) looseFiles.push(f); else unread.push(entry.name);
     }
   }
   dirs.sort((a, b) => a.name.localeCompare(b.name));
-  return { dirs, looseFiles };
+  return { dirs, looseFiles, unread };
 }
 
 /** Total file count in a dir subtree — for progress + summary copy. */

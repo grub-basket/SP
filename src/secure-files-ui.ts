@@ -87,34 +87,6 @@ export function transferHasFiles(dt: DataTransfer | null): boolean {
   return !!dt && Array.from(dt.types ?? []).includes("Files");
 }
 
-/** 0.631.0 (blind review): text from an app that also puts a picture of it
- *  on the clipboard (Word, Excel, Pages, a web page): it carries rich text
- *  (`text/html`) AND words, and is pasted as text. A file copied in Finder /
- *  Explorer, a screenshot or a picture copied from a browser has no words
- *  with it (or no rich text), and is added as a file. */
-export function transferIsRichText(dt: DataTransfer | null): boolean {
-  if (!dt) return false;
-  const types = Array.from(dt.types ?? []);
-  if (!types.includes("text/html")) return false;
-  let text = "", html = "";
-  try { text = dt.getData("text/plain") ?? ""; html = dt.getData("text/html") ?? ""; } catch { return false; }
-  // (Blind review round 2) A picture copied or dragged out of a web page also
-  // carries `text/html` (just an <img>) and its address as plain text: that
-  // is a picture, not words. Rich text has words in its HTML too.
-  return text.trim() !== "" && htmlHasWords(html);
-}
-
-/** Whether HTML has any text once its tags are taken out (an <img> alone
- *  has none). Read as a string only; never parsed into the page. */
-function htmlHasWords(html: string): boolean {
-  const words = html
-    .replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, " ")
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<[^>]*>/g, " ")
-    .replace(/&nbsp;|&#160;/gi, " ");
-  return words.trim() !== "";
-}
-
 // ------------------------------------------------------------------ previews
 
 /** A tab's decrypted picture previews: file id → `blob:` link, least recently

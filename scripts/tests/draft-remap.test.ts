@@ -18,6 +18,9 @@ __eq(r.append, { B: { path: "A/New/t.md", folder: "A/New" }, "A/New": { path: "A
 __eq(r.sent, { "A/New": ["new"], B: ["b"] }, "the new path's own entry stays");
 __eq(remapDrafts(r, remap), null, "a second pass changes nothing");
 __eq(remapDrafts({}, remap), null, "no drafts at all");
+// 0.664.6: the target note alone moved, or was only renamed.
+const note = (to: string) => remapDrafts({ append: { A: { path: "A/x.md", folder: "A" } } }, (p) => (p === "A/x.md" ? to : null))?.append.A;
+__eq([note("B/x.md"), note("A/y.md")], [{ path: "B/x.md", folder: "B" }, { path: "A/y.md", folder: "A" }], "the target's folder is where its note is");
 const typedThere = { a: { ...drafts.a, text: "typed on the phone", modified: 500 } };
 __eq(mergeDraftsNewest(r.drafts, typedThere).a.text, "typed on the phone", "text typed elsewhere since still wins");
 __eq(mergeDraftsNewest(drafts, r.drafts).a.folder, "A/New", "another device takes the new folder");

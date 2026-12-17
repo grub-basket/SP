@@ -4,6 +4,8 @@
  * the person already worked in is kept. */
 import { fakeApp } from "./fake-app";
 import { toggleTaskFile, finishCompletion, undoCompletionCopies, afterUncomplete, respawnOccurrences, applyCompleteFm } from "../../src/task-complete";
+import { FocusService } from "../../src/focus-service";
+import { snapshotId } from "../../src/recurrence";
 import { RESERVED_FRONTMATTER } from "../../src/types";
 
 declare const __eq: (a: unknown, b: unknown, m: string) => void;
@@ -257,4 +259,102 @@ __eq(RESERVED_FRONTMATTER.includes("occurrenceSig"), true, "the fingerprint key 
     paths.push(notes(fx, "F/archive/")[0]);
   }
   __eq(paths[0] != null && paths[0] === paths[1], true, "two devices: same snapshot path");
+}
+
+// 0.696.3 (T3147): a "when done" task ticked twice in one day keeps its due the
+// second time. That tick's snapshot isn't the one of the time still to come.
+{
+  const fx = fakeApp(); const app: any = fx.app;
+  fx.putText(SRC, task("archive").replace("repeat: daily", "repeat: every week when done"));
+  const f = app.vault.getAbstractFileByPath(SRC);
+  const tick = async (day: string) => {
+    let plan: any = null;
+    await app.fileManager.processFrontMatter(f, (fm: any) => { plan = applyCompleteFm(fm, Date.parse(`${day}T12:00:00`)); });
+    await finishCompletion(app, f, plan, mint);
+    return plan;
+  };
+  const filed = () => notes(fx, "F/archive/").map((k) => String(fx.fm(k).due)).sort();
+  await tick("2026-12-10");
+  const second = await tick("2026-12-10");
+  __eq([second.dueBefore, second.rolledTo], ["2026-12-17", "2026-12-17"], "the second tick that day keeps the due");
+  __eq(filed(), ["2026-12-10", "2026-12-17"], "both ticks are filed");
+  const later = await tick("2026-12-17");
+  __eq(filed(), ["2026-12-10", "2026-12-17", "2026-12-17"], "the real one, a week later, is filed too");
+  await finishCompletion(app, f, later, mint);
+  __eq(filed().length, 3, "a redo still files no second one");
+  const before = notes(fx, "F/archive/");
+  await undoCompletionCopies(app, f, later);
+  const left = notes(fx, "F/archive/");
+  __eq([left.length, (await undoCompletionCopies(app, f, later)).removedSnapshots], [2, 0], "undo takes back its own only");
+  __eq((await undoCompletionCopies(app, f, second)).removedSnapshots, 1, "the second tick's undo finds its own");
+  __eq([before.length, filed()], [3, ["2026-12-10"]], "the first stays");
+}
+
+// 0.696.4: every tick of that day is one of its own: filed, redone and undone alone.
+{
+  const fx = fakeApp(); const app: any = fx.app;
+  fx.putText(SRC, task("archive").replace("repeat: daily", "repeat: every week when done"));
+  const f = app.vault.getAbstractFileByPath(SRC);
+  const tick = async (day: string) => {
+    let plan: any = null;
+    await app.fileManager.processFrontMatter(f, (fm: any) => { plan = applyCompleteFm(fm, Date.parse(`${day}T12:00:00`)); });
+    await finishCompletion(app, f, plan, mint);
+    return plan;
+  };
+  const filed = () => notes(fx, "F/archive/").sort();
+  const all: any[] = [], own: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    const was = filed();
+    all.push(await tick("2026-12-10"));
+    const now = filed().filter((k) => !was.includes(k));
+    __eq(now.length, 1, `tick ${i + 1} of the day is filed`);
+    own.push(now[0]);
+  }
+  __eq(own[1].includes(snapshotId("abc123", "2026-12-17", 1)), true, "the second keeps the id 0.696.3 gave it");
+  const later = await tick("2026-12-17");
+  __eq(filed().length, 5, "and the one a week later");
+  for (const p of [...all, later]) await finishCompletion(app, f, p, mint);
+  __eq(filed().length, 5, "a redo of any files no second one");
+  __eq([(await undoCompletionCopies(app, f, all[2])).removedSnapshots, filed().includes(own[2]), filed().length], [1, false, 4], "undoing the third takes the third");
+  await finishCompletion(app, f, all[2], mint);
+  __eq(filed().includes(own[2]), true, "its redo brings that one back");
+  // Focus, after a restart: which tick it was isn't known, so the last one.
+  await undoCompletionCopies(app, f, { ...all[3], again: undefined });
+  __eq([filed().includes(own[3]), filed().length], [false, 4], "not known which: the last of them");
+  for (const i of [2, 1, 0]) {
+    await undoCompletionCopies(app, f, all[i]);
+    __eq(filed().includes(own[i]), false, `undo of tick ${i + 1}`);
+  }
+  __eq(filed().length, 1, "the later one stays to the end");
+  // Nothing was filed for it (the write failed): its undo takes no other's.
+  const again = await tick("2026-12-17");
+  await undoCompletionCopies(app, f, { ...again, again: {} });
+  __eq(filed().length, 2, "a tick with no copy takes back none");
+}
+
+// 0.696.5: Focus, the last tick's copy edited: an untick keeps it, and its Undo files no other.
+for (const edited of [true, false]) {
+  const fx = fakeApp(); const app: any = fx.app;
+  app.workspace ??= { getLeavesOfType: () => [] };
+  const day = new Date(), iso = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
+  fx.putText(SRC, task("archive", `focusDate: ${iso}\n`).replace("repeat: daily", "repeat: every week when done").replace("due: 2026-12-10", `due: ${iso}`));
+  const f = app.vault.getAbstractFileByPath(SRC), steps: any[] = [];
+  const focus = new FocusService({ app, settings: {}, mintNoteId: mint, getUndoStack: () => ({ push: (s: any) => steps.push(s) }), resolveNoteFileInFolder: () => app.vault.getAbstractFileByPath(SRC) } as any);
+  const filed = () => notes(fx, "F/archive/");
+  await focus.setCompleted(f, true);
+  const was = filed();
+  await focus.setCompleted(f, true);
+  const second = filed().find((k) => !was.includes(k))!;
+  __eq([was.length, filed().length], [1, 2], "both ticks filed from Focus");
+  if (edited) fx.putText(second, `${fx.text(second)}\nmy remark`);
+  const both = filed();
+  await focus.setCompleted(f, false);
+  __eq(filed(), edited ? both : was, edited ? "the edited copy stays" : "an untouched one goes");
+  const untick = steps[steps.length - 1];
+  for (const turn of [1, 2]) {
+    await untick.undo();
+    __eq(filed(), both, `Undo of the untick: the same two copies (${turn})`);
+    await untick.redo();
+    __eq(filed(), edited ? both : was, `its Redo, as the untick did (${turn})`);
+  }
 }

@@ -1,7 +1,11 @@
+import { parseExtList } from "./typed-settings";
+import { copyText } from "./cross-vault-clipboard";
 import { App, Component, MarkdownRenderer, Menu, Modal, Platform, TFile, setIcon } from "obsidian";
 import { notify } from "./notify";
 import { buildFileActions } from "./notifications";
 import { fileKindFor, isImageExt } from "./file-kinds";
+import { attachmentRefParts, pageOfRef } from "./attachment-refs";
+import { renderWithCovers } from "./embed-sources";
 
 /** How the viewer presents the note's files.
  *  - `view`     one file large, thin filmstrip of the rest (the default)
@@ -20,6 +24,8 @@ export const VIEWER_IMG_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg
  *  browser's own PDF chrome (its page controls and zoom), so the viewer's zoom
  *  and rotate do not apply and are hidden for PDFs. */
 export const VIEWER_PDF_EXT = new Set(["pdf"]);
+/** How long a PDF slide stays on screen before its file is loaded. */
+const PDF_SETTLE_MS = 200;
 
 /** 0.476.2: the reading-column width (42rem) the preview's reading-width toggle
  *  caps text AND images to. Images are transform-scaled, so this feeds fitScale
@@ -85,8 +91,12 @@ const WHEEL_STEP = 1.15;
 const BUTTON_STEP = 1.4;
 
 export interface MediaItem {
-  /** Vault-relative path, used for the caption and as the identity. */
+  /** The file part of its link, used for the caption and the file type. */
   path: string;
+  /** The link as the note has it (`doc.pdf#page=2`). */
+  link: string;
+  /** The PDF page the link names. */
+  page?: number;
   /** Resolved file. Null when the link is broken — the viewer still lists it
    *  and says so, rather than silently skipping it. */
   file: TFile | null;
@@ -399,6 +409,7 @@ export class MediaViewerModal extends Modal {
     }
     this.mouseNavHandler = undefined;
     this.mouseNavTarget = undefined;
+    this.slideNo++;
     this.disposePdfEmbed();
     this.disposeNoteRender();
     this.disposeEmbed();
@@ -437,7 +448,7 @@ export class MediaViewerModal extends Modal {
     this.noteComponent = comp;
     try {
       const src = this.current()?.file?.path ?? "";
-      await MarkdownRenderer.render(this.app, note.body || "*(empty note)*", host, src, comp);
+      await renderWithCovers(this.app, note.body || "*(empty note)*", host, src, comp);
     } catch {
       host.setText(note.body);
     }
@@ -449,6 +460,7 @@ export class MediaViewerModal extends Modal {
    *  zoom/pan), consistent with the PDF/text slides. Falls back to the file-fact
    *  card + open-in-tab hatch if the embed throws rather than leaving a blank pane. */
   private async renderEmbedSlide(file: TFile, ext: string, name: string): Promise<void> {
+    const live = this.slideGuard();
     this.mediaEl = null;
     this.sized = true;
     this.scale = 1; this.tx = 0; this.ty = 0;
@@ -461,7 +473,7 @@ export class MediaViewerModal extends Modal {
     try {
       await MarkdownRenderer.render(this.app, `![[${file.path}]]`, host, file.path, comp);
     } catch {
-      this.showFileCard(file, ext, name);
+      if (live()) this.showFileCard(file, ext, name);
     }
   }
 
@@ -496,6 +508,7 @@ export class MediaViewerModal extends Modal {
    *  "Open canvas" button on the badge is the way to the real, editable canvas.
    *  Malformed JSON or an empty canvas falls back to the file-fact card. */
   private async renderCanvasSlide(file: TFile, name: string): Promise<void> {
+    const live = this.slideGuard();
     this.mediaEl = null;
     this.sized = true;
     this.scale = 1; this.tx = 0; this.ty = 0;
@@ -504,7 +517,10 @@ export class MediaViewerModal extends Modal {
 
     let data: { nodes?: unknown; edges?: unknown };
     try { data = JSON.parse(await this.app.vault.cachedRead(file)); }
-    catch { this.showFileCard(file, "canvas", name); return; }
+    catch { if (live()) this.showFileCard(file, "canvas", name); return; }
+    // 0.678.0: the user may have moved on during the read; drawn anyway, the
+    // canvas ended up on top of the slide they went to.
+    if (!live()) return;
     const nodes = (Array.isArray(data?.nodes) ? data.nodes : []) as CanvasNode[];
     const edges = (Array.isArray(data?.edges) ? data.edges : []) as CanvasEdge[];
     const geom = (n: CanvasNode) => ({
@@ -594,8 +610,9 @@ export class MediaViewerModal extends Modal {
         const txt = String(n.text ?? "");
         if (txt && mdCount < MAX_MD) {
           mdCount++;
-          try { await MarkdownRenderer.render(this.app, txt, body, file.path, comp); }
+          try { await renderWithCovers(this.app, txt, body, file.path, comp); }
           catch { body.setText(txt); }
+          if (!live()) return;
         } else body.setText(txt);
       }
     }
@@ -660,8 +677,7 @@ export class MediaViewerModal extends Modal {
   private async copyNoteLink(): Promise<void> {
     const file = this.noteItem?.file;
     if (!file) return;
-    try { await navigator.clipboard.writeText(`[[${file.path}]]`); notify("Link copied."); }
-    catch { notify("Couldn't copy to the clipboard."); }
+    if (await copyText(`[[${file.path}]]`)) notify("Link copied.");
   }
 
   /** 0.377.0: save a copy of the current file to disk (a plain browser download,
@@ -715,11 +731,12 @@ export class MediaViewerModal extends Modal {
     }
   }
 
-  /** True when this item is still the one on screen — guards async work against
-   *  the user navigating to another slide mid-flight. Compare by file identity:
-   *  MediaItem.path is the LINK text (e.g. a basename), not the resolved file
-   *  path, so a path compare would never match. */
-  private stillShowing(file: TFile): boolean { return this.current()?.file === file; }
+  /** Counts slides shown; closing counts as one. */
+  private slideNo = 0;
+  /** Ask while a slide is drawn: is it still the one on screen? Guards async work
+   *  against the user moving on mid-flight. By turn, not by file (0.678.0): away
+   *  and back to the same file is a new slide, and both would draw. */
+  private slideGuard(): () => boolean { const n = this.slideNo; return () => n === this.slideNo; }
 
   /** 0.371.0: PDF loading in three layers.
    *   1. PRIMARY — point the iframe at the native `app://` resource (fast, and
@@ -745,6 +762,8 @@ export class MediaViewerModal extends Modal {
   }
 
   private async loadPdfFrame(frame: HTMLIFrameElement, file: TFile, ext: string, name: string): Promise<void> {
+    const live = this.slideGuard();
+    const page = this.current()?.page;
     const rp = this.app.vault.getResourcePath(file);
 
     // Forced Obsidian embed — skip the native iframe entirely (used where the
@@ -752,12 +771,18 @@ export class MediaViewerModal extends Modal {
     if (this.pdfRenderMode === "obsidian") {
       frame.remove();
       if (await this.renderPdfViaObsidian(file)) return;
-      if (!this.stillShowing(file)) return;
+      if (!live()) return;
       this.showPdfFallback(file, ext, name, "Obsidian's PDF viewer couldn't resolve this file. It may still be syncing to this device.");
       return;
     }
 
-    frame.src = rp; // primary / native
+    // 0.678.0: not for a slide only passed by. A frame taken away as its load
+    // starts makes Obsidian's main process throw (it reads the gone frame's
+    // origin), and the user gets a system error box that blocks the app.
+    await new Promise((r) => window.setTimeout(r, PDF_SETTLE_MS));
+    if (!live()) return;
+
+    frame.src = page ? `${rp}#page=${page}` : rp; // primary / native
     // Forced native — the browser PDF chrome (which allows text selection). No
     // probe, no fallback: the user chose this explicitly.
     if (this.pdfRenderMode === "native") return;
@@ -768,11 +793,11 @@ export class MediaViewerModal extends Modal {
       const resp = await fetch(rp);
       primaryOk = resp.ok && (await resp.blob()).size > 0;
     } catch { primaryOk = false; }
-    if (primaryOk || !this.stillShowing(file)) return;
+    if (primaryOk || !live()) return;
 
     // Secondary: Obsidian's own viewer.
     if (await this.renderPdfViaObsidian(file)) return;
-    if (!this.stillShowing(file)) return;
+    if (!live()) return;
 
     // Tertiary: fallback card.
     this.showPdfFallback(file, ext, name, "This PDF couldn't be loaded for preview. It may still be syncing to this device.");
@@ -781,6 +806,8 @@ export class MediaViewerModal extends Modal {
   /** Secondary PDF render: Obsidian's own PDF viewer, embedded via
    *  MarkdownRenderer. Returns true when the embed resolved the file. */
   private async renderPdfViaObsidian(file: TFile): Promise<boolean> {
+    const live = this.slideGuard();
+    const page = this.current()?.page;
     try {
       this.disposePdfEmbed();
       this.panEl.empty();
@@ -790,10 +817,10 @@ export class MediaViewerModal extends Modal {
       const comp = new Component();
       comp.load();
       this.pdfEmbedComponent = comp;
-      await MarkdownRenderer.render(this.app, `![[${file.path}]]`, host, file.path, comp);
+      await MarkdownRenderer.render(this.app, `![[${file.path}${page ? `#page=${page}` : ""}]]`, host, file.path, comp);
       // Embeds resolve asynchronously; give Obsidian a moment to populate.
       await new Promise((r) => window.setTimeout(r, 300));
-      if (!this.stillShowing(file)) return true; // navigated away — treat as handled
+      if (!live()) return true; // navigated away — treat as handled
       const embed = host.querySelector(".internal-embed");
       // Resolved (link found) and not marked unresolved → the PDF viewer will
       // paint even if PDF.js hasn't finished its first page yet.
@@ -840,8 +867,7 @@ export class MediaViewerModal extends Modal {
     // link — the copy button only ever handled images/links). `note.body` is the
     // already-frontmatter-stripped markdown shown on the slide.
     if (item?.note) {
-      try { await navigator.clipboard.writeText(item.note.body ?? ""); notify("Note text copied."); }
-      catch { notify("Couldn't copy to the clipboard."); }
+      if (await copyText(item.note.body ?? "")) notify("Note text copied.");
       return;
     }
     const file = item?.file;
@@ -868,13 +894,12 @@ export class MediaViewerModal extends Modal {
     // CONTENTS, not a link — the button used to copy `![[file]]` for everything
     // that wasn't an image, which was useless for a text file you wanted to grab.
     if (VIEWER_TEXT_EXT.has(ext)) {
-      try { await navigator.clipboard.writeText(await this.app.vault.cachedRead(file)); notify("Text copied."); }
+      try { if (await copyText(await this.app.vault.cachedRead(file))) notify("Text copied."); }
       catch { notify("Couldn't copy the file text."); }
       return;
     }
     // Everything else (PDF, other embeds, binaries): copy an embed link.
-    try { await navigator.clipboard.writeText(`![[${file.path}]]`); notify("Attachment link copied."); }
-    catch { notify("Couldn't copy to the clipboard."); }
+    if (await copyText(`![[${file.path}]]`)) notify("Attachment link copied.");
   }
 
   // ---------- items ----------
@@ -931,6 +956,7 @@ export class MediaViewerModal extends Modal {
   }
 
   private show(): void {
+    this.slideNo++;
     const item = this.current();
     this.disposePdfEmbed();
     this.disposeNoteRender();
@@ -947,7 +973,7 @@ export class MediaViewerModal extends Modal {
 
     // 0.374.0: a note slide (slide 0 of a note preview) captions with the note's
     // title, not a filename.
-    const name = item ? (item.note ? item.note.title : (item.path.split("/").pop() ?? item.path)) : "";
+    const name = item ? (item.note ? item.note.title : mediaItemName(item)) : "";
     this.captionEl.empty();
     this.captionEl.createSpan({ cls: "stashpad-media-name", text: name });
     this.renderSpots(item);
@@ -1025,7 +1051,9 @@ export class MediaViewerModal extends Modal {
       // <canvas> + createImageBitmap, which is unreliable for SVG (and a GIF
       // yields a single static frame, which is fine).
       this.cropBtn.toggleClass("is-hidden", ext === "svg");
+      const live = this.slideGuard();
       const onReady = (): void => {
+        if (!live()) return;
         this.naturalW = img.naturalWidth || img.clientWidth;
         this.naturalH = img.naturalHeight || img.clientHeight;
         this.sized = true;
@@ -1036,6 +1064,7 @@ export class MediaViewerModal extends Modal {
         img.onload = onReady;
         // A decode failure must not leave a blank stage with no explanation.
         img.onerror = () => {
+          if (!live()) return;
           this.panEl.empty();
           const bad = this.panEl.createDiv({ cls: "stashpad-media-placeholder" });
           bad.createDiv({ cls: "stashpad-media-ph-ext", text: ext.toUpperCase() || "?" });
@@ -1092,6 +1121,7 @@ export class MediaViewerModal extends Modal {
    *  recognition, not reading. Expanded, the text SCROLLS inside its own box
    *  rather than growing the modal, so the toolbar and rail stay put. */
   private async showTextPreview(file: TFile, ext: string): Promise<void> {
+    const live = this.slideGuard();
     const cap = textPreviewChars(Platform.isMobile);
     const wrap = this.panEl.createDiv({ cls: "stashpad-media-textwrap" });
     wrap.toggleClass("is-narrow", this.noteNarrow); // 0.474.2: reading width for text files too
@@ -1111,7 +1141,7 @@ export class MediaViewerModal extends Modal {
     try { raw = await this.app.vault.cachedRead(file); }
     catch { code.setText("Couldn't read this file."); return; }
     // The user may have navigated while the read was in flight.
-    if (!this.stillShowing(file)) return; // 0.653.60: not by path, an item's path is its link text
+    if (!live()) return;
 
     const truncated = raw.length > cap;
     let expanded = false;
@@ -1207,7 +1237,7 @@ export class MediaViewerModal extends Modal {
         thumb.addClass("is-badge");
         setIcon(thumb, kind.icon);
       }
-      cell.createDiv({ cls: "stashpad-media-gridname", text: item.path.split("/").pop() ?? item.path });
+      cell.createDiv({ cls: "stashpad-media-gridname", text: mediaItemName(item) });
       if (!item.file) cell.addClass("is-missing");
       cell.onclick = (e) => { e.stopPropagation(); this.openFromBrowse(i); };
     });
@@ -1265,7 +1295,7 @@ export class MediaViewerModal extends Modal {
       const icon = nameCell.createDiv({ cls: "stashpad-media-detailicon" });
       icon.style.setProperty("--stashpad-file-color", kind.color);
       setIcon(icon, kind.icon);
-      nameCell.createSpan({ text: item.path.split("/").pop() ?? item.path });
+      nameCell.createSpan({ text: mediaItemName(item) });
 
       row.createDiv({ cls: "stashpad-media-cell is-type", text: item.file ? kind.label : "Missing" });
       row.createDiv({ cls: "stashpad-media-cell is-size", text: item.file ? formatBytes(item.file.stat.size) : "—" });
@@ -1308,7 +1338,7 @@ export class MediaViewerModal extends Modal {
         badge.style.setProperty("--stashpad-file-color", kind.color);
         setIcon(badge, kind.icon);
         badge.createSpan({ cls: "stashpad-media-railext", text: (ext || "?").toUpperCase() });
-        cell.title = `${item.path.split("/").pop() ?? item.path} — ${kind.label}`;
+        cell.title = `${mediaItemName(item)} — ${kind.label}`;
         if (!item.file) cell.addClass("is-missing");
       }
       cell.onclick = (e) => {
@@ -1831,9 +1861,21 @@ function formatWhen(ms: number): string {
   return `${date}, ${d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
 }
 
-/** `from`: the note the links are in (a same-named file can exist elsewhere). */
+/** `from`: the note the links are in (a same-named file can exist elsewhere).
+ *  One item per path, in order. 0.678.0: `doc.pdf#page=2` is doc.pdf, opened at
+ *  page 2; looked up whole, it was shown as a missing file. */
 export function mediaItemsFor(app: App, paths: string[], from = ""): MediaItem[] {
-  return paths.map((p) => ({ path: p, file: app.metadataCache.getFirstLinkpathDest(p, from) }));
+  return paths.map((link) => {
+    const whole = app.metadataCache.getFirstLinkpathDest(link, from);
+    const { path, rest } = attachmentRefParts(link);
+    if (whole || !rest || !path) return { path: link, link, file: whole };
+    return { path, link, file: app.metadataCache.getFirstLinkpathDest(path, from), page: pageOfRef(rest) ?? undefined };
+  });
+}
+
+/** What an item is called: the file's name, and the page when its link names one. */
+export function mediaItemName(item: MediaItem): string {
+  return `${item.path.split("/").pop() || item.path}${item.page ? ` (page ${item.page})` : ""}`;
 }
 
 /** True when this attachment should open in the viewer rather than a tab.
@@ -1846,14 +1888,7 @@ export function mediaItemsFor(app: App, paths: string[], from = ""): MediaItem[]
  *  dot is required is a rule with no upside — strip it, lowercase, trim, and
  *  drop anything empty. Also accepts whitespace or semicolons as separators,
  *  since those are the obvious near-misses. */
-export function parseExtList(raw: string): Set<string> {
-  return new Set(
-    (raw || "")
-      .split(/[,;\s]+/)
-      .map((e) => e.trim().toLowerCase().replace(/^\.+/, ""))
-      .filter(Boolean),
-  );
-}
+export { parseExtList };
 
 /** Extensions the viewer opens, as a set. Falls back to the built-in list when
  *  the setting is blank, so clearing the field cannot leave the viewer dead. */

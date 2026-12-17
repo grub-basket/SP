@@ -18,6 +18,8 @@ export class ReEncryptScheduler {
   private lastTouch = new Map<string, number>();
   /** key `${folder} ${rootId}` currently showing a countdown — don't double-fire. */
   private counting = new Set<string>();
+  /** What was said to stay readable, by entry: once, not after every idle wait. */
+  private told = new Set<string>();
   private static readonly COUNTDOWN_SECS = 10;
   private static readonly RECENT_EDIT_MS = 20_000; // treat a just-edited folder as active
 
@@ -99,7 +101,7 @@ export class ReEncryptScheduler {
   private countdownThenLock(e: ReEncryptWatchEntry, k: string): void {
     this.counting.add(k);
     const folder = e.folder.replace(/\/+$/, "");
-    const title = e.title || "a note";
+    let title = this.plugin.noteTitleIn(folder, e.rootId, e.title);
     const startedAt = Date.now();
     let left = ReEncryptScheduler.COUNTDOWN_SECS;
     let cancelled = false;
@@ -108,7 +110,7 @@ export class ReEncryptScheduler {
     const abortReArm = () => { this.lastTouch.set(folder, Date.now()); finish(); };
     const render = () => {
       note.noticeEl.empty();
-      note.noticeEl.createSpan({ text: `🔒 Re-encrypting “${title}” in ${left}s… ` });
+      note.noticeEl.createSpan({ text: `🔒 Re-encrypting ${title} in ${left}s… ` });
       note.noticeEl.createEl("button", { text: "Keep unlocked" }).onclick = () => { cancelled = true; abortReArm(); };
     };
     render();
@@ -128,8 +130,15 @@ export class ReEncryptScheduler {
       if (!this.keyReady(folder)) { this.lastTouch.set(folder, Date.now()); return; }
       // 0.648.0 (review round 1): a note locked with its name hidden (blank
       // title on record) is locked with it hidden again.
-      const ok = await this.plugin.lockNoteSubtree(e.folder, e.rootId as unknown as import("./types").StashpadId, null, { silent: true, ...(e.title === "" ? { hideTitle: true } : {}) });
-      if (ok) notify(`Re-encrypted “${title}”.`);
+      title = this.plugin.noteTitleIn(folder, e.rootId, e.title); // covered since?
+      const ok = await this.plugin.lockNoteSubtree(e.folder, e.rootId as unknown as import("./types").StashpadId, null, {
+        silent: true, leaveElsewhere: true, ...(e.title === "" ? { hideTitle: true } : {}),
+        // They may be away: it stays until it's dismissed.
+        say: (m) => { if (!this.told.has(`${k}\n${m}`)) { this.told.add(`${k}\n${m}`); notify(m, 0); } },
+      });
+      // It can fail each time: tried after the next idle wait, not at every check.
+      if (!ok) this.lastTouch.set(folder, Date.now());
+      if (ok) notify(`Re-encrypted ${title}.`, { folder, affectedIds: [e.rootId as unknown as import("./types").StashpadId] });
     }, 1000);
     // 0.140.1: track so dispose() clears it — a raw setInterval survived plugin
     // unload and wrote stale settings over the reloaded instance.

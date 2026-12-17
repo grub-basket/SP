@@ -8,13 +8,13 @@
  * now goes back only while it still holds what the step wrote. Pure, so the
  * rule is unit-tested (scripts/tests/fm-undo.test.ts). */
 
-import { FOCUS_DONE_KEY } from "./focus-time";
-import { REPEAT_DAY_KEY } from "./recurrence";
+import { FOCUS_DONE_KEY, FOCUS_ROLLED_KEY } from "./focus-time";
+import { REPEAT_DAY_KEY, REOPENED_KEY, AUTO_DONE_KEY } from "./recurrence";
 
 export type FmSnap = Record<string, unknown>;
 
 /** Every key completing / un-completing a task can touch (task-complete-fm). */
-export const TASK_UNDO_KEYS: readonly string[] = ["completed", "completedAt", "due", "missed", "missedAt", FOCUS_DONE_KEY, REPEAT_DAY_KEY];
+export const TASK_UNDO_KEYS: readonly string[] = ["completed", "completedAt", "due", "missed", "missedAt", FOCUS_DONE_KEY, FOCUS_ROLLED_KEY, REPEAT_DAY_KEY, REOPENED_KEY, AUTO_DONE_KEY, "outcome", "failedAt", "tags"];
 
 /** The keys' current values (absent = undefined), deep-copied. */
 export function snapKeys(fm: Record<string, unknown>, keys: readonly string[]): FmSnap {
@@ -39,6 +39,7 @@ export function restoreKeys(fm: Record<string, unknown>, keys: readonly string[]
   const changed = new Set<string>();
   for (const k of keys) {
     const cur = k in fm ? fm[k] : undefined;
+    if (k === "tags" && sameFmValue(to[k], from[k])) continue; // 0.665.1: this step didn't touch them
     if (!sameFmValue(cur, to[k]) && !sameFmValue(cur, from[k])) changed.add(k);
   }
   // 0.653.19 (review (o) r5 M1): keys that only mean something together go
@@ -52,6 +53,7 @@ export function restoreKeys(fm: Record<string, unknown>, keys: readonly string[]
     const cur = k in fm ? fm[k] : undefined;
     if (sameFmValue(cur, to[k])) continue;
     if (changed.has(k)) { kept.push(k); continue; }
+    if (sameFmValue(to[k], from[k])) continue;
     if (to[k] === undefined) delete fm[k]; else fm[k] = clone(to[k]);
   }
   return kept;

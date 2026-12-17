@@ -1,5 +1,50 @@
 import { App } from "obsidian";
 
+/** Settings Stashpad writes by itself while you work: they go into a backup, but
+ *  a change in only these isn't worth one (0.693.2: they used up all twenty). */
+const CHURN: ReadonlySet<string> = new Set([
+  "settingsRev", "settingsSeen", "recentFolders", "lastUsedFolder", "lastCaptureFolder",
+  "composerDrafts", "deletedDrafts", "draftAppendTargets", "reEncryptWatch", "tidyTabsLastRun", "numericIdQuoteSweepLastRun",
+]);
+/** Two settings with the same signature need only one backup. */
+export function backupSignature(core: Record<string, unknown>): string {
+  return JSON.stringify(Object.keys(core).filter((k) => !CHURN.has(k) && core[k] !== undefined).sort().map((k) => [k, core[k]]));
+}
+
+export interface BackupHost {
+  /** Make one, if something worth it changed. False: there was nothing to keep. */
+  backUp(): Promise<boolean>;
+  now(): number;
+  later(fn: () => void, ms: number): number;
+  cancel(id: number): void;
+}
+/** When to back up (0.693.2, T3176): 90 s after a change, and then at most every
+ *  15 minutes. More changes don't put it off: typing used to, so a busy day had
+ *  no backup. Timers come from the caller, so this can be tested. */
+export class BackupSchedule {
+  private timer: number | null = null;
+  private last = -Infinity;
+  constructor(private host: BackupHost, private first = 90_000, private gap = 15 * 60_000) {}
+
+  changed(): void {
+    if (this.timer !== null) return;
+    this.timer = this.host.later(() => { this.timer = null; void this.run(); }, Math.max(this.first, this.last + this.gap - this.host.now()));
+  }
+  /** Closing: the one that's still waiting, now. `hidden`: the app only went to
+   *  the background (a phone may end it there), so not sooner than the gap. */
+  async flush(hidden = false): Promise<void> {
+    if (this.timer === null || (hidden && this.host.now() < this.last + this.gap)) return;
+    this.stop();
+    await this.run();
+  }
+  stop(): void { if (this.timer !== null) { this.host.cancel(this.timer); this.timer = null; } }
+
+  private async run(): Promise<void> {
+    try { if (await this.host.backUp()) this.last = this.host.now(); }
+    catch (e) { console.warn("[Stashpad] couldn't back up the settings", e); }
+  }
+}
+
 /** 0.341.0: device-local settings backups. Snapshots of the core settings
  *  (data.json) are written per device into a dot-prefixed vault folder that
  *  Obsidian Sync doesn't carry between devices — so when a synced device
@@ -20,13 +65,29 @@ export class SettingsBackupStore {
     }
   }
 
-  async save(device: string, core: Record<string, unknown>): Promise<void> {
+  /** The signature of each device's newest backup (read from it once). */
+  private newest = new Map<string, string>();
+  /** A backup, unless nothing worth one changed since the newest. */
+  async saveIfChanged(device: string, core: Record<string, unknown>): Promise<boolean> {
+    const sig = backupSignature(core);
+    if (!this.newest.has(device)) {
+      const last = (await this.list()).find((d) => d.device === this.dir(device).slice(this.root.length + 1))?.backups[0];
+      const was = last ? await this.read(last.path) : null;
+      this.newest.set(device, was ? backupSignature(was) : "");
+    }
+    if (this.newest.get(device) === sig || !(await this.save(device, core))) return false;
+    this.newest.set(device, sig);
+    return true;
+  }
+
+  async save(device: string, core: Record<string, unknown>): Promise<boolean> {
     try {
       const dir = this.dir(device);
       await this.ensureDir(dir);
       await this.app.vault.adapter.write(`${dir}/${Date.now()}.json`, JSON.stringify(core));
       await this.prune(device);
-    } catch { /* best-effort */ }
+      return true;
+    } catch { return false; /* best-effort */ }
   }
 
   private async prune(device: string): Promise<void> {

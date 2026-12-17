@@ -3,6 +3,7 @@ import type { TreeNode } from "../types";
 import { getSettings } from "../settings";
 import { extractCodeBlocks, extractLinks } from "../view-helpers";
 import type { StashpadView } from "../view";
+import { copyText } from "../cross-vault-clipboard";
 
 /** Clipboard command group extracted from StashpadView (view-split stage 5).
  *  Free functions taking the view; they call back into the view's public
@@ -10,9 +11,10 @@ import type { StashpadView } from "../view";
  *  formatTimeInline, notifications, tree). Behavior is identical to when these
  *  lived inline as `cmd*` methods. */
 
-export async function cmdCopy(view: StashpadView, withTimestamps = false): Promise<void> {
+/** False when the clipboard refused (said already): nothing was copied. */
+export async function cmdCopy(view: StashpadView, withTimestamps = false): Promise<boolean> {
   const targets = view.getActionTargets();
-  if (!targets.length) return;
+  if (!targets.length) return false;
   const prefix = withTimestamps;
   const out: string[] = [];
   for (const t of targets) {
@@ -36,7 +38,7 @@ export async function cmdCopy(view: StashpadView, withTimestamps = false): Promi
     const gap = out[i - 1].includes("\n") || out[i].includes("\n") ? "\n\n" : "\n";
     joined += gap + out[i];
   }
-  await navigator.clipboard.writeText(joined);
+  if (!(await copyText(joined))) return false;
   view.plugin.notifications.show({
     message: `Copied ${view.titleListForCopy(targets, 3, withTimestamps)} to clipboard`,
     kind: "success",
@@ -44,6 +46,7 @@ export async function cmdCopy(view: StashpadView, withTimestamps = false): Promi
     affectedIds: targets.map((t) => t.id),
     folder: view.noteFolder,
   });
+  return true;
 }
 
 /** Copy the contents of a fenced codeblock from the cursor row's body.
@@ -62,7 +65,7 @@ export async function cmdCopyCodeBlock(view: StashpadView): Promise<void> {
   const blocks = extractCodeBlocks(body);
   if (blocks.length === 0) {
     view.plugin.notifications.show({
-      message: `No codeblock found in "${view.titleForNode(node)}".`,
+      message: `No codeblock found in "${view.shownTitle(node)}".`,
       kind: "info",
       category: "system",
       affectedIds: [node.id],
@@ -71,9 +74,9 @@ export async function cmdCopyCodeBlock(view: StashpadView): Promise<void> {
     return;
   }
   if (blocks.length === 1) {
-    await navigator.clipboard.writeText(blocks[0].code);
+    if (!(await copyText(blocks[0].code))) return;
     view.plugin.notifications.show({
-      message: `Copied codeblock${blocks[0].lang ? ` (${blocks[0].lang})` : ""} from "${view.titleForNode(node)}".`,
+      message: `Copied codeblock${blocks[0].lang ? ` (${blocks[0].lang})` : ""} from "${view.shownTitle(node)}".`,
       kind: "success",
       category: "system",
       affectedIds: [node.id],
@@ -106,11 +109,11 @@ export async function cmdCopyCodeBlock(view: StashpadView): Promise<void> {
       const text = item.kind === "all"
         ? blocks.map((b) => b.code).join("\n\n")
         : blocks[item.idx].code;
-      await navigator.clipboard.writeText(text);
+      if (!(await copyText(text))) return;
       view.plugin.notifications.show({
         message: item.kind === "all"
-          ? `Copied all ${blocks.length} codeblocks from "${view.titleForNode(node)}".`
-          : `Copied codeblock${blocks[item.idx].lang ? ` (${blocks[item.idx].lang})` : ""} from "${view.titleForNode(node)}".`,
+          ? `Copied all ${blocks.length} codeblocks from "${view.shownTitle(node)}".`
+          : `Copied codeblock${blocks[item.idx].lang ? ` (${blocks[item.idx].lang})` : ""} from "${view.shownTitle(node)}".`,
         kind: "success",
         category: "system",
         affectedIds: [node.id],
@@ -135,10 +138,10 @@ export async function cmdCopyLinks(view: StashpadView): Promise<void> {
   const notify = (message: string, kind: "info" | "success"): void => {
     view.plugin.notifications.show({ message, kind, category: "system", affectedIds: [node.id], folder: view.noteFolder });
   };
-  if (links.length === 0) { notify(`No link found in "${view.titleForNode(node)}".`, "info"); return; }
+  if (links.length === 0) { notify(`No link found in "${view.shownTitle(node)}".`, "info"); return; }
   if (links.length === 1) {
-    await navigator.clipboard.writeText(links[0].url);
-    notify(`Copied link from "${view.titleForNode(node)}".`, "success");
+    if (!(await copyText(links[0].url))) return;
+    notify(`Copied link from "${view.shownTitle(node)}".`, "success");
     return;
   }
   // Several — pick one (or all). Item 1 is the FIRST link ("copy first link").
@@ -161,10 +164,10 @@ export async function cmdCopyLinks(view: StashpadView): Promise<void> {
     }
     async onChooseSuggestion(item: Item): Promise<void> {
       const text = item.kind === "all" ? links.map((l) => l.url).join("\n") : links[item.idx].url;
-      await navigator.clipboard.writeText(text);
+      if (!(await copyText(text))) return;
       notify(item.kind === "all"
-        ? `Copied all ${links.length} links from "${view.titleForNode(node)}".`
-        : `Copied link from "${view.titleForNode(node)}".`, "success");
+        ? `Copied all ${links.length} links from "${view.shownTitle(node)}".`
+        : `Copied link from "${view.shownTitle(node)}".`, "success");
     }
   })(view.app);
   modal.setPlaceholder(`${links.length} links in "${view.titleForNode(node)}" — pick one (or all) to copy.`);
@@ -258,7 +261,7 @@ async function copyTreeFromRoots(view: StashpadView, roots: TreeNode[], withTime
   };
   for (const r of roots) await walk(r, 0);
   const outline = lines.join("\n");
-  await navigator.clipboard.writeText(outline);
+  if (!(await copyText(outline))) return;
   // 0.99.13: also load the note clipboard (copy mode) with the whole stack, so
   // Copy tree participates in paste like Mod+C does — paste in the LIST clones
   // the stack(s), paste in a COMPOSER drops the outline text in. (Mod+C copies
@@ -281,8 +284,8 @@ async function copyTreeFromRoots(view: StashpadView, roots: TreeNode[], withTime
 export async function cmdCopyOutline(view: StashpadView): Promise<void> {
   let roots = view.getActionTargets();
   if (roots.length === 0) {
-    const focused = view.tree.get(view.focusId);
-    if (focused?.file) roots = [focused];
+    const focused = view.enclosingNote();
+    if (focused) roots = [focused];
   }
   if (roots.length === 0) { new Notice("Nothing to copy."); return; }
   const lines: string[] = [];
@@ -295,7 +298,7 @@ export async function cmdCopyOutline(view: StashpadView): Promise<void> {
     for (const c of view.tree.getChildren(node.id)) walk(c, depth + 1);
   };
   for (const r of roots) walk(r, 0);
-  await navigator.clipboard.writeText(lines.join("\n"));
+  if (!(await copyText(lines.join("\n")))) return;
   view.plugin.notifications.show({
     message: `Copied outline of ${view.titleList(roots)} (${lines.length} entr${lines.length === 1 ? "y" : "ies"})`,
     kind: "success",

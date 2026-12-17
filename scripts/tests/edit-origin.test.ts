@@ -30,10 +30,10 @@ function world() {
   const host: any = {
     noteFolder: "Team", getActionTargets: () => [], ensureFolder: async () => {}, debouncedRender() {}, markFmSelfWrite() {}, clearFmSelfWrite() {},
     stripFrontmatter: (s: string) => s, tree: { idForPath: () => "x" },
-    plugin: { settings: { authorName: "Me", authorId: "meme12" }, linkRewriteQuiet: new WeakMap(), captureNoteHistory: (_f: any, _b: string, a: any) => hist.push(a?.name ?? null), authorRegistry: { record() {} }, buildAuthorStub: () => "" },
+    plugin: { settings: { authorName: "Me", authorId: "meme12" }, followingFolder: (f: string) => () => f, linkRewriteQuiet: new WeakMap(), captureNoteHistory: (_f: any, _b: string, a: any) => hist.push(a?.name ?? null), authorRegistry: { record() {} }, buildAuthorStub: () => "" },
     app: {
       workspace: { activeLeaf: null, getLeavesOfType: () => [] },
-      vault: { adapter: { exists: async () => true }, create: async () => {}, getAbstractFileByPath: () => null, cachedRead: async (f: any) => files.get(f.path)!.body },
+      vault: { adapter: { exists: async () => true }, create: async () => {}, getAbstractFileByPath: (p: string) => files.get(p)?.f ?? null, cachedRead: async (f: any) => files.get(f.path)!.body },
       metadataCache: { getFileCache: (f: any) => ({ frontmatter: files.get(f.path)?.fm }) },
       fileManager: { processFrontMatter: async (f: any, fn: any) => { fn(files.get(f.path)!.fm); } },
     },
@@ -56,6 +56,21 @@ function disk(delay = 0) {
 }
 
 const run = async () => {
+  { // 0.677.3: the folder was renamed between the edit and the late stamp
+    const w = world(), b = w.add("Team/b.md", "one"), made: string[] = []; let now = "Team";
+    w.host.ensureFolder = async (p: string) => { made.push(p); }; w.host.plugin.followingFolder = () => () => now;
+    b.body = "two"; w.t.noteModify(b.f, true, false); now = "Club";
+    await sleep(120);
+    __eq([made, credited(b)], [["Club/_authors"], [true, true]], "a renamed folder: the author page goes in it, not in the old one");
+  }
+  { // 0.677.2: the note's folder was merged away between the edit and the late stamp
+    const w = world(), b = w.add("Team/b.md", "one"), made: string[] = [];
+    w.host.ensureFolder = async (p: string) => { made.push(p); };
+    b.body = "two"; w.t.noteModify(b.f, true, false);
+    w.host.app.vault.getAbstractFileByPath = () => null;
+    await sleep(120);
+    __eq([made, w.hist, credited(b)], [[], [], [false, false]], "a note that's gone: no stamp, and its old folder isn't made again");
+  }
   {
     const w = world(), b = w.add("Team/b.md", "see [[old]]");
     b.body = "see [[new]]"; w.t.noteModify(b.f, true, true); await sleep(120);
@@ -72,6 +87,19 @@ const run = async () => {
     const c = w.add("Team/c.md", "see [[old]]");
     c.body = "typed, see [[new]]"; w.t.noteModify(c.f, true, true); await sleep(160);
     __eq(credited(c), [true, true], "text changed as well as the link: an edit");
+    // 0.707.0: and with a teammate's edit waiting for its version
+    const d = w.add("Team/d.md", "see [[old]]"); w.hist.length = 0;
+    d.body = "Bob's, see [[old]]"; w.t.noteModify(d.f, false, false); await sleep(5);
+    d.body = "Bob's, see [[new]]"; w.t.noteModify(d.f, true, true); await sleep(160);
+    __eq([credited(d), w.hist], [[false, false], [null]], "only the link was mine: still his");
+    d.body = "Bob's 2, see [[new]]"; w.t.noteModify(d.f, false, false); await sleep(5);
+    d.body = "Bob's 2 and mine, see [[newer]]"; w.t.noteModify(d.f, true, true); await sleep(160);
+    __eq(credited(d), [true, true], "text typed on top, saved together with the link: mine");
+    const e = w.add("Team/e.md", "see [[old]]"); w.hist.length = 0; // its stamp is being made when the links change
+    e.body = "mine, see [[old]]"; w.t.noteModify(e.f, true, false); await sleep(5);
+    clearTimeout((w.t as any).contribTimers.get("Team/e.md")); (w.t as any).contribTimers.delete("Team/e.md");
+    e.body = "mine, see [[new]]"; w.t.noteModify(e.f, true, true); await sleep(160);
+    __eq([credited(e), w.hist], [[true, true], ["Me"]], "the edit still gets its version");
   }
   {
     const w = world(), c = w.add("Team/c.md", "one");
@@ -106,6 +134,45 @@ const run = async () => {
     __eq([credited(a), credited(b), w.hist], [[false, false], [false, false], [null, null]], "a pin, or a colour and then a pin: not my edit");
     a.body += " and mine"; w.t.noteModify(a.f, true, false); await sleep(10); w.t.noteModify(a.f, true, false, true); await sleep(120);
     __eq(credited(a), [true, true], "typed here, then pinned: mine");
+  }
+  { // 0.707.0: a colour, a due date, a tick… only say "that was us": nothing may be lost by it
+    const w = world(), a = w.add("Team/qa.md", "one");
+    a.body = "one, and Bob's"; w.t.sawPropsWrite(a.f); await sleep(160);
+    __eq([credited(a), w.hist], [[false, false], [null]], "someone's text that went back with a property: kept as a version, not mine");
+  }
+  { // 0.707.3: the same with no name set: no edit time either
+    const w = world(), a = w.add("Team/nn.md", "one"); w.host.plugin.settings.authorName = "";
+    a.body = "one, and Bob's"; w.t.sawPropsWrite(a.f); await sleep(10); w.t.handleRename("Team/nn.md", "Team/nn.md"); await sleep(150);
+    __eq([credited(a), w.hist], [[false, false], [null]], "no name: the version is kept, the note isn't written to");
+    a.body = "one, and Bob's, and mine"; w.t.noteModify(a.f, true, false); await sleep(160);
+    __eq([credited(a), w.hist], [[false, true], [null, null]], "no name: an edit made here still moves the edit time");
+    const b = w.add("Team/no.md", "one");
+    b.body = "Bob's"; w.t.sawPropsWrite(b.f); await sleep(5); b.body = "Bob's and mine"; w.t.noteModify(b.f, true, false); await sleep(160);
+    __eq(credited(b), [false, true], "no name: typed on top before the version was kept, too");
+  }
+  { // 0.707.0: two tabs on one folder, and only one of them saw the edit being made
+    const w = world(), a = w.add("Team/two.md", "one"), other = new AuthorshipTracker(w.host);
+    other.seedKnownBody("Team/two.md", "one", "2026-01-01T00:00:00Z");
+    a.body = "two"; other.sawPropsWrite(a.f); await sleep(30); w.t.noteModify(a.f, true, false); await sleep(160);
+    __eq([credited(a), w.hist], [[true, true], [null, "Me"]], "the tab that did still credits it");
+  }
+  { // 0.707.1: that version had nobody's name: it gets one
+    const files = new Map<string, string>(), adapter = { exists: async (p: string) => files.has(p), read: async (p: string) => files.get(p)!, write: async (p: string, t: string) => { files.set(p, t); }, mkdir: async () => { /* */ } };
+    const fresh = () => new NoteHistoryStore({ vault: { adapter } } as any, () => 40), me = { id: "me", name: "Me" }, names = async () => (await h.read("T", "n")).map((e) => [e.b, e.n]);
+    files.set("T", ""); let h = fresh();
+    await h.capture("T", "n", "one", null); await h.capture("T", "n", "two", null); const t = (await h.read("T", "n"))[1].t;
+    await h.sign("T", "n", "other", me); __eq(await names(), [["one", ""], ["two", ""]], "not this text: left alone");
+    h = fresh(); await h.read("T", "n"); await h.sign("T", "n", "two\n", me); __eq([await names(), (await h.read("T", "n"))[1].t], [[["one", ""], ["two", "Me"]], t], "signed, with its time");
+    await h.sign("T", "n", "two", { id: "bob", name: "Bob" }); __eq((await names())[1], ["two", "Me"], "never over another name");
+    const was = files.get("T/.stashpad/history/n.jsonl"); await h.capture("T", "n", "two", null); __eq(files.get("T/.stashpad/history/n.jsonl"), was, "seen again: nothing written");
+  }
+  { // 0.707.0: "Update links?" can wait for an answer longer than the marks last
+    const keep = RecentRenames.KEEP_MS; RecentRenames.KEEP_MS = 20;
+    const r = new RecentRenames(), hit = () => r.linkedFrom("x.md", { "x.md": { "b.md": 1 } }, {}); let answer = (): void => { /* */ };
+    r.add("a.md", "b.md", new Promise<void>((ok) => { answer = ok; })); await sleep(50); __eq(hit(), true, "still asked: kept");
+    answer(); await sleep(5); __eq(hit(), true, "answered: the links are being written"); await sleep(40); __eq(hit(), false, "then it runs out");
+    r.add("a.md", "b.md", Promise.reject(new Error("x"))); await sleep(5); __eq(hit(), true, "a failed update counts as the end"); await sleep(40); __eq(hit(), false, "too");
+    r.add("a.md", "b.md"); await sleep(40); __eq(hit(), false, "nothing to wait for: as before"); RecentRenames.KEEP_MS = keep;
   }
   {
     const h = disk(), G = () => h.at("G");

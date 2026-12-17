@@ -1,24 +1,31 @@
+import { formatTimeChip, humanizeMs, parseAdjustMinutes, parseTimeOfDay } from "./time-words";
 import type StashpadPlugin from "./main";
-import { KeptText, watchText, type KeptCopy } from "./kept-text";
+import { KeptText, leftAfterSend, watchText, type KeepTarget, type KeptCopy } from "./kept-text";
+import { changedRecur, type RecurFields } from "./bulk-due";
 import { parseDueString, isBareDateDue } from "./due-warmth";
 import { App, Modal, ItemView, WorkspaceLeaf, Platform, TFile, Menu, moment, setIcon, Setting, type SecretStorage } from "obsidian";
 import { notify } from "./notify";
 import { stripFsDetail } from "./fs-error-words";
 import { normalisePastedPath } from "./paste-path";
 import { collectDropEntries, readDroppedTree, type DroppedTree } from "./dropped-folders";
+import { trimBlock } from "./md-text";
+import { editText } from "./edit-text";
 import { splitIntoChunks, splitByDelimiter, SPLIT_MODE_LABELS, setIconSafe, type SplitMode } from "./view-helpers";
 import { parseFormatSpans, FORMAT_KINDS, type FormatSpan } from "./formatting-toolbar";
 import { buildTimePickerInto } from "./time-picker";
+import { samePerson, sameTag } from "./bulk-due";
 import { siftMatch, ROOT_ID, type ComposerDraft } from "./types";
 import { generatePassphrase, estimatePasswordStrength } from "./passphrase";
 import { pasteBackVerdict } from "./secure-folder-rules";
 import { newId, readId } from "./id-service";
 import { collectMarkdown } from "./tree-index";
-import { REPEAT_MODES, parseRepeatMode, parseWeekdayList, withWeekdays, parseMonthDayList, withMonthDays, monthDayLabel, WEEKDAY_SHORT, WEEKDAY_INITIAL, parseRecurrence, parseDuration } from "./recurrence";
+import { REPEAT_MODES, parseRepeatMode, parseWeekdayList, withWeekdays, parseMonthDayList, withMonthDays, monthDayLabel, WEEKDAY_SHORT, WEEKDAY_INITIAL, parseRecurrence, parseDuration, parseFailAfter, failGraceMs } from "./recurrence";
+import { describeChildRule, formatChildRule, parseChildRule, type ChildRule } from "./repeat-children-rules";
 import { ComposerAutocomplete } from "./composer-autocomplete";
 import { parseNaturalDate, naturalDatePhrases, type NaturalDate } from "./natural-date";
 import { TOOLBAR_PLATFORM_LABELS, readToolbarPlatform, renderFormattingToolbar, wrapSelection } from "./formatting-toolbar";
 import { visibleDrafts } from "./drafts";
+import { lockedDrafts } from "./sealed-drafts";
 import {
   normalizeForMatch, prepareDraft, prepareNote, compareDraftToNote, compareMatches, wordDiff,
   STRONG_MATCH_KINDS, VERIFIED_MATCH_KINDS, MATCH_KIND_LABEL, type PreparedNote, type DraftMatch,
@@ -26,7 +33,8 @@ import {
 import { IconSuggest } from "./icon-suggest";
 import { vaultTagEntries } from "./input-suggest";
 import { siftRank } from "./suggest-match";
-import { lineDiff } from "./note-history";
+import { diffToShow, lineDiff } from "./note-history";
+import { versionBody } from "./vault-versions";
 import { parseDelimited, snippetsFromRows, mergeSnippets, findTriggerCollision } from "./snippets";
 import { isImageExt, fileKindFor } from "./file-kinds";
 import { readClipboardText } from "./cross-vault-clipboard";
@@ -44,19 +52,25 @@ export interface DuePickResult {
    *  value. False = `iso` is only the date the picker opened with. */
   dueTouched?: boolean;
   assignees: AssigneeRef[];
+  /** 0.696.0: people and tags only some of the notes had, to take off all of them. */
+  assigneesOff?: AssigneeRef[];
+  tagsOff?: string[];
   /** 0.276.0: tags to write to the note (`tags:` frontmatter). undefined =
    *  the picker didn't show the tags section, so the caller must not touch tags. */
   tags?: string[];
   /** 0.140.0: recurrence + reminder rules (empty string = clear the field).
-   *  Present only when the picker showed the "Repeat & reminders" section. */
+   *  0.665.2: only those changed here; absent = leave the note's own. */
   repeat?: string;
   repeatMode?: string;
   autoDoneAfter?: string;
   remindEvery?: string;
   /** 0.305.0: auto-fail — mark the task complete AND tag it "failed" if it's
-   *  still open past the due date. Present only when the picker showed the
-   *  recurrence section. */
+   *  still open past the due date. Present only when changed here. */
   failIfOverdue?: boolean;
+  /** 0.687.0: see parseFailAfter. */
+  failAfter?: string;
+  /** 0.687.1: see parseChildRule. */
+  repeatChildren?: string;
   /** 0.327.0: note color (hex) to apply, or null to clear. undefined = the
    *  picker didn't show the color section, so the caller must not touch color. */
   color?: string | null;
@@ -73,10 +87,17 @@ export interface DuePickerOptions {
   currentRemindEvery?: string;
   /** 0.305.0: pre-fill the auto-fail toggle. */
   currentFailIfOverdue?: boolean;
+  /** 0.687.0: how long after the deadline it fails ("6h", "25%"). */
+  currentFailAfter?: string;
+  /** 0.687.1: what the notes under it do when it repeats (repeat-children-rules). */
+  currentRepeatChildren?: string;
   /** Known authors to offer in the assignee picker (from the registry). */
   knownAuthors?: AssigneeRef[];
   /** Assignees already on the note, to pre-fill the chips. */
   currentAssignees?: AssigneeRef[];
+  /** 0.696.0: several notes: the people and tags only some of them have. */
+  someAssignees?: AssigneeRef[];
+  someTags?: string[];
   /** 0.276.0: show a Tags section. `currentTags` pre-fills the note's tags;
    *  `tagChips` are quick one-tap chips (from settings); `tagSuggestions` feed
    *  the type-to-add autocomplete. Section shown when any of these is provided. */
@@ -88,6 +109,7 @@ export interface DuePickerOptions {
    *  pre-selects the active swatch; `customPalette` appends the user's saved
    *  custom colors after the defaults. Section shown only when showColor is on. */
   showColor?: boolean;
+  /** undefined = the notes have different colors, so none is marked and each keeps its own. */
   currentColor?: string | null;
   customPalette?: string[];
   /** Modal title. Defaults to "Set due date". The "Assign to" command
@@ -108,52 +130,17 @@ export interface DuePickerOptions {
 /** 0.547.0: fallback time-of-day chips. Mirrors DEFAULT_SETTINGS.dueTimePresets. */
 export const DEFAULT_TIME_PRESETS = ["09:00", "12:00", "15:00", "17:00"];
 
-/** 0.547.0: parse a time of day typed in settings ("9am", "3:30 pm", "17:00",
- *  "9") into "HH:mm" (24h). Null when it isn't a real time. */
-export function parseTimeOfDay(raw: string): string | null {
-  const m = /^\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm|a|p)?\s*$/i.exec(raw);
-  if (!m) return null;
-  let h = parseInt(m[1], 10);
-  const mi = m[2] ? parseInt(m[2], 10) : 0;
-  const ap = m[3]?.toLowerCase()[0];
-  if (mi > 59) return null;
-  if (ap) {
-    if (h < 1 || h > 12) return null;
-    if (ap === "a" && h === 12) h = 0;
-    else if (ap === "p" && h !== 12) h += 12;
-  } else if (h > 23) return null;
-  return `${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}`;
-}
-
-/** 0.547.0: "15:30" → "3:30pm", "09:00" → "9am" — the compact chip label. */
-export function formatTimeChip(hhmm: string): string {
-  const [h, mi] = hhmm.split(":").map((n) => parseInt(n, 10));
-  const ap = h >= 12 ? "pm" : "am";
-  const h12 = h % 12 === 0 ? 12 : h % 12;
-  return mi ? `${h12}:${String(mi).padStart(2, "0")}${ap}` : `${h12}${ap}`;
-}
-
 /** 0.155.0: fallback quick-adjust presets. Mirrors DEFAULT_SETTINGS.dueQuickAdjusts.
  *  Used when a caller passes no `quickAdjusts` so the +/- row shows from EVERY
  *  entry point (the row used to silently vanish when a call site — e.g. Assign —
  *  forgot to pass the option). A caller can still explicitly pass `[]` to hide it. */
 export const DEFAULT_QUICK_ADJUSTS = ["5m", "15m", "30m", "1h", "1d", "1w"];
 
-/** 0.125.1: parse a compact duration token ("5m", "15m", "1h", "2d", "1w") into
- *  minutes. Returns null when unparseable so callers can skip bad presets. */
-export function parseAdjustMinutes(raw: string): number | null {
-  const m = /^\s*(\d+)\s*(m|h|d|w)\s*$/i.exec(raw);
-  if (!m) return null;
-  const n = parseInt(m[1], 10);
-  if (!Number.isFinite(n) || n <= 0) return null;
-  const unit = { m: 1, h: 60, d: 1440, w: 10080 }[m[2].toLowerCase()] ?? 1;
-  return n * unit;
-}
 import { NotificationFullModal, renderInlineMarkup, toastLimits } from "./notifications";
 import { shortenForToast } from "./notification-text";
 import type { NotificationCategory, NotificationRecord, NotificationService } from "./notifications";
-import { clipboardToMarkdownTable } from "./excel-paste";
-import { richClipboardToMarkdown } from "./rich-paste";
+import { pastedFiles } from "./clipboard-kind";
+import { pasteTextInto } from "./rich-paste";
 import { titleFromBasename } from "./slug-service";
 import { isConflictCopy } from "./conflict-copy";
 // Obsidian types `moment` as the namespace (not callable); a callable view.
@@ -612,10 +599,11 @@ export interface WorkbenchReplyTarget { id: string; title: string; path: string 
 export interface WorkbenchCallbacks {
   /** Phase 2 (l) round 3, 0.653.2: resolving to `false` = the split was
    *  refused (the note changed since the window opened), so the window stays
-   *  open and keeps what was typed in it. Anything else closes it. */
-  onSplitAtLine: (firstLineOfSecondPart: number, nest: boolean) => void | boolean | Promise<void | boolean>;
-  onSplitAtChar: (text: string, charIndex: number, nest: boolean) => void | boolean | Promise<void | boolean>;
-  onSplitMany: (parts: string[], nest: boolean) => void | boolean | Promise<void | boolean>;
+   *  open and keeps what was typed in it. Anything else closes it.
+   *  `reply`: as for onSave (0.664.5). */
+  onSplitAtLine: (firstLineOfSecondPart: number, nest: boolean, reply?: WorkbenchReplyTarget | null) => void | boolean | Promise<void | boolean>;
+  onSplitAtChar: (text: string, charIndex: number, nest: boolean, reply?: WorkbenchReplyTarget | null) => void | boolean | Promise<void | boolean>;
+  onSplitMany: (parts: string[], nest: boolean, reply?: WorkbenchReplyTarget | null) => void | boolean | Promise<void | boolean>;
   /** 0.170.0: Edit surface — write the edited body back to the note.
    *  0.317.1: `reply` is the surface's pending reply-link change (see
    *  WorkbenchState.pendingReply); the host writes it AFTER a successful body
@@ -625,6 +613,9 @@ export interface WorkbenchCallbacks {
    *  short, an empty body, the note is gone): the window stays open with what
    *  was typed in it. Anything else closes it. */
   onSave: (text: string, reply?: WorkbenchReplyTarget | null) => void | boolean | Promise<void | boolean>;
+  /** 0.656.6 (review lows L240): text typed while a save or split was running
+   *  (only what was typed then): kept as a plain draft of the note's folder. */
+  keepTypedDuring?: (text: string) => void | Promise<void>;
   /** 0.170.1: open the note in a full Obsidian markdown tab (leaves the modal). */
   onOpenExternal?: () => void;
   /** Dismiss the host WITHOUT committing (Cancel / Esc). */
@@ -640,7 +631,7 @@ export interface WorkbenchCallbacks {
    *  the tab ×, quitting) with unsaved text — keep it (as a draft) instead of
    *  dropping it. Absent: the old after-the-fact warning. 0.653.57: also while
    *  it's open (`copy.quiet`), into the same draft each time (`copy.id`). */
-  keepOnClose?: (text: string, copy?: KeptCopy) => void | Promise<void>;
+  keepOnClose?: (text: string, copy?: KeptCopy, reply?: WorkbenchReplyTarget | null) => void | Promise<void>;
   /** 0.653.57: the text was saved or discarded: that draft goes. */
   dropKept?: (id: string, text: string) => void;
   /** 0.185.0: import a pasted/dropped file as an attachment and return its
@@ -686,11 +677,65 @@ export class NoteWorkbench {
   async keepText(quiet: boolean): Promise<void> {
     const text = this.currentText();
     if (!this.isDirty() || !text.trim()) { this.dropKept(); return; }
-    await this.kept.save(text, quiet, this.cb);
+    // 0.673.2: closed while it's being written: `write` decides when that's over.
+    if (!quiet && this.writing) this.closedText = text;
+    await this.kept.save(text, quiet || this.writing, this.keepTo());
+  }
+  /** 0.677.0 (review lows): with the reply picked here and not saved yet. */
+  private keepTo(): KeepTarget {
+    const keep = this.cb.keepOnClose, reply = this.pendingReply;
+    return { keepOnClose: keep && ((text, copy) => keep(text, copy, reply)), dropKept: this.cb.dropKept, along: reply };
+  }
+  /** 0.673.2 (review lows): a save or split is running; the window's text when
+   *  its tab was closed meanwhile; and what has been written already. */
+  private writing = false;
+  private closedText: string | null = null;
+  private saved: string | null = null;
+  /** Run the save or split of `before`. True: done, the window can close. False:
+   *  refused, or the window closed meanwhile: then a save that worked keeps only
+   *  what was typed since (the tab's close kept all of it, as a second draft),
+   *  and one that failed keeps all of it. */
+  private async write(before: string, go: () => void | boolean | Promise<void | boolean>): Promise<boolean> {
+    const settled = this.kept.hold();
+    this.writing = true;
+    let ok = false, closed: string | null = null;
+    try { ok = (await go()) !== false; }
+    finally {
+      this.writing = false;
+      closed = this.closedText;
+      this.closedText = null;
+      settled();
+      if (closed !== null && !ok) await this.kept.save(closed, false, this.keepTo());
+      else if (closed !== null) { this.dropKept(); await this.keepTyped(before, closed); }
+    }
+    if (!ok || closed !== null || this.destroyed) return false; // closing: `destroy` may come later than this
+    await this.keepTypedDuring(before);
+    return !this.destroyed;
   }
   keeps(id: string): boolean { return this.kept.has(id); }
   letGo(): void { this.kept.letGo(); }
   private dropKept(): void { this.kept.drop(this.cb); }
+  /** 0.656.6 (review lows L240): a save or split took `before`; text typed
+   *  while it ran would go when the window then closes. Keep it as a draft
+   *  (loudly, so it's said), and let that copy go so closing doesn't drop it. */
+  private async keepTypedDuring(before: string): Promise<void> {
+    // Again for what's typed while that is being kept. A discard meant it.
+    for (let was = before; !this.destroyed; ) {
+      const now = this.saved = this.currentText();
+      if (now === was) return;
+      await this.keepTyped(was, now);
+      was = now;
+    }
+  }
+  private async keepTyped(before: string, now: string): Promise<void> {
+    if (now === before || !now.trim() || !this.cb.keepTypedDuring) return;
+    // Only what was typed then: the rest was just saved or split. (An edit of
+    // the saved text itself is kept whole: what changed can't be told apart.)
+    const typed = now.startsWith(before) ? leftAfterSend(before, now) : now;
+    if (!typed.trim()) return;
+    // The write already succeeded, so the window closes either way; say so.
+    try { await this.cb.keepTypedDuring(typed); } catch (e) { console.error("Stashpad: couldn't keep text typed during a save", e); notify("Stashpad couldn't keep what you typed while the note was saving. Copy it before closing next time."); }
+  }
   private lines: string[];
   private lineCursorIdx: number;
   /** 0.509.0: the full set of line-split markers (see WorkbenchState.splitLines).
@@ -725,9 +770,12 @@ export class NoteWorkbench {
     init: Partial<WorkbenchState>,
     private cb: WorkbenchCallbacks,
   ) {
+    // A text box has only plain line breaks: a note saved on Windows counted as
+    // edited the moment it was opened (0.671.0, review lows L233).
+    this.body = body = body.replace(/\r\n?/g, "\n");
     this.cursorText = init.cursorText ?? body;
     this.collapsed = { orig: Platform.isMobile, changes: Platform.isMobile, edit: false };
-    this.lines = body.replace(/\r\n/g, "\n").split("\n");
+    this.lines = body.split("\n");
     this.lineCursorIdx = init.lineCursorIdx ?? Math.max(1, Math.min(this.lines.length - 1, Math.floor(this.lines.length / 2)));
     // 0.509.0: seed the multi-marker set from a popped-out state if present, else
     // the single default divider. Only meaningful when there are ≥2 lines (the
@@ -753,6 +801,10 @@ export class NoteWorkbench {
     this.host.addEventListener("keydown", (e) => this.onTabKey(e));
     this.render();
     this.unwatch = watchText(this, this.host);
+    // 0.691.2 (review lows): opened with unsaved text (popped out of the composer
+    // or of the window): its copy went with those, and nothing held it until the
+    // next keystroke.
+    if (this.isDirty()) void this.keepText(true);
   }
 
   private visibleFocusables(): HTMLElement[] {
@@ -862,80 +914,24 @@ export class NoteWorkbench {
       host.insertBefore(bar, anchor);
     }
 
-    const imp = this.cb.onImportFile;
-    if (!imp) return; // no import hook (e.g. new-note composer path) → autocomplete only
-    // Insert imported attachment link(s) at the caret (not appended — this is an
-    // editor, the cursor is meaningful), then fire `input` so fit()/diff resync.
-    const insertLinks = async (files: File[]): Promise<void> => {
-      let chunk = "";
-      for (const f of files) {
-        const link = await imp(f);
-        if (link) chunk += (chunk ? "\n" : "") + link;
-      }
-      if (!chunk) return;
-      const start = ta.selectionStart, end = ta.selectionEnd;
-      const before = ta.value.slice(0, start), after = ta.value.slice(end);
-      const sep = before && !before.endsWith("\n") ? "\n" : "";
-      const inserted = sep + chunk + "\n";
-      ta.value = before + inserted + after;
-      this.cursorText = ta.value;
-      const caret = before.length + inserted.length;
-      ta.setSelectionRange(caret, caret);
-      ta.dispatchEvent(new Event("input"));
-      ta.focus();
-    };
+    if (!this.cb.onImportFile) return; // no import hook (e.g. new-note composer path) → autocomplete only
     ta.addEventListener("paste", (e) => {
       const data = e.clipboardData;
       if (!data) return;
-      // Spreadsheet paste (Excel/Sheets/Numbers/LibreOffice) carries a rendered
-      // image alongside the data; the file branch below would import that image
-      // and drop the table. Convert the HTML <table>/TSV to Markdown at the caret
-      // instead. (Shared with the composer — see excel-paste.ts.)
-      const table = clipboardToMarkdownTable(data);
-      if (table) {
+      // Copied cells go in as a table and formatted text as Markdown, before the
+      // files: both can carry a picture of themselves. Same as the composer (view.ts).
+      if (pasteTextInto(ta, data, this.app)) {
         e.preventDefault();
         e.stopPropagation();
-        const start = ta.selectionStart ?? ta.value.length;
-        const end = ta.selectionEnd ?? ta.value.length;
-        const insert = table + "\n";
-        ta.value = ta.value.slice(0, start) + insert + ta.value.slice(end);
         this.cursorText = ta.value;
-        const caret = start + insert.length;
-        try { ta.setSelectionRange(caret, caret); } catch { /* detached */ }
-        ta.dispatchEvent(new Event("input"));
         ta.focus();
         return;
       }
-      const out: File[] = [];
-      for (const f of Array.from(data.files ?? [])) out.push(f);
-      if (out.length === 0) {
-        for (const it of Array.from(data.items ?? [])) {
-          if (it.kind === "file") { const f = it.getAsFile(); if (f) out.push(f); }
-        }
-      }
-      if (out.length === 0) {
-        // No files/images: rich text from a chat, web page, or document —
-        // convert the HTML clipboard flavor to Markdown at the caret so
-        // formatting survives. null → let the native plain-text paste run.
-        // Kept in sync with the composer handler (view.ts). 0.497.0
-        const md = richClipboardToMarkdown(data);
-        if (md) {
-          e.preventDefault();
-          e.stopPropagation();
-          const start = ta.selectionStart ?? ta.value.length;
-          const end = ta.selectionEnd ?? ta.value.length;
-          ta.value = ta.value.slice(0, start) + md + ta.value.slice(end);
-          this.cursorText = ta.value;
-          const caret = start + md.length;
-          try { ta.setSelectionRange(caret, caret); } catch { /* detached */ }
-          ta.dispatchEvent(new Event("input"));
-          ta.focus();
-        }
-        return; // handled as markdown, or let plain text through natively
-      }
+      const out = pastedFiles(data);
+      if (out.length === 0) return; // let plain text through natively
       e.preventDefault();
       e.stopPropagation();
-      void insertLinks(out);
+      void this.importFilesInto(ta, out);
     });
     ta.addEventListener("dragover", (e) => {
       if (!e.dataTransfer || !Array.from(e.dataTransfer.types).includes("Files")) return;
@@ -948,7 +944,7 @@ export class NoteWorkbench {
       if (files.length === 0) return;
       e.preventDefault();
       e.stopPropagation();
-      void insertLinks(files);
+      void this.importFilesInto(ta, files);
     });
   }
 
@@ -1039,9 +1035,12 @@ export class NoteWorkbench {
 
   private lineNumberCleanups: Array<() => void> = [];
 
+  /** The window closed (also a discard): nothing more is kept or inserted. */
+  private destroyed = false;
   destroy(): void {
+    this.destroyed = true;
     this.unwatch();
-    this.dropKept();
+    if (this.closedText === null) this.dropKept(); // else `write` settles it
     this.autocomplete?.detach();
     this.autocomplete = null;
     for (const off of this.lineNumberCleanups) { try { off(); } catch { /* ignore */ } }
@@ -1058,6 +1057,7 @@ export class NoteWorkbench {
     if (this.committing) return;
     this.committing = true;
     try {
+      if (this.importing.size && !(await this.importsIn())) return;
       if (this.surface === "edit") { await this.saveEdit(); return; }
       if (this.mode === "line") await this.commitLine();
       else if (this.mode === "cursor") await this.commitCursor();
@@ -1069,10 +1069,10 @@ export class NoteWorkbench {
   }
 
   private async commitCustom(): Promise<void> {
-    const chunks = splitByDelimiter(this.splitText(), this.customDelimiter, this.customRemove);
+    const before = this.splitText();
+    const chunks = splitByDelimiter(before, this.customDelimiter, this.customRemove);
     if (chunks.length < 2) { notify("That delimiter wouldn't split this note into more than one part."); return; }
-    if ((await this.cb.onSplitMany(chunks, this.nest)) === false) return;
-    this.cb.onDone();
+    if (await this.write(before, () => this.cb.onSplitMany(chunks, this.nest, this.pendingReply))) this.cb.onDone();
   }
 
   /** Phase 2 (m) round 1, 0.653.8: the text the split modes split: the text
@@ -1103,14 +1103,15 @@ export class NoteWorkbench {
     if (!ta) return;
     // 0.653.8: a refused save used to close the window anyway (without the
     // unsaved-changes prompt), so the typed text was gone.
-    if ((await this.cb.onSave(ta.value, this.pendingReply)) === false) return;
-    this.cb.onDone();
+    const before = ta.value;
+    if (await this.write(before, () => this.cb.onSave(before, this.pendingReply))) this.cb.onDone();
   }
 
   /** 0.170.5: the current text differs from the note's original body → unsaved.
    *  0.317.1: a pending reply-link change counts too. */
   isDirty(): boolean {
-    return (this.cursorTextarea?.value ?? this.cursorText) !== this.body || this.pendingReply !== undefined;
+    if (this.saved !== null) return this.currentText() !== this.saved; // 0.673.2: written already, its reply too
+    return this.currentText() !== this.body || this.pendingReply !== undefined;
   }
   /** 0.653.23: the text as typed (for keep-on-close). */
   currentText(): string { return this.cursorTextarea?.value ?? this.cursorText; }
@@ -1149,7 +1150,7 @@ export class NoteWorkbench {
 
   /** 0.509.0: the body carved into segments by the current markers. Each segment
    *  is the run of lines between two adjacent markers (0 and lines.length cap the
-   *  ends); trimmed, empties dropped. */
+   *  ends); blank lines around it and empties dropped. */
   private lineSegments(): string[] {
     const cuts = [...this.splitLines]
       .filter((n) => n >= 1 && n <= this.lines.length - 1)
@@ -1157,7 +1158,7 @@ export class NoteWorkbench {
     const bounds = [0, ...cuts, this.lines.length];
     const segs: string[] = [];
     for (let i = 0; i < bounds.length - 1; i++) {
-      segs.push(this.lines.slice(bounds[i], bounds[i + 1]).join("\n").replace(/^\s+|\s+$/g, ""));
+      segs.push(trimBlock(this.lines.slice(bounds[i], bounds[i + 1]).join("\n")));
     }
     return segs.filter((s) => s.trim().length > 0);
   }
@@ -1168,8 +1169,8 @@ export class NoteWorkbench {
     this.syncLinesToText();
     const segs = this.lineSegments();
     if (segs.length < 2) { notify("Mark at least one split line to divide the note."); return; }
-    if ((await this.cb.onSplitMany(segs, this.nest)) === false) return;
-    this.cb.onDone();
+    const before = this.currentText();
+    if (await this.write(before, () => this.cb.onSplitMany(segs, this.nest, this.pendingReply))) this.cb.onDone();
   }
 
   private async commitCursor(): Promise<void> {
@@ -1181,15 +1182,15 @@ export class NoteWorkbench {
       return;
     }
     // 0.168.0: split the CURRENT (possibly edited) textarea content at the cursor.
-    if ((await this.cb.onSplitAtChar(ta.value, ch, this.nest)) === false) return;
-    this.cb.onDone();
+    const before = ta.value;
+    if (await this.write(before, () => this.cb.onSplitAtChar(before, ch, this.nest, this.pendingReply))) this.cb.onDone();
   }
 
   private async commitPreset(): Promise<void> {
-    const chunks = splitIntoChunks(this.splitText(), this.presetMode);
+    const before = this.splitText();
+    const chunks = splitIntoChunks(before, this.presetMode);
     if (chunks.length < 2) { notify("That delimiter wouldn't split this note."); return; }
-    if ((await this.cb.onSplitMany(chunks, this.nest)) === false) return;
-    this.cb.onDone();
+    if (await this.write(before, () => this.cb.onSplitMany(chunks, this.nest, this.pendingReply))) this.cb.onDone();
   }
 
   private render(): void {
@@ -1247,7 +1248,13 @@ export class NoteWorkbench {
     setIcon(pop.createSpan({ cls: "stashpad-split-popout-icon" }), "maximize-2");
     this.actionLabel(pop, "Open in a tab", "Open in a full tab");
     pop.onmousedown = (e) => e.preventDefault();
-    pop.onclick = () => this.cb.popOut!(this.getState());
+    pop.onclick = () => { void this.popOutNow(); };
+  }
+  private async popOutNow(): Promise<void> {
+    if (this.committing) return;
+    this.committing = true;
+    try { if (!this.importing.size || await this.importsIn()) this.cb.popOut!(this.getState()); }
+    finally { this.committing = false; }
   }
 
   /** 0.201.2: leave for Obsidian's editor, SAVING first. The old flow opened
@@ -1255,13 +1262,17 @@ export class NoteWorkbench {
    *  prompt appeared over an already-opened (stale) tab. Now: unsaved edits
    *  are written silently, then the up-to-date note opens; no prompt. */
   async openExternalSaving(): Promise<void> {
-    if (!this.cb.onOpenExternal) return;
-    if (this.isDirty()) {
-      let saved: void | boolean;
-      try { saved = await this.cb.onSave(this.cursorTextarea?.value ?? this.cursorText, this.pendingReply); }
-      catch (e) { console.warn("[Stashpad] save-before-open failed", e); notify("Couldn't save the edits — not opening. See console."); return; }
-      if (saved === false) return;   // 0.653.8: refused: stay, with the typed text
-    }
+    if (!this.cb.onOpenExternal || this.committing) return; // 0.673.2: not while a save runs, nor the other way round
+    this.committing = true;
+    try {
+      if (this.importing.size && !(await this.importsIn())) return;
+      if (this.isDirty()) {
+        const before = this.currentText();
+        // 0.653.8: refused: stay, with the typed text. 0.656.6: typed while it saved: kept.
+        if (!(await this.write(before, () => this.cb.onSave(before, this.pendingReply)))) return;
+      }
+    } catch (e) { console.warn("[Stashpad] save-before-open failed", e); notify("Couldn't save the edits — not opening. See console."); return; }
+    finally { this.committing = false; }
     this.cb.onOpenExternal();
     this.cb.onDone(); // committing close — the dirty guard must not fire
   }
@@ -1276,26 +1287,54 @@ export class NoteWorkbench {
     b.onclick = () => { void this.openExternalSaving(); };
   }
 
-  /** 0.450.0: import files as attachments and insert their ![[links]] at the
-   *  caret of the edit textarea — the same import hook (onImportFile) that drag &
-   *  drop and paste already use, exposed as a button so there's no dead-end. */
-  private async importAttachFilesAtCaret(files: File[]): Promise<void> {
+  /** Files being imported for this window, whose links aren't in the text yet. */
+  private importing = new Set<Promise<void>>();
+  /** Import files as attachments and insert their ![[links]] at the caret (this
+   *  is an editor: the caret is meaningful): paste, drag and drop, and the Attach
+   *  button. 0.691.2 (review lows): one way for all three, and a save, split, pop
+   *  out or "Obsidian editor" waits for it (importsIn). */
+  private async importFilesInto(ta: HTMLTextAreaElement | null, files: File[]): Promise<void> {
     const imp = this.cb.onImportFile;
-    const ta = this.cursorTextarea;
     if (!imp || !ta || files.length === 0) return;
-    let chunk = "";
-    for (const f of files) { const link = await imp(f); if (link) chunk += (chunk ? "\n" : "") + link; }
-    if (!chunk) return;
-    const start = ta.selectionStart, end = ta.selectionEnd;
-    const before = ta.value.slice(0, start), after = ta.value.slice(end);
-    const sep = before && !before.endsWith("\n") ? "\n" : "";
+    const run = (async (): Promise<void> => {
+      let chunk = "";
+      for (const f of files) {
+        let link: string | null = null;
+        try { link = await imp(f); } catch (e) { console.error("[Stashpad] attaching a file failed", e); notify(`Couldn't attach “${f.name}”.`); }
+        if (link) chunk += (chunk ? "\n" : "") + link;
+      }
+      if (chunk) this.insertImported(ta, chunk);
+    })();
+    this.importing.add(run);
+    try { await run; } finally { this.importing.delete(run); }
+  }
+  /** Wait for the files still being attached. False: the window closed meanwhile.
+   *  A save that didn't wait left the link out of the note, and the file unlinked. */
+  private async importsIn(): Promise<boolean> {
+    notify("This goes on as soon as the attached file is in.");
+    while (this.importing.size) await Promise.allSettled([...this.importing]);
+    return !this.destroyed;
+  }
+
+  /** Insert imported attachment links once the import finished. 0.656.6
+   *  (review lows L212): an Edit/Split switch during the import rebuilt the
+   *  editor; writing into the old one (then cursorText from it) replaced what
+   *  was typed in the new one. So: the editor on screen now, at its caret, or
+   *  at the end when it was rebuilt (its caret isn't where the files went). */
+  private insertImported(startedIn: HTMLTextAreaElement, chunk: string): void {
+    if (this.destroyed) {
+      notify("The window closed before the attached file was in. The file was saved, but no note links to it.", 8000);
+      return;
+    }
+    const into = this.cursorTextarea;
+    if (!into) { this.cursorText = this.cursorText + (this.cursorText && !this.cursorText.endsWith("\n") ? "\n" : "") + chunk + "\n"; return; }
+    const rebuilt = into !== startedIn;
+    const start = rebuilt ? into.value.length : into.selectionStart, end = rebuilt ? into.value.length : into.selectionEnd;
+    const sep = start > 0 && into.value[start - 1] !== "\n" ? "\n" : "";
     const inserted = sep + chunk + "\n";
-    ta.value = before + inserted + after;
-    this.cursorText = ta.value;
-    const caret = before.length + inserted.length;
-    ta.setSelectionRange(caret, caret);
-    ta.dispatchEvent(new Event("input"));
-    ta.focus();
+    editText(into, start, end, inserted, start + inserted.length);
+    this.cursorText = into.value;
+    into.focus();
   }
 
   /** 0.450.0: the Attach (paperclip) button on the edit surface — opens a native
@@ -1316,7 +1355,7 @@ export class NoteWorkbench {
       input.onchange = () => {
         const picked = Array.from(input.files ?? []);
         input.remove();
-        if (picked.length) void this.importAttachFilesAtCaret(picked);
+        if (picked.length) void this.importFilesInto(this.cursorTextarea, picked);
       };
       doc.body.appendChild(input);
       input.click();
@@ -1510,10 +1549,9 @@ export class NoteWorkbench {
     const form = forms[this.caseCycleIndex % forms.length];
     this.caseCycleIndex += 1;
     const out = applyCase(seg, form);
-    ta.value = ta.value.slice(0, start) + out + ta.value.slice(end);
-    ta.setSelectionRange(start, start + out.length);
+    ta.focus();
+    editText(ta, start, end, out, start, start + out.length); // its input event refreshes diff + count
     this.cursorText = ta.value;
-    ta.dispatchEvent(new Event("input")); // refresh diff + count
     after();
     ta.focus();
   }
@@ -1980,6 +2018,7 @@ export class NoteWorkbenchModal extends Modal {
       onOpenExternal: this.cbs.onOpenExternal,
       onImportFile: this.cbs.onImportFile,
       keepOnClose: this.cbs.keepOnClose,
+      keepTypedDuring: this.cbs.keepTypedDuring,
       dropKept: this.cbs.dropKept,
       reply: this.cbs.reply,
       color: this.cbs.color,
@@ -2054,7 +2093,7 @@ export class NoteWorkbenchView extends ItemView {
   private expiredGrace: number | null = null;
   private title = "Note";
   private viewIcon = "pencil-line";
-  constructor(leaf: WorkspaceLeaf) { super(leaf); }
+  constructor(leaf: WorkspaceLeaf, private drafts: { count: () => number; open: () => void }) { super(leaf); }
   getViewType(): string { return WORKBENCH_VIEW_TYPE; }
   getDisplayText(): string { return this.title; }
   getIcon(): string { return this.viewIcon; }
@@ -2099,6 +2138,7 @@ export class NoteWorkbenchView extends ItemView {
       onOpenExternal: this.ctx.cbs.onOpenExternal,
       onImportFile: this.ctx.cbs.onImportFile,
       keepOnClose: this.ctx.cbs.keepOnClose,
+      keepTypedDuring: this.ctx.cbs.keepTypedDuring,
       dropKept: this.ctx.cbs.dropKept,
       reply: this.ctx.cbs.reply,
       color: this.ctx.cbs.color,
@@ -2113,7 +2153,7 @@ export class NoteWorkbenchView extends ItemView {
       const mod = e.metaKey || e.ctrlKey;
       // Mod+Shift+E → open the note in Obsidian's editor. Checked BEFORE Mod+E
       // (a plain-letter check also fires on its shifted form — the shifted-key trap).
-      if (mod && e.shiftKey && (e.key === "e" || e.key === "E")) { e.preventDefault(); this.ctx?.cbs.onOpenExternal?.(); void this.guardedDetach(); }
+      if (mod && e.shiftKey && (e.key === "e" || e.key === "E")) { e.preventDefault(); void this.ui?.openExternalSaving(); } // 0.664.5 (review lows L163): saves first, like the window
       else if (mod && e.key === "Enter") { e.preventDefault(); void this.ui?.commit(); }
       else if (mod && !e.shiftKey && (e.key === "e" || e.key === "E")) { e.preventDefault(); this.ui?.setSurface("edit"); }
       else if (mod && (e.key === "s" || e.key === "S")) { e.preventDefault(); this.ui?.setSurface("split"); }
@@ -2124,14 +2164,21 @@ export class NoteWorkbenchView extends ItemView {
 
   /** Orphaned restored tab — can't be revived; auto-close it. */
   private renderExpired(): void {
-    this.setHeader("Expired", "clock");
-    this.startClosePanel("This session has expired.", "It can't be restored — closing this tab…", false);
+    this.setHeader("Closed editor", "clock");
+    // 0.697.0 (review lows): what was typed here and not saved went to Drafts on
+    // quit (kept-text.ts), and nothing said so. Which draft was this tab's isn't
+    // known any more, nor whether there is one (a secure folder keeps none).
+    const drafts = this.drafts.count() > 0;
+    this.startClosePanel("This editor can't come back after a restart.",
+      drafts ? "If you had typed something and not saved it, look for it in Drafts." : "Open the note again to edit it.",
+      false, drafts ? { label: "Open Drafts", run: this.drafts.open } : undefined);
   }
 
   /** Shared close panel: a title + a live countdown that auto-closes, plus Close
    *  now / Keep tab open. `refocus` returns to the previous tab (done) vs just
-   *  closing (expired orphan). */
-  private startClosePanel(titleText: string, subText: string | null, refocus: boolean): void {
+   *  closing (expired orphan). `also`: a button for something to do first; there's
+   *  more time to read then. */
+  private startClosePanel(titleText: string, subText: string | null, refocus: boolean, also?: { label: string; run: () => void }): void {
     const c = this.contentEl;
     c.empty();
     this.ui?.destroy();
@@ -2141,10 +2188,11 @@ export class NoteWorkbenchView extends ItemView {
     if (subText) box.createDiv({ cls: "stashpad-split-countdown", text: subText });
     const count = box.createDiv({ cls: "stashpad-split-countdown" });
     const btns = box.createDiv({ cls: "stashpad-split-done-btns" });
-    const closeNow = btns.createEl("button", { cls: "mod-cta", text: "Close now" });
+    const alsoBtn = also && btns.createEl("button", { cls: "mod-cta", text: also.label });
+    const closeNow = btns.createEl("button", { cls: also ? "" : "mod-cta", text: "Close now" });
     const keep = btns.createEl("button", { text: "Keep tab open" });
 
-    let n = 4;
+    let n = also ? 20 : 4;
     const paint = (): void => count.setText(`Closing this tab in ${n}…`);
     const stop = (): void => {
       if (this.autoCloseTimer != null) { window.clearInterval(this.autoCloseTimer); this.autoCloseTimer = null; }
@@ -2153,6 +2201,7 @@ export class NoteWorkbenchView extends ItemView {
     paint();
     this.autoCloseTimer = window.setInterval(() => { n -= 1; if (n <= 0) close(); else paint(); }, 1000);
     closeNow.onclick = close;
+    if (alsoBtn) alsoBtn.onclick = () => { close(); also.run(); };
     keep.onclick = () => { stop(); count.setText("Close this tab whenever you're ready."); keep.remove(); closeNow.setText("Close tab"); };
   }
 
@@ -2689,8 +2738,9 @@ export interface EncryptionPromptOpts {
   /** Probe whether Argon2id runs here, to name the suite. */
   kdfProbe?: () => Promise<boolean>;
   /** Do the crypto. Return an error string → show in modal + keep open for retry;
-   *  return null → success, close the modal. */
-  onSubmit: (vals: { current?: string; next?: string; remember: boolean; alt?: boolean; saved?: "replace" | "keep" | "forget" }) => Promise<string | null>;
+   *  return null → success, close the modal. 0.708.2: `say` shows how far it is
+   *  on the button, instead of "Working…". */
+  onSubmit: (vals: { current?: string; next?: string; remember: boolean; alt?: boolean; saved?: "replace" | "keep" | "forget" }, say: (progress: string) => void) => Promise<string | null>;
   /** Called if the modal closes without a successful submit (Cancel/Esc). */
   onCancel?: () => void;
   /** Override the modal title (e.g. "Set shared password"). */
@@ -3030,7 +3080,7 @@ export class EncryptionPasswordModal extends Modal {
       go.setText("Working…");
       try {
         const saved = savedPick?.();
-        const err = await this.opts.onSubmit({ current, next, remember: saved ? saved === "replace" : !!rememberCb?.checked, alt, saved });
+        const err = await this.opts.onSubmit({ current, next, remember: saved ? saved === "replace" : !!rememberCb?.checked, alt, saved }, (p) => go.setText(p));
         if (err) { showErr(err); busy = false; go.disabled = false; go.setText(prevLabel ?? "OK"); return; }
         this.succeeded = true;
         this.close(); // success
@@ -3599,14 +3649,20 @@ export class NestRepliesModal extends Modal {
 export interface QuickCaptureNestOpts {
   defaultLabel: string;
   onSave: (text: string, nestHere: boolean) => void;
+  /** 0.656.1: closed without saving (Esc, Cancel, X, a tap outside) with text
+   *  in the box; the caller keeps it (as a draft). */
+  onUnsaved?: (text: string) => void;
 }
 export class QuickCaptureNestModal extends Modal {
+  private ta: HTMLTextAreaElement | null = null;
+  private saved = false;
   constructor(app: App, private opts: QuickCaptureNestOpts) { super(app); }
   onOpen(): void {
     this.titleEl.setText("Quick capture");
     const c = this.contentEl;
     c.empty();
     const ta = c.createEl("textarea", { cls: "stashpad-qc-input", attr: { placeholder: "Write a note…  (Ctrl/Cmd+Enter to save)", rows: "4", spellcheck: "true" } });
+    this.ta = ta;
     let nestHere = true;
     new Setting(c)
       .setName(`Nest under “${this.opts.defaultLabel}”`)
@@ -3615,6 +3671,7 @@ export class QuickCaptureNestModal extends Modal {
     const save = (): void => {
       const text = ta.value;
       if (!text.trim()) { notify("Nothing to capture."); return; }
+      this.saved = true;
       this.close();
       this.opts.onSave(text, nestHere);
     };
@@ -3624,7 +3681,12 @@ export class QuickCaptureNestModal extends Modal {
     ta.addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); save(); } });
     window.setTimeout(() => ta.focus(), 30);
   }
-  onClose(): void { this.contentEl.empty(); }
+  onClose(): void {
+    const text = this.ta?.value.trim() ?? "";
+    this.ta = null;
+    this.contentEl.empty();
+    if (!this.saved && text) this.opts.onUnsaved?.(text);
+  }
 }
 
 /** 0.418.0: browse + restore the per-device settings backups (SettingsBackupStore
@@ -3985,6 +4047,36 @@ export class ComposerDraftsModal extends Modal {
     this.render();
   }
   onClose(): void { this.closed = true; this.contentEl.empty(); }
+  /** 0.685.1: a row per password-protected folder whose drafts are locked. */
+  private renderLocked(c: HTMLElement): void {
+    for (const [folder, list] of lockedDrafts(this.plugin.settings.composerDrafts, this.folder)) {
+      const name = folder.split("/").pop() || folder, n = `${list.length} draft${list.length === 1 ? "" : "s"}`;
+      // 0.685.4: the folder may have moved out of the one whose password it is.
+      const owners = [...new Set(list.map((d) => this.plugin.draftKeyFolder(d)))];
+      const whose = owners.every((f) => f === folder || folder.startsWith(`${f}/`)) ? "the folder's password" : `the password of ${owners.map((f) => `\u201c${f.split("/").pop() || f}\u201d`).join(" and ")}`;
+      const row = c.createDiv({ cls: "stashpad-drafts-row" });
+      row.createDiv({ cls: "stashpad-drafts-preview", text: `${n} in \u201c${name}\u201d ${list.length === 1 ? "is" : "are"} locked. Enter ${whose} to read ${list.length === 1 ? "it" : "them"}.` });
+      const actions = row.createDiv({ cls: "stashpad-drafts-actions" });
+      const unlock = actions.createEl("button", { cls: "mod-cta", text: "Unlock" });
+      unlock.onclick = () => {
+        void (async () => {
+          for (const f of owners) {
+            const dek = await this.plugin.ensureFolderUnlocked(f);
+            if (!dek) return;
+            dek.fill(0);
+          }
+          await this.plugin.openLockedDrafts();
+          if (lockedDrafts(this.plugin.settings.composerDrafts, folder).size) notify(`Some drafts in \u201c${name}\u201d can't be opened with the folder's current key.`);
+          if (!this.closed) this.render();
+        })();
+      };
+      const del = actions.createEl("button", { cls: "mod-warning", text: "Discard" });
+      del.onclick = () => {
+        new ConfirmModal(this.app, `Discard ${n}?`, `You can't see what's in ${list.length === 1 ? "it" : "them"} without ${whose}. Discarded drafts can't be brought back.`, "Discard",
+          (ok) => { if (ok) void this.plugin.deleteComposerDrafts(list.map((d) => d.id)).then(() => { if (!this.closed) this.render(); }); }).open();
+      };
+    }
+  }
   private render(): void {
     const c = this.contentEl;
     c.empty();
@@ -3992,7 +4084,8 @@ export class ComposerDraftsModal extends Modal {
     // drafts + collapse whitespace/content duplicates), so the modal list and the
     // chip count can't diverge (was: chip "2", modal ~10 empty `[[]]` entries).
     const all = visibleDrafts(this.plugin.settings.composerDrafts, this.folder);
-    if (!all.length) { c.createDiv({ cls: "stashpad-drafts-empty", text: "No drafts." }); return; }
+    this.renderLocked(c);
+    if (!all.length) { if (!c.childElementCount) c.createDiv({ cls: "stashpad-drafts-empty", text: "No drafts." }); return; }
     c.createDiv({ cls: "stashpad-drafts-help", text: "Load puts a draft in that folder's composer (whatever is there now is kept as its own draft). Discard is immediate. Click a match badge to compare a draft with the notes it matches." });
     // 0.573.2: filled in once every draft's matches are known.
     this.renderBulkDiscard(c.createDiv({ cls: "stashpad-drafts-bulk" }), all);
@@ -4202,14 +4295,10 @@ export class HistoryModal extends Modal {
     this.titleEl.setText("Note history");
     this.contentEl.setText("Loading…");
     try {
-      this.entries = await this.plugin.history.readForFile(this.app, this.file);
-      this.currentBody = this.stripFm(await this.app.vault.cachedRead(this.file));
+      this.entries = await this.plugin.versions.read(this.file);
+      this.currentBody = versionBody(await this.app.vault.cachedRead(this.file));
     } catch { /* render whatever we have */ }
     this.render();
-  }
-
-  private stripFm(md: string): string {
-    return md.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").replace(/^\s+/, "");
   }
 
   private authors(): string[] {
@@ -4263,7 +4352,8 @@ export class HistoryModal extends Modal {
       pre.createDiv({ cls: "stashpad-hist-diff-same-all", text: sameMsg });
       return;
     }
-    for (const d of diff) {
+    for (const d of diffToShow(diff)) {
+      if (d.type === "skip") { pre.createDiv({ cls: "stashpad-hist-diff-same-all", text: d.text }); continue; }
       const line = pre.createDiv({ cls: `stashpad-hist-diff-line is-${d.type}` });
       line.createSpan({ cls: "stashpad-hist-diff-gutter", text: d.type === "add" ? "+" : d.type === "del" ? "−" : " " });
       line.createSpan({ cls: "stashpad-hist-diff-text", text: d.text || " " });
@@ -4396,7 +4486,7 @@ export class HistoryModal extends Modal {
 
   private renderFooter(host: HTMLElement): void {
     const foot = host.createDiv({ cls: "stashpad-hist-foot" });
-    foot.createSpan({ text: "Stashpad captures note BODIES. For keystroke-level history try the " });
+    foot.createSpan({ text: "Stashpad keeps a note's text, not its properties. For keystroke-level history try the " });
     // 0.363.0: the show-plugin URL, when the id doesn't resolve, seeds the
     // community-plugins SEARCH with the id (dashes → spaces). So this id makes the
     // search "edit history antonio tejada" — the plugin's name + author — which
@@ -4582,8 +4672,12 @@ export class FormatInspectorModal extends Modal {
     } else {
       return;
     }
-    this.ta.value = val.slice(0, span.outerStart) + replacement + val.slice(span.outerEnd);
-    this.ta.dispatchEvent(new Event("input", { bubbles: true }));
+    // 0.673.2 (review lows): through editText, so Mod+Z still undoes it and what
+    // was typed before. That needs the box focused (not on a phone: its keyboard).
+    const back = this.ta.ownerDocument.activeElement as HTMLElement | null;
+    if (!Platform.isMobile) this.ta.focus();
+    editText(this.ta, span.outerStart, span.outerEnd, replacement, span.outerStart, span.outerStart + replacement.length);
+    if (!Platform.isMobile) back?.focus?.();
     this.render(); // re-parse from the updated text
   }
 
@@ -4760,9 +4854,15 @@ export class BreadcrumbLevelsModal extends Modal {
  *  picker's "Assign to" section and the standalone AssignModal. */
 export function buildAssigneePicker(
   wrap: HTMLElement,
-  opts: { knownAuthors: AssigneeRef[]; initial: AssigneeRef[]; onChange: (list: AssigneeRef[]) => void },
+  opts: {
+    knownAuthors: AssigneeRef[]; initial: AssigneeRef[];
+    /** 0.696.0: several notes: the people only some of them have. */
+    some?: AssigneeRef[];
+    onChange: (list: AssigneeRef[], some: AssigneeRef[]) => void;
+  },
 ): void {
   let assignees: AssigneeRef[] = [...opts.initial];
+  let some: AssigneeRef[] = [...(opts.some ?? [])];
   const known = opts.knownAuthors;
   const sec = wrap.createDiv({ cls: "stashpad-assign" });
   sec.createDiv({ cls: "stashpad-assign-label", text: "Assign to" });
@@ -4775,10 +4875,10 @@ export function buildAssigneePicker(
   const sugg = inputWrap.createDiv({ cls: "stashpad-assign-suggest" });
   sugg.setCssStyles({ display: "none" });
 
-  const commit = () => opts.onChange([...assignees]);
+  const commit = () => opts.onChange([...assignees], [...some]);
   const renderChips = (): void => {
     chips.empty();
-    if (assignees.length === 0) chips.createSpan({ cls: "stashpad-assign-empty", text: "No one yet" });
+    if (assignees.length + some.length === 0) chips.createSpan({ cls: "stashpad-assign-empty", text: "No one yet" });
     for (const a of assignees) {
       const chip = chips.createSpan({ cls: "stashpad-assign-chip" });
       chip.createSpan({ cls: "stashpad-assign-chip-name", text: a.name });
@@ -4786,10 +4886,12 @@ export function buildAssigneePicker(
       x.title = `Remove ${a.name}`;
       x.onclick = () => { assignees = assignees.filter((p) => p.id !== a.id); commit(); renderChips(); };
     }
+    for (const a of some) partialChip(chips, "stashpad-assign-chip", a.name, () => addAssignee(a), () => { some = some.filter((p) => !samePerson(p, a)); commit(); renderChips(); });
   };
   const addAssignee = (a: AssigneeRef): void => {
     if (!a.name.trim()) return;
     if (!assignees.some((p) => p.id === a.id)) assignees.push(a);
+    some = some.filter((p) => !samePerson(p, a));
     input.value = ""; sugg.setCssStyles({ display: "none" }); commit(); renderChips(); input.focus();
   };
   const refresh = (): void => {
@@ -4825,6 +4927,21 @@ export function buildAssigneePicker(
   renderChips();
 }
 
+/** 0.696.0: a chip for a tag or person only some of the selected notes have.
+ *  Click puts it on all of them, × takes it off all of them. */
+function partialChip(row: HTMLElement, cls: string, label: string, onAll: () => void, onOff: () => void): void {
+  const chip = row.createSpan({ cls: `${cls} is-partial` });
+  const name = chip.createSpan({ cls: "stashpad-partial-name", text: label, attr: { role: "button", tabindex: "0" } });
+  name.title = "On some of these notes. Click to put it on all of them.";
+  name.onclick = onAll;
+  name.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onAll(); } };
+  const x = chip.createSpan({ cls: `${cls}-x`, text: "×" });
+  x.title = `Take ${label} off all of these notes`;
+  x.onclick = onOff;
+}
+
+/** "6 hours", "1.75 days". */
+
 /** 0.78.3: standalone "Assign to" modal — assignment without touching the
  *  due date. onPick gets the chosen assignee set; not called on dismiss. */
 export class DueDatePickerModal extends Modal {
@@ -4833,9 +4950,12 @@ export class DueDatePickerModal extends Modal {
   private assignees: AssigneeRef[] = [];
   /** 0.276.0: working set of tags (without leading #), mutated by the tags UI. */
   private tags: string[] = [];
+  /** 0.696.0: of the ones only some of the notes have, those left as they are. */
+  private someAssignees: AssigneeRef[] = [];
+  private someTags: string[] = [];
   /** 0.327.0: working color selection (hex or null), mutated by the swatch UI.
-   *  undefined until the section is shown; seeded from opts.currentColor. */
-  private color: string | null = null;
+   *  seeded from opts.currentColor; undefined = different ones, none picked. */
+  private color: string | null | undefined = null;
   constructor(
     app: App,
     /** Existing due value (ISO) to pre-fill, or null/undefined. */
@@ -4850,7 +4970,9 @@ export class DueDatePickerModal extends Modal {
     super(app);
     this.assignees = [...(opts.currentAssignees ?? [])];
     this.tags = [...(opts.currentTags ?? [])].map((t) => t.replace(/^#/, "")).filter(Boolean);
-    this.color = opts.currentColor ?? null;
+    this.someAssignees = [...(opts.someAssignees ?? [])];
+    this.someTags = [...(opts.someTags ?? [])];
+    this.color = opts.currentColor;
   }
 
   /** Whether the tags section is active for this open. */
@@ -4859,6 +4981,13 @@ export class DueDatePickerModal extends Modal {
   }
   /** tags result, or undefined when the section wasn't shown (don't touch tags). */
   private tagsResult(): string[] | undefined { return this.showTags ? [...this.tags] : undefined; }
+  /** The ones only some of the notes had that were taken off here. */
+  private offResult(): Pick<DuePickResult, "assigneesOff" | "tagsOff"> {
+    return {
+      assigneesOff: (this.opts.someAssignees ?? []).filter((a) => ![...this.someAssignees, ...this.assignees].some((b) => samePerson(a, b))),
+      tagsOff: (this.opts.someTags ?? []).filter((t) => ![...this.someTags, ...this.tags].some((b) => sameTag(t, b))),
+    };
+  }
   /** color result, or undefined when the section wasn't shown (don't touch color). */
   private colorResult(): string | null | undefined { return this.opts.showColor ? this.color : undefined; }
 
@@ -4875,7 +5004,7 @@ export class DueDatePickerModal extends Modal {
     }
 
     const wrap = this.contentEl.createDiv({ cls: "stashpad-due-picker" });
-    if ((this.opts.noteCount ?? 1) > 1) wrap.createDiv({ cls: "setting-item-description", text: `${this.opts.noteCount} notes selected. Each keeps its own date unless you set or clear one here, and its own tags and people apart from the ones you add or remove.` });
+    if ((this.opts.noteCount ?? 1) > 1) wrap.createDiv({ cls: "setting-item-description", text: `${this.opts.noteCount} notes selected. Each keeps its own date unless you set or clear one here, and its own tags and people apart from the ones you add or remove.${this.someAssignees.length + this.someTags.length ? " A faded one is on only some of the notes: click it to put it on all of them." : ""}` });
     // 0.544.0: type the date in words ("next fri 3pm", "in 2 weeks") — the same
     // parser as the composer's `@` trigger (natural-date.ts, future-leaning). Each
     // keystroke fills the date/time fields below, so they always show what will be
@@ -5178,6 +5307,8 @@ export class DueDatePickerModal extends Modal {
     let remindIn: HTMLInputElement | null = null;
     let modeSel: HTMLSelectElement | null = null;
     let failChk: HTMLInputElement | null = null;
+    let failIn: HTMLInputElement | null = null;
+    let childRule = (): string => "";
     if (this.opts.showRecurrence) {
       const det = wrap.createEl("details", { cls: "stashpad-due-recur" });
       if (this.opts.currentRepeat || this.opts.currentAutoDoneAfter || this.opts.currentRemindEvery) det.open = true;
@@ -5205,13 +5336,6 @@ export class DueDatePickerModal extends Modal {
       // parseDuration for the two durations) — so "valid" here means "valid when
       // saved", not a second grammar. Empty = neutral (no error). Debounced 200ms.
       type ValidState = { state: "neutral" | "valid" | "invalid"; msg: string };
-      const humanizeMs = (ms: number): string => {
-        const units: Array<[number, string]> = [[604800000, "week"], [86400000, "day"], [3600000, "hour"], [60000, "minute"]];
-        for (const [u, name] of units) {
-          if (ms >= u) { const n = Math.round((ms / u) * 100) / 100; return `${n} ${name}${n === 1 ? "" : "s"}`; }
-        }
-        const s = Math.round(ms / 1000); return `${s} second${s === 1 ? "" : "s"}`;
-      };
       const validateRecurrence = (v: string): ValidState => {
         const t = v.trim();
         if (!t) return { state: "neutral", msg: "" };
@@ -5362,7 +5486,31 @@ export class DueDatePickerModal extends Modal {
       const modeHelp = det.createDiv({ cls: "stashpad-due-recur-help" });
       const paintHelp = () => {
         modeHelp.setText(REPEAT_MODES.find((m) => m.id === modeSel!.value)?.desc ?? "");
+        for (const c of chks) c.label.toggleClass("is-hidden", c.key !== "reopen" && !keepsEach());
+        childHelp.setText(describeChildRule(ruleNow(), keepsEach()));
       };
+      // 0.687.1 (RL-2): the notes under it. One that rolls forward keeps them by
+      // itself, so there only reopening the finished ones is a choice.
+      const keepsEach = (): boolean => ["complete", "interval"].includes(modeSel!.value);
+      const crow = det.createDiv({ cls: "stashpad-due-recur-row stashpad-due-children" });
+      const cid = `stashpad-repeat-children-${Math.random().toString(36).slice(2, 8)}`;
+      crow.createDiv({ cls: "stashpad-due-children-title", text: "Notes under it", attr: { id: cid } });
+      const cbox = crow.createDiv({ cls: "stashpad-due-children-opts", attr: { role: "group", "aria-labelledby": cid } });
+      const was = parseChildRule(this.opts.currentRepeatChildren);
+      const chks = ([["open", "Move unfinished tasks to the next one"], ["done", "Move finished tasks too"], ["notes", "Move other notes"], ["reopen", "Open finished tasks again"]] as const)
+        .map(([key, text]) => {
+          const label = cbox.createEl("label"), chk = label.createEl("input", { type: "checkbox" });
+          label.createSpan({ text });
+          chk.checked = was[key];
+          chk.addEventListener("change", () => paintHelp());
+          return { key, label, chk };
+        });
+      const ruleNow = (): ChildRule => {
+        const on = (k: keyof ChildRule): boolean => (k === "reopen" || keepsEach()) && chks.find((c) => c.key === k)!.chk.checked;
+        return { open: on("open"), done: on("done"), notes: on("notes"), reopen: on("reopen") };
+      };
+      childRule = () => formatChildRule(ruleNow());
+      const childHelp = det.createDiv({ cls: "stashpad-due-recur-help", attr: { "aria-live": "polite" } });
       modeSel.onchange = paintHelp;
       paintHelp();
     }
@@ -5376,14 +5524,41 @@ export class DueDatePickerModal extends Modal {
       failChk = flabel.createEl("input", { type: "checkbox" });
       flabel.createSpan({ text: "Mark as failed if overdue" });
       failChk.checked = !!this.opts.currentFailIfOverdue;
-      frow.createDiv({ cls: "stashpad-due-failrow-help" }).setText(
-        "If the task is still open past its due date, mark it done and tag it “failed”. For deadlines that shouldn't sit open indefinitely.",
-      );
+      const fhelp = frow.createDiv({ cls: "stashpad-due-failrow-help" });
+      // 0.687.0 (RL-1): for a repeating task too, with some time to spare.
+      const arow = frow.createDiv({ cls: "stashpad-due-recur-row" });
+      const aid = `stashpad-fail-after-${Math.random().toString(36).slice(2, 8)}`;
+      arow.createEl("label", { text: "Fail after", attr: { for: aid } });
+      failIn = arow.createEl("input", { type: "text", attr: { id: aid } });
+      failIn.value = this.opts.currentFailAfter ?? "";
+      const aread = frow.createDiv({ cls: "stashpad-due-recur-help stashpad-recur-validity", attr: { "aria-live": "polite" } });
+      const paintFail = (): void => {
+        const on = !!failChk!.checked, rec = parseRecurrence(repeatIn!.value), raw = failIn!.value.trim();
+        const keeps = ["complete", "interval"].includes(modeSel?.value ?? "");
+        fhelp.setText(!rec ? "If the task is still open past its due date, mark it done and tag it “failed”. For deadlines that shouldn't sit open indefinitely."
+          : `If it's still open past its due date, count this time as missed and go on to the next one. ${keeps ? "The missed one stays in the list, marked as missed." : "A copy marked as missed goes to the archive."}`);
+        failIn!.placeholder = rec ? "Blank = a quarter of the time between repeats" : "Blank = right at the deadline";
+        arow.toggleClass("is-hidden", !on);
+        const set = parseFailAfter(raw), bad = !!raw && (!set || (!rec && "share" in set));
+        const due = dateInput.value ? new Date(`${dateInput.value}T${timeInput.value || "00:00"}`).getTime() : Date.now();
+        const ms = failGraceMs(raw, rec, Number.isFinite(due) ? due : Date.now());
+        const from = timeInput.value ? "it's due" : "the end of the day it's due";
+        aread.setText(!on ? "" : bad ? (rec ? "Use a duration like 6h or 2d, a share like 25%, or 0." : "Use a duration like 6h or 2d, or 0.")
+          : `→ ${rec ? "missed" : "failed"} ${ms ? `${humanizeMs(ms)} after ${from}` : timeInput.value ? "as soon as it's overdue" : `at ${from}`}`);
+        aread.toggleClass("is-hidden", !on);
+        aread.toggleClass("is-invalid", bad);
+        failIn!.toggleClass("is-invalid", on && bad);
+      };
+      // It depends on the date, the rule and the mode, and buttons set those too.
+      for (const ev of ["input", "change", "click"]) wrap.addEventListener(ev, paintFail);
+      paintFail();
     }
-    const recur = (): Pick<DuePickResult, "repeat" | "autoDoneAfter" | "remindEvery" | "repeatMode" | "failIfOverdue"> =>
+    const recurNow = (): RecurFields =>
       this.opts.showRecurrence
-        ? { repeat: repeatIn!.value.trim(), autoDoneAfter: autoIn!.value.trim(), remindEvery: remindIn!.value.trim(), repeatMode: modeSel?.value ?? "", failIfOverdue: !!failChk?.checked }
+        ? { repeat: repeatIn!.value.trim(), autoDoneAfter: autoIn!.value.trim(), remindEvery: remindIn!.value.trim(), repeatMode: modeSel?.value ?? "", failIfOverdue: !!failChk?.checked, failAfter: failIn!.value.trim(), repeatChildren: childRule() }
         : {};
+    const recurShown = recurNow();
+    const recur = (): RecurFields => changedRecur(recurShown, recurNow());
 
     // 0.305.0: the action row lives at the very bottom, beneath every input
     // section (presets, assign, tags, repeat). Clear/Cancel/Set on one row.
@@ -5403,12 +5578,15 @@ export class DueDatePickerModal extends Modal {
     cancel.onclick = () => { this.didChoose = true; this.close(); };
     const ok = actionGrid.createEl("button", { cls: "stashpad-due-btn mod-cta", text: "Set" });
     ok.onclick = () => {
+      // 0.665.2: a time with no date (and none there to take off) isn't "no due
+      // date": on several notes it cleared every one's.
+      if (!dateInput.value && timeInput.value && !initial) { notify("Pick a date for that time."); dateInput.focus(); return; }
       // Empty Set = remove the due date (assignees still committed, so you
       // can assign someone without a due date).
       if (!dateInput.value) {
         this.didChoose = true;
         this.close();
-        this.onPick({ iso: null, dueTouched: touched(), assignees: this.assignees, tags: this.tagsResult(), color: this.colorResult(), ...recur() });
+        this.onPick({ iso: null, dueTouched: touched(), assignees: this.assignees, ...this.offResult(), tags: this.tagsResult(), color: this.colorResult(), ...recur() });
         return;
       }
       // 0.546.2: a date-only due opened in the picker and saved with the time box
@@ -5418,7 +5596,7 @@ export class DueDatePickerModal extends Modal {
       if (!timeInput.value && isBareDateDue(this.current)) {
         this.didChoose = true;
         this.close();
-        this.onPick({ iso: dateInput.value, dueTouched: touched(), assignees: this.assignees, tags: this.tagsResult(), color: this.colorResult(), ...recur() });
+        this.onPick({ iso: dateInput.value, dueTouched: touched(), assignees: this.assignees, ...this.offResult(), tags: this.tagsResult(), color: this.colorResult(), ...recur() });
         return;
       }
       // Default time to 09:00 when only a date was chosen.
@@ -5428,7 +5606,7 @@ export class DueDatePickerModal extends Modal {
       const due = new Date(y, m - 1, d, hh, mm, 0, 0);
       this.didChoose = true;
       this.close();
-      this.onPick({ iso: due.toISOString(), dueTouched: touched(), assignees: this.assignees, tags: this.tagsResult(), color: this.colorResult(), ...recur() });
+      this.onPick({ iso: due.toISOString(), dueTouched: touched(), assignees: this.assignees, ...this.offResult(), tags: this.tagsResult(), color: this.colorResult(), ...recur() });
     };
     // 0.544.0: desktop starts in the typed-date box (type + Enter is the fastest
     // path). Mobile keeps the date field, so the keyboard doesn't cover the modal.
@@ -5452,7 +5630,8 @@ export class DueDatePickerModal extends Modal {
     buildAssigneePicker(wrap, {
       knownAuthors: this.opts.knownAuthors ?? [],
       initial: this.assignees,
-      onChange: (list) => { this.assignees = list; },
+      some: this.someAssignees,
+      onChange: (list, some) => { this.assignees = list; this.someAssignees = some; },
     });
   }
 
@@ -5464,10 +5643,11 @@ export class DueDatePickerModal extends Modal {
   private renderColorSection(wrap: HTMLElement): void {
     const sec = wrap.createDiv({ cls: "stashpad-tagsec stashpad-duecolor-sec" });
     sec.createDiv({ cls: "stashpad-tagsec-label", text: "Color" });
+    if (this.color === undefined) sec.createDiv({ cls: "setting-item-description", text: "These notes have different colors. Each keeps its own unless you pick one here." });
     const grid = sec.createDiv({ cls: "stashpad-color-grid stashpad-duecolor-grid" });
     const tiles: { color: string | null; el: HTMLElement }[] = [];
     const paint = (): void => {
-      for (const t of tiles) t.el.toggleClass("is-active", (t.color ?? null) === (this.color ?? null));
+      for (const t of tiles) t.el.toggleClass("is-active", t.color === this.color);
     };
     const addTile = (color: string | null, el: HTMLElement): void => {
       tiles.push({ color, el });
@@ -5514,7 +5694,7 @@ export class DueDatePickerModal extends Modal {
       return pool;
     };
 
-    const add = (t: string): void => { const v = norm(t); if (v && !this.tags.includes(v)) { this.tags.push(v); repaint(); } };
+    const add = (t: string): void => { const v = norm(t); if (v && !this.tags.includes(v)) { this.tags.push(v); this.someTags = this.someTags.filter((x) => !sameTag(x, v)); repaint(); } };
     const remove = (t: string): void => { this.tags = this.tags.filter((x) => x !== t); repaint(); };
 
     const quickRow = sec.createDiv({ cls: "stashpad-tagsec-quick" });
@@ -5524,13 +5704,14 @@ export class DueDatePickerModal extends Modal {
 
     const repaintChips = (): void => {
       chipsRow.empty();
-      if (this.tags.length === 0) chipsRow.createSpan({ cls: "stashpad-tagsec-empty", text: "No tags yet" });
+      if (this.tags.length + this.someTags.length === 0) chipsRow.createSpan({ cls: "stashpad-tagsec-empty", text: "No tags yet" });
       for (const t of this.tags) {
         const chip = chipsRow.createSpan({ cls: "stashpad-tagsec-chip" });
         chip.createSpan({ text: `#${t}` });
         const x = chip.createSpan({ cls: "stashpad-tagsec-chip-x", text: "×" });
         x.onclick = () => remove(t);
       }
+      for (const t of this.someTags) partialChip(chipsRow, "stashpad-tagsec-chip", `#${t}`, () => add(t), () => { this.someTags = this.someTags.filter((x) => x !== t); repaint(); });
     };
     const repaintQuick = (): void => {
       quickRow.empty();
@@ -6040,6 +6221,7 @@ export class RecentLinksModal extends Modal {
   constructor(
     app: App,
     private log: LinkLog,
+    private isCovered: (entry: LinkLogEntry) => boolean,
     private onOpenLink: (entry: LinkLogEntry) => void | Promise<void>,
     private onLimitChange: (limit: number) => void | Promise<void>,
   ) { super(app); }
@@ -6087,10 +6269,9 @@ export class RecentLinksModal extends Modal {
       // worth one extra beat.
       if (clear.hasClass("is-armed")) {
         void this.log.clear().then(
-          () => notify(`Link log cleared. The old entries were kept as \`${this.log.archiveHint()}\`.`),
-          () => notify("Couldn’t clear the link log."),
-        );
-        this.renderList();
+          (had) => notify(had ? `Link log cleared. The old entries were kept as \`${this.log.archiveHint()}\`.` : "The link log is already empty."),
+          () => notify("Couldn’t clear the link log: its file couldn’t be read or moved aside. Nothing was cleared. Try again in a moment.", { kind: "error" }),
+        ).then(() => this.renderList());
         clear.removeClass("is-armed");
         clear.setText("Clear log");
         return;
@@ -6114,7 +6295,7 @@ export class RecentLinksModal extends Modal {
     const rows = all.filter((e) => {
       if (this.kindFilter !== "all" && e.kind !== this.kindFilter) return false;
       if (!this.query.trim()) return true;
-      return siftMatch(this.query, [e.title ?? "", e.folder, e.view ?? "", e.url].join(" "));
+      return siftMatch(this.query, [(!this.isCovered(e) && e.title) || "", e.folder, e.view ?? "", e.url].join(" "));
     });
     if (this.countEl) {
       const total = all.length;
@@ -6132,7 +6313,7 @@ export class RecentLinksModal extends Modal {
       const row = list.createDiv({ cls: "stashpad-link-log-row" });
       row.createSpan({ cls: "stashpad-link-log-when", text: (moment as unknown as (v: string) => { format: (f: string) => string })(e.ts).format("YYYY-MM-DD HH:mm") });
       row.createSpan({ cls: `stashpad-link-log-kind is-${e.kind}`, text: LINK_KIND_LABELS[e.kind] });
-      const name = e.view ? `View: ${e.view}` : (e.title || e.folder.split("/").pop() || e.folder);
+      const name = e.view ? `View: ${e.view}` : this.isCovered(e) ? "Hidden note" : (e.title || e.folder.split("/").pop() || e.folder);
       row.createSpan({ cls: "stashpad-link-log-name", text: name });
       const meta: string[] = [];
       if (!e.view && e.folder) meta.push(e.folder.split("/").pop() || e.folder);
@@ -6261,7 +6442,7 @@ export class EncryptAllModal extends Modal {
     if (this.companionExts.length) {
       contentEl.createEl("p", {
         cls: "setting-item-description",
-        text: `Companion sidecars (${this.companionExts.join(", ")}) next to each note or its attachments — e.g. Edit History's version files, incl. embedded canvas/base — are encrypted inside the same bundle and removed from plaintext, then restored when you unlock.`,
+        text: `Companion sidecars (${this.companionExts.join(", ")}) next to each note or its attachments — e.g. Edit History's version files — are encrypted inside the same bundle and removed from plaintext, then restored when you unlock.`,
       });
     }
     contentEl.createEl("p", {
@@ -7128,7 +7309,7 @@ export class LargeTextModal extends Modal {
  *  folder's notes — a Basecamp "all docs & files" view. Generic over the item so
  *  the caller can carry its own source node; the modal only needs path/file/title
  *  and hands the picked item back. */
-export interface AttachmentGridItem { path: string; file: TFile | null; title: string; }
+export interface AttachmentGridItem { path: string; file: TFile | null; title: string; hidden?: boolean } // hidden: a covered note's, not shown or named
 export class AttachmentsGridModal<T extends AttachmentGridItem> extends Modal {
   constructor(app: App, private items: T[], private onPick: (item: T) => void) { super(app); }
   onOpen(): void {
@@ -7137,10 +7318,11 @@ export class AttachmentsGridModal<T extends AttachmentGridItem> extends Modal {
     const grid = this.contentEl.createDiv({ cls: "stashpad-attgrid" });
     for (const it of this.items) {
       const card = grid.createDiv({ cls: "stashpad-attgrid-card" });
-      if (!it.file) card.addClass("is-missing");
+      if (!it.file && !it.hidden) card.addClass("is-missing");
       const ext = (it.path.split(".").pop() ?? "").toLowerCase();
       const thumb = card.createDiv({ cls: "stashpad-attgrid-thumb" });
-      if (it.file && isImageExt(ext)) {
+      if (it.hidden) setIcon(thumb.createDiv({ cls: "stashpad-attgrid-badge" }), "eye-off");
+      else if (it.file && isImageExt(ext)) {
         const img = thumb.createEl("img", { cls: "stashpad-attgrid-img" });
         img.src = this.app.vault.getResourcePath(it.file);
         img.alt = it.path;
@@ -7151,7 +7333,7 @@ export class AttachmentsGridModal<T extends AttachmentGridItem> extends Modal {
         setIcon(badge, kind.icon);
         badge.createSpan({ cls: "stashpad-attgrid-ext", text: (ext || "?").toUpperCase() });
       }
-      const name = it.path.split("/").pop() ?? it.path;
+      const name = it.hidden ? "Hidden file" : it.path.split("/").pop() ?? it.path;
       card.createDiv({ cls: "stashpad-attgrid-name", text: name, attr: { title: name } });
       card.createDiv({ cls: "stashpad-attgrid-src", text: it.title, attr: { title: `In: ${it.title}` } });
       card.onclick = (): void => { this.close(); this.onPick(it); };

@@ -79,11 +79,44 @@ export function frontmatterParts(content: string): { yamlRaw: string; yamlText: 
   // there and never reaches the flows that care.
   const open = /^---[ \t]*\r?\n/.exec(content);
   if (!open) return null;
-  const end = content.indexOf("\n---", open[0].length - 1);
+  const end = closingFence(content, open[0].length - 1);
   if (end < 0) return null;
   const yamlRaw = content.slice(3, end);
   const after = content.slice(end + 4);
   return { yamlRaw, yamlText: yamlRaw.replace(/^\r?\n/, "").replace(/\r$/, ""), after, body: after.replace(/^\r?\n/, "") };
+}
+
+/** Where the block's closing `---` starts (its line break), or -1. 0.677.1: a
+ *  line of its own, like the opening one and as Obsidian reads it: a property's
+ *  text line that starts with dashes ("---- old ----") closed the block there,
+ *  and the properties after it were taken for the note's text. */
+function closingFence(text: string, from: number): number {
+  const at = text.slice(from).search(/\n---[ \t]*(?:\r?\n|$)/);
+  return at < 0 ? -1 : from + at;
+}
+
+/** 0.658.1: where a writer that replaces a note's BODY must cut, so the
+ *  frontmatter block is carried over untouched. `fm` runs from the start of
+ *  the file to the end of the closing `---` (its line ending stays at the
+ *  start of `body`, so `fm + body` is the file again); `{ fm: "" }` means the
+ *  note has no frontmatter; null means a block was opened and never closed,
+ *  and nothing should be written (cutting anywhere would drop the id).
+ *
+ *  A byte-order mark and blank lines / spaces before the opening fence count
+ *  as part of the block. The readers that take a note's body for display or
+ *  merging (`stripFrontmatter`) already skip those, so a writer that wanted
+ *  the file to start with exactly "---" took such a block for body text and
+ *  wrote the note back without it: id and parent gone (TODO L33, merge).
+ *  The opening fence must be a line of its own, as in frontmatterParts. */
+export function frontmatterSplitForWrite(md: string): { fm: string; body: string } | null {
+  const open = /^\uFEFF?\s*?---[ \t]*\r?\n/.exec(md);
+  if (!open) return { fm: "", body: md };
+  const close = closingFence(md, open[0].length - 1);
+  // Unclosed: "don't write" only for a block that opens on the first line,
+  // as before. After blank lines, a lone `---` is a divider in a note with
+  // no frontmatter (0.658.2, review of 0.658.1: such a note refused to save).
+  if (close < 0) return /^\uFEFF?---/.test(md) ? null : { fm: "", body: md };
+  return { fm: md.slice(0, close + 4), body: md.slice(close + 4) };
 }
 
 /** `splitFrontmatter`'s reading (frontmatterParts), plus the raw text the

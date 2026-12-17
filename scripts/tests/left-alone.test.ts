@@ -20,6 +20,16 @@ a.forgetFolder("X");
 __eq([a.has("X/sub/c.md"), a.has("Y/d.md")], [false, true], "forgetFolder takes everything under it");
 a.forget("Y/d.md");
 __assert(!mem.has(LeftAlone.KEY), "nothing stored when empty");
+// 0.695.0 (T3131): a new name is followed
+a.add(["X/a.md", "X/dir", "X/sub/c.md"]);
+__eq([a.moved("X/a.md", "X/b.md", false), a.has("X/a.md"), a.has("X/b.md")], [true, false, true], "renamed in its folder: still left alone");
+__eq([a.moved("X/b.md", "Y/b.md", false), a.has("Y/b.md")], [false, false], "moved to another folder: a new arrival");
+__eq([a.moved("X/q.md", "X/r.md", false), a.has("X/r.md")], [false, false], "one it wasn't told about");
+a.add(["X/b.md", "X/c.md"]);
+__eq([a.moved("X/c.md", "N/c.md", true), a.moved("X", "N", false), a.moved("X/b.md", "N/b.md", true)], [true, false, true], "its folder was renamed: whichever comes first");
+__eq([a.has("N/b.md"), a.has("N/c.md"), a.has("N/dir"), a.has("N/sub/c.md"), a.has("X/b.md")], [true, true, true, true, false], "all of it goes along");
+a.forgetFolder("N");
+__assert(!mem.has(LeftAlone.KEY), "and nothing of the old names stays");
 const many = new LeftAlone(store);
 many.add(Array.from({ length: LeftAlone.MAX + 5 }, (_, i) => `M/${i}`));
 __eq([many.has("M/4"), many.has("M/5")], [false, true], "bounded, newest kept");

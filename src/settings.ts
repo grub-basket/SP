@@ -1,3 +1,4 @@
+import { READABLE_ABOUT, READABLE_TITLE, renderReadableSection } from "./readable/section";
 import { App, Menu, Modal, Notice, Platform, PluginSettingTab, Setting, SettingPage, setIcon, type SettingDefinitionItem } from "obsidian";
 import { notify } from "./notify";
 
@@ -13,14 +14,17 @@ import { keySavePending, pendingKeyFolders, secureKeyFoldersForRemoval, type Sec
 import { openSaveRecoveryKey, confirmSkipRecoveryKey } from "./secure-key-reminder";
 import { openMakeRecoveryKey, openSecureOwnPassword } from "./secure-own-password";
 import { openContinueSecureRekey, openRemoveSecureOldCopy, openReplaceSecureKey } from "./secure-replace-key";
+import { openOldCopyAsFolder } from "./secure-old-copy-open";
 import { openSplitFolder, openPutBackParked, hasParkedFiles } from "./locked-split";
 import { openCleanUpLeftovers, hasLeftoverHints, leftoversForRemoval, removalLeftoverWords, trashLeftoversForRemoval } from "./locked-leftovers";
+import { keptWaitingWords } from "./kept-settings";
 import { freshPartsWords } from "./locked-leftover-rules";
 import { SECURE_NOTE_EXT } from "./secure-note-format";
 import { changedCopiesIn, hasConvertJournal, openConvertFolder, openFinishConvert, openUnlockChanged } from "./secure-convert-run";
 import { CONVERT_OLD_DIR } from "./secure-convert";
 import { OLD_BUNDLES_DIR } from "./locked-group";
 import { SECURE_OLD_KEY_DIR } from "./secure-rekey";
+import { openForgetKey, openGoBack, openSetFolderRecovery, settleMissingKey, suggestRecovery } from "./key-backup-modals";
 import { unlockSavedChoice } from "./unlock-saved-choice";
 import { secureRecolorSummary } from "./secure-note-state";
 import { StringSuggest, vaultTagEntries, vaultExtensionEntries, timezoneNames, CALLOUT_TYPES } from "./input-suggest";
@@ -36,7 +40,12 @@ import { QUICK_ACTION_CATALOG } from "./quick-actions";
 import { NOTE_ACTION_CATALOG, BUTTON_ACTION_CATALOG, CONTEXT_EXTRA_ACTIONS, noteAction, defaultActionIcon, defaultContextOrder, CONTEXT_LEAF_IDS, DEFAULT_CONTEXT_SUBMENUS, DEFAULT_ROW_BUTTONS, DEFAULT_MOBILE_ROW_BUTTONS, rowButtonsFor, QUICK_MENU_EXTRA_IDS, reachableMenuIds, ZAP_ACTIONS, ZAP_ADDABLE, ZAP_DEFAULT_ORDER, DEFAULT_ZAP_SUBMENUS, DEVICE_LIMITED_ACTIONS, cleanMenuPlatforms, type MenuPlatform, type NoteActionDef } from "./note-actions";
 import { CommandPickModal } from "./command-pick";
 import { guessCommandIcon } from "./icon-guess";
-import { LogModal, ColorPickerModal, NotificationHistoryModal, EncryptionPasswordModal, RecoveryKeyModal, TypeToConfirmModal, ConfirmModal, SnippetEditModal, SnippetImportModal, parseTimeOfDay, formatTimeChip } from "./modals";
+import { LogModal, ColorPickerModal, NotificationHistoryModal, EncryptionPasswordModal, RecoveryKeyModal, TypeToConfirmModal, ConfirmModal, SnippetEditModal, SnippetImportModal } from "./modals";
+import { formatTimeChip } from "./time-words";
+import { showReading } from "./typed-reading-line";
+import { editedText, saveListOnLeave, saveOnLeave, saveTyped, saveUsable } from "./save-on-leave";
+import { movedRow, withRow, withoutRow } from "./live-list";
+import { parseAdjusts, parseCallout, parseCompanions, parseExportSubfolder, parseExtList, parseFolders, parseImportSubfolder, parsePause, parsePrefixes, parseTagList, parseTimes, parseWordLines, readAdjusts, readCallout, readCompanions, readExtList, readFolders, readPause, readPrefixes, readSubfolder, readTagList, readTimes, readTimezone, type SubfolderTyped } from "./typed-settings";
 import { makeSnippet } from "./snippets";
 import { TOOLBAR_PLATFORM_LABELS, TOOLBAR_PLATFORM_SHORT, readToolbarPlatform, resolveToolbarButtons, type ToolbarButtonConfig } from "./formatting-toolbar";
 import { CATEGORY_LABELS, type NotificationCategory } from "./notifications";
@@ -463,7 +472,7 @@ export interface StashpadSettings {
   /** 0.321.2: user-defined submenus for the ⋮ menu, keyed by an opaque id.
    *  `items` are catalog ids or `cmd:<id>`. Referenced from contextMenuOrder as
    *  `submenu:<key>`. */
-  contextSubmenus: Record<string, { name: string; icon: string; items: string[] }>;
+  contextSubmenus: Record<string, ActionSubmenu>;
   /** 0.363.0: one-time seed marker — the four built-in reorg submenus (Move, Pin,
    *  Advanced, React / Reply) were converted from hand-built menu cases into
    *  DEFAULT_CONTEXT_SUBMENUS entries. On first load after the change we MERGE any
@@ -753,6 +762,12 @@ export interface StashpadSettings {
   /** 0.620.7: lock every open secure folder when Obsidian goes to the
    *  background (minimized, hidden, or a phone switching apps). */
   secureLockOnBackground: boolean;
+  /** 0.689.0 (RL-12): encrypt plain files found in an unlocked secure folder
+   *  without asking. Off: the message and the folder's line offer it. */
+  secureAutoEncrypt: boolean;
+  /** 0.684.0: save a folder's key file before its password, recovery key or key
+   *  changes (src/key-backups.ts). */
+  keyBackups: boolean;
   /** 0.618.0: the one-time Obsidian Sync note after creating a secure folder
    *  ("Sync all other types") was shown. Synced, so it shows once per vault. */
   secureSyncNoteShown: boolean;
@@ -806,7 +821,7 @@ export interface StashpadSettings {
    *  plaintext history left by other plugins doesn't linger. Default [".edtz"]
    *  (Edit History plugin). 0.451.0: matched against the owner's FULL filename
    *  (`Foo.md.edtz`, `diagram.svg.edtz`) as well as its basename, and applied to
-   *  attachments (incl. embedded canvas/base), not just notes. See
+   *  attachments, not just notes. See
    *  docs/security-findings.md (2026-08-29). */
   encryptCompanionExts: string[];
   /** 0.98.25 (Phase 4): archive folders — notes MOVED into one of these Stashpad
@@ -892,7 +907,8 @@ export interface StashpadSettings {
    *  implementation just starts hiding the toolbar for everyone. */
   hideMobileToolbarInStashpad: boolean;
   /** Words to strip out of generated slugs (file titles). One word per
-   *  array entry. Falls back to DEFAULT_STOPWORDS when empty. */
+   *  array entry. Empty: none are. A vault without the setting gets
+   *  DEFAULT_STOPWORDS at load. */
   slugStopWords: string[];
   /** Folders explicitly INCLUDED in cross-Stashpad search/picker. When
    *  empty, every Stashpad folder is included by default. Use this for
@@ -1183,6 +1199,10 @@ export interface StashpadSettings {
    *  `<folder>/.stashpad/history/<id>.jsonl` so you can view / diff / restore
    *  what a note said before. On by default. */
   enableNoteHistory: boolean;
+  /** 0.690.0 (RL-11): also for notes outside a Stashpad (vault-versions.ts). */
+  vaultNoteHistory: boolean;
+  /** Folders whose ordinary notes get no versions. */
+  vaultHistoryLeftOut: string[];
   /** 0.337.0: max versions kept per note (oldest pruned). */
   noteHistoryCap: number;
   /** 0.341.0: keep device-local settings backups (restore after a synced device
@@ -1257,9 +1277,10 @@ export interface StashpadSettings {
   favoriteReactions: string[];
   /** 0.459.0: the quick-pick presets shown at the top of the reaction picker
    *  (before any favorites are pinned, and always visible in the picker's Edit
-   *  mode). `undefined` = the built-in QUICK_REACTIONS default; set explicitly
-   *  once the user customises them in Settings → Note Actions & Menus. */
-  presetReactions?: string[];
+   *  mode). Unset or null = the built-in QUICK_REACTIONS default; set explicitly
+   *  once the user customises them in Settings → Note Actions & Menus. Reset
+   *  writes null (0.693.1): a missing setting tells the other devices nothing. */
+  presetReactions?: string[] | null;
   /** When on, note bodies render fully expanded by default; the
    *  per-note "Show more / show less" toggle and the expand/collapse-all
    *  commands then act as a *collapse* opt-out (the expandedNotes Set is
@@ -1405,6 +1426,9 @@ export interface StashpadSettings {
    *  a deletion survives another device saving its older copy of the draft.
    *  Synced with data.json; entries expire after DRAFT_TOMBSTONE_TTL_MS. */
   deletedDrafts: Record<string, number>;
+  /** 0.685.2 (RL-9): settings of deleted folders with a key, encrypted, by key id
+   *  (kept-settings.ts). */
+  keptFolderSettings: Record<string, string>;
   /** 0.223.0: per-folder append target (frontmatter id) that rides along with
    *  the draft, so binding a target then reloading doesn't silently turn the
    *  append into a new note. Cleared whenever the target is cleared. */
@@ -1413,8 +1437,9 @@ export interface StashpadSettings {
    *  first (capped). Used to discard a composer draft whose text matches one of
    *  them — the composer sometimes re-captures a note you just sent (blur/flush
    *  race), and this keeps drafts precise instead of resurrecting sent text.
-   *  Legacy installs stored a single string; readers tolerate both shapes. */
-  lastSubmitted: Record<string, string | string[]>;
+   *  0.679.0: with the time; only a draft started after it is discarded. Read
+   *  with readSent (draft-match.ts). */
+  lastSubmitted: Record<string, { text: string; at: number }[]>;
   /** 0.469.0: automatically run "Close duplicate & orphaned Stashpad tabs" on a
    *  schedule. "off" disables it. On each due tick the tidy runs quietly and
    *  `tidyTabsLastRun` is stamped, so a run that came due while Obsidian was
@@ -1654,6 +1679,8 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   securePreview: false,
   secureIdleLockMin: 15,
   secureLockOnBackground: false,
+  secureAutoEncrypt: true,
+  keyBackups: true,
   secureSyncNoteShown: false,
   focusWorkMin: 25,
   focusShortBreakMin: 5,
@@ -1686,7 +1713,7 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   searchScopeMode: "all",
   pinnedNotes: [],
   hideMobileToolbarInStashpad: true,
-  slugStopWords: [],  // empty → DEFAULT_STOPWORDS used at runtime
+  slugStopWords: [],  // a vault without the setting gets DEFAULT_STOPWORDS at load
   searchIncludedFolders: [],
   searchExcludedFolders: [],
   shortcuts: { move: "M", pickMove: "O", merge: "&", copy: "C", copyTree: "Y", openEditor: "Mod+Shift+E", openTab: "T", split: "S", edit: "E", editParent: "Shift+E", copyOutline: "L" },
@@ -1766,6 +1793,8 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   railShowBacklinks: false,
   showReplyCount: true,
   enableNoteHistory: true,
+  vaultNoteHistory: true,
+  vaultHistoryLeftOut: [],
   noteHistoryCap: 40,
   settingsBackups: true,
   spoilerMarkup: true,
@@ -1814,6 +1843,7 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   drafts: {},
   composerDrafts: {},
   deletedDrafts: {},
+  keptFolderSettings: {},
   editRouting: {
     toComposer: false,
     desktop: { composer: 500, modal: 8000, tab: 60000 },
@@ -2037,7 +2067,7 @@ export function describeMaintenanceWindow(s: MaintenanceWindowSettings): string 
  *  listener syncs the composer's text directly and reports whether it did. */
 const RENDER_IRRELEVANT_KEYS: ReadonlySet<string> = new Set([
   "drafts", "composerDrafts", "deletedDrafts", "lastSubmitted", "draftAppendTargets",
-  "notifiedDueKeys", "persistReminderLog", "settingsRev",
+  "notifiedDueKeys", "persistReminderLog", "settingsRev", "keptFolderSettings",
   // 0.292.0 (perf): device-local MRU state. Neither key is read by any render
   // path — the only consumers are main.ts `recordFolderUsed` (the writer),
   // `quickDestinationFolders` (built on demand when the quick-destination menu
@@ -2143,6 +2173,9 @@ export function getTemplatesFormats(app: App): { dateFormat: string; timeFormat:
   } catch { return null; }
 }
 
+/** A submenu of the ⋮ or ⚡ menu. */
+export interface ActionSubmenu { name: string; icon: string; items: string[] }
+
 /** 0.73.1: settings tab redesigned into a tabbed UI. SETTINGS_TABS
  *  is the source of truth for both the bar at the top and the
  *  search-mode group order. Order here = display order. */
@@ -2185,6 +2218,9 @@ export const SETTINGS_TABS: Array<{ id: SettingsTabId; label: string }> = ([
   return strip(a.label).localeCompare(strip(b.label));
 });
 
+const withCommas = (items: readonly string[]): string => items.join(", ");
+const folderList = { parse: parseFolders, show: withCommas };
+
 /** 0.94.0: a declarative sub-page that renders one of Stashpad's settings tabs
  *  via the existing imperative `renderTabContent`. Used by
  *  `getSettingDefinitions()` so the 1.13.0+ native-settings migration reuses all
@@ -2211,6 +2247,7 @@ function makeStashpadSubPage(title: string, renderFn: (el: HTMLElement) => void)
         (this as any).containerEl.empty();
         this._renderFn((this as any).containerEl);
       }
+      hide(): void { saveTyped(); super.hide(); }
     };
   }
   return new (SubPageCtor as any)(title, renderFn);
@@ -2249,6 +2286,8 @@ export class StashpadSettingTab extends PluginSettingTab {
    *  (and super.display() is a no-op), so render the SAME settings imperatively
    *  (one section per tab) — no native search there, which is fine. Without this
    *  the Stashpad settings tab renders BLANK on older Obsidian. */
+  hide(): void { saveTyped(); super.hide(); }
+
   /** 0.112.11: IMPERATIVE fallback ONLY. On 1.13+ Obsidian ignores display()
    *  whenever getSettingDefinitions() returns items — it renders declaratively
    *  via the base `update()` (a navigable page list + native search). So this
@@ -2501,6 +2540,8 @@ export class StashpadSettingTab extends PluginSettingTab {
         "Import from and export to plain markdown, plus a portable .stash bundle.",
         "Lockable folders (optional): give a folder a password and lock the notes you'd rather not leave in plaintext into encrypted files. Unlocking writes them back as normal notes.",
         "Secure folders (opt-in): every note stays encrypted on disk and is opened in memory. See Secure folders below.",
+        "Readable leftovers: Encryption settings list text that's still readable though it belongs to something encrypted, like earlier versions of a locked note or ordinary files in a secure folder. Encrypt or delete it there. While there's any, a message says so once each time Obsidian starts.",
+        "Replies to an encrypted note: what they quote from it is replaced with \"Response to secure note\" and its id, and comes back when the note is unlocked. Stashpad offers once to encrypt the replies too. If you choose Not now, they stay in the same list in Encryption settings.",
         "Sidebar panels: folders, a detail pane, and aggregate archive/trash views.",
         "On a slow or network drive: a background maintenance window (Maintenance tab) that holds Stashpad's whole-vault sweeps outside your working hours.",
         "On a shared network drive: Live refresh (Notifications tab, desktop) shows teammates' new, edited and deleted notes without restarting. Command: Check for notes changed on other computers.",
@@ -2652,13 +2693,10 @@ export class StashpadSettingTab extends PluginSettingTab {
   /** 0.110.0: Notifications tab — split out of Diagnostics. Toast history
    *  limit, per-category mute toggles, and the history browser. */
   private notificationsItems(): SettingDefinitionItem[] {
-    const muted = new Set<NotificationCategory>(
-      (this.plugin.settings.mutedNotificationCategories ?? []) as NotificationCategory[],
-    );
+    // 0.693.3: read at each use; another device may change them while this is open.
+    const muted = (): string[] => this.plugin.settings.mutedNotificationCategories ?? [];
     const categories = Object.keys(CATEGORY_LABELS) as NotificationCategory[];
     const s0 = this.plugin.settings;
-    const parseCsv = (v: string): string[] => v.split(",").map((x) => x.trim().replace(/\/+$/, "")).filter(Boolean);
-    const mutedA = new Set<string>(s0.mutedAuthors ?? []);
     const people = this.plugin.collectKnownAuthors().filter((a) => a.id !== (s0.authorId ?? "").trim());
     const teamGroup: SettingDefinitionItem[] = [
       {
@@ -2677,11 +2715,10 @@ export class StashpadSettingTab extends PluginSettingTab {
             "Comma-separated folder paths. When set, only these folders notify and the rest go quiet — livestream one place a teammate is working. Leave empty to watch every Stashpad folder.",
             (s) => s.addText((t) => {
               t.setValue((s0.watchedFolders ?? []).join(", ")).setPlaceholder("Team, Projects/Q3");
-              const commit = async () => { s0.watchedFolders = parseCsv(t.getValue()); await this.plugin.saveSettings(); };
+              showReading(t.inputEl, s.descEl.createDiv(), (v) => readFolders(v, this.plugin.discoverStashpadFolders(), "every Stashpad folder"));
               // 0.494.0: suggest Stashpad folders for the item under the caret.
-              new StringSuggest(this.app, t.inputEl, () => this.plugin.discoverStashpadFolders(), { list: /,/, onPick: () => void commit() });
-              t.inputEl.addEventListener("blur", () => void commit());
-              t.inputEl.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") void commit(); });
+              new StringSuggest(this.app, t.inputEl, () => this.plugin.discoverStashpadFolders(), { list: /,/, onPick: () => commit() });
+              const commit = saveListOnLeave(t.inputEl, { ...folderList, now: () => s0.watchedFolders ?? [], save: (v) => { s0.watchedFolders = v; return this.plugin.saveSettings(); } });
             }),
             ["team", "watch", "folder", "livestream", "follow"]),
           this.renderDef("Network-drive check interval (seconds)",
@@ -2696,8 +2733,7 @@ export class StashpadSettingTab extends PluginSettingTab {
                 this.plugin.restartTeamNotifyPoll();
               };
               t.inputEl.type = "number";
-              t.inputEl.addEventListener("blur", () => void commit());
-              t.inputEl.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") void commit(); });
+              saveOnLeave(t.inputEl, commit);
             }),
             ["team", "network", "drive", "poll", "interval", "scan", "shared"]),
           // 0.624.0: live refresh (src/live-refresh.ts).
@@ -2722,19 +2758,17 @@ export class StashpadSettingTab extends PluginSettingTab {
               };
               t.inputEl.type = "number";
               t.inputEl.min = "5";
-              t.inputEl.addEventListener("blur", () => void commit());
-              t.inputEl.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") void commit(); });
+              saveOnLeave(t.inputEl, commit);
             }),
             ["live", "refresh", "interval", "seconds", "network", "drive"]),
           this.renderDef("Mute these folders",
             "Comma-separated folder paths that should never notify, even when watched.",
             (s) => s.addText((t) => {
               t.setValue((s0.mutedFolders ?? []).join(", ")).setPlaceholder("Scratch, Archive");
-              const commit = async () => { s0.mutedFolders = parseCsv(t.getValue()); await this.plugin.saveSettings(); };
+              showReading(t.inputEl, s.descEl.createDiv(), (v) => readFolders(v, this.plugin.discoverStashpadFolders(), "no folder is muted"));
               // 0.494.0: suggest Stashpad folders for the item under the caret.
-              new StringSuggest(this.app, t.inputEl, () => this.plugin.discoverStashpadFolders(), { list: /,/, onPick: () => void commit() });
-              t.inputEl.addEventListener("blur", () => void commit());
-              t.inputEl.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") void commit(); });
+              new StringSuggest(this.app, t.inputEl, () => this.plugin.discoverStashpadFolders(), { list: /,/, onPick: () => commit() });
+              const commit = saveListOnLeave(t.inputEl, { ...folderList, now: () => s0.mutedFolders ?? [], save: (v) => { s0.mutedFolders = v; return this.plugin.saveSettings(); } });
             }),
             ["team", "mute", "folder", "silence"]),
           ...(people.length ? [{
@@ -2742,9 +2776,8 @@ export class StashpadSettingTab extends PluginSettingTab {
             heading: "Per-person notifications",
             items: people.map((pn) => this.renderDef(pn.name || pn.id,
               "Turn off to silence notifications for this teammate’s notes.",
-              (s) => s.addToggle((t) => t.setValue(!mutedA.has(pn.id)).onChange(async (on) => {
-                if (on) mutedA.delete(pn.id); else mutedA.add(pn.id);
-                s0.mutedAuthors = [...mutedA];
+              (s) => s.addToggle((t) => t.setValue(!(s0.mutedAuthors ?? []).includes(pn.id)).onChange(async (on) => {
+                s0.mutedAuthors = on ? (s0.mutedAuthors ?? []).filter((x) => x !== pn.id) : withRow(s0.mutedAuthors ?? [], pn.id);
                 await this.plugin.saveSettings();
               })),
               ["team", "mute", "person", "author", pn.name])),
@@ -2780,8 +2813,7 @@ export class StashpadSettingTab extends PluginSettingTab {
             this.plugin.linkLog.setLimit(n);
             await this.plugin.saveSettings();
           };
-          t.inputEl.addEventListener("blur", () => void commit());
-          t.inputEl.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") void commit(); });
+          saveOnLeave(t.inputEl, commit);
         }), ["link", "history", "limit", "retention", "log"]),
       this.renderDef("Notification history limit", "Maximum number of notifications kept in the persistent history. Set to 0 for unlimited (the file size grows with usage; expect a few hundred KB per ~5000 entries). Default: 5000.", (s) =>
         s.addText((t) => {
@@ -2797,8 +2829,7 @@ export class StashpadSettingTab extends PluginSettingTab {
             this.plugin.notifications.setHistoryLimit(n);
             await this.plugin.saveSettings();
           };
-          t.inputEl.addEventListener("blur", () => void commit());
-          t.inputEl.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") void commit(); });
+          saveOnLeave(t.inputEl, commit);
         }), ["notification", "history", "limit"]),
 
       {
@@ -2807,10 +2838,9 @@ export class StashpadSettingTab extends PluginSettingTab {
         items: categories.map((cat) => {
           const meta = CATEGORY_LABELS[cat];
           return this.renderDef(meta.label, meta.desc, (s) =>
-            s.addToggle((t) => t.setValue(!muted.has(cat)).onChange(async (showOn) => {
+            s.addToggle((t) => t.setValue(!muted().includes(cat)).onChange(async (showOn) => {
               const muteOn = !showOn;
-              if (muteOn) muted.add(cat); else muted.delete(cat);
-              this.plugin.settings.mutedNotificationCategories = Array.from(muted);
+              this.plugin.settings.mutedNotificationCategories = muteOn ? withRow(muted(), cat) : muted().filter((x) => x !== cat);
               this.plugin.notifications.setMuted(cat, muteOn);
               await this.plugin.saveSettings();
             })), ["notification", "mute", "toast", "category"]);
@@ -2927,9 +2957,9 @@ export class StashpadSettingTab extends PluginSettingTab {
             if (disabled) b.disabled = true;
             else b.onclick = async () => { await fn(); renderChips(); refreshReset(); };
           };
-          mk("chevron-left", "Move left", i === 0, async () => { const n = get().slice(); [n[i - 1], n[i]] = [n[i], n[i - 1]]; await set(n); });
-          mk("chevron-right", "Move right", i === list.length - 1, async () => { const n = get().slice(); [n[i + 1], n[i]] = [n[i], n[i + 1]]; await set(n); });
-          mk("x", "Remove", false, async () => { await set(get().filter((_, j) => j !== i)); });
+          mk("chevron-left", "Move left", i === 0, async () => { await set(movedRow(get(), list, i, i - 1)); });
+          mk("chevron-right", "Move right", i === list.length - 1, async () => { await set(movedRow(get(), list, i, i + 1)); });
+          mk("x", "Remove", false, async () => { await set(withoutRow(get(), list, i)); });
         });
       };
       renderChips();
@@ -3002,8 +3032,8 @@ export class StashpadSettingTab extends PluginSettingTab {
       get: () => this.plugin.settings.presetReactions ?? [...QUICK_REACTIONS],
       set: async (next) => { this.plugin.settings.presetReactions = next; await this.plugin.saveSettings(); },
       resetLabel: "Reset presets to defaults",
-      reset: async () => { delete this.plugin.settings.presetReactions; await this.plugin.saveSettings(); },
-      resetEnabled: () => this.plugin.settings.presetReactions !== undefined,
+      reset: async () => { this.plugin.settings.presetReactions = null; await this.plugin.saveSettings(); },
+      resetEnabled: () => (this.plugin.settings.presetReactions ?? null) !== null,
     });
   }
 
@@ -3108,8 +3138,10 @@ export class StashpadSettingTab extends PluginSettingTab {
     const listBox = host.createDiv({ cls: "stashpad-action-builder" });
     // Persist the full current effective order (all built-ins, in order) so
     // reorder / hide / icon all round-trip; an empty override array = defaults.
-    const persist = async (rows: ReturnType<typeof resolveToolbarButtons>): Promise<void> => {
-      this.plugin.settings.toolbarButtons = rows.map(({ def, hidden, icon, platform }) => {
+    // 0.693.3: `change` gets the rows as they are now, not as they were drawn.
+    type Row = ReturnType<typeof resolveToolbarButtons>[number];
+    const edit = async (change: (rows: Row[]) => Row[]): Promise<void> => {
+      this.plugin.settings.toolbarButtons = change(resolveToolbarButtons(this.plugin.settings.toolbarButtons)).map(({ def, hidden, icon, platform }) => {
         const entry: ToolbarButtonConfig = { id: def.id };
         if (hidden) entry.hidden = true;
         if (icon && icon !== def.icon) entry.icon = icon;
@@ -3126,19 +3158,18 @@ export class StashpadSettingTab extends PluginSettingTab {
       const rows = resolveToolbarButtons(this.plugin.settings.toolbarButtons);
       rows.forEach((r, i) => {
         const { def, hidden, icon } = r;
+        const move = (by: 1 | -1): Promise<void> => edit((now) => {
+          const ids = now.map((x) => x.def.id), at = ids.indexOf(def.id), to = at + by;
+          return to < 0 || to >= ids.length ? now : movedRow(ids, ids, at, to).map((id) => now[ids.indexOf(id)]);
+        });
+        const set = (patch: Partial<Row>): Promise<void> => edit((now) => now.map((x) => (x.def.id === def.id ? { ...x, ...patch } : x)));
         const row = new Setting(listBox).setName(def.title + (hidden ? " (hidden)" : ""));
         if (hidden) row.setClass("stashpad-snippet-off");
         const ic = row.nameEl.createSpan({ cls: "stashpad-cmdicon-preview" });
         setIcon(ic, icon); row.nameEl.prepend(ic);
-        row.addExtraButton((b) => b.setIcon("arrow-up").setTooltip("Move up").setDisabled(i === 0).onClick(async () => {
-          const n = rows.slice(); [n[i - 1], n[i]] = [n[i], n[i - 1]]; await persist(n);
-        }));
-        row.addExtraButton((b) => b.setIcon("arrow-down").setTooltip("Move down").setDisabled(i === rows.length - 1).onClick(async () => {
-          const n = rows.slice(); [n[i + 1], n[i]] = [n[i], n[i + 1]]; await persist(n);
-        }));
-        row.addToggle((t) => t.setValue(!hidden).setTooltip("Show on toolbar").onChange(async (v) => {
-          const n = rows.slice(); n[i] = { ...n[i], hidden: !v }; await persist(n);
-        }));
+        row.addExtraButton((b) => b.setIcon("arrow-up").setTooltip("Move up").setDisabled(i === 0).onClick(() => move(-1)));
+        row.addExtraButton((b) => b.setIcon("arrow-down").setTooltip("Move down").setDisabled(i === rows.length - 1).onClick(() => move(1)));
+        row.addToggle((t) => t.setValue(!hidden).setTooltip("Show on toolbar").onChange((v) => set({ hidden: !v })));
         // 0.602.0: which devices show it. A button that only works on one kind
         // of device (the keyboard lock) says so instead of offering a choice.
         row.setClass("stashpad-toolbar-btn-row");
@@ -3149,25 +3180,16 @@ export class StashpadSettingTab extends PluginSettingTab {
           row.addDropdown((d) => {
             for (const p of ["both", "desktop", "mobile"] as const) d.addOption(p, TOOLBAR_PLATFORM_SHORT[p]);
             d.selectEl.title = "Show this button on desktop, mobile or both";
-            d.setValue(r.platform).onChange(async (v) => {
-              const n = rows.slice(); n[i] = { ...n[i], platform: readToolbarPlatform(v) }; await persist(n);
-            });
+            d.setValue(r.platform).onChange((v) => set({ platform: readToolbarPlatform(v) }));
           });
         }
         row.addText((t) => {
           new IconSuggest(this.app, t.inputEl);
           t.setValue(icon).setPlaceholder(def.icon);
           t.inputEl.addClass("stashpad-cmdicon-input");
-          const commit = async () => {
-            const v = t.getValue().trim().replace(/^lucide-/, "");
-            const n = rows.slice(); n[i] = { ...n[i], icon: v || def.icon }; await persist(n);
-          };
-          t.inputEl.addEventListener("blur", () => void commit());
-          t.inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); void commit(); } });
+          saveOnLeave(t.inputEl, () => set({ icon: t.getValue().trim().replace(/^lucide-/, "") || def.icon }));
         });
-        row.addExtraButton((b) => b.setIcon("rotate-ccw").setTooltip("Reset icon to default").onClick(async () => {
-          const n = rows.slice(); n[i] = { ...n[i], icon: def.icon }; await persist(n);
-        }));
+        row.addExtraButton((b) => b.setIcon("rotate-ccw").setTooltip("Reset icon to default").onClick(() => set({ icon: def.icon })));
       });
       const resetRow = new Setting(listBox);
       resetRow.addButton((b) => b.setButtonText("Reset toolbar to defaults").setWarning().onClick(async () => {
@@ -3394,7 +3416,7 @@ export class StashpadSettingTab extends PluginSettingTab {
   private settingsBackupSection(): SettingDefinitionItem {
     return this.sectionDef("Settings backups", "settings backup restore sync conflict device overwrite data.json", (host) => {
       this.sectionHeader(host, "💾 Settings backups (per device)", "Snapshots of this vault's settings are saved on THIS device (in “.stashpad-settings-backups/”, which Obsidian Sync doesn't carry between devices). If a synced device overwrites your settings, restore a good version here. Restoring backs up the current settings first, then reload Obsidian to apply.");
-      new Setting(host).setName("Keep settings backups").setDesc("Snapshot core settings (debounced) as you change them, capped per device.")
+      new Setting(host).setName("Keep settings backups").setDesc("Copy the settings shortly after you change them, at most every 15 minutes. Each device keeps its newest 20.")
         .addToggle((t) => t.setValue(this.plugin.settings.settingsBackups !== false).onChange(async (v) => { this.plugin.settings.settingsBackups = v; await this.plugin.saveSettings(); }));
       const listHost = host.createDiv();
       listHost.createEl("p", { cls: "setting-item-description", text: "Loading backups…" });
@@ -3541,8 +3563,7 @@ export class StashpadSettingTab extends PluginSettingTab {
               setIcon(preview, v || def.icon);
               rebuild();   // re-walk so the icon updates in the builders above
             };
-            t.inputEl.addEventListener("blur", () => void commit());
-            t.inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); void commit(); } });
+            saveOnLeave(t.inputEl, commit);
           });
           row.addExtraButton((b) => b.setIcon("rotate-ccw").setTooltip("Reset to default").onClick(async () => {
             const map = { ...(this.plugin.settings.commandIcons ?? {}) };
@@ -3614,8 +3635,7 @@ export class StashpadSettingTab extends PluginSettingTab {
           setIcon(preview, v || guessed);
           iconChanged();
         };
-        t.inputEl.addEventListener("blur", () => void commit());
-        t.inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); void commit(); } });
+        saveOnLeave(t.inputEl, commit);
       });
       // Remove from the registered list (only when not in active use) + drop its icon.
       row.addExtraButton((b) => b.setIcon("rotate-ccw").setTooltip("Reset icon to default").onClick(async () => {
@@ -3758,34 +3778,13 @@ export class StashpadSettingTab extends PluginSettingTab {
 
   private renderZapSubmenuEditorBody(host: HTMLElement, key: string, close: () => void): void {
     const builtin = key in DEFAULT_ZAP_SUBMENUS;
-    const cur = this.plugin.settings.zapSubmenus?.[key] ?? DEFAULT_ZAP_SUBMENUS[key];
-    if (!cur) { host.createDiv({ text: "This submenu was removed." }); return; }
-    const sm = { name: cur.name, icon: cur.icon, items: [...cur.items] };
-    const persist = async (): Promise<void> => {
-      this.plugin.settings.zapSubmenus = { ...(this.plugin.settings.zapSubmenus ?? {}), [key]: { name: sm.name, icon: sm.icon, items: [...sm.items] } };
-      await this.plugin.saveSettings();
-    };
-    new Setting(host).setName("Submenu name").addText((t) => {
-      t.setValue(sm.name).setPlaceholder("Submenu");
-      t.onChange(async (v) => { sm.name = v || "Submenu"; await persist(); });
-    });
-    const iconRow = new Setting(host).setName("Icon");
-    const prev = iconRow.nameEl.createSpan({ cls: "stashpad-cmdicon-preview" }); setIcon(prev, sm.icon || "folder"); iconRow.nameEl.prepend(prev);
-    iconRow.addText((t) => {
-      new IconSuggest(this.app, t.inputEl);
-      t.setValue(sm.icon).setPlaceholder("folder"); t.inputEl.addClass("stashpad-cmdicon-input");
-      const commit = async (): Promise<void> => {
-        const v = t.getValue().trim().replace(/^lucide-/, "") || "folder";
-        if (v === sm.icon) return;
-        sm.icon = v; setIcon(prev, v); await persist();
-      };
-      t.inputEl.addEventListener("blur", () => void commit());
-      t.inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); void commit(); } });
-    });
+    const live = (): ActionSubmenu | undefined => this.plugin.settings.zapSubmenus?.[key] ?? DEFAULT_ZAP_SUBMENUS[key];
+    const change = this.submenuEditor(host, live, (next) => { this.plugin.settings.zapSubmenus = { ...(this.plugin.settings.zapSubmenus ?? {}), [key]: next }; });
+    if (!change) return;
     new Setting(host).setName("Items").setHeading();
     this.actionListBuilder(host,
-      () => sm.items,
-      (ids) => { sm.items = ids; void persist(); },
+      () => live()?.items ?? [],
+      (items) => { change({ items }); },
       "No items yet — an empty submenu is hidden from the ⚡ menu. Add actions or commands below.",
       {
         defs: ZAP_ADDABLE,
@@ -3811,7 +3810,7 @@ export class StashpadSettingTab extends PluginSettingTab {
     }
     new Setting(host).addButton((b) => b.setButtonText("Delete this submenu").setWarning().onClick(() => {
       new ConfirmModal(this.app, "Delete submenu?",
-        `Remove the “${sm.name || "Submenu"}” submenu from the ⚡ menu? Its actions aren't deleted — they just stop being grouped here.`,
+        `Remove the “${live()?.name || "Submenu"}” submenu from the ⚡ menu? Its actions aren't deleted — they just stop being grouped here.`,
         "Delete", async (ok: boolean) => {
           if (!ok) return;
           const meId = `zapsub:${key}`;
@@ -3928,22 +3927,36 @@ export class StashpadSettingTab extends PluginSettingTab {
     new ContextSubmenuModal(this.app, (host, close) => this.renderSubmenuEditorBody(host, key, close), onDone).open();
   }
 
-  /** 0.321.2: the body of the submenu editor (name / icon / item list). */
-  private renderSubmenuEditorBody(host: HTMLElement, key: string, close?: () => void): void {
-    const sm = this.plugin.settings.contextSubmenus?.[key];
-    if (!sm) { host.createDiv({ text: "This submenu was removed." }); return; }
-    const persist = async () => { this.plugin.settings.contextSubmenus = { ...(this.plugin.settings.contextSubmenus ?? {}), [key]: sm }; await this.plugin.saveSettings(); };
-    const nameRow = new Setting(host).setName("Submenu name");
-    nameRow.addText((t) => { t.setValue(sm.name).setPlaceholder("Submenu"); t.onChange(async (v) => { sm.name = v || "Submenu"; await persist(); }); });
+  /** The name and icon of a submenu being edited (⋮ or ⚡ menu), and how to change
+   *  it. 0.693.3: each change is made to the submenu as it is now: another device
+   *  may have changed the rest of it, or removed it, while this is open. Null:
+   *  it's gone already. */
+  private submenuEditor(host: HTMLElement, live: () => ActionSubmenu | undefined, store: (next: ActionSubmenu) => void): ((patch: Partial<ActionSubmenu>) => boolean) | null {
+    const removed = (): void => { host.empty(); host.createDiv({ text: "This submenu was removed." }); };
+    const sm = live();
+    if (!sm) { removed(); return null; }
+    const change = (patch: Partial<ActionSubmenu>): boolean => {
+      const now = live();
+      if (now) store({ name: now.name, icon: now.icon, items: [...now.items], ...patch }); else removed();
+      return !!now;
+    };
+    const save = async (patch: Partial<ActionSubmenu>): Promise<void> => { if (change(patch)) await this.plugin.saveSettings(); };
+    new Setting(host).setName("Submenu name").addText((t) => { t.setValue(sm.name).setPlaceholder("Submenu").onChange((v) => save({ name: v || "Submenu" })); });
     const iconRow = new Setting(host).setName("Icon");
     const prev = iconRow.nameEl.createSpan({ cls: "stashpad-cmdicon-preview" }); setIcon(prev, sm.icon || "folder"); iconRow.nameEl.prepend(prev);
     iconRow.addText((t) => {
       new IconSuggest(this.app, t.inputEl);
       t.setValue(sm.icon).setPlaceholder("folder"); t.inputEl.addClass("stashpad-cmdicon-input");
-      const commit = async () => { sm.icon = (t.getValue().trim().replace(/^lucide-/, "")) || "folder"; setIcon(prev, sm.icon); await persist(); };
-      t.inputEl.addEventListener("blur", () => void commit());
-      t.inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); void commit(); } });
+      saveOnLeave(t.inputEl, () => { const icon = t.getValue().trim().replace(/^lucide-/, "") || "folder"; setIcon(prev, icon); return save({ icon }); });
     });
+    return change;
+  }
+
+  /** 0.321.2: the body of the submenu editor (name / icon / item list). */
+  private renderSubmenuEditorBody(host: HTMLElement, key: string, close?: () => void): void {
+    const live = (): ActionSubmenu | undefined => this.plugin.settings.contextSubmenus?.[key];
+    const change = this.submenuEditor(host, live, (next) => { this.plugin.settings.contextSubmenus = { ...(this.plugin.settings.contextSubmenus ?? {}), [key]: next }; });
+    if (!change) return;
     // 0.359.0: parent menu — where this submenu appears. "Main menu" = top level;
     // picking another submenu NESTS this one inside it (the ⋮-menu renderer already
     // recurses on `submenu:` items). A submenu can't be nested inside itself or one
@@ -3988,8 +4001,8 @@ export class StashpadSettingTab extends PluginSettingTab {
       });
     new Setting(host).setName("Items").setHeading();
     this.actionListBuilder(host,
-      () => sm.items,
-      (ids) => { sm.items = ids; void persist(); },
+      () => live()?.items ?? [],
+      (items) => { change({ items }); },
       "No items yet. Add actions, commands, or other submenus below.",
       // 0.579.2: offer the menu-only actions too (Move in list, History, Delete,
       // Obscure, …) — the built-in submenus contain them, but `catalogIds` only
@@ -4017,7 +4030,7 @@ export class StashpadSettingTab extends PluginSettingTab {
     // as an orphan or a stale nesting target.
     new Setting(host).addButton((b) => b.setButtonText("Delete this submenu").setWarning().onClick(() => {
       new ConfirmModal(this.app, "Delete submenu?",
-        `Remove the “${sm.name || "Submenu"}” submenu? Its items aren't deleted — they just stop being grouped here. This can't be undone from here.`,
+        `Remove the “${live()?.name || "Submenu"}” submenu? Its items aren't deleted — they just stop being grouped here. This can't be undone from here.`,
         "Delete", async (ok: boolean) => {
           if (!ok) return;
           const meId = `submenu:${key}`;
@@ -4109,6 +4122,7 @@ export class StashpadSettingTab extends PluginSettingTab {
     // 0.476.2: drag-to-reorder (the ▲▼ buttons still work). Listeners live on the
     // wrapper (persist across rebuilds) and read the CURRENT ids via effective().
     let dragFrom = -1;
+    let drawn: string[] = [];   // the list as drawn (see live-list.ts)
     const rowFrom = (e: Event): HTMLElement | null => (e.target as HTMLElement | null)?.closest?.(".stashpad-action-row") ?? null;
     wrap.addEventListener("dragstart", (e) => {
       const r = rowFrom(e); if (!r) return;
@@ -4131,10 +4145,7 @@ export class StashpadSettingTab extends PluginSettingTab {
       if (!r) return;
       const to = Number(r.dataset.idx);
       if (Number.isNaN(to) || to === from) return;
-      const n = effective().slice();
-      const [moved] = n.splice(from, 1);
-      n.splice(to, 0, moved);
-      void rerender(true, n);
+      void rerender(true, movedRow(effective(), drawn, from, to));
     });
     const rerender = async (persist: boolean, ids: string[]) => {
       setIds(ids);
@@ -4157,7 +4168,9 @@ export class StashpadSettingTab extends PluginSettingTab {
     const catalog = opts?.defs ?? (opts?.catalogIds ? NOTE_ACTION_CATALOG.filter((a) => opts.catalogIds!.includes(a.id)) : NOTE_ACTION_CATALOG);
     const effective = (): string[] => { const cur = getIds(); return cur.length ? cur : [...(opts?.defaultOrder ?? [])]; };
     const build = (idsIn: string[]): void => {
-      const ids = idsIn.length ? idsIn : [...(opts?.defaultOrder ?? [])];
+      const ids = idsIn.length ? [...idsIn] : [...(opts?.defaultOrder ?? [])];
+      drawn = ids;
+      const remove = (i: number): Promise<void> => rerender(true, withoutRow(effective(), ids, i));
       if (!ids.length) wrap.createDiv({ cls: "setting-item-description stashpad-action-empty", text: emptyText });
       ids.forEach((id, i) => {
         const { icon, name } = label(id);
@@ -4173,26 +4186,18 @@ export class StashpadSettingTab extends PluginSettingTab {
         setIcon(ic, icon); row.nameEl.prepend(ic);
         opts?.rowExtra?.(row, id);
         if (opts?.platforms && id !== "sep") this.menuPlatformControl(row, id, opts.platforms);
-        row.addExtraButton((b) => b.setIcon("arrow-up").setTooltip("Move up").setDisabled(i === 0).onClick(async () => {
-          const n = ids.slice(); [n[i - 1], n[i]] = [n[i], n[i - 1]]; await rerender(true, n);
-        }));
-        row.addExtraButton((b) => b.setIcon("arrow-down").setTooltip("Move down").setDisabled(i === ids.length - 1).onClick(async () => {
-          const n = ids.slice(); [n[i + 1], n[i]] = [n[i], n[i + 1]]; await rerender(true, n);
-        }));
+        row.addExtraButton((b) => b.setIcon("arrow-up").setTooltip("Move up").setDisabled(i === 0).onClick(() => rerender(true, movedRow(effective(), ids, i, i - 1))));
+        row.addExtraButton((b) => b.setIcon("arrow-down").setTooltip("Move down").setDisabled(i === ids.length - 1).onClick(() => rerender(true, movedRow(effective(), ids, i, i + 1))));
         // 0.367.0: inside the context menu, a baked-in item hides (sticks) instead
         // of deleting (which the seed would undo); user items keep ✕.
         if (opts?.ctxHide) {
-          this.ctxRowRemoveControl(row, id, async () => { const n = ids.slice(); n.splice(i, 1); await rerender(true, n); }, () => { void rerender(false, ids); });
+          this.ctxRowRemoveControl(row, id, () => remove(i), () => { void rerender(false, effective()); });
         } else if ((opts?.alwaysList ?? []).includes(id)) {
           // 0.492.0: a built-in that stays listed when off — so it HIDES rather
           // than disappearing. Same splice, honest label.
-          row.addExtraButton((b) => b.setIcon("eye").setTooltip("Hide from the note row").onClick(async () => {
-            const n = ids.slice(); n.splice(i, 1); await rerender(true, n);
-          }));
+          row.addExtraButton((b) => b.setIcon("eye").setTooltip("Hide from the note row").onClick(() => remove(i)));
         } else {
-          row.addExtraButton((b) => b.setIcon("x").setTooltip("Remove").onClick(async () => {
-            const n = ids.slice(); n.splice(i, 1); await rerender(true, n);
-          }));
+          row.addExtraButton((b) => b.setIcon("x").setTooltip("Remove").onClick(() => remove(i)));
         }
       });
       // 0.492.0: ids that are ALWAYS listed, even when switched off — otherwise a
@@ -4214,7 +4219,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         row.addExtraButton((b) => b
           .setIcon("eye-off")
           .setTooltip("Hidden from the note row — click to show")
-          .onClick(async () => { await rerender(true, [...ids, offId]); }));
+          .onClick(() => rerender(true, withRow(effective(), offId))));
       }
       const addRow = new Setting(wrap);
       addRow.addButton((b) => b.setButtonText("Add action…").onClick((e) => {
@@ -4224,13 +4229,13 @@ export class StashpadSettingTab extends PluginSettingTab {
         for (const def of catalog) {
           if (cur.includes(def.id)) continue;
           any = true;
-          menu.addItem((it: any) => it.setTitle(def.label).setIcon(this.plugin.settings.commandIcons?.[def.id] || def.icon).onClick(async () => { await rerender(true, [...cur, def.id]); }));
+          menu.addItem((it: any) => it.setTitle(def.label).setIcon(this.plugin.settings.commandIcons?.[def.id] || def.icon).onClick(() => rerender(true, withRow(effective(), def.id))));
         }
         if (allowCustom) {
           if (any) menu.addSeparator();
           menu.addItem((it: any) => it.setTitle("Custom command…").setIcon("terminal").onClick(() => {
             const exclude = new Set(effective().filter((i) => i.startsWith("cmd:")).map((i) => i.slice(4)));
-            new CommandPickModal(this.app, async (id) => { const key = `cmd:${id}`; if (!effective().includes(key)) await rerender(true, [...effective(), key]); this.refreshCustomCmdIcons?.(); }, exclude).open();
+            new CommandPickModal(this.app, async (id) => { await rerender(true, withRow(effective(), `cmd:${id}`)); this.refreshCustomCmdIcons?.(); }, exclude).open();
           }));
         } else if (!any) {
           menu.addItem((it: any) => it.setTitle("(all actions added)").setDisabled(true));
@@ -4347,18 +4352,15 @@ export class StashpadSettingTab extends PluginSettingTab {
   private promptSetFolderPassword(folder: string): void {
     new EncryptionPasswordModal(this.app, { mode: "setup", offerKeychain: true, title: `Set password for “${folder.split("/").pop()}”`,
       intro: "A separate password just for this folder. Save it in a password manager BEFORE you continue — the device keychain is a convenience that can be wiped at any time, not a backup. There is NO recovery if it's lost: Stashpad cannot recover it, and everything encrypted under it becomes permanently unreadable. If you plan to SHARE this folder, add a Recovery password afterwards and keep it somewhere separate — anyone you share the main password with can change it, and only a recovery password gets you back in.",
-      onSubmit: async ({ next, remember }) => { if (!next) return "Enter a password."; try { await this.plugin.encryption.setupFolderKey(folder, next, this.folderKeyLabel(folder), remember); } catch (e) { return (e as Error).message; } notify("Folder password set — share it securely."); this.update?.(); this.pfeRerender?.(); return null; } }).open();
+      onSubmit: async ({ next, remember }) => { if (!next) return "Enter a password."; try { await this.plugin.encryption.setupFolderKey(folder, next, this.folderKeyLabel(folder), remember); } catch (e) { return (e as Error).message; } notify("Folder password set — share it securely."); suggestRecovery(this.plugin, folder); this.update?.(); this.pfeRerender?.(); return null; } }).open();
   }
   private promptChangeFolderPassword(folder: string): void {
     new EncryptionPasswordModal(this.app, { mode: "setup", offerKeychain: true, title: `Change password for “${folder.split("/").pop()}”`,
       intro: "Re-wraps this folder's key under a new password. The OLD password stops working on THIS device right away (un-synced copies elsewhere keep working until they sync). To truly cut off someone who left, remove encryption and re-encrypt the folder under a fresh password.",
-      onSubmit: async ({ next, remember }) => { if (!next) return "Enter a password."; let copyCurrent = true, copyElsewhere = false; try { ({ copyCurrent, copyElsewhere } = await this.plugin.encryption.changeFolderPassword(folder, next, remember)); } catch (e) { return (e as Error).message; } notify(copyCurrent ? "Folder password changed." : copyElsewhere ? "Folder password changed on this device, but the folder's synced key file holds a change made on another device, so your other devices don't get this password, and this device may switch to that change after a restart. Once sync has finished on all of them, check which password opens the folder on each before changing it again." : "Folder password changed on this device, but the folder's synced key file couldn't be updated, so your other devices still use the old password. Change it again once this device can save to the folder.", copyCurrent ? undefined : 0); this.update?.(); this.pfeRerender?.(); return null; } }).open();
+      onSubmit: async ({ next, remember }) => { if (!next) return "Enter a password."; let copyCurrent = true, copyElsewhere = false; try { ({ copyCurrent, copyElsewhere } = await this.plugin.encryption.changeFolderPassword(folder, next, remember)); } catch (e) { return (e as Error).message; } notify(copyCurrent ? "Folder password changed." : copyElsewhere ? "Folder password changed on this device, but the folder's synced key file holds a change made on another device, so your other devices don't get this password, and this device may switch to that change after a restart. Once sync has finished on all of them, check which password opens the folder on each before changing it again." : "Folder password changed on this device, but the folder's synced key file couldn't be updated, so your other devices still use the old password. Change it again once this device can save to the folder.", copyCurrent ? undefined : 0); suggestRecovery(this.plugin, folder); this.update?.(); this.pfeRerender?.(); return null; } }).open();
   }
   private promptSetFolderRecovery(folder: string): void {
-    const name = folder.split("/").pop() || folder;
-    new EncryptionPasswordModal(this.app, { mode: "setup", offerKeychain: false, title: `Recovery password for “${name}”`,
-      intro: "A SECOND password that also unlocks this folder. Either one works, so it is exactly as sensitive as the main password. It only buys you anything if you store it SOMEWHERE ELSE — a different password manager, printed and filed, or with someone you trust; two entries in the same manager both vanish with that manager. Its other job: it survives a change of the main password, so on a SHARED folder it's your way back in if a collaborator rotates the password, and it can't go stale the way a saved copy of a rotated password does. Setting it again replaces any existing recovery password.",
-      onSubmit: async ({ next }) => { if (!next) return "Enter a password."; try { await this.plugin.encryption.setFolderRecoveryPassword(folder, next); } catch (e) { return (e as Error).message; } notify("Recovery password set — keep it somewhere safe."); this.update?.(); this.pfeRerender?.(); return null; } }).open();
+    openSetFolderRecovery(this.plugin, folder, () => { this.update?.(); this.pfeRerender?.(); });
   }
   private promptRemoveFolderRecovery(folder: string): void {
     const name = folder.split("/").pop() || folder;
@@ -4496,6 +4498,17 @@ export class StashpadSettingTab extends PluginSettingTab {
         // since the key index can still be filling.
         : "No folder password found";
 
+    // 0.684.1: this device opened the folder before, and its key file is gone.
+    // Above "Set folder password…", which would make a new key.
+    if (enc.keyFileMissing(folder)) {
+      new Setting(host).setName("Key file missing")
+        .setDesc("This folder had a password on this device, but its key file isn't there any more. If it isn't just still syncing, Stashpad can make it again: you need the folder's password. If its encryption was removed on another device, or you want to start over with a new password, forget the old key instead.")
+        .addButton((b) => b.setButtonText("Bring back the key file…").onClick(() => { void openGoBack(this.plugin, folder, () => { this.update?.(); this.pfeRerender?.(); }); }))
+        .addButton((b) => b.setButtonText("Forget the old key…").onClick(() => {
+          openForgetKey(this.plugin, folder, () => { this.update?.(); this.pfeRerender?.(); });
+        }));
+    }
+
     // 0.618.0: a secure folder whose key file hasn't reached this device. Never
     // offer "Set folder password…" here: it would give the folder a second,
     // ordinary key, and the secure folder would quietly become a lockable one.
@@ -4516,8 +4529,10 @@ export class StashpadSettingTab extends PluginSettingTab {
     const head = new Setting(host).setName("Password").setDesc(status);
     if (inherited) {
       head.addButton((b) => b.setButtonText("Manage on parent folder").onClick(() => { this.pfeSelected = owner; this.update?.(); this.pfeRerender?.(); }));
+    } else if (!hasOwn && enc.keyFileMissing(folder)) {
+      // 0.684.2: "Set folder password…" comes back once the old key is forgotten.
     } else if (!hasOwn) {
-      head.addButton((b) => b.setButtonText("Set folder password…").setCta().onClick(() => this.promptSetFolderPassword(folder)));
+      head.addButton((b) => b.setButtonText("Set folder password…").setCta().onClick(() => { void settleMissingKey(this.plugin, folder, () => { this.update?.(); this.pfeRerender?.(); }).then((ok) => { if (ok) this.promptSetFolderPassword(folder); }); }));
     } else if (!unlocked) {
       head.addButton((b) => b.setButtonText("Unlock…").setCta().onClick(() => this.promptUnlockFolder(folder)));
     } else {
@@ -4528,6 +4543,14 @@ export class StashpadSettingTab extends PluginSettingTab {
       // 0.634.0: they get "Set your own password" instead, which keeps it.
       if (!enc.isSecureFolderKey(folder)) head.addButton((b) => b.setButtonText("Change password…").onClick(() => this.promptChangeFolderPassword(folder)));
       else head.addButton((b) => b.setButtonText(enc.secureHasOwnPassword(folder) ? "Change your password…" : noRk ? "Change password…" : "Set your own password…").onClick(() => this.promptSecureOwnPassword(folder)));
+    }
+
+    // 0.684.0: an earlier password (src/key-backups.ts). Locked too: a password
+    // changed by mistake, or on another device, is when it's needed.
+    if (hasOwn && !this.plugin.isSecureReplacing(folder) && !this.plugin.isSecureRekeyRunning(folder)) {
+      new Setting(host).setName("Earlier passwords")
+        .setDesc("Before a password or key changes, Stashpad saves the folder's key file on this device. If a change went wrong, go back to a password that opened the folder before.")
+        .addButton((b) => b.setButtonText("Go back to an earlier password…").onClick(() => { void openGoBack(this.plugin, folder, () => { this.update?.(); this.pfeRerender?.(); }); }));
     }
 
     // 0.142.1: optional recovery password — a SECOND password that unlocks the same
@@ -4668,6 +4691,9 @@ export class StashpadSettingTab extends PluginSettingTab {
             ? `The folder's locked files and its notes' earlier versions from before it became a secure folder, still encrypted, kept in its “${SECURE_OLD_KEY_DIR}” folder. Remove them once your notes open on all your devices.`
             : `The folder's files from before its key was replaced${converted ? " (and its locked files and earlier versions from before it became a secure folder)" : ""}, kept in its “${SECURE_OLD_KEY_DIR}” folder. Until they're removed, the old password or recovery key opens them. Remove them once your notes open with the new key on all your devices.`)
           .addButton((b) => b.setButtonText("Remove the old copy…").onClick(() => { void openRemoveSecureOldCopy(this.plugin, folder, redraw); }));
+        if (rekeyed) new Setting(host).setName("Look at the old copy")          // 0.708.0
+          .setDesc("Makes a separate secure folder from it, next to this one, with the notes as they were when the key was replaced. It opens with the old password or recovery key. This folder and the old copy aren't changed.")
+          .addButton((b) => b.setButtonText("Open the old copy as a new folder…").onClick(() => { void openOldCopyAsFolder(this.plugin, folder, redraw); }));
       }
       // 0.637.0 (blind review round 1): a conversion cut short after the
       // switch left its sealed clean-up plan in the folder. Shown only then.
@@ -4923,8 +4949,7 @@ export class StashpadSettingTab extends PluginSettingTab {
           this.plugin.settings.folder = cleaned;
           await set();
         };
-        t.inputEl.addEventListener("blur", () => void commit());
-        t.inputEl.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") void commit(); });
+        saveOnLeave(t.inputEl, commit);
       });
     }, ["folder", "path", "location", "notes"]));
 
@@ -5156,21 +5181,28 @@ export class StashpadSettingTab extends PluginSettingTab {
       });
     }, ["obscure", "blur", "hide", "folder", "default", "privacy"]));
 
+    const subfolders: { import?: () => void; export?: () => void } = {};
     cats.importExport.push(this.renderDef("Dedicated import subfolder (optional)", "Optional. A subfolder (relative to each Stashpad folder) where dropped .stash files auto-import. Leave blank to just drop files into the Stashpad folder itself (recommended). Suggested name: _imports.", (s) =>
-      s.addText((t) => t.setValue(this.plugin.settings.importDropFolder).setPlaceholder("_imports (leave blank to use the folder root)").onChange(async (v) => {
-        this.plugin.settings.importDropFolder = (v || "").trim().replace(/^\/+|\/+$/g, "");
-        await set();
-      })), ["import", "subfolder"]));
+      s.addText((t) => {
+        t.setValue(this.plugin.settings.importDropFolder).setPlaceholder("_imports (leave blank to use the folder root)");
+        const read = (v: string): SubfolderTyped => parseImportSubfolder(v, this.plugin.settings.exportFolder);
+        const paint = showReading(t.inputEl, s.descEl.createDiv(), (v) => readSubfolder(read(v), "the Stashpad folder itself"));
+        subfolders.import = saveUsable(t.inputEl, read, paint, ({ path }) => { this.plugin.settings.importDropFolder = path; return set(); }, () => subfolders.export?.());
+      }), ["import", "subfolder"]));
 
     cats.importExport.push(this.renderDef("Stash export subfolder", "Subfolder name (relative to each Stashpad folder) where exports land. Must differ from the import subfolder above.", (s) =>
-      s.addText((t) => t.setValue(this.plugin.settings.exportFolder).setPlaceholder("_exports").onChange(async (v) => {
-        this.plugin.settings.exportFolder = (v || "").trim().replace(/^\/+|\/+$/g, "") || DEFAULT_SETTINGS.exportFolder;
-        await set();
-      })), ["export", "stash", "subfolder"]));
+      s.addText((t) => {
+        t.setValue(this.plugin.settings.exportFolder).setPlaceholder("_exports");
+        const read = (v: string): SubfolderTyped => parseExportSubfolder(v, this.plugin.settings.importDropFolder);
+        const paint = showReading(t.inputEl, s.descEl.createDiv(), (v) => readSubfolder(read(v), `“${DEFAULT_SETTINGS.exportFolder}” in each Stashpad folder`));
+        subfolders.export = saveUsable(t.inputEl, read, paint, ({ path }) => { this.plugin.settings.exportFolder = path || DEFAULT_SETTINGS.exportFolder; return set(); }, () => subfolders.import?.());
+      }), ["export", "stash", "subfolder"]));
     cats.importExport.push(this.renderDef("Exclude subfolders by prefix", "Comma-separated name prefixes (default “_”). A subfolder whose name starts with any of these — at any depth — is NOT surfaced as a Stashpad folder or imported (it stays local). To encrypt such a folder, right-click it in Obsidian's file explorer → “🔒 Encrypt with Stashpad”.", (s) =>
-      s.addText((t) => t.setValue(this.plugin.settings.importExcludePrefixes ?? "_").setPlaceholder("_").onChange(async (v) => {
-        this.plugin.settings.importExcludePrefixes = v; await set();
-      })), ["import", "exclude", "prefix", "subfolder", "underscore", "ignore"]));
+      s.addText((t) => {
+        t.setValue(this.plugin.settings.importExcludePrefixes ?? "_").setPlaceholder("_");
+        saveOnLeave(t.inputEl, (was) => { this.plugin.settings.importExcludePrefixes = editedText(this.plugin.settings.importExcludePrefixes ?? "_", was, t.getValue(), parsePrefixes); return set(); });
+        showReading(t.inputEl, s.descEl.createDiv(), readPrefixes);
+      }), ["import", "exclude", "prefix", "subfolder", "underscore", "ignore"]));
 
     // 0.215.0: a standing warning while Obsidian's automatic link updating is
     // off. The startup toast fires once; this stays for as long as the problem
@@ -5212,22 +5244,18 @@ export class StashpadSettingTab extends PluginSettingTab {
         // 0.494.0: suggest Obsidian's built-in callout types.
         new StringSuggest(this.app, t.inputEl, () => CALLOUT_TYPES);
         t.setPlaceholder("info")
-          .setValue(this.plugin.settings.linkPreviewCallout)
-          .onChange(async (v) => {
-            this.plugin.settings.linkPreviewCallout = (v || "info").trim().replace(/[^a-z0-9-]/gi, "") || "info";
-            await set();
-          });
+          .setValue(this.plugin.settings.linkPreviewCallout);
+        saveOnLeave(t.inputEl, () => { this.plugin.settings.linkPreviewCallout = parseCallout(t.getValue()); return set(); });
+        showReading(t.inputEl, s.descEl.createDiv(), (v) => readCallout(v, CALLOUT_TYPES));
       }), ["link", "preview", "callout", "unfurl", "url"]));
     cats.linkPreviews.push(this.renderDef("Pause between link fetches (ms)",
       "How long to wait between fetching one link preview and the next. Backfilling an archive is thousands of requests, and hammering a site is both rude and a good way to get rate-limited. 300ms is a reasonable default; raise it if a host starts refusing.",
-      (s) => s.addText((t) => t
-        .setPlaceholder("300")
-        .setValue(String(this.plugin.settings.linkPreviewDelayMs))
-        .onChange(async (v) => {
-          const n = Number(v);
-          this.plugin.settings.linkPreviewDelayMs = Number.isFinite(n) && n >= 0 ? Math.min(10000, n) : 300;
-          await set();
-        })), ["link", "preview", "delay", "rate", "throttle"]));
+      (s) => s.addText((t) => {
+        t.setPlaceholder("300")
+          .setValue(String(this.plugin.settings.linkPreviewDelayMs));
+        saveOnLeave(t.inputEl, () => { this.plugin.settings.linkPreviewDelayMs = parsePause(t.getValue()); return set(); });
+        showReading(t.inputEl, s.descEl.createDiv(), readPause);
+      }), ["link", "preview", "delay", "rate", "throttle"]));
 
     cats.maintenance.push(this.renderDef("Rebootstrap existing Stashpad folders", "Walk every folder that has a home note: ensure infrastructure (_imports, _exports, drafts file), backfill the redundant parentLink + children frontmatter fields, rename any note whose filename slug no longer matches its body's first line, AND migrate legacy attachment filenames to the new name-first format (`photo-<id>.png`). Safe to run anytime; skip-if-equal means already-synced notes are no-op writes.", (s) =>
       s.addButton((b) =>
@@ -5330,35 +5358,27 @@ export class StashpadSettingTab extends PluginSettingTab {
           t.setPlaceholder("(system timezone)");
           t.setValue(this.plugin.settings.dateDisplayTimezone ?? "");
           t.onChange(async (v) => { this.plugin.settings.dateDisplayTimezone = (v || "").trim(); await set(); refreshSample(); });
+          showReading(t.inputEl, s.descEl.createDiv(), (v) => readTimezone(v, (dateDisplayTimezone) => formatDateTime(Date.now(), { ...this.plugin.settings, dateDisplayTimezone })));
         });
       }, ["timezone", "tz", "date", "iana"]));
       cats.datesTime.push(this.renderDef("Quick due-date adjustments", "Comma-separated relative amounts shown as quick − / + buttons in the due-date and snooze pickers (e.g. 5m, 15m, 1h, 1d, 1w). Units: m=minutes, h=hours, d=days, w=weeks. Each button has its own − and + half; minute and hour steps snap to clean times (9:03 + 15m → 9:15). Leave blank to hide the row.", (s) => {
         s.addText((t) => {
           t.setPlaceholder("5m, 15m, 1h, 1d, 1w");
           t.setValue((this.plugin.settings.dueQuickAdjusts ?? []).join(", "));
-          t.onChange(async (v) => {
-            // Keep only well-formed tokens (N + m/h/d/w); normalise to lowercase,
-            // no spaces. Invalid/in-progress tokens are dropped silently.
-            const parts = v.split(",").map((x) => x.trim())
-              .filter((x) => /^\d+\s*[mhdw]$/i.test(x))
-              .map((x) => x.replace(/\s+/g, "").toLowerCase());
-            this.plugin.settings.dueQuickAdjusts = parts;
-            await set();
-          });
+          // Keeps only well-formed tokens, lowercase and without spaces. What's
+          // left out shows in the line below the field.
+          saveListOnLeave(t.inputEl, { parse: parseAdjusts, show: withCommas, now: () => this.plugin.settings.dueQuickAdjusts ?? [], save: (v) => { this.plugin.settings.dueQuickAdjusts = v; return set(); } });
+          showReading(t.inputEl, s.descEl.createDiv(), readAdjusts);
         });
       }, ["quick", "adjust", "snooze", "due", "preset", "increment", "decrement"]));
       cats.datesTime.push(this.renderDef("Due-date time presets", "Comma-separated times of day shown as one-click buttons in the due-date picker (e.g. 9am, 12pm, 3pm, 5:30pm or 17:00). Leave blank to hide the row.", (s) => {
         s.addText((t) => {
           t.setPlaceholder("9am, 12pm, 3pm, 5pm");
-          t.setValue((this.plugin.settings.dueTimePresets ?? []).map(formatTimeChip).join(", "));
-          t.onChange(async (v) => {
-            // Keep only real times, stored as "HH:mm"; half-typed tokens are
-            // dropped silently (same as the quick-adjust field above).
-            this.plugin.settings.dueTimePresets = v.split(",")
-              .map((x) => parseTimeOfDay(x))
-              .filter((x): x is string => !!x);
-            await set();
-          });
+          const show = (times: readonly string[]): string => withCommas(times.map(formatTimeChip));
+          t.setValue(show(this.plugin.settings.dueTimePresets ?? []));
+          // Only real times, stored as "HH:mm".
+          saveListOnLeave(t.inputEl, { parse: parseTimes, show, now: () => this.plugin.settings.dueTimePresets ?? [], save: (v) => { this.plugin.settings.dueTimePresets = v; return set(); } });
+          showReading(t.inputEl, s.descEl.createDiv(), readTimes);
         });
       }, ["time", "preset", "due", "quick", "chip", "morning", "afternoon"]));
       cats.datesTime.push(this.renderDef("Reminder time for date-only tasks", "When a task's due date has no time (just a day), its reminder fires at this time on that day.", (s) => {
@@ -5373,14 +5393,14 @@ export class StashpadSettingTab extends PluginSettingTab {
           });
         });
       }, ["reminder", "notify", "due", "date", "time", "morning", "all-day", "date-only"]));
-      const parseTags = (v: string): string[] => [...new Set(v.split(",").map((x) => x.trim().replace(/^#+/, "").replace(/\s+/g, "-")).filter(Boolean))];
       cats.datesTime.push(this.renderDef("Task tag chips", "Comma-separated tags shown as one-tap chips in the due-date / assign picker, so you can label a task (e.g. events, saga, outage) without typing. Plain names, no # needed.", (s) => {
         s.addText((t) => {
           // 0.494.0: suggest vault tags (no #) for the item under the caret.
           new StringSuggest(this.app, t.inputEl, () => vaultTagEntries(this.app), { list: /,/ });
           t.setPlaceholder("events, saga, outage");
           t.setValue((this.plugin.settings.taskTagChips ?? []).join(", "));
-          t.onChange(async (v) => { this.plugin.settings.taskTagChips = parseTags(v); await set(); });
+          saveListOnLeave(t.inputEl, { parse: parseTagList, show: withCommas, now: () => this.plugin.settings.taskTagChips ?? [], save: (v) => { this.plugin.settings.taskTagChips = v; return set(); } });
+          showReading(t.inputEl, s.descEl.createDiv(), readTagList);
         });
       }, ["tag", "tags", "chip", "task", "due", "assign", "event", "saga"]));
       cats.datesTime.push(this.renderDef("Task tag suggestions", "Extra tags offered in the type-to-add autocomplete in the due-date / assign picker (the chips above are always suggested too). You can still type any tag not listed here.", (s) => {
@@ -5388,7 +5408,8 @@ export class StashpadSettingTab extends PluginSettingTab {
           new StringSuggest(this.app, t.inputEl, () => vaultTagEntries(this.app), { list: /,/ });
           t.setPlaceholder("incident, review, blocked");
           t.setValue((this.plugin.settings.taskTagSuggestions ?? []).join(", "));
-          t.onChange(async (v) => { this.plugin.settings.taskTagSuggestions = parseTags(v); await set(); });
+          saveListOnLeave(t.inputEl, { parse: parseTagList, show: withCommas, now: () => this.plugin.settings.taskTagSuggestions ?? [], save: (v) => { this.plugin.settings.taskTagSuggestions = v; return set(); } });
+          showReading(t.inputEl, s.descEl.createDiv(), readTagList);
         });
       }, ["tag", "tags", "suggest", "autocomplete", "task", "due", "assign"]));
       // 0.580.0: date-time prefix on file names.
@@ -5467,8 +5488,18 @@ export class StashpadSettingTab extends PluginSettingTab {
       () => this.plugin.settings.railShowBacklinks, (v) => { this.plugin.settings.railShowBacklinks = v; this.plugin.refreshAllStashpadViews(); }, ["rail", "backlinks", "incoming", "links"]));
     cats.listDisplay.push(toggle("Show reply count", "On a note that others reply to (via a reply link), show a “↩ N replies” chip. Tap it to list those replies and jump to one — Telegram-style, but you can actually reach them. On by default.",
       () => this.plugin.settings.showReplyCount, (v) => { this.plugin.settings.showReplyCount = v; this.plugin.refreshAllStashpadViews(); }, ["reply", "replies", "count", "backlink", "thread"]));
-    cats.listDisplay.push(toggle("Keep note history", "Capture a version of a note’s BODY each time you edit it, in “<folder>/.stashpad/history/<id>.jsonl”, so you can see what it said before, diff, and restore (command: “View note history”). Includes a “by <person>” filter so collaborators can see the versions each of them saved. On by default. For keystroke-level history, the Edit History community plugin goes deeper; canvases and bases are NOT captured here.",
+    cats.listDisplay.push(toggle("Keep note history", "Capture a version of a note’s BODY each time you edit it, in “<folder>/.stashpad/history/<id>.jsonl”, so you can see what it said before, diff, and restore (command: “View note history”). Includes a “by <person>” filter so collaborators can see the versions each of them saved. Up to 40 versions per note, fewer for very long notes. On by default. For keystroke-level history, the Edit History community plugin goes deeper; canvases and bases are NOT captured here.",
       () => this.plugin.settings.enableNoteHistory, (v) => { this.plugin.settings.enableNoteHistory = v; }, ["history", "version", "revision", "restore", "undo", "timeline", "edit history", "Edit History AntonioTejada"]));
+    cats.listDisplay.push(toggle("Keep the history of ordinary notes too", "Also keep earlier versions of notes outside your Stashpads, when you edit them in Obsidian. See them with “View note history” in the note's right-click menu. They're stored in a hidden folder of this vault (“.stashpad/history”), and it needs “Keep note history” on. Changes made by other apps or by sync aren't kept. Obsidian Sync skips hidden folders, so with it each device keeps its own versions. On by default.",
+      () => this.plugin.settings.vaultNoteHistory, (v) => { this.plugin.settings.vaultNoteHistory = v; }, ["history", "version", "ordinary", "normal", "vault", "restore", "any note"]));
+    cats.listDisplay.push(this.renderDef("Folders without history", "Comma-separated folder paths. Ordinary notes in these folders, and in the folders inside them, get no new versions. Versions already kept stay. Leave empty to keep the history of every ordinary note.",
+      (st) => st.addText((t) => {
+        const s0 = this.plugin.settings, all = (): string[] => this.app.vault.getAllFolders().map((f) => f.path);
+        t.setValue((s0.vaultHistoryLeftOut ?? []).join(", ")).setPlaceholder("Journal, Private/Health");
+        showReading(t.inputEl, st.descEl.createDiv(), (v) => readFolders(v, all(), "no folder is left out", "Not a folder in this vault"));
+        new StringSuggest(this.app, t.inputEl, all, { list: /,/, onPick: () => commit() });
+        const commit = saveListOnLeave(t.inputEl, { ...folderList, now: () => s0.vaultHistoryLeftOut ?? [], save: (v) => { s0.vaultHistoryLeftOut = v; return this.plugin.saveSettings(); } });
+      }), ["history", "version", "folder", "exclude", "leave out", "ordinary"]));
     cats.listDisplay.push(toggle("Similar-note hints in the composer", "As you type a note, show existing notes with a similar title so you can spot a duplicate before creating one — Discourse-style. Desktop searches live; on mobile it is off until you tap the ⌕ toggle in the composer (so the keyboard isn't crowded). On by default. Click a hint to open that note.",
       () => this.plugin.settings.duplicateHints, (v) => { this.plugin.settings.duplicateHints = v; this.plugin.refreshAllStashpadViews(); }, ["duplicate", "similar", "hint", "composer", "search", "discourse"]));
     cats.listDisplay.push(toggle("Select text in notes (desktop)", "Let you select and copy text inside a note in the list. On by default. With it on, you drag a note to reorder by its grip handle (a draggable row can't have selectable text); turn it off to drag a note from anywhere on the row again, with no text selection. Desktop only — mobile is always tap-first.",
@@ -5646,19 +5677,13 @@ export class StashpadSettingTab extends PluginSettingTab {
       row.addText((t) => {
         t.setPlaceholder("e.g. pdf, zip");
         t.setValue(this.plugin.settings.mediaViewerExcludedExtensions);
-        // Persist on COMMIT (blur/Enter), not per keystroke — a half-typed
-        // list is full of half-written extensions.
-        const el = (t as any).inputEl as HTMLInputElement;
-        const commit = async (): Promise<void> => {
-          this.plugin.settings.mediaViewerExcludedExtensions = el.value;
-          await set();
-        };
-        // 0.494.0: suggest extensions found in the vault for the item under the
-        // caret. Enter picks while the popover is open (onPick commits); it only
-        // blurs-to-commit once the popover is closed.
-        const extSuggest = new StringSuggest(this.app, el, () => vaultExtensionEntries(this.app), { list: /,/, onPick: () => void commit() });
-        el.addEventListener("blur", () => void commit());
-        el.addEventListener("keydown", (e: KeyboardEvent) => { if (e.key === "Enter" && !extSuggest.popoverShown) el.blur(); });
+        showReading(t.inputEl, row.descEl.createDiv(), readExtList);
+        // 0.494.0: suggest extensions found in the vault for the item under the caret.
+        new StringSuggest(this.app, t.inputEl, () => vaultExtensionEntries(this.app), { list: /,/, onPick: () => commit() });
+        const commit = saveOnLeave(t.inputEl, (was) => {
+          this.plugin.settings.mediaViewerExcludedExtensions = editedText(this.plugin.settings.mediaViewerExcludedExtensions, was, t.getValue(), (v) => [...parseExtList(v)]);
+          return set();
+        });
       });
     }, ["media", "viewer", "exclude", "extension", "file type", "tab", "default app"]));
     cats.attachmentsMedia.push(this.renderDef("Attachment layout", "How a note's attachments are laid out. Auto picks per note: thumbnails when the files are mostly images and there is room to see them, a compact icon strip when they would be too small to recognise, and a named list when they are mostly non-images (a spreadsheet is identified by its name, not a preview).", (row) => {
@@ -5725,21 +5750,20 @@ export class StashpadSettingTab extends PluginSettingTab {
           `Defaults ${defs}.`,
         ];
         for (const l of lines) s.descEl.createDiv({ text: l });
-        const r = this.plugin.settings.editRouting[plat];
+        const r = (): { composer: number; modal: number; tab: number } => this.plugin.settings.editRouting[plat];
         s.controlEl.addClass("stashpad-edit-limits");
         for (const key of ["composer", "modal", "tab"] as const) {
           const col = s.controlEl.createDiv({ cls: "stashpad-edit-limit" });
           col.createDiv({ cls: "stashpad-edit-limit-label", text: key });
           const input = col.createEl("input", { type: "text", attr: { placeholder: key, inputmode: "numeric", "aria-label": `${plat}: max characters for ${key}` } });
-          input.value = String(r[key]);
+          input.value = String(r()[key]);
           const commit = async () => {
             const n = parseInt(input.value, 10);
-            if (!Number.isFinite(n) || n < 0) { input.value = String(r[key]); return; }
-            r[key] = n;
+            if (!Number.isFinite(n) || n < 0) { input.value = String(r()[key]); return; }
+            r()[key] = n;
             await this.plugin.saveSettings();
           };
-          input.addEventListener("blur", () => void commit());
-          input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); void commit(); } });
+          saveOnLeave(input, commit);
         }
       }, ["edit", "limit", "characters", "modal", "tab", plat]));
     }
@@ -5797,8 +5821,7 @@ export class StashpadSettingTab extends PluginSettingTab {
             r()[f.key] = n;
             await set();
           };
-          input.addEventListener("blur", () => void commit());
-          input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); void commit(); } });
+          saveOnLeave(input, commit);
         }
       }, ["collapse", "clamp", "preview", "lines", "characters", "count", "show more", plat]));
     }
@@ -5847,10 +5870,10 @@ export class StashpadSettingTab extends PluginSettingTab {
         new FolderSuggest(this.app, t.inputEl);
         t.setPlaceholder("Attachments");
         t.setValue(this.plugin.settings.attachmentUniversalFolder ?? "");
-        t.inputEl.addEventListener("blur", async () => {
+        saveOnLeave(t.inputEl, () => {
           const v = t.getValue().trim().replace(/^\/+|\/+$/g, "");
           this.plugin.settings.attachmentUniversalFolder = v || "Attachments";
-          await this.plugin.saveSettings();
+          return this.plugin.saveSettings();
         });
       }),
       ["attachment", "attachments", "shared", "universal", "folder"],
@@ -5880,11 +5903,11 @@ export class StashpadSettingTab extends PluginSettingTab {
         t.inputEl.type = "number";
         t.inputEl.min = "0";
         t.setValue(String(this.plugin.settings.attachmentSplitWarnMB ?? 25));
-        t.inputEl.addEventListener("blur", async () => {
+        saveOnLeave(t.inputEl, () => {
           const n = Number(t.getValue());
           this.plugin.settings.attachmentSplitWarnMB = Number.isFinite(n) && n >= 0 ? n : 25;
           t.setValue(String(this.plugin.settings.attachmentSplitWarnMB));
-          await this.plugin.saveSettings();
+          return this.plugin.saveSettings();
         });
       }),
       ["attachment", "size", "large", "warning", "split", "copy"],
@@ -5922,18 +5945,15 @@ export class StashpadSettingTab extends PluginSettingTab {
     // 0.121.6: Note Titles folded into Folders & Storage as a trailing
     // sub-section (was its own tab). Keep the labelled "🏷️ Note Titles" header.
     cats.foldersStorage.push(this.headingDef("🏷️ Note Titles"));
-    cats.foldersStorage.push(this.renderDef("Slug stop-words", "Words removed from auto-generated note titles (filenames). One per line.", (s) => {
+    cats.foldersStorage.push(this.renderDef("Slug stop-words", "Words removed from auto-generated note titles (filenames). One per line. Leave it empty to keep every word.", (s) => {
       let textarea: HTMLTextAreaElement | null = null;
-      const initial = (this.plugin.settings.slugStopWords?.length ? this.plugin.settings.slugStopWords : DEFAULT_STOPWORDS).join("\n");
+      const now = (): string[] => this.plugin.settings.slugStopWords ?? DEFAULT_STOPWORDS;
       s.addTextArea((t) => {
-        t.setValue(initial);
+        t.setValue(now().join("\n"));
         textarea = (t as any).inputEl as HTMLTextAreaElement;
         textarea.rows = 6;
         textarea.setCssStyles({ fontFamily: "var(--font-monospace)" });
-        t.onChange(async (v) => {
-          this.plugin.settings.slugStopWords = (v || "").split(/\r?\n/).map((x) => x.trim().toLowerCase()).filter(Boolean);
-          await set();
-        });
+        saveListOnLeave(textarea, { parse: parseWordLines, show: (words) => words.join("\n"), now, save: (v) => { this.plugin.settings.slugStopWords = v; return set(); } });
       }).addExtraButton((b) =>
         b.setIcon("rotate-ccw").setTooltip("Reset to defaults").onClick(async () => {
           this.plugin.settings.slugStopWords = [...DEFAULT_STOPWORDS];
@@ -6014,6 +6034,9 @@ export class StashpadSettingTab extends PluginSettingTab {
       }));
     }
 
+    // 0.709.0 (RL-14)
+    items.push(this.sectionDef(READABLE_TITLE, READABLE_ABOUT, (host) => renderReadableSection(host, this.plugin), ["unencrypted", "plain text", "readable", "pending", "leftover"]));
+
     // 0.618.0: the folder picker's "Create “X” as a secure folder" row. Off by
     // default (step-3 Q1-A). 0.629.0: "(preview)" dropped after the step-5 leak
     // audit; the switch stays off by default, an opt-in (user, 2026-12-01).
@@ -6031,7 +6054,7 @@ export class StashpadSettingTab extends PluginSettingTab {
       // 0.620.7: the idle and background locks (src/secure-idle.ts).
       const label = (m: number): string => m === 0 ? "Never" : m < 60 ? `After ${m} minute${m === 1 ? "" : "s"}` : `After ${m / 60} hour${m === 60 ? "" : "s"}`;
       new Setting(host).setName("Lock when not used")
-        .setDesc("Locks an open secure folder when its tab hasn't been used for this long, clearing any unsent text in its box. The time keeps counting while Obsidian is closed or the computer sleeps.")
+        .setDesc("Locks an open secure folder when its tab hasn't been used for this long. Unsent text in its box is kept, encrypted. The time keeps counting while Obsidian is closed or the computer sleeps.")
         .addDropdown((d) => {
           const cur = idleLimitMin(this.plugin.settings.secureIdleLockMin);
           const opts: number[] = [...IDLE_LOCK_CHOICES];
@@ -6043,12 +6066,26 @@ export class StashpadSettingTab extends PluginSettingTab {
           });
         });
       new Setting(host).setName("Lock when Obsidian goes to the background")
-        .setDesc("Locks every open secure folder when every Obsidian window is minimized or hidden, or when a phone switches to another app. Unsent text in its box is cleared.")
+        .setDesc("Locks every open secure folder when every Obsidian window is minimized or hidden, or when a phone switches to another app. Unsent text in its box is kept, encrypted.")
         .addToggle((t) => t.setValue(this.plugin.settings.secureLockOnBackground === true).onChange(async (v) => {
           this.plugin.settings.secureLockOnBackground = v;
           await this.plugin.saveSettings();
         }));
+      new Setting(host).setName("Files added to a secure folder")
+        .setDesc("What happens to ordinary files dropped, copied or synced into one. They're encrypted only while the folder is unlocked, once they've stopped changing and aren't open in a tab. The readable copy is deleted for good after the encrypted one has been checked.")
+        .addDropdown((d) => d.addOption("auto", "Encrypt automatically").addOption("ask", "Ask first")
+          .setValue(this.plugin.settings.secureAutoEncrypt === false ? "ask" : "auto").onChange(async (v) => {
+            this.plugin.settings.secureAutoEncrypt = v !== "ask";
+            await this.plugin.saveSettings();
+          }));
     }));
+
+    items.push(this.renderDef("Back up a folder's key before it changes", "Before a folder's password, recovery key or key changes, save its key file on this device and check the copy. If that fails, nothing is changed until you say so. A saved key file still needs the password it had.", (s) =>
+      s.addToggle((t) => t.setValue(this.plugin.settings.keyBackups !== false).onChange(async (v) => {
+        this.plugin.settings.keyBackups = v;
+        await this.plugin.saveSettings();
+      })),
+    ["backup", "password", "earlier", "undo", "restore", "recovery"]));
 
     // 0.600.2: folders that were unlocked so they could be moved or renamed. Shown
     // first, and only while there are any, so it can't be scrolled past.
@@ -6153,35 +6190,28 @@ export class StashpadSettingTab extends PluginSettingTab {
       // (default `.edtz` = the Edit History plugin). Comma/space-separated; each is
       // normalized to a leading dot. `.md` is rejected — a companion is matched as
       // `<noteBasename><ext>`, so `.md` would resolve to the note file itself.
-      new Setting(host).setName("Companion files to encrypt")
+      const companions = new Setting(host).setName("Companion files to encrypt");
+      companions
         .setDesc("Sidecar files other plugins keep next to a note (matched as “<note><ext>” in the same folder) that should be locked inside the note's encrypted bundle and restored on unlock. Default “.edtz” covers the Edit History plugin. Comma-separated; leave blank to encrypt none.")
         .addText((t) => {
           t.setPlaceholder(".edtz, .vhistory")
             .setValue((this.plugin.settings.encryptCompanionExts ?? []).join(", "));
-          const commit = async (): Promise<void> => {
-            const raw = t.getValue();
-            const seen = new Set<string>();
-            const cleaned: string[] = [];
-            const rejected: string[] = [];
-            for (const tok of raw.split(/[\s,]+/)) {
-              const s = tok.trim();
-              if (!s) continue;
-              const ext = (s.startsWith(".") ? s : `.${s}`).toLowerCase();
-              if (ext === ".md") { rejected.push(ext); continue; } // would match the note itself
-              if (!/^\.[a-z0-9][a-z0-9._-]*$/.test(ext)) { rejected.push(s); continue; }
-              if (seen.has(ext)) continue;
-              seen.add(ext); cleaned.push(ext);
-            }
-            this.plugin.settings.encryptCompanionExts = cleaned;
-            await this.plugin.saveSettings();
-            t.setValue(cleaned.join(", ")); // reflect the normalized value
-            if (rejected.length) new Notice(`Ignored invalid companion extension${rejected.length === 1 ? "" : "s"}: ${rejected.join(", ")}${rejected.includes(".md") ? " (a note can't be its own companion)" : ""}.`);
-          };
+          const paintReading = showReading(t.inputEl, companions.descEl.createDiv(), readCompanions);
           // 0.494.0: suggest vault extensions (with the dot, minus .md) for the
           // item under the caret; the pick commits (which normalizes the list).
-          const extSuggest = new StringSuggest(this.app, t.inputEl, () => vaultExtensionEntries(this.app, true).filter((e) => e.value !== ".md"), { list: /[\s,]/, onPick: () => void commit() });
-          t.inputEl.addEventListener("blur", () => void commit());
-          t.inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && !extSuggest.popoverShown) { e.preventDefault(); void commit(); } });
+          new StringSuggest(this.app, t.inputEl, () => vaultExtensionEntries(this.app, true).filter((e) => e.value !== ".md"), { list: /[\s,]/, onPick: () => commit() });
+          const commit = saveListOnLeave(t.inputEl, {
+            parse: (v) => parseCompanions(v).exts, show: withCommas,
+            now: () => this.plugin.settings.encryptCompanionExts ?? [],
+            save: (v) => {
+              const { rejected } = parseCompanions(t.getValue());
+              this.plugin.settings.encryptCompanionExts = v;
+              t.setValue(withCommas(v)); // what's kept
+              paintReading();
+              if (rejected.length) new Notice(`Ignored invalid companion extension${rejected.length === 1 ? "" : "s"}: ${rejected.join(", ")}${rejected.some((r) => /^\.?md$/i.test(r)) ? " (a note can't be its own companion)" : ""}.`);
+              return this.plugin.saveSettings();
+            },
+          });
         });
 
       // 0.277.0: one-click Encrypt-all — confirm (naming what it sweeps) → a
@@ -6353,11 +6383,17 @@ export class StashpadSettingTab extends PluginSettingTab {
             // open once the key is gone (old copies a split left, pieces no
             // locked note uses, bookkeeping) are listed here and go to the
             // trash with the removal. No password needed.
+            // 0.685.6: settings of a deleted folder (or one that came back, and is
+            // locked) that only its key can open. Said, not refused: the password
+            // may be lost.
+            await this.plugin.settleKeptSettings();
+            const waiting = this.plugin.keptWaiting();
+            const keptWords = keptWaitingWords([...waiting.values()]);
             let leftoverWords = "";
             try { leftoverWords = removalLeftoverWords(await leftoversForRemoval(this.plugin)); } catch { /* listed again at confirm */ }
             new TypeToConfirmModal(this.app, {
               title: "Remove encryption?",
-              body: `This erases the encryption key for this vault. No locked notes/folders exist, so your live content is safe.${extraWarn}${leftoverWords} You'll need to set a new password to encrypt again later, and anything previously exported with this key stays locked to its passphrase.`,
+              body: `This erases the encryption key for this vault. No locked notes/folders exist, so your live content is safe.${extraWarn}${keptWords}${leftoverWords} You'll need to set a new password to encrypt again later, and anything previously exported with this key stays locked to its passphrase.`,
               phrase: "REMOVE ENCRYPTION",
               confirmText: "Remove encryption",
               onConfirm: async () => {
@@ -6439,11 +6475,20 @@ export class StashpadSettingTab extends PluginSettingTab {
                 // its key walk is done and against the folders it then erases
                 // (asked out here, a walk finishing in clear() published a
                 // secure folder's key after the check and it was erased).
+                const draftKeys = this.plugin.folderKeyIds();
+                await this.plugin.settleKeptSettings();   // 0.685.5: what can be put back is, while the keys are there
                 const cleared = await enc.clear(() => {
                   const s = secureKeyFolders();
-                  return s.length ? `Removal cancelled before the key was erased: ${secureWords(s)}.` : null;
+                  // 0.685.1: unsent text only these keys can open.
+                  const d = this.plugin.lockedDraftCount();
+                  if (d) return `Removal cancelled before the key was erased: ${d} unsent draft${d === 1 ? " is" : "s are"} still locked. Unlock or discard ${d === 1 ? "it" : "them"} in the Drafts window first.`;
+                  if (s.length) return `Removal cancelled before the key was erased: ${secureWords(s)}.`;
+                  // 0.685.6: more of those settings than the person was told about.
+                  return [...this.plugin.keptWaiting().keys()].some((k) => !waiting.has(k))
+                    ? "Removal cancelled before the key was erased: another folder's colour names, templates or saved views turned out to need it. Start the removal again to see which." : null;
                 });
                 if ("refused" in cleared) { new Notice(cleared.refused, 12000); this.update?.(); return; }
+                await this.plugin.draftsReadable(draftKeys);   // 0.685.1: in the file they're still encrypted with those keys
                 // Confirming review of round 2: a key that replaced the checked
                 // one meanwhile is kept, and said.
                 const k = cleared.kept;
@@ -6723,9 +6768,9 @@ export class StashpadSettingTab extends PluginSettingTab {
           new FolderSuggest(this.app, t.inputEl);
           t.setPlaceholder("Path/To/Folder");
           t.setValue(this.plugin.settings.jdIndexScopeFolder ?? "");
-          t.onChange(async (v) => {
-            this.plugin.settings.jdIndexScopeFolder = (v || "").trim().replace(/^\/+|\/+$/g, "");
-            await this.plugin.saveSettings();
+          saveOnLeave(t.inputEl, () => {
+            this.plugin.settings.jdIndexScopeFolder = t.getValue().trim().replace(/^\/+|\/+$/g, "");
+            return this.plugin.saveSettings();
           });
         });
     }
@@ -6749,9 +6794,9 @@ export class StashpadSettingTab extends PluginSettingTab {
         new FolderSuggest(this.app, t.inputEl);
         t.setPlaceholder(stashpadFolders[0] ?? "(pick a Stashpad folder)");
         t.setValue(this.plugin.settings.jdIndexStashpadFolder ?? "");
-        t.onChange(async (v) => {
-          this.plugin.settings.jdIndexStashpadFolder = (v || "").trim().replace(/^\/+|\/+$/g, "");
-          await this.plugin.saveSettings();
+        saveOnLeave(t.inputEl, () => {
+          this.plugin.settings.jdIndexStashpadFolder = t.getValue().trim().replace(/^\/+|\/+$/g, "");
+          return this.plugin.saveSettings();
         });
       });
 
@@ -7017,7 +7062,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         t.inputEl.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") commit(); });
       }), ["author", "name", "identity", "stamp"]));
     items.push(this.renderDef("Author id (auto-assigned)",
-      "Stable id appended to your name on links so coworkers with the same name don't collide. Generated once and shouldn't change. To reset it, clear and retype your author name.",
+      "Stable id appended to your name on links so coworkers with the same name don't collide. Generated once; changing or clearing your name keeps it. To get a new one, use “New identity” below.",
       (s) => s.addText((t) => t.setValue(this.plugin.settings.authorId).setDisabled(true)), ["author", "id"]));
     items.push(this.renderDef("Switch identity",
       "Editing the name above RENAMES you (keeps your id, updates your notes). To become a DIFFERENT author instead — e.g. after cloning a coworker's config folder — use these. Neither rewrites existing notes; they only change who you're stamped as going forward.",
@@ -7260,7 +7305,7 @@ export class StashpadSettingTab extends PluginSettingTab {
 
     new Setting(parent)
       .setName("Author id (auto-assigned)")
-      .setDesc("Stable id appended to your name on links so coworkers with the same name don't collide. Generated once and shouldn't change. If you really need to reset it, clear and retype your author name above.")
+      .setDesc("Stable id appended to your name on links so coworkers with the same name don't collide. Generated once; changing or clearing your name keeps it.")
       .addText((t) => {
         t.setValue(this.plugin.settings.authorId).setDisabled(true);
       });
@@ -7927,11 +7972,10 @@ export class StashpadSettingTab extends PluginSettingTab {
           // Non-blocking conflict warning: if this chord is already bound to a
           // DIFFERENT command, whichever matchBinding runs first in view.ts wins,
           // so a silent double-bind is confusing. Still allow it. 0.140.16
-          const clash = COMMAND_META.find((m) => {
-            if (m.id === meta.id) return false;
-            const b = this.plugin.settings.bindings[m.id];
-            return !!b && (b.primary === chord || b.secondary === chord);
-          });
+          // 0.693.5 (T3179): only keys in use, on both sides.
+          const all = this.plugin.settings.bindings;
+          const clash = activeChords({ ...all[meta.id], [which]: chord }).includes(chord)
+            ? COMMAND_META.find((m) => m.id !== meta.id && activeChords(all[m.id]).includes(chord)) : undefined;
           if (clash) new Notice(`Note: ${prettifyChord(chord)} is also bound to "${clash.label}". Both will trigger; the first match wins.`, 6000);
           this.plugin.settings.bindings[meta.id][which] = chord;
           input.value = prettifyChord(chord);

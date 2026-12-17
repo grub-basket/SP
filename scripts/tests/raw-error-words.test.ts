@@ -8,7 +8,7 @@
 
 import { fakeApp } from "./fake-app";
 import { lockRawFolder, unlockRawFolder, restorePlaintextDeleted, listDeletedBlobs } from "../../src/encryption-ops";
-import { stripFsDetail, fsCodeWords } from "../../src/fs-error-words";
+import { errorWords, stripFsDetail, fsCodeWords } from "../../src/fs-error-words";
 import { readFileSync, readdirSync } from "node:fs";
 import { getSystemErrorMap } from "node:util";
 import { trashKindFromSidecar } from "../../src/locked-leftover-rules";
@@ -18,13 +18,14 @@ const assert = (globalThis as any).__assert as (c: boolean, m: string) => void;
 
 const K = crypto.getRandomValues(new Uint8Array(32));
 const fsError = (code: string, path: string): Error =>
-  Object.assign(new Error(`${code}: something failed, open '/Users/someone/Vault/${path}'`), { code });
+  Object.assign(new Error(`${code}: something failed, open '/Users/you/Vault/${path}'`), { code });
 
 async function lockedFolder() {
   const g = fakeApp();
   g.putText("Private/.stashkey", "{}");
   g.putBytes("Private/tax-return-2025.pdf", new Uint8Array([1, 2, 3]));
   const r = await lockRawFolder(g.app, "Private", K, undefined, "2026-01-01");
+  assert(r.away.folder === "Private" && r.away.paths.join() === "Private/tax-return-2025.pdf", "what went is handed to the records (0.692.5), the key file isn't in it");
   return { g, blobPath: r.blobPath };
 }
 
@@ -91,7 +92,7 @@ try {
     g.putText("F/trash/My private diary.stashmeta", JSON.stringify({ v: 1, kind: "deleted", originalFolder: "F", parentId: null, title: "My private diary", count: 1, rootId: "r", deletedAt: "x", encrypted: false }));
     const ad: any = g.app.vault.adapter;
     const rm = ad.remove.bind(ad);
-    ad.remove = async (p: string) => { if (p.endsWith(".stashpack")) throw Object.assign(new Error(`EBUSY: resource busy or locked, unlink '/Users/someone/Vault/${p}'`), { code: "EBUSY" }); return rm(p); };
+    ad.remove = async (p: string) => { if (p.endsWith(".stashpack")) throw Object.assign(new Error(`EBUSY: resource busy or locked, unlink '/Users/you/Vault/${p}'`), { code: "EBUSY" }); return rm(p); };
     let msg = "";
     try { await restorePlaintextDeleted(g.app, "F/trash/My private diary.stashpack", new Set()); } catch (e) { msg = (e as Error).message; }
     assert(msg.includes("EBUSY") && msg.includes("trash file"), `plain restore: the code and what it is: ${msg}`);
@@ -185,15 +186,15 @@ try {
 // Every notice: a raw error a caller passed on whole is cut to its code.
 {
   const eq = (globalThis as any).__eq as (a: unknown, b: unknown, m: string) => void;
-  eq(stripFsDetail("Couldn't restore: EBUSY: resource busy or locked, unlink '/Users/a/V/F/trash/Diary.stashpack'"), "Couldn't restore: EBUSY", "strip: unlink");
+  eq(stripFsDetail("Couldn't restore: EBUSY: resource busy or locked, unlink '/Users/you/V/F/trash/Diary.stashpack'"), "Couldn't restore: EBUSY", "strip: unlink");
   eq(stripFsDetail("Couldn't move: EXDEV: cross-device link not permitted, rename '/a/x.md' -> '/b/x.md'. Nothing changed."), "Couldn't move: EXDEV. Nothing changed.", "strip: rename with two paths (the text after it stays)");
-  eq(stripFsDetail("Couldn't lock: ENOENT: no such file or directory, open '/Users/a/V/Tax 2025.pdf' and more"), "Couldn't lock: ENOENT and more", "strip: open");
+  eq(stripFsDetail("Couldn't lock: ENOENT: no such file or directory, open '/Users/you/V/Tax 2025.pdf' and more"), "Couldn't lock: ENOENT and more", "strip: open");
   eq(stripFsDetail("Nothing was undone: 2 notes were put under it."), "Nothing was undone: 2 notes were put under it.", "strip: the plugin's own words untouched");
   eq(fsCodeWords(new Error("File does not exist: /Vault/ESTATE PLANS/will.pdf")), "", "code words: an all-capital folder name isn't a code");
   eq(fsCodeWords(new Error("ENOSPC F/x.md")), " (ENOSPC: the disk is full)", "code words: a code without Node's colon");
   eq(fsCodeWords(Object.assign(new Error("failed"), { code: "EROFS" })), " (EROFS)", "code words: from .code");
   eq(fsCodeWords(Object.assign(new Error("failed"), { code: "ESTATE" })), "", "code words: an unknown .code isn't one");
-  eq(stripFsDetail("Couldn't lock: ENOENT: no such file or directory, open '/Users/a/Vault/Bob's tax return.md'"), "Couldn't lock: ENOENT", "strip: a path with an apostrophe");
+  eq(stripFsDetail("Couldn't lock: ENOENT: no such file or directory, open '/Users/you/Vault/Bob's tax return.md'"), "Couldn't lock: ENOENT", "strip: a path with an apostrophe");
   eq(stripFsDetail("Couldn't move: EPERM: operation not permitted, rename 'C:\\V\\it's.md' -> 'C:\\V\\x.md'"), "Couldn't move: EPERM", "strip: a Windows rename with an apostrophe");
   eq(fsCodeWords(Object.assign(new Error("x"), { code: "EBUSY" })), " (EBUSY: in use by another app, such as a sync client?)", "code words: EBUSY from .code");
   eq(fsCodeWords(new Error("Couldn't find that note.")), "", "code words: none without a code");
@@ -245,7 +246,7 @@ try {
   {
     // EOF is left out on purpose (a stream code; a word in titles).
     const missed = [...getSystemErrorMap().values()].map((v) => v[0]).filter((c) => c !== "EOF")
-      .filter((c) => stripFsDetail(`Couldn't open: ${c}: some words, open '/Users/x/Tax.pdf'`) !== `Couldn't open: ${c}`);
+      .filter((c) => stripFsDetail(`Couldn't open: ${c}: some words, open '/Users/you/Tax.pdf'`) !== `Couldn't open: ${c}`);
     eq(missed, [], "strip: every code in Node's error map is stripped");
   }
   // Confirming review 9: "EOF" isn't a file error code, and titles keep it.
@@ -295,5 +296,11 @@ try {
     }
   };
   walk("src");
+  { // 0.672.1: an error about one note: never a covered note's name or words
+    const fs = Object.assign(new Error("EACCES: permission denied, open '/v/My secret.md'"), { code: "EACCES" });
+    const yaml = new Error("Nested mappings are not allowed at line 2: title: My secret");
+    const got = [errorWords(fs, false), errorWords(fs, true), errorWords(yaml, true), errorWords(new Error("no key"), false), errorWords(undefined, false)];
+    assert(JSON.stringify(got) === JSON.stringify([" (EACCES: not allowed to)", " (EACCES: not allowed to)", "", " (no key)", ""]), `errorWords: ${JSON.stringify(got)}`);
+  }
   assert(bad.length === 0, `notices built from an error's message go through notify(): ${bad.join(", ")}`);
 }

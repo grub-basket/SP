@@ -3,6 +3,12 @@ import type { TreeNode } from "./types";
 import type { StashpadView } from "./view";
 import { EMOJI_SHORTCODES } from "./emoji-shortcodes";
 import { EMOJI_DATA, EMOJI_GROUPS } from "./emoji-data";
+import { undoListEdit } from "./edit-undo";
+import { newId } from "./id-service";
+import { reactionsToList, readReactions, type ReactionMap } from "./reactions-map";
+import { writeOwnProps } from "./own-props-write";
+
+export { readReactions, type ReactionMap } from "./reactions-map";
 
 /** Emoji REACTIONS (teams multiplayer, 0.280.0). Stored in note frontmatter as
  *  `reactions: { "<emoji>": ["<authorId>", ...] }` — a map of emoji -> the ids of
@@ -19,51 +25,24 @@ export const QUICK_REACTIONS: readonly string[] = [
   "😄", "😢", "🎉", "😠", "😮", "👀", "👍", "✅", "👎", "❌",
 ];
 
-export type ReactionMap = Record<string, string[]>;
-
-/** Read a note's reactions map defensively (frontmatter is user-writable). Accepts
- *  the LIST format `["<emoji>:<authorId>", ...]` (Obsidian recognizes list
- *  properties, so no "unrecognized property type" warning) AND the legacy object
- *  format `{ "<emoji>": ["<id>"] }` for notes reacted before the switch. */
-export function readReactions(fm: Record<string, unknown> | undefined | null): ReactionMap {
-  const raw = fm?.reactions;
-  // No prototype: a hand-edited "constructor:x" found Object's own one and threw,
-  // which stopped the whole list drawing (0.653.38, review (p) r1 L6).
-  const out = Object.create(null) as ReactionMap;
-  const add = (emoji: string, id: string): void => {
-    if (!emoji || !id) return;
-    (out[emoji] ??= []);
-    if (!out[emoji].includes(id)) out[emoji].push(id);
-  };
-  if (Array.isArray(raw)) {
-    for (const entry of raw) {
-      if (typeof entry !== "string") continue;
-      const i = entry.indexOf(":");
-      if (i <= 0) continue; // an emoji never starts with ":", and needs an id after
-      add(entry.slice(0, i).trim(), entry.slice(i + 1).trim());
-    }
-  } else if (raw && typeof raw === "object") {
-    for (const [emoji, ids] of Object.entries(raw as Record<string, unknown>)) {
-      if (typeof emoji !== "string" || !Array.isArray(ids)) continue;
-      for (const id of ids) if (typeof id === "string") add(emoji.trim(), id.trim());
-    }
-  }
-  for (const k of Object.keys(out)) if (!out[k].length) delete out[k];
-  return out;
+/** The ids that count as the current user's on a reaction; the first is the one
+ *  new reactions get. "local" was written for everyone without a name until
+ *  0.667.0: it's theirs while they still have none. */
+export function myReactionIds(view: StashpadView): string[] {
+  const s = view.plugin.settings, id = (s.authorId ?? "").trim();
+  return [...(id ? [id] : []), ...((s.authorName ?? "").trim() && id ? [] : ["local"])];
 }
+export const isMyReaction = (ids: readonly string[], me: readonly string[]): boolean => ids.some((x) => me.includes(x));
 
-/** Serialize a reaction map to the LIST frontmatter format. */
-export function reactionsToList(map: ReactionMap): string[] {
-  const list: string[] = [];
-  for (const [emoji, ids] of Object.entries(map)) for (const id of ids) list.push(`${emoji}:${id}`);
-  return list;
-}
-
-/** The id used to attribute the current user's reactions. Falls back to a stable
- *  local marker when no profile is set up, so reacting works before setup. */
-export function myReactionId(view: StashpadView): string {
+/** Before a reaction is written: an id of one's own, also without a name (two
+ *  people without one took back each other's). It's the id the name gets later. */
+export async function ensureReactionId(view: StashpadView): Promise<string[]> {
   const s = view.plugin.settings;
-  return (s.authorId && s.authorId.trim()) || "local";
+  if (!(s.authorId ?? "").trim()) {
+    s.authorId = newId();
+    await view.plugin.persistSettingsQuiet("reaction-id");
+  }
+  return myReactionIds(view);
 }
 
 /** Toggle the current user's reaction with `emoji` on `node`. Writes frontmatter
@@ -72,54 +51,40 @@ export function myReactionId(view: StashpadView): string {
 export async function toggleReaction(view: StashpadView, node: TreeNode, emoji: string): Promise<void> {
   const file = node.file;
   if (!file) return;
-  const me = myReactionId(view);
-  const path = file.path;
+  const folder = view.noteFolder;   // 0.663.2: before any await; the tab may move on
+  const me = await ensureReactionId(view);
 
-  const apply = async (f: TFile, add: boolean): Promise<void> => {
-    view.markFmSelfWrite(f.path, true);
-    await view.app.fileManager.processFrontMatter(f, (fm: Record<string, unknown>) => {
-      const map = readReactions(fm);
-      const list = new Set(map[emoji] ?? []);
-      if (add) list.add(me); else list.delete(me);
-      if (list.size) map[emoji] = [...list]; else delete map[emoji];
-      if (Object.keys(map).length) fm.reactions = reactionsToList(map); else delete fm.reactions;
-    });
+  // Decided inside the write (0.667.0): the cache is behind for a moment, and two
+  // quick clicks both read "not there yet". Repainted from what was written, for
+  // the same reason. The file object follows a rename.
+  const write = async (change: (ids: string[]) => string[]): Promise<void> => {
+    if (view.app.vault.getAbstractFileByPath(file.path) !== file) return;
+    let now: ReactionMap = {};
+    await writeOwnProps(view.app, file, (fm: Record<string, unknown>) => {
+      now = readReactions(fm);
+      const ids = change(now[emoji] ?? []);
+      if (ids.length) now[emoji] = ids; else delete now[emoji];
+      if (Object.keys(now).length) fm.reactions = reactionsToList(now); else delete fm.reactions;
+    }, { view, painted: "view" });
+    view.repaintReactions(node.id, now);
   };
-
-  const before = readReactions(view.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown>);
-  const had = (before[emoji] ?? []).includes(me);
-  // Compute the resulting map up front so the chips repaint IMMEDIATELY — the
-  // metadataCache updates a tick after the write, so reading it back here would
-  // show the pre-toggle state (the stale-cache class of bug).
-  const after: ReactionMap = {};
-  for (const [k, v] of Object.entries(before)) after[k] = [...v];
-  const set = new Set(after[emoji] ?? []);
-  if (had) set.delete(me); else set.add(me);
-  if (set.size) after[emoji] = [...set]; else delete after[emoji];
-  await apply(file, !had);
-  view.repaintReactions(node.id, after);
-
-  view.plugin.getUndoStack(view.noteFolder).push({
-    label: had ? `Remove ${emoji} reaction` : `React ${emoji}`,
-    undo: async () => {
-      const f = view.app.vault.getAbstractFileByPath(path) as TFile | null;
-      if (!f) return;
-      await apply(f, had);
-      view.repaintReactions(node.id, before);
-    },
-    redo: async () => {
-      const f = view.app.vault.getAbstractFileByPath(path) as TFile | null;
-      if (!f) return;
-      await apply(f, !had);
-      view.repaintReactions(node.id, after);
-    },
+  let before: string[] = [], after: string[] = [];
+  await write((ids) => {
+    before = ids;
+    return after = isMyReaction(ids, me) ? ids.filter((x) => !me.includes(x)) : [...ids, me[0]];
+  });
+  const back = (from: string[], to: string[]) => () => write((ids) => (undoListEdit(ids, to, from) as string[] | undefined) ?? []);
+  view.plugin.getUndoStack(folder).push({
+    label: after.length < before.length ? `Remove ${emoji} reaction` : `React ${emoji}`,
+    undo: back(after, before),
+    redo: back(before, after),
   });
 }
 
 const MAX_INLINE_REACTIONS = 3;
 
-function makeChip(view: StashpadView, host: HTMLElement, node: TreeNode, emoji: string, ids: string[], me: string): void {
-  const mine = ids.includes(me);
+function makeChip(view: StashpadView, host: HTMLElement, node: TreeNode, emoji: string, ids: string[], me: string[]): void {
+  const mine = isMyReaction(ids, me);
   const chip = host.createEl("button", { cls: "stashpad-reaction-chip" + (mine ? " is-mine" : "") });
   chip.createSpan({ cls: "stashpad-reaction-emoji", text: emoji });
   chip.createSpan({ cls: "stashpad-reaction-count", text: String(ids.length) });
@@ -136,7 +101,7 @@ export function renderReactionChips(view: StashpadView, host: HTMLElement, node:
   const file = node.file;
   if (!file) return;
   const map = override ?? readReactions(view.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown>);
-  const me = myReactionId(view);
+  const me = myReactionIds(view);
   // Most popular first; ties keep a stable emoji order.
   const entries = Object.entries(map).sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
   host.toggleClass("is-empty", entries.length === 0);
@@ -158,7 +123,7 @@ export function renderReactionChips(view: StashpadView, host: HTMLElement, node:
 }
 
 /** Popover listing ALL of a note's reactions (used by the "+N" overflow button). */
-function openReactionOverflow(view: StashpadView, node: TreeNode, anchor: HTMLElement, entries: Array<[string, string[]]>, me: string): void {
+function openReactionOverflow(view: StashpadView, node: TreeNode, anchor: HTMLElement, entries: Array<[string, string[]]>, me: string[]): void {
   const doc = anchor.ownerDocument;
   doc.querySelector(".stashpad-reaction-overflow")?.remove();
   const pop = doc.body.createDiv({ cls: "stashpad-reaction-overflow" });
@@ -167,8 +132,8 @@ function openReactionOverflow(view: StashpadView, node: TreeNode, anchor: HTMLEl
   installDismiss(pop, anchor, "stashpad-reaction-overflow");
 }
 
-function reactionTooltip(view: StashpadView, ids: string[], me: string): string {
-  const names = ids.map((id) => (id === me ? "You" : view.reactionAuthorName(id)));
+function reactionTooltip(view: StashpadView, ids: string[], me: string[]): string {
+  const names = ids.map((id) => (me.includes(id) ? "You" : view.reactionAuthorName(id)));
   return names.join(", ");
 }
 
@@ -262,8 +227,8 @@ function buildReactionPickerBody(
   view: StashpadView, node: TreeNode, host: HTMLElement, close: () => void, autofocus: boolean,
 ): void {
   const map = readReactions(view.app.metadataCache.getFileCache(node.file!)?.frontmatter as Record<string, unknown>);
-  const me = myReactionId(view);
-  const mine = new Set<string>(Object.entries(map).filter(([, ids]) => ids.includes(me)).map(([e]) => e));
+  const me = myReactionIds(view);
+  const mine = new Set<string>(Object.entries(map).filter(([, ids]) => isMyReaction(ids, me)).map(([e]) => e));
   let editing = false;
   const favorites = (): string[] => view.plugin.settings.favoriteReactions ?? [];
   const isFav = (e: string): boolean => favorites().includes(e);

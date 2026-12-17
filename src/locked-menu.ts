@@ -2,6 +2,7 @@ import { trashVaultFile } from "./trash";
 import { snapshotLockedSubtree, restoreLockedSnapshot, groupDirOf, removeGroupDir, groupDirSharedWith } from "./locked-group";
 import { App, Menu, Notice, Platform } from "obsidian";
 import { notify } from "./notify";
+import { copyText } from "./cross-vault-clipboard";
 import type StashpadPlugin from "./main";
 import { buildStashpadLink } from "./deep-link";
 import { ConfirmModal } from "./modals";
@@ -130,16 +131,14 @@ export function populateLockedMenu(menu: Menu, cfg: LockedMenuConfig): void {
   };
   const copyLink = (): void => {
     const link = buildStashpadLink({ vault: app.vault.getName(), folder: d.folder, note: d.rootId!, run: ["reveal"] });
-    void navigator.clipboard.writeText(link).then(
-      () => {
+    void copyText(link).then((ok) => {
+        if (!ok) return;
         notify("Stashpad link copied.");
         // A locked note has no readable title (that is the point of it), so the
         // log carries the folder and the link and nothing it would have to
         // decrypt to know.
         void plugin.recordLink({ kind: "shared", url: link, folder: d.folder, noteId: d.rootId!, view: null, title: null, outcome: "copied" });
-      },
-      () => notify("Couldn't copy the link."),
-    );
+    });
   };
 
   // Shared item factories -----------------------------------------------------
@@ -172,8 +171,7 @@ export function populateLockedMenu(menu: Menu, cfg: LockedMenuConfig): void {
   };
   const addCopyPath = (): void => {
     menu.addItem((i: any) => i.setTitle("Copy encrypted file path").setIcon("copy").onClick(() => {
-      void navigator.clipboard.writeText(fullPathOf(d.blob));
-      notify("Path copied.");
+      void copyText(fullPathOf(d.blob)).then((ok) => { if (ok) notify("Path copied."); });
     }));
   };
   const addDelete = (): void => {

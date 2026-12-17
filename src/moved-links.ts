@@ -25,6 +25,12 @@ export function movedPathOf(path: string, moved: MovedFiles, exists: (p: string)
   return null;
 }
 
+/** A path as the target of a `[text](path)` link. encodeURI alone leaves `#` and
+ *  `?`, which cut the name short, and brackets, which can end the link. */
+export function mdLinkPath(path: string): string {
+  return encodeURI(path).replace(/[()#?]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 /** Every `[[link]]`, `![[embed]]` and `[text](path)` in `text`, re-pointed. */
 export function remapMovedLinks(text: string, moved: MovedFiles, exists: (p: string) => boolean): string {
   if (!moved.size) return text;
@@ -44,6 +50,6 @@ export function remapMovedLinks(text: string, moved: MovedFiles, exists: (p: str
       if (!angled) { try { plain = decodeURIComponent(p); } catch { /* as written */ } }
       const to = movedPathOf(plain, moved, exists);
       if (!to) return m;
-      return angled ? `](<${to}${sub}>` : `](${encodeURI(to).replace(/[()#?]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}${sub}`;
+      return angled ? `](<${to}${sub}>` : `](${mdLinkPath(to)}${sub}`;
     });
 }

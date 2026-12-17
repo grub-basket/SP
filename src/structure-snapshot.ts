@@ -1,4 +1,5 @@
 import type { App } from "obsidian";
+import { fnv1a } from "./folder-keystore";
 import { ROOT_ID, STASHPAD_SIDECAR_FILES } from "./types";
 import { inSecureFolder } from "./secure-write-guard";
 
@@ -76,6 +77,12 @@ export interface StructureSnapshot {
   notes: Record<string, StructureEntry>;
 }
 
+/** Where the file of an entry is when the recovery file was copied with its folder:
+ *  `from` is the folder it was written for, `to` the one it's in. */
+export function pathInCopy(path: string, from: unknown, to: string): string {
+  return typeof from === "string" && from && path.startsWith(`${from}/`) ? `${to}${path.slice(from.length)}` : `${to}/${path.slice(path.lastIndexOf("/") + 1)}`;
+}
+
 export class StructureSnapshotStore {
   private timers = new Map<string, number>();
   /** 0.294.0 (perf): pending holds a BUILDER, not a built snapshot. The caller
@@ -89,6 +96,12 @@ export class StructureSnapshotStore {
   /** Debounce: structure changes arrive in bursts (a drag, a multi-move, an
    *  import). One write per quiet period, not one per mutation. */
   private static SAVE_DEBOUNCE_MS = 4000;
+
+  /** Recovery files that couldn't be read as JSON, until the next look: which content
+   *  (no text of it), and when. */
+  private unreadable = new Map<string, { mark: string; at: number }>();
+  /** A sync service may still be writing it: it's given this long at least. */
+  private static LOOK_AGAIN_MS = 3000;
 
   constructor(private app: App) {}
 
@@ -139,44 +152,72 @@ export class StructureSnapshotStore {
     }
   }
 
-  /** 0.211.6 (L7): strip stored `title`s for notes whose file is no longer on disk,
-   *  from BOTH the live snapshot and the rotated `.prev.json`.
+  /** 0.211.6 (L7): take notes whose name is hidden by a lock out of BOTH the live
+   *  snapshot and the rotated `.prev.json`.
    *
-   *  The snapshot records each note's title so a repair can show something meaningful.
-   *  When a note is locked with filename-hiding on, its plaintext file is removed and
-   *  the title is supposed to become unreadable — but a snapshot written moments
-   *  earlier still held it, and `.prev.json` kept that generation indefinitely and
-   *  synced it to every device. Filename-hiding was therefore defeated by a recovery
-   *  sidecar sitting next to the encrypted blob.
+   *  The snapshot records each note's title so a repair can show something meaningful,
+   *  and `.prev.json` keeps a generation indefinitely and syncs it to every device:
+   *  filename-hiding was defeated by a recovery sidecar next to the encrypted blob.
    *
-   *  Keyed on "the file is gone" rather than on a list of locked ids, because the lock
-   *  result doesn't carry per-note ids and the purged files are exactly the ones whose
-   *  titles must not survive. Structural recovery is unaffected: `parent`, `path` and
-   *  `created` all stay, and only the cosmetic title is dropped. Called after a
-   *  hide-title lock; safe to call at any time. */
-  async purgeTitlesForMissingNotes(folder: string): Promise<void> {
-    const cleaned = folder.replace(/\/+$/, "");
-    if (!cleaned) return;
-    const adapter = this.app.vault.adapter;
+   *  0.712.0: the whole entry goes, not just its `title`: the `path` is the file's name.
+   *  Nothing is lost, since the next write lets go of such an entry anyway
+   *  (mergeWithPrevious). By the notes' ids and `paths`, since 0.712.3 one folder at a
+   *  time: a lock waits for few of them (locked-recovery-names.ts). An entry whose file
+   *  is there stays: the note in a copy of the folder has the same id, and a folder
+   *  copied outside Stashpad brought a recovery file with the old folder's paths.
+   *  A file that isn't whole JSON can't repair anything, so one with such a note in it
+   *  is removed, but only when a later look finds the same content (0.712.4: one bad read
+   *  isn't enough). Nothing is rotated then: a readable `.prev.json` is what the next
+   *  write builds on. Returns how many files still name one because they couldn't be
+   *  changed, and how many are to be looked at again. */
+  async forgetNotes(folder: string, ids: ReadonlySet<string>, paths: ReadonlySet<string>): Promise<{ failed: number; waiting: number }> {
+    const adapter = this.app.vault.adapter, f = folder.replace(/\/+$/, "");
+    const left = { failed: 0, waiting: 0 };
+    if (!f) return left;
+    const seen = new Map<string, boolean>(); // both copies have nearly the same paths
+    const there = async (path: string): Promise<boolean> => {
+      let is = seen.get(path);
+      if (is === undefined) seen.set(path, is = await adapter.exists(path));
+      return is;
+    };
     const scrub = async (path: string): Promise<void> => {
+      const was = this.unreadable.get(path);
       try {
-        if (!(await adapter.exists(path))) return;
-        const snap = JSON.parse(await adapter.read(path)) as StructureSnapshot;
-        if (!snap?.notes) return;
+        if (!(await adapter.exists(path))) { this.unreadable.delete(path); return; }
+        const raw = await adapter.read(path);
+        let snap: StructureSnapshot;
+        try { snap = JSON.parse(raw) as StructureSnapshot; }
+        catch {
+          const mark = `${raw.length}:${fnv1a(raw)}`;
+          if (was?.mark !== mark) this.unreadable.set(path, { mark, at: Date.now() });
+          if (was?.mark !== mark || Date.now() - was.at < StructureSnapshotStore.LOOK_AGAIN_MS) { left.waiting++; return; }
+          if ([...ids, ...paths].some((x) => raw.includes(JSON.stringify(x)))) await adapter.remove(path);
+          this.unreadable.delete(path);
+          return;
+        }
+        this.unreadable.delete(path);
         let changed = false;
-        for (const entry of Object.values(snap.notes)) {
-          if (entry.title === undefined) continue;
-          if (await adapter.exists(entry.path)) continue; // still a live plaintext note
-          delete entry.title;
+        for (const [id, entry] of Object.entries(snap?.notes ?? {})) {
+          if (!ids.has(id) && !paths.has(entry?.path)) continue;
+          if (entry?.path && (await there(entry.path) || await there(pathInCopy(entry.path, snap.folder, f)))) continue;
+          delete snap.notes[id];
           changed = true;
         }
         if (changed) await adapter.write(path, JSON.stringify(snap, null, 1));
       } catch (e) {
-        console.warn("[Stashpad] couldn't scrub snapshot titles", path, e);
+        console.warn("[Stashpad] couldn't take a hidden name out of", path, (e as Error)?.name);
+        left.failed++;
       }
     };
-    await scrub(this.pathFor(cleaned));
-    await scrub(this.prevPathFor(cleaned));
+    // First what is waiting: it can still have the name, and would put it back.
+    await this.flush(f);
+    // 0.663.1 (L15): in turn with the snapshot writes, both copies at once. Between a
+    // write's read and its rotation, the titles came back through `.prev.json`.
+    this.writeChain = this.writeChain.then(async () => {
+      for (const p of [this.pathFor(f), this.prevPathFor(f)]) await scrub(p);
+    });
+    await this.writeChain;
+    return left;
   }
 
   /** Queue a write for `folder` (debounced + coalesced). `build` is called once,
@@ -346,6 +387,25 @@ export function indexByPath(snap: StructureSnapshot): Map<string, { id: string; 
     out.set(entry.path, { id, entry });
   }
   return out;
+}
+
+/** 0.659.2 (review lows L21): the identity a note with NO id had before its
+ *  frontmatter was lost, or null when the snapshot can't tell.
+ *  - Its own filename (`<slug>-<id>.md`) names an id the snapshot knows: that's
+ *    the note, even if it was renamed or moved within the folder since.
+ *  - Otherwise by path, but only for a file that already existed when the
+ *    snapshot was written. One created later at a deleted note's path is a
+ *    different note that happens to have the same name.
+ *  The caller still has to check that no live note has the id. */
+export function lostIdentity(
+  snap: StructureSnapshot,
+  file: { path: string; filenameId: string | null; ctime: number },
+): { id: string; entry: StructureEntry } | null {
+  const named = file.filenameId && Object.prototype.hasOwnProperty.call(snap.notes, file.filenameId)
+    ? snap.notes[file.filenameId] : null;
+  if (file.filenameId && named) return { id: file.filenameId, entry: named };
+  const hit = indexByPath(snap).get(file.path);
+  return hit && file.ctime <= Date.parse(snap.updated) ? hit : null;
 }
 
 /** Normalize a snapshot parent to what frontmatter should carry. */

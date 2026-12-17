@@ -1,3 +1,4 @@
+import { isConflictCopy } from "./conflict-copy";
 import { TFile, TFolder, normalizePath, type App } from "obsidian";
 import { readId } from "./id-service";
 import { ROOT_ID, isReservedSubfolderName, isInReservedSubfolder, type StashpadId, type TreeNode } from "./types";
@@ -67,6 +68,16 @@ export class TreeIndex {
   private synthetic = new Map<string /* path */, TreeNode>();
   /** Coalesce timer for the metadata-cache hook so a burst of events triggers one rebuild. */
   private coalesceTimer: number | null = null;
+
+  /** 0.663.1 (L20): notes can arrive before their parent (a folder syncing in).
+   *  They wait under the Home, and one rebuild() per burst puts them in place;
+   *  it used to be one per note. `missingParents`: ids notes are waiting for
+   *  (one too many only costs a rebuild). */
+  private rebuildOwed = false;
+  private missingParents = new Set<StashpadId>();
+  /** Do the rebuild now if one is owed: for a reader that can't wait for the
+   *  coalesced update. */
+  settle(): void { if (this.rebuildOwed) this.rebuild(); }
 
   setOrderProvider(fn: ((parentId: StashpadId) => string[]) | null): void {
     this.orderProvider = fn;
@@ -138,6 +149,8 @@ export class TreeIndex {
   rebuild(folderPath?: string): void {
     if (folderPath !== undefined) this.currentFolder = folderPath;
     const folder = this.currentFolder;
+    this.rebuildOwed = false;
+    this.missingParents.clear();
     if (this.secureSource && this.secureFolder !== null && folder !== this.secureFolder) {
       this.secureSource = null;                         // 0.620.4: the tab moved to another folder
       this.secureFolder = null;
@@ -180,8 +193,9 @@ export class TreeIndex {
         const synthetic = this.synthetic.get(f.path);
         const node = carried ?? synthetic;
         if (node) {
-          this.nodes.set(node.id, { ...node, children: [], file: f });
           this.byPath.set(f.path, node.id);
+          if (this.keepsShown(node.id, f, prevNodes)) continue;
+          this.nodes.set(node.id, { ...node, children: [], file: f });
         }
         continue;
       }
@@ -194,12 +208,15 @@ export class TreeIndex {
         // ours in `files`, so it replaced this root. It is not an ordinary
         // note here either, so leave it out of the index.
         if (folder && !isDirectlyInFolder(f.path, folder)) continue;
+        this.byPath.set(f.path, ROOT_ID);
+        if (this.keepsShown(ROOT_ID, f, prevNodes)) continue;
         const root = this.nodes.get(ROOT_ID)!;
         root.file = f;
         root.created = (fm?.created as string) ?? "";
-        this.byPath.set(f.path, ROOT_ID);
         continue;
       }
+      this.byPath.set(f.path, id);
+      if (this.keepsShown(id, f, prevNodes)) continue;
       let parent = readId(fm?.parent);
       // 0.77.11 (robustness): a note declaring itself as its own parent
       // (a 1-node cycle, e.g. from a hand-edited/synced frontmatter on a
@@ -212,7 +229,6 @@ export class TreeIndex {
         file: f,
         created: (fm?.created as string) ?? "",
       });
-      this.byPath.set(f.path, id);
     }
 
     // 0.140.3 (review): break MULTI-node parent cycles (A.parent=B, B.parent=A —
@@ -242,6 +258,7 @@ export class TreeIndex {
       if (node.id === ROOT_ID) continue;
       const parentId = node.parent ?? ROOT_ID;
       const parent = this.nodes.get(parentId) ?? this.nodes.get(ROOT_ID)!;
+      if (!this.nodes.has(parentId)) this.missingParents.add(parentId);
       parent.children.push(node.id);
     }
 
@@ -284,6 +301,45 @@ export class TreeIndex {
     }
 
     this.emit();
+  }
+
+  // --- two files, one id (0.659.6, review lows L43 + L16) ---
+  //
+  // A sync conflict copy or a duplicated file carries the id of the note it was
+  // copied from. The index has one node per id, so only one of them can be
+  // shown; edits, moves and link updates all go to that node's file. Which one
+  // used to be decided by the last event: typing in one copy and then a sync
+  // touching the other sent the next change to the wrong file. Now the file
+  // shown stays shown while it has the id, and the others are only known by
+  // path. A conflict copy never stands in for a file that isn't one.
+
+  /** Does `file` still have `id`, as far as can be told? One the metadata cache
+   *  hasn't parsed yet does, if the index says so. */
+  private stillHas(file: TFile, id: StashpadId): boolean {
+    if (this.byPath.get(file.path) !== id || this.app.vault.getAbstractFileByPath(file.path) !== file) return false;
+    const cache = this.app.metadataCache.getFileCache(file);
+    return !cache || readId(cache.frontmatter?.id) === id;
+  }
+
+  /** For rebuild(): the node already built for `id` keeps its file, and `f` is
+   *  only another file with that id. */
+  private keepsShown(id: StashpadId, f: TFile, prevNodes: Map<StashpadId, TreeNode>): boolean {
+    const shown = this.nodes.get(id)?.file;
+    if (!shown || shown === f) return false;
+    const has = this.stillHas(shown, id);
+    if (has !== this.stillHas(f, id)) return has;   // a note that lost its id is only carried along
+    const copy = isConflictCopy(shown.path);
+    if (copy !== isConflictCopy(f.path)) return !copy;
+    const before = prevNodes.get(id)?.file;
+    if (before === shown || before === f) return before === shown;
+    return shown.path.localeCompare(f.path) <= 0;   // the same pick on every device
+  }
+
+  /** For a single event: `file` has the id of `node`, whose own file still has
+   *  it too, so the node isn't `file`'s to change. */
+  private isTwin(node: TreeNode | undefined, file: TFile): boolean {
+    if (!node?.file || node.file === file || !this.stillHas(node.file, node.id)) return false;
+    return !isConflictCopy(node.file.path) || isConflictCopy(file.path);
   }
 
   /** Insert a node into the tree without waiting for metadataCache to parse the file.
@@ -405,7 +461,8 @@ export class TreeIndex {
         dirty = false;
         const s = structural;
         structural = false;
-        this.emit();
+        if (this.rebuildOwed) this.rebuild();   // emits
+        else this.emit();
         onUpdate(s);
       }, 16);
     };
@@ -516,7 +573,9 @@ export class TreeIndex {
     if (!id) {
       if (oldId) {
         const node = this.nodes.get(oldId);
-        if (node && node.file !== file) {
+        // 0.659.8: unless this is the other of two files with that id. It
+        // losing its id (a wipe, YAML broken mid-edit) doesn't win it the row.
+        if (node && node.file !== file && !(node.file && this.stillHas(node.file, oldId))) {
           node.file = file;
           return true;
         }
@@ -538,6 +597,7 @@ export class TreeIndex {
         return false;
       }
       const root = this.nodes.get(ROOT_ID)!;
+      if (this.isTwin(root, file)) return this.registerTwin(file, ROOT_ID);
       const created = (fm?.created as string) ?? "";
       let changed = false;
       if (root.file !== file) { root.file = file; changed = true; }
@@ -548,6 +608,8 @@ export class TreeIndex {
       }
       return changed;
     }
+
+    if ((!oldId || oldId === id) && this.isTwin(this.nodes.get(id), file)) return this.registerTwin(file, id);
 
     let parentId = readId(fm?.parent) ?? ROOT_ID;
     // 0.140.3 (review): the self-parent guard existed only in rebuild() — a note
@@ -572,15 +634,6 @@ export class TreeIndex {
     if (parentId !== ROOT_ID && this.wouldCycle(id, parentId)) parentId = ROOT_ID;
     const created = (fm?.created as string) ?? "";
 
-    // Safety net: if the declared parent isn't ROOT and isn't in the
-    // tree yet (or our path<->id map is in a weird state), fall back to
-    // a full rebuild. The folder-scoped rebuild is cheap; correctness
-    // wins over a few hundred microseconds.
-    const parentKnown = parentId === ROOT_ID || this.nodes.has(parentId);
-    if (!parentKnown) {
-      this.rebuild();
-      return true;
-    }
     // Detect path/id desync (e.g. someone rewrote the frontmatter id by
     // hand): the path used to map to a different id. Cleanest recovery
     // is a full rebuild.
@@ -589,8 +642,16 @@ export class TreeIndex {
       return true;
     }
 
+    // 0.663.1: the declared parent isn't here yet: attachToParent puts the note
+    // under the Home until the owed rebuild.
+    if (parentId !== ROOT_ID && !this.nodes.has(parentId)) {
+      this.missingParents.add(parentId);
+      this.rebuildOwed = true;
+    }
+
     const existing = this.nodes.get(id);
     if (!existing) {
+      if (this.missingParents.has(id)) this.rebuildOwed = true;   // the parent others waited for
       // Brand-new node.
       const node: TreeNode = { id, parent: parentId, children: [], file, created };
       this.nodes.set(id, node);
@@ -603,6 +664,7 @@ export class TreeIndex {
     // Existing node — diff fields and re-attach/re-sort only as needed.
     let changed = false;
     if (existing.file !== file) { existing.file = file; changed = true; }
+    if (!oldId) this.byPath.set(file.path, id);   // it took over from a conflict copy or a file that's gone
     if (existing.created !== created) {
       existing.created = created;
       this.resortChildrenOf(existing.parent ?? ROOT_ID);
@@ -629,6 +691,25 @@ export class TreeIndex {
     if (!node) {
       this.byPath.delete(path);
       this.synthetic.delete(path);
+      return true;
+    }
+    // 0.659.6: one of two files with this id. (A shown file that moved away is
+    // no longer at `path`, but its new path isn't indexed either.)
+    const shown = node.file;
+    if (shown && shown.path !== path && this.byPath.get(shown.path) === id) {
+      this.byPath.delete(path);
+      this.synthetic.delete(path);
+      return true;
+    }
+    // The shown one went: the other takes its place, children and all. In
+    // place, not by a rebuild: deleting a duplicated subfolder fires one event
+    // per note (0.659.8).
+    const heir = this.heirOf(id, path);
+    if (heir) {
+      this.byPath.delete(path);
+      this.synthetic.delete(path);
+      node.file = heir;
+      this.applyChange(heir);
       return true;
     }
     this.detachFromParent(node);
@@ -686,7 +767,30 @@ export class TreeIndex {
     this.byPath.delete(oldPath);
     this.byPath.set(file.path, id);
     const node = this.nodes.get(id);
-    if (node) node.file = file;
+    // 0.659.6: renaming the other file with this id doesn't make it the shown one.
+    if (node && !(node.file && node.file !== file && this.byPath.get(node.file.path) === id)) node.file = file;
+    // ...except a conflict copy renamed to a normal name, next to one that isn't.
+    else this.applyChange(file);
+    return true;
+  }
+
+  /** The file to show for `id` once the one at `path` is gone: one that still
+   *  has the id, a normal file before a conflict copy, then by path. */
+  private heirOf(id: StashpadId, path: string): TFile | null {
+    let best: TFile | null = null;
+    for (const [other, otherId] of this.byPath) {
+      if (otherId !== id || other === path) continue;
+      const f = this.app.vault.getAbstractFileByPath(other);
+      if (!(f instanceof TFile) || !this.stillHas(f, id)) continue;
+      const a = isConflictCopy(f.path), b = !!best && isConflictCopy(best.path);
+      if (!best || (a !== b ? b : f.path.localeCompare(best.path) < 0)) best = f;
+    }
+    return best;
+  }
+
+  private registerTwin(file: TFile, id: StashpadId): boolean {
+    if (this.byPath.get(file.path) === id) return false;
+    this.byPath.set(file.path, id);
     return true;
   }
 

@@ -2,13 +2,17 @@ import { trashVaultFile } from "./trash";
 import { frontmatterParts } from "./frontmatter-patch";
 import { App, TFile, moment, setIcon } from "obsidian";
 import { notify } from "./notify";
+import { copyText } from "./cross-vault-clipboard";
 import type StashpadPlugin from "./main";
-import { ROOT_ID, siftMatch, parseAuthorRef } from "./types";
+import { ROOT_ID, fmTagList, siftMatch, parseAuthorRef } from "./types";
+import { childrenFirst } from "./repeat-children-rules";
 import { completeTaskFile, applyUncompleteFm, afterUncomplete, dueMsOf, STALE_TASK_MESSAGE } from "./task-complete";
 import { stripInlineMarkdown, titleFromBasename } from "./slug-service";
 import { readId } from "./id-service";
 import { ConfirmModal } from "./modals";
-import { parseSearchQuery } from "./note-picker";
+import { parseSearchQuery, searchReading } from "./note-picker";
+import { showReading } from "./typed-reading-line";
+import { writeOwnProps } from "./own-props-write";
 
 /** 0.273.0: the "All notes" master index — one flat, vault-wide table of every
  *  Stashpad note, with facet filters that fold most of the long-logged
@@ -68,6 +72,8 @@ export interface IndexRow {
    *  (sameDue), so completing an outdated row is refused, not rolled twice. */
   dueShown: number | null;
   repeat: string | null;
+  /** The day of the month a month-end repeat is meant to land on (recurrenceFor). */
+  repeatDay: unknown;
   /** 0.274.0: every "YYYY-MM-DD" this note LINKS to (`[[2026-08-18]]`), for the
    *  calendar's "links to this day" membership rule. */
   linkedDays: string[];
@@ -114,6 +120,9 @@ export interface IndexState {
    *  DATA change — not once per CLICK. null = stale, collect on next render.
    *  Invalidated by invalidateIndexRows() from the view's vault-event path. */
   rowsCache: IndexRow[] | null;
+  /** 0.696.1 (T3148): goes up with each invalidate, so a read that started
+   *  before a change isn't kept as the current rows. */
+  rowsRev: number;
 }
 export function defaultIndexState(): IndexState {
   return {
@@ -121,7 +130,7 @@ export function defaultIndexState(): IndexState {
     attachmentsOnly: false, importedOnly: false, internalOnly: false, externalOnly: false,
     orphansOnly: false, brokenOnly: false, staleOnly: false, includeHome: false, sort: "modified", revealed: new Set(),
     selectMode: false, selected: new Set(), selectedDue: new Map(),
-    rowsCache: null,
+    rowsCache: null, rowsRev: 0,
   };
 }
 
@@ -131,6 +140,7 @@ export function defaultIndexState(): IndexState {
  *  toggle, which is exactly the cost this cache exists to remove. */
 export function invalidateIndexRows(state: IndexState): void {
   state.rowsCache = null;
+  state.rowsRev++;
 }
 
 export interface IndexOpts {
@@ -211,7 +221,7 @@ export async function collectIndexRows(
     const internalLinks = links.filter((l) => !hasExt(l.link)).length;
 
     const tagSet = new Set<string>();
-    if (Array.isArray(fm.tags)) for (const t of fm.tags) if (typeof t === "string") tagSet.add(t.replace(/^#/, ""));
+    for (const t of fmTagList(fm.tags)) tagSet.add(t.replace(/^#/, ""));
     for (const t of cache?.tags ?? []) tagSet.add(t.tag.replace(/^#/, ""));
 
     const t = (v: unknown): number => { const n = Date.parse(String(v ?? "")); return Number.isFinite(n) ? n : 0; };
@@ -251,6 +261,7 @@ export async function collectIndexRows(
       // 0.653.17 (review (o) r4 M3): only a LIVE repeating task projects future
       // dates — a finished or missed occurrence keeps its `repeat`, and each one
       // projected its own series (~30 chips a day for a month-old daily task).
+      repeatDay: fm.repeatDay,
       repeat: fm.completed !== true && typeof fm.repeat === "string" && fm.repeat.trim() ? fm.repeat.trim() : null,
       linkedDays: [...linkedDays],
       orphan: id !== ROOT_ID && (() => {
@@ -346,11 +357,12 @@ export async function renderMasterIndex(
     // 0.296.0 (perf): only pay for the external-link scan if the chip is already
     // on; otherwise rows carry `hasExternalLinks: undefined` and the chip's own
     // toggle fills them in once, on demand.
+    const rev = state.rowsRev;
     collected = await collectIndexRows(app, plugin, { needExternal: state.externalOnly });
     // Token guard kept: a slower, superseded collect must not paint over (or
     // cache) a newer one.
     if ((host as unknown as { __sIdxToken?: number }).__sIdxToken !== token) return;
-    state.rowsCache = collected;
+    if (rev === state.rowsRev) state.rowsCache = collected;
   }
   const rows: IndexRow[] = collected;
   /** Repaint the whole surface (bar + rows) from the CACHED rows. */
@@ -358,7 +370,7 @@ export async function renderMasterIndex(
   /** 0.295.2 (perf): the rows themselves changed (a bulk action wrote/deleted
    *  notes) — drop the cache so this render re-collects rather than painting
    *  files that no longer exist. */
-  const recollect = (): void => { state.rowsCache = null; rerender(); };
+  const recollect = (): void => { invalidateIndexRows(state); rerender(); };
   host.empty();
   host.addClass("stashpad-index");
 
@@ -401,6 +413,7 @@ export async function renderMasterIndex(
   // onto their own line so the bar isn't a single overflowing cluster.
   const filterRow = host.createDiv({ cls: "stashpad-search-filter-row stashpad-index-filter-row" });
   filterRow.createSpan({ cls: "stashpad-search-filter-label", text: "Filters:" });
+  const paintReading = showReading(search, host.createDiv(), searchReading);
   const facetRow = host.createDiv({ cls: "stashpad-index-facets" });
 
   /** Insert an `key: [value]` token into the search box (mirrors the modal's
@@ -493,8 +506,11 @@ export async function renderMasterIndex(
   const listEl = host.createDiv({ cls: "stashpad-index-list" });
 
   const selectedRows = (): IndexRow[] => rows.filter((r) => state.selected.has(r.file.path));
-  const applyToSelected = async (fn: (r: IndexRow) => Promise<void>, label: string): Promise<void> => {
-    const targets = selectedRows();
+  const applyToSelected = async (fn: (r: IndexRow) => Promise<void>, label: string, childFirst = false): Promise<void> => {
+    const at = (r: { folder: string }, id: string | null): string => `${r.folder}|${id ?? ""}`;
+    const up = new Map(rows.map((r) => [at(r, r.id), r.parentId ? at(r, r.parentId) : null]));
+    const deepest = childrenFirst(selectedRows(), (r) => at(r, r.id), (k) => up.get(k));
+    const targets = childFirst ? deepest : deepest.reverse(); // reopening: the task first, which puts its notes back
     let ok = 0, failed = 0;
     for (const r of targets) { try { await fn(r); ok++; } catch (e) { failed++; console.warn(`[Stashpad] bulk ${label} failed`, r.file.path, e); } }
     notify(`${label}: ${ok} done${failed ? `, ${failed} failed` : ""}.`);
@@ -531,7 +547,7 @@ export async function renderMasterIndex(
       await applyToSelected(async (r) => {
         const p = r.file.path;
         if (await completeTaskFile(app, r.file, () => plugin.mintNoteId(), state.selectedDue.has(p) ? state.selectedDue.get(p) : r.dueShown) === "stale") { stale.push(p); throw new Error("stale"); }
-      }, "Complete");
+      }, "Complete", true);
       if (stale.length === 0) return;
       // Unpicked, so completing the date it has now takes picking it again.
       for (const p of stale) state.selected.delete(p);
@@ -541,12 +557,13 @@ export async function renderMasterIndex(
     // 0.653.10 (review (o) H1): reopening takes back the occurrence the completion spawned.
     act("Reopen", "rotate-ccw", () => void applyToSelected(async (r) => {
       let reopened = false;
-      await app.fileManager.processFrontMatter(r.file, (m) => { reopened = (m as Record<string, unknown>).completed === true; applyUncompleteFm(m as Record<string, unknown>); });
+      await writeOwnProps(app, r.file, (m) => { reopened = (m as Record<string, unknown>).completed === true; applyUncompleteFm(m as Record<string, unknown>); });
       if (reopened) await afterUncomplete(app, r.file, new Set(selectedRows().map((x) => x.file.path)));
     }, "Reopen"));
     act("Copy links", "copy", () => {
       const md = selectedRows().map((r) => `[[${r.file.path.replace(/\.md$/, "")}|${r.title}]]`).join("\n");
-      void navigator.clipboard.writeText(md); notify(`Copied ${state.selected.size} link${state.selected.size === 1 ? "" : "s"}.`);
+      const n = state.selected.size;
+      void copyText(md).then((ok) => { if (ok) notify(`Copied ${n} link${n === 1 ? "" : "s"}.`); });
     });
     act("Delete", "trash-2", () => {
       const targets = selectedRows();
@@ -638,6 +655,7 @@ export async function renderMasterIndex(
    *  input keeps focus. 0.295.2 (perf): facet changes rebuild the bar too, but
    *  both paths now run over the same CACHED rows — no vault sweep either way. */
   const paintRows = (): void => {
+    paintReading();
     const ctx = buildFilterCtx();
     const shown = rows.filter((r) => matches(r, ctx)).sort(cmp);
     countEl.setText(`${shown.length} of ${rows.length} note${rows.length === 1 ? "" : "s"}`);

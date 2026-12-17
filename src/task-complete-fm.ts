@@ -1,7 +1,7 @@
-import { parseRecurrence, nextDueOnComplete, parseRepeatMode, recurrenceFor, stampRepeatDay, runningOccurrenceStart, successorId, REPEAT_DAY_KEY } from "./recurrence";
+import { nextDueOnComplete, parseRepeatMode, recurrenceFor, stampRepeatDay, runningOccurrenceStart, successorId, parseDuration, failGraceMs, REPEAT_DAY_KEY, REOPENED_KEY, AUTO_DONE_KEY } from "./recurrence";
 import { readId } from "./id-service";
-import { parseDueString, nextDueValue } from "./due-warmth";
-import { writeCompletedFm } from "./types";
+import { parseDueString, nextDueValue, isBareDateDue, dueDeadlineMs, dueMsOf } from "./due-warmth";
+import { writeCompletedFm, fmAddTag, fmRemoveTag } from "./types";
 import { FOCUS_DATE_KEY, FOCUS_DONE_KEY, FOCUS_ROLLED_KEY, dayKey, normFocusDate } from "./focus-time";
 
 /* 0.578.0: the PURE half of task completion (no Obsidian runtime import), so
@@ -23,6 +23,10 @@ export interface CompletionPlan {
   spawnFixed?: { id: string; createdMs: number };
   /** archive mode: file a completed snapshot into archive/ after the write. */
   archive: boolean;
+  /** 0.696.4: the due stayed the same: which such tick this was, once filed. */
+  again?: { n?: number; last?: boolean };
+  /** 0.687.1 (RL-2): the task's rule for the notes under it (repeat-children-rules). */
+  children?: string;
   /** When the next occurrence is due (ms), for a toast; null = not repeating. */
   nextWhen: number | null;
 }
@@ -41,23 +45,29 @@ export interface CompletionPlan {
  *     `focusDone: <today>`, so the Focus view shows it done for today and it
  *     isn't offered as an unfinished leftover.
  *   - already completed      → no-op (never re-spawns / re-rolls). */
-export function applyCompleteFm(fm: Record<string, unknown>, now = Date.now()): CompletionPlan {
+export function applyCompleteFm(
+  fm: Record<string, unknown>, now = Date.now(),
+  /** 0.665.0: when it was done, if not now (the timeline's "Completed on"). */
+  doneAt?: number,
+): CompletionPlan {
   const dueBefore = fm.due != null ? String(fm.due) : null;
   const plan: CompletionPlan = { dueBefore, rolledTo: null, spawnNextIso: null, archive: false, nextWhen: null };
   // Already done → nothing to do. Without this, re-completing a finished
   // "keep each occurrence" task (bulk Complete over a selection, the timeline's
   // set-completion-date) spawned ANOTHER next occurrence every time.
   if (fm.completed === true) return plan;
+  delete fm[AUTO_DONE_KEY];
   const oldDue = fm.due != null ? parseDueString(String(fm.due)) : NaN;
   const { rec, anchorDay } = recurrenceFor(fm.repeat as string | undefined, fm, Number.isFinite(oldDue) ? oldDue : null);
   if (!rec) { writeCompletedFm(fm, true); return plan; }
   const mode = parseRepeatMode(fm.repeatMode);
+  if (fm.repeatChildren) plan.children = String(fm.repeatChildren);
   // 0.653.17 (review (o) r4 M1): an interval task's next occurrence is the
   // one running now, not the first after now — re-ticking a missed Monday on
   // Tuesday morning spawned Wednesday, losing Tuesday's.
   const next = mode === "interval" && rec.anchor !== "completion" && Number.isFinite(oldDue)
     ? runningOccurrenceStart(rec, rec.next(oldDue), now)
-    : nextDueOnComplete(rec, Number.isFinite(oldDue) ? oldDue : null, now);
+    : nextDueOnComplete(rec, Number.isFinite(oldDue) ? oldDue : null, now, { dateOnly: isBareDateDue(fm.due), doneAt });
   const nextIso = nextDueValue(fm.due, next, rec.timed); // 0.546.2: date-only stays date-only
   plan.nextWhen = next;
   if (mode === "complete" || mode === "interval") {
@@ -93,6 +103,7 @@ export function applyCompleteFm(fm: Record<string, unknown>, now = Date.now()): 
     // spawned copy works out its own (spawnNextOccurrence).
     const dayBefore = fm[REPEAT_DAY_KEY];
     stampRepeatDay(fm, anchorDay, next);
+    delete fm[REOPENED_KEY];
     fm.due = nextIso;
     // Not completed — but an explicit `completed: false` (the to-do marker the
     // kanban Status board and Focus write) stays, or the task would drop out of
@@ -114,14 +125,103 @@ export function applyCompleteFm(fm: Record<string, unknown>, now = Date.now()): 
   return plan;
 }
 
-/** Un-complete inside a processFrontMatter callback: the existing behaviour
- *  (drop `completed` / `completedAt`) plus the Focus "done today" stamp. */
-export function applyUncompleteFm(fm: Record<string, unknown>): void {
-  writeCompletedFm(fm, false);
+/** Un-complete inside a processFrontMatter callback. It stays a task
+ *  (`completed: false`, as Focus and the board's To do column write it): with the
+ *  key gone, a note that was a task only by that key stopped being one. No longer
+ *  missed (0.653.17) or failed either. */
+export function applyUncompleteFm(fm: Record<string, unknown>, now: number = Date.now()): void {
   delete fm[FOCUS_DONE_KEY];
-  // 0.653.17 (review (o) r4 M1): reopened is no longer missed. (The interval
-  // sweep may still close a reopened PAST occurrence out again; since 0.653.19
-  // spawnNextOccurrence then reuses the successor that exists, so no twin.)
+  if (fm.completed !== true) return;
+  fm.completed = false;
+  delete fm.completedAt;
+  const failed = fm.outcome === "failed";
+  if (fm.missed === true || failed || fm[AUTO_DONE_KEY] === true) fm[REOPENED_KEY] = true;
+  delete fm[AUTO_DONE_KEY];
   delete fm.missed;
   delete fm.missedAt;
+  if (failed) {
+    delete fm.outcome;
+    delete fm.failedAt;
+    fmRemoveTag(fm, "failed");
+  }
+  // The user's own tick, taken back when the sweep would close the task again. An
+  // interval series goes on without this one, so there its next one stays (0.665.5).
+  const windowEnd = intervalWindowEnd(fm);
+  if (sweepVerdict(fm, now) || (windowEnd != null && now >= windowEnd && fm[REOPENED_KEY] == null)) fm[REOPENED_KEY] = windowEnd != null ? true : "late";
+}
+
+/** When the sweep calls this occurrence missed: the end of its interval. Null =
+ *  not a "new one every interval" task with a due. */
+export function intervalWindowEnd(fm: Record<string, unknown>): number | null {
+  const due = dueMsOf(fm.due);
+  if (due == null || parseRepeatMode(fm.repeatMode as string | undefined) !== "interval") return null;
+  const { rec } = recurrenceFor(fm.repeat as string | undefined, fm, due);
+  return rec ? rec.next(due) : null;
+}
+
+/** 0.665.3: what the sweep should do by itself to a task whose due has passed.
+ *  Asked of the cache to pick the notes, and again of the file inside the write
+ *  (its due, or the option itself, may have changed a moment before).
+ *  "fail": 0.305.0, a one-off with "Mark as failed if overdue"; it wins over
+ *  "resolve" (0.140.0, "Auto-complete after").
+ *  "miss": 0.687.0 (RL-1), the same option on a repeating task: this time is
+ *  closed as missed and the next one is made. The interval mode also does that
+ *  by itself when the next one starts (intervalWindowEnd).
+ *  0.546.2: all count from the DEADLINE, the end of the day for a bare date. */
+export function sweepVerdict(fm: Record<string, unknown>, now: number): "fail" | "miss" | "resolve" | null {
+  if (fm.completed === true || fm[REOPENED_KEY] != null) return null;
+  const due = dueMsOf(fm.due);
+  if (due == null) return null;
+  const deadline = dueDeadlineMs(due, fm.due);
+  if (fm.failIfOverdue === true) {
+    const { rec } = recurrenceFor(fm.repeat as string | undefined, fm, due);
+    if (now > deadline + failGraceMs(fm.failAfter, rec, due)) return rec ? "miss" : "fail";
+  }
+  const grace = parseDuration(fm.autoDoneAfter as string | undefined);
+  return grace != null && now >= deadline + grace ? "resolve" : null;
+}
+
+/** Complete a task the way ticking it would, marked as the sweep's doing. */
+export function applyAutoDoneFm(fm: Record<string, unknown>, now: number): CompletionPlan {
+  const plan = applyCompleteFm(fm, now);
+  if (fm.completed === true) fm[AUTO_DONE_KEY] = true;
+  const rolled = fm[FOCUS_ROLLED_KEY];
+  if (plan.rolledTo != null && rolled && typeof rolled === "object") fm[FOCUS_ROLLED_KEY] = { ...rolled, auto: true };
+  return plan;
+}
+
+/** 0.687.0 (RL-1): close this time of a repeating task as missed. A mode that
+ *  keeps each one: the note stays, done and flagged, and the caller makes the
+ *  next. A rolling one: the note moves to its next date and the caller files a
+ *  copy flagged as missed in the archive, or the miss would leave no trace.
+ *  `before`: to put it back when that copy can't be written. */
+export function applyMissFm(fm: Record<string, unknown>, now: number): { plan: CompletionPlan; before: Record<string, unknown> } {
+  const before = Object.fromEntries(MISS_KEYS.map((k) => [k, fm[k]]));
+  const plan = applyCompleteFm(fm, now);
+  if (plan.rolledTo != null) {
+    plan.archive = true;
+    for (const k of [FOCUS_DONE_KEY, FOCUS_ROLLED_KEY]) if (before[k] === undefined) delete fm[k]; else fm[k] = before[k]; // not done today
+  } else {
+    delete fm.completedAt;
+    fm.missed = true;
+    fm.missedAt = new Date(now).toISOString();
+  }
+  return { plan, before };
+}
+/** What applyMissFm can change. */
+const MISS_KEYS = ["due", "completed", "completedAt", "missed", "missedAt", REPEAT_DAY_KEY, REOPENED_KEY, AUTO_DONE_KEY, FOCUS_DONE_KEY, FOCUS_ROLLED_KEY];
+/** Take a miss back (its copy couldn't be written), so the next sweep retries.
+ *  Not once the task has changed again. */
+export function revertMissFm(fm: Record<string, unknown>, plan: CompletionPlan, before: Record<string, unknown>): void {
+  if (plan.rolledTo != null ? String(fm.due ?? "") !== plan.rolledTo : fm.missed !== true) return;
+  for (const k of MISS_KEYS) if (before[k] === undefined) delete fm[k]; else fm[k] = before[k];
+}
+
+/** 0.305.0: the sweep's auto-FAIL of a one-off task past its due: done, tagged
+ *  "failed" and stamped, so the missed deadline is on the record. */
+export function applyFailFm(fm: Record<string, unknown>, now: number): void {
+  writeCompletedFm(fm, true);
+  fmAddTag(fm, "failed");
+  fm.outcome = "failed";
+  fm.failedAt = new Date(now).toISOString();
 }

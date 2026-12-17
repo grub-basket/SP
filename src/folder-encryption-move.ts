@@ -22,6 +22,7 @@
 import type StashpadPlugin from "./main";
 import type { FolderEncPrefs } from "./settings";
 import { ConfirmModal } from "./modals";
+import { inLockBatch } from "./lock-batch";
 import { notify } from "./notify";
 
 const clean = (p: string): string => (p || "").replace(/^\/+|\/+$/g, "");
@@ -197,8 +198,10 @@ export async function encryptPendingFolder(plugin: StashpadPlugin, folder: strin
     plugin.settings.folderEncPrefs = { ...(plugin.settings.folderEncPrefs ?? {}), [f]: { ...(plugin.settings.folderEncPrefs?.[f] ?? {}), encryptContent: true } };
   }
   await plugin.saveSettings();
-  const locked = await plugin.lockFolder(f);
-  const archived = plugin.settings.folderEncPrefs?.[f]?.archiveEncryptContent ? await plugin.encryptExistingArchiveNotes(f) : 0;
+  const [locked, archived] = await inLockBatch(plugin, async (batch) => [
+    await plugin.lockFolder(f, true, batch),
+    plugin.settings.folderEncPrefs?.[f]?.archiveEncryptContent ? await plugin.encryptExistingArchiveNotes(f, batch) : 0,
+  ]);
   // 0.600.4 (review): only clear the reminder once nothing it covers is still
   // plain. A cancelled or mistyped password, or a note that failed to lock,
   // used to clear it and announce success with every note still readable.

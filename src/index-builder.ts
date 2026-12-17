@@ -3,8 +3,9 @@ import { notify } from "./notify";
 import type StashpadPlugin from "./main";
 import type { StashpadSettings } from "./settings";
 import { bodyToSlug, buildFilename, datePrefixFor } from "./slug-service";
-import { ROOT_ID } from "./types";
+import { ROOT_ID, yamlScalar } from "./types";
 import { readId } from "./id-service";
+import { frontmatterSplitForWrite } from "./frontmatter-patch";
 
 /** Match a JD-style prefix at the START of a basename (file or folder)
  *  followed by a single space and the human title. A prefix is one of:
@@ -186,16 +187,21 @@ export async function buildJdIndexPreview(
     return { ...scan, previewPath: null, error: "no-home" };
   }
   const renderedBody = renderPreview(scan.indexed, scan.nonIndex, scan.skippedStashpadNotes);
-  // Preserve the existing frontmatter block (`---\n…\n---\n`) and
-  // replace the body below it. If for some reason there's no FM
-  // block, just write the body alone (Stashpad will refuse to touch
-  // a file without an id, so this is defensive — homeFile by
-  // definition has frontmatter).
-  const existingContent = await app.vault.read(homeFile);
-  const fmMatch = existingContent.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/);
-  const newContent = fmMatch ? `${fmMatch[0]}${renderedBody}` : renderedBody;
-  await app.vault.modify(homeFile, newContent);
+  await replaceBody(app, homeFile, renderedBody);
   return { ...scan, previewPath: homeFile.path };
+}
+
+/** 0.659.1 (review lows L13): replace a note's body, keeping its frontmatter
+ *  exactly as it is on disk at the moment of writing. Every file this touches
+ *  has frontmatter (an id), so when no closed block is found nothing is
+ *  written: the old read-then-modify wrote the body alone, which wiped the id
+ *  of a note whose closing `---` ended the file or had spaces after it. */
+async function replaceBody(app: App, file: TFile, body: string): Promise<void> {
+  await app.vault.process(file, (text) => {
+    const fm = frontmatterSplitForWrite(text)?.fm;
+    if (!fm) throw new Error(`Couldn't find the properties of "${file.path}", so it was left alone.`);
+    return `${fm}\n${body}`;
+  });
 }
 
 /** Find the Stashpad home note (frontmatter id === ROOT_ID) inside
@@ -323,17 +329,17 @@ export async function buildJdIndexNotes(
           if (!fm.attachments) {
             fm.attachments = [];
           }
-          stampedId = fm.id;
+          stampedId = readId(fm.id);
         });
-        // Replace ONLY the body, preserving the freshly-updated FM block.
-        const updatedContent = await app.vault.read(existing);
-        const fmMatch = updatedContent.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/);
-        const newContent = fmMatch ? `${fmMatch[0]}${body}` : body;
-        await app.vault.modify(existing, newContent);
+        // The id is on disk now, whatever happens to the body below.
         if (stampedId) prefixToId.set(prefix, stampedId);
+        await replaceBody(app, existing, body);
         updated++;
       } catch (err) {
         console.error("[stashpad] buildJdIndexNotes: update failed", err);
+        // 0.659.2: the note is still there, so its children stay under it.
+        const was = readId(app.metadataCache.getFileCache(existing)?.frontmatter?.id);
+        if (was && !prefixToId.has(prefix)) prefixToId.set(prefix, was);
         skipped++;
       }
       continue;
@@ -342,14 +348,14 @@ export async function buildJdIndexNotes(
     // Create new.
     try {
       const id = plugin.mintNoteId();
-      prefixToId.set(prefix, id);
       const slug = bodyToSlug(title, settings.slugStopWords);
       const filename = buildFilename(slug, id, datePrefixFor(settings, Date.now()));
       const targetPath = `${destFolder}/${filename}`;
       const frontmatter = [
         "---",
-        `id: ${id}`,
-        `parent: ${parentId}`,
+        // 0.659.1 (L27): quoted when YAML would read it as a number or a word.
+        `id: ${yamlScalar(id)}`,
+        `parent: ${yamlScalar(parentId)}`,
         `created: "${new Date().toISOString()}"`,
         "attachments: []",
         `jdPrefix: "${prefix}"`,
@@ -357,6 +363,7 @@ export async function buildJdIndexNotes(
         "",
       ].join("\n");
       await app.vault.create(targetPath, frontmatter + body);
+      prefixToId.set(prefix, id);  // only a note that exists can be a parent
       created++;
     } catch (err) {
       console.error("[stashpad] buildJdIndexNotes: create failed for", prefix, err);

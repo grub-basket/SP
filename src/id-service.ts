@@ -1,3 +1,6 @@
+import type { App, TFile } from "obsidian";
+import type { StashpadId } from "./types";
+
 const ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789";
 /** The same alphabet minus the digits. The FIRST character is drawn from this.
  *
@@ -83,6 +86,15 @@ export function freshId(isUsed: (id: string) => boolean, len = 6): string {
   throw new Error("Could not generate a unique note id");
 }
 
+/** The id a note comes in under when the folder has another note with its own. */
+export function importedCopyId(id: string): string { return `${id}-${newId(4)}-Imported`; }
+
+/** 0.695.1 (T3133): the id a note had before it came in as such a copy, or null
+ *  when `id` isn't one's. */
+export function importedCopyOf(id: string): string | null {
+  return /^(.+)-[a-z2-9]{4}-Imported$/s.exec(id)?.[1] ?? null;
+}
+
 /** Phase 2 review (n) round 1. */
 /** True when `text` opens with a frontmatter block holding a non-empty
  *  top-level `id:` line, whether or not the YAML as a whole parses. */
@@ -90,4 +102,11 @@ export function frontmatterHasIdLine(text: string): boolean {
   const m = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(text);
   if (!m) return false;
   return /^id:[ \t]*(?!['"]?['"]?[ \t]*(?:#.*)?$)\S/m.test(m[1]);
+}
+
+/** A note's id, for the `affectedIds` of a notice that names it: a lock clears
+ *  the name from the history by that id (noticeWithout in lock-records.ts). */
+export function idsOfNote(app: App, file: TFile | null | undefined): StashpadId[] {
+  const id = file ? readId(app.metadataCache.getFileCache(file)?.frontmatter?.id) : null;
+  return id ? [id] : [];
 }

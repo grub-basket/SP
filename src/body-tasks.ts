@@ -35,3 +35,15 @@ export function toggleTask(lines: readonly string[], ordinal: number, drawn: num
   const checked = m[2] === " ";
   return { index, line: `${m[1]}${checked ? "x" : " "}${m[3]}`, checked };
 }
+
+/** The same in a whole note body: only that one line changes, so line endings
+ *  (Windows ones too) and everything else stay as they are. `was` and `now` are
+ *  the line without its line ending. */
+export function toggleTaskInBody(body: string, ordinal: number, drawn: number): { body: string; index: number; was: string; now: string; checked: boolean } | null {
+  const raw = body.split("\n"), lines = raw.map((l) => l.replace(/\r$/, ""));
+  const hit = toggleTask(lines, ordinal, drawn);
+  if (!hit) return null;
+  const was = lines[hit.index];
+  raw[hit.index] = hit.line + raw[hit.index].slice(was.length);
+  return { body: raw.join("\n"), index: hit.index, was, now: hit.line, checked: hit.checked };
+}

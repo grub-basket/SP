@@ -32,6 +32,7 @@
  *  mark can't put a normal folder on the hold everywhere.
  *
  *  Pure / DOM-free so it is unit-tested (scripts/tests/secure-home-mark.test.ts). */
+import { movedMarkerPath } from "./folder-remap";
 import { ROOT_ID } from "./types";
 import { MARKER_REMOVAL_TTL_MS } from "./secure-marker-merge";
 
@@ -252,14 +253,15 @@ export function markerKeyIdOf(
   return lookup(marks, folder) ?? null;
 }
 
-/** `marks` with every entry at `from`, or under it, moved to `to`. */
-export function remapRemembered(marks: RememberedMarks, from: string, to: string): { marks: RememberedMarks; changed: boolean } {
+/** `marks` with every entry at `from`, or under it, moved to `to` (as
+ *  movedMarkerPath: in any case, unless a folder spelled like it `exists`). */
+export function remapRemembered(marks: RememberedMarks, from: string, to: string, exists: (path: string) => boolean = () => false): { marks: RememberedMarks; changed: boolean } {
   const a = cleanPath(from), b = cleanPath(to);
   if (!a || !b || a === b) return { marks, changed: false };
   let out = marks;
   for (const [f, k] of Object.entries(marks)) {
-    const n = f === a ? b : f.startsWith(`${a}/`) ? b + f.slice(a.length) : null;
-    if (n === null) continue;
+    const n = movedMarkerPath(f, a, b, exists);
+    if (n === null || n === f) continue;
     if (out === marks) out = { ...marks };
     delete out[f];
     out[n] = k;

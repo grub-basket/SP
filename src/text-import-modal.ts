@@ -23,7 +23,11 @@ const HEX_TO_NAME: Record<string, string> = (() => {
 export const TEXT_IMPORT_VIEW_TYPE = "stashpad-text-import";
 
 /** State handed to the popped-out tab so nothing typed is lost. */
-export interface ImporterState { text: string; opts: ImportOptions }
+export interface ImporterState {
+  text: string; opts: ImportOptions;
+  /** What was changed per row: levels moved, colors, rows merged upwards. */
+  rows?: { levels: Map<number, number>; colors: Map<number, string>; merged: Set<number> };
+}
 
 export interface ImporterCallbacks {
   /** Resolves when the import is over, with how many notes were made. */
@@ -70,10 +74,29 @@ export class TextImporterUI {
   constructor(private app: App, private host: HTMLElement, init: Partial<ImporterState>, private cbs: ImporterCallbacks) {
     this.text = init.text ?? "";
     this.opts = { ...DEFAULT_IMPORT_OPTIONS, ...(init.opts ?? {}) };
+    if (init.rows) {
+      this.levelDelta = new Map(init.rows.levels);
+      this.colorOverride = new Map(init.rows.colors);
+      this.mergeInto = new Set(init.rows.merged);
+    }
     this.render();
   }
 
-  getState(): ImporterState { return { text: this.text, opts: { ...this.opts } }; }
+  getState(): ImporterState {
+    return {
+      text: this.text, opts: { ...this.opts },
+      rows: { levels: this.levelDelta, colors: this.colorOverride, merged: this.mergeInto },
+    };
+  }
+
+  /** 0.666.2 (review lows L278): another text. The changes are kept by row
+   *  number, so they'd land on rows they weren't made for. */
+  private forgetRows(): void {
+    this.levelDelta.clear();
+    this.colorOverride.clear();
+    this.mergeInto.clear();
+    this.lastImported = 0;
+  }
 
   private render(): void {
     const c = this.host;
@@ -89,7 +112,15 @@ export class TextImporterUI {
     ta.rows = 10;
     ta.value = this.text;
     ta.placeholder = "Paste your text here…\n\nGroceries\n  - milk\n  - [x] eggs\nCall the dentist";
-    ta.addEventListener("input", () => { this.text = ta.value; this.refresh(); });
+    // All of it selected and typed or pasted over: a new text, not an edit.
+    ta.addEventListener("beforeinput", () => {
+      if (ta.selectionStart === 0 && ta.selectionEnd === ta.value.length) this.forgetRows();
+    });
+    ta.addEventListener("input", () => {
+      this.text = ta.value;
+      if (!this.text.trim()) this.forgetRows();
+      this.refresh();
+    });
 
     const opt = (name: string, desc: string, key: keyof ImportOptions): void => {
       new Setting(c).setName(name).setDesc(desc).addToggle((t) =>

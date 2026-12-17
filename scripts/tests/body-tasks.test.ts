@@ -1,5 +1,5 @@
 // 0.653.58 (review (r) r1 M4): a ticked checkbox maps to its own line, or to none.
-import { toggleTask } from "../../src/body-tasks";
+import { toggleTask, toggleTaskInBody } from "../../src/body-tasks";
 
 const at = (text: string, ordinal: number, drawn: number): string | null => toggleTask(text.split("\n"), ordinal, drawn)?.line ?? null;
 
@@ -17,3 +17,8 @@ __eq(at("- [ ] a\n- [ ] b", 0, 3), null, "more boxes than lines: nothing is writ
 __eq(at("- [ ] a\n- [ ] b", 0, 1), null, "fewer boxes than lines: nothing is written");
 __eq(at("- [ ] a", 4, 1), null, "no such box");
 __eq(toggleTask(["x", "  - [ ] a"], 0, 1), { index: 1, line: "  - [x] a", checked: true }, "index and new state");
+
+// 0.691.3 (T3208): in a whole body, nothing but that line changes.
+__eq(toggleTaskInBody("a\r\n- [ ] b\r\nlast\n- [x] c", 0, 2), { body: "a\r\n- [x] b\r\nlast\n- [x] c", index: 1, was: "- [ ] b", now: "- [x] b", checked: true }, "Windows line endings stay");
+__eq(toggleTaskInBody("a\r\n- [ ] b\r\nlast\n- [x] c", 1, 2)?.body, "a\r\n- [ ] b\r\nlast\n- [ ] c", "and a last line without one");
+__eq(toggleTaskInBody("- [ ] b", 0, 2), null, "no match: nothing to write");

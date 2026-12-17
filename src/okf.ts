@@ -2,7 +2,10 @@ import type { App, TFile } from "obsidian";
 import { ROOT_ID, yamlScalar } from "./types";
 import { splitFrontmatter } from "./stash-package";
 import { titleFromBasename } from "./slug-service";
+import { readId } from "./id-service";
+import { mdLinkPath } from "./moved-links";
 import { isOkfIndexText } from "./secure-leftovers";
+import { writeOwnProps } from "./own-props-write";
 
 /** OKF (Open Knowledge Format) — Phase 2: the complementary frontmatter model +
  *  the template + the per-folder rebuild. See docs/branches/okf.md.
@@ -38,7 +41,7 @@ export function okfTitleFromFile(file: TFile): string {
 /** A relative markdown link to a sibling note (Stashpad folders are flat, so the
  *  target is just the filename). Spaces %-encoded so the link is valid. */
 function okfLink(file: TFile): string {
-  return `[${okfTitleFromFile(file)}](${encodeURI(file.name)})`;
+  return `[${okfTitleFromFile(file)}](${mdLinkPath(file.name)})`;
 }
 
 /** Create the OKF template note if it's missing; returns its vault path. */
@@ -72,9 +75,9 @@ export async function rebuildOkfForFolder(app: App, folder: string, opts?: { ski
     if ((f.parent?.path?.replace(/\/+$/, "") ?? "") !== cleaned) continue;
     let fm: Record<string, unknown>;
     try { fm = splitFrontmatter(await app.vault.read(f)).fm; } catch { continue; }
-    const id = typeof fm.id === "string" ? fm.id : null;
+    const id = readId(fm.id);
     if (!id) continue;
-    const parent = typeof fm.parent === "string" ? fm.parent : ROOT_ID;
+    const parent = readId(fm.parent) ?? ROOT_ID;
     byId.set(id, { file: f, id, parent, modified: typeof fm.modified === "string" ? fm.modified : "", created: typeof fm.created === "string" ? fm.created : "" });
     const arr = childrenByParent.get(parent) ?? []; arr.push(id); childrenByParent.set(parent, arr);
   }
@@ -88,7 +91,7 @@ export async function rebuildOkfForFolder(app: App, folder: string, opts?: { ski
     const childLinks = (childrenByParent.get(e.id) ?? []).map((cid) => byId.get(cid)).filter((x): x is E => !!x).map((x) => okfLink(x.file));
     try {
       let changed = false;
-      await app.fileManager.processFrontMatter(e.file, (m) => {
+      await writeOwnProps(app, e.file, (m) => {
         // Managed relative-markdown links.
         if (parentLink) { if (m.okfParent !== parentLink) { m.okfParent = parentLink; changed = true; } }
         else if (m.okfParent !== undefined) { delete m.okfParent; changed = true; }
@@ -125,23 +128,22 @@ export async function rebuildOkfForFolder(app: App, folder: string, opts?: { ski
 /** Build the OKF `index.md` for a folder: a `type: index` concept that lists every
  *  note (nested by hierarchy) with relative-markdown links, plus the field legend.
  *  `scopeIds` (optional) limits it to an exported subtree — index reflects the
- *  EXPORT scope, not the whole folder. NOTE: never reads/writes `.claude/INDEX.md`
+ *  EXPORT scope, not the whole folder, and `nameOf` is each note's name there. NOTE: never reads/writes `.claude/INDEX.md`
  *  (that's Claude's code map) — this is a lowercase `index.md` in vault content. */
-export async function buildOkfIndex(app: App, folder: string, scopeIds?: Set<string>): Promise<string> {
+export async function buildOkfIndex(app: App, folder: string, scopeIds?: Set<string>, nameOf: (f: TFile) => string = (f) => f.name): Promise<string> {
   const cleaned = folder.replace(/\/+$/, "");
   type N = { id: string; file: TFile; parent: string; title: string; type: string; position: number; created: string };
   const byId = new Map<string, N>();
   const kids = new Map<string, N[]>();
   for (const f of app.vault.getMarkdownFiles()) {
     if ((f.parent?.path?.replace(/\/+$/, "") ?? "") !== cleaned) continue;
-    if (f.name === "index.md") continue; // never index the index
     let fm: Record<string, unknown>;
     try { fm = splitFrontmatter(await app.vault.read(f)).fm; } catch { continue; }
-    const id = typeof fm.id === "string" ? fm.id : null;
-    if (!id || id === ROOT_ID) continue;
+    const id = readId(fm.id);
+    if (!id || id === ROOT_ID) continue; // the index itself has no id
     if (scopeIds && !scopeIds.has(id)) continue;
     byId.set(id, {
-      id, file: f, parent: typeof fm.parent === "string" ? fm.parent : ROOT_ID,
+      id, file: f, parent: readId(fm.parent) || ROOT_ID,
       title: typeof fm.okfTitle === "string" && fm.okfTitle ? fm.okfTitle : okfTitleFromFile(f),
       type: typeof fm.okfType === "string" && fm.okfType ? fm.okfType : "concept",
       position: typeof fm.position === "number" ? fm.position : Number.MAX_SAFE_INTEGER,
@@ -154,7 +156,7 @@ export async function buildOkfIndex(app: App, folder: string, scopeIds?: Set<str
   const lines: string[] = [];
   const walk = (n: N, depth: number, seen: Set<string>): void => {
     if (seen.has(n.id)) return; seen.add(n.id);
-    lines.push(`${"  ".repeat(depth)}- [${n.title}](${encodeURI(n.file.name)}) — ${n.type}`);
+    lines.push(`${"  ".repeat(depth)}- [${n.title}](${mdLinkPath(nameOf(n.file))}) — ${n.type}`);
     for (const c of kids.get(n.id) ?? []) walk(c, depth + 1, seen);
   };
   // Roots of the (possibly scoped) set: parent is ROOT or outside the set.

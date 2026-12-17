@@ -12,6 +12,8 @@
  *    alphanumeric + dashes, ≤64) so export-time setSecret and import-time
  *    getSecret agree from the filename alone. */
 
+import { normalizeRecoveryKey } from "./recovery-key";
+
 /** Curated word list for generated passphrases. Short, common, unambiguous
  *  (no profanity, no easily-confused homophones). ~280 words → log2 ≈ 8.13
  *  bits/word, so the default 5-word passphrase + 2-digit number ≈ 47 bits of
@@ -66,8 +68,15 @@ function randIndex(n: number): number {
 }
 
 /** xkcd-style passphrase: `words` random words + a trailing 2-digit number,
- *  dash-separated. Default 5 words ≈ 47 bits of entropy. */
+ *  dash-separated. Default 5 words ≈ 47 bits of entropy. 0.711.0: drawn again when
+ *  it happens to read as a recovery key (about 1 in 80,000), which a password of
+ *  one's own can't (securePasswordProblem). */
 export function generatePassphrase(words = 5): string {
+  let p: string;
+  do { p = drawPassphrase(words); } while (normalizeRecoveryKey(p) !== null);
+  return p;
+}
+function drawPassphrase(words: number): string {
   const parts: string[] = [];
   for (let i = 0; i < words; i++) parts.push(WORDS[randIndex(WORDS.length)]);
   parts.push(String(10 + randIndex(90))); // 10..99 — guarantees a digit class

@@ -272,6 +272,11 @@ eq([...pb.attachmentCompanions.entries()], [["pic.png", [1]]], "attachment compa
 eq(pb.companionNames.get(0), "child.md.edtz", "companion name kept");
 eq(pb.unused, ["spare.txt"], "an attachment no note uses");
 eq(pb.rootIds, ["r1"], "manifest roots");
+{ // 0.707.2: a locked note's versions aren't an attached file
+  const b = parseBundle({ "manifest.json": enc.encode(JSON.stringify({ companions: [{ i: 0, noteStem: "a", name: "a.md.edtz" }, { i: 1, noteStem: "a", name: "history.jsonl", history: true }] })),
+    "notes/a.md": enc.encode("---\nid: a1\n---\nA"), "companions/0": enc.encode("x"), "companions/1": enc.encode("{}") }, split);
+  eq([b.notes[0].companions, [...b.companionNames.values()], b.history, pb.history], [[0], ["a.md.edtz"], true, false], "versions left out but known about, the file beside it kept");
+}
 let threw = false;
 try { parseBundle({ "notes/a.md": enc.encode("x") }, split); } catch { threw = true; }
 assert(threw, "no manifest → not a note package");
@@ -331,12 +336,20 @@ const base: ConvertAnalysis = {
 };
 const w = convertAnalysisWords("F", base);
 assert(!w.blocked, "nothing in the way");
+{ // 0.707.3: earlier versions, said before and after
+  const said = (r: object) => convertAnalysisWords("F", { ...base, ...r }).lines.filter((l) => l.includes("earlier versions")).map((l) => l.startsWith("If "));
+  eq([said({}), said({ history: 2 }), said({ locked: 0 }), said({ locked: 0, trashSealed: 0 })], [[true], [false], [true], []], "maybe in locked files, for sure beside the notes, or none");
+  const out = (history: boolean) => convertOutcomeWords("F", { notes: 1, trashed: 0, files: 0, unpurged: 0, parked: 1, unparked: 0, history }).includes("Earlier versions");
+  eq([out(true), out(false)], [true, false], "and in the report, when there were any");
+}
 assert(!!w.warn, "too little memory warns");
 assert(w.lines.some((l) => l.includes("3 notes")), "counts notes");
 assert(w.lines.some((l) => l.includes("2 locked groups") && l.includes("1 split")), "counts locked groups");
 assert(w.lines.some((l) => l.includes("2 groups of deleted notes")), "counts the trash");
 assert(w.lines.some((l) => l.includes("Home note")), "says the Home text moves");
 assert(w.lines.some((l) => l.includes("stop working")), "warns about links in");
+assert(convertAnalysisWords("F", { ...base, documentsOutside: 2 }).lines.some((l) => l.startsWith("2 canvases or bases outside") && l.includes("readable")), "0.678.2: says which documents stay readable");
+assert(!w.lines.some((l) => l.includes("canvas")), "and nothing when there are none");
 const w2 = convertAnalysisWords("F", { ...base, freeBytes: null, largestBytes: 0, blockers: ["x"] });
 assert(w2.blocked, "a blocker blocks");
 eq(w2.warn, null, "no memory warning without a locked file");

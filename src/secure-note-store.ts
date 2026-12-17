@@ -54,6 +54,13 @@ export function isSecureNoteStagingFile(path: string): boolean {
 const BACKUP_REASONS: ReadonlySet<SecureFailure> = new Set<SecureFailure>([
   "io", "not-stashsec", "truncated", "malformed", "oversized", "decrypt-failed", "bad-header", "bad-body",
 ]);
+/** Whether a failure is one the `.bak` may answer for (BACKUP_REASONS).
+ *  Replace key asks the same question before it restores from a backup:
+ *  a newer format, an unknown critical extension or a name mismatch is a
+ *  file this version can't read, not a damaged one. */
+export function isBackupReason(reason: string | undefined): boolean {
+  return reason !== undefined && BACKUP_REASONS.has(reason as SecureFailure);
+}
 
 type Adapter = App["vault"]["adapter"];
 
@@ -83,6 +90,27 @@ export interface SecureNoteSave extends SecureNoteInput {
 function saveIdIn(bytes: Uint8Array): string | null {
   const p = parseSecureFile(bytes);
   return p.ok ? p.value.prefix.saveId : p.prefix?.saveId ?? null;
+}
+
+/** 0.661.3: what `after`, read back where version `ours` of a note was just
+ *  written over `prev` and isn't there, is: another version that landed
+ *  meanwhile ("whole", or in a format this version can't read), the beginning
+ *  of one still arriving ("partial"), or neither (null: our own write broken
+ *  off, or damage). One answer for the save here and for Replace key, so the
+ *  two can't drift. When `prev` was itself cut short, its own version counts
+ *  as another: whole, or further along, it's the rest of that download.
+ *  0.675.0: so it does when `prev` has the right shape but doesn't open
+ *  (`prevOpens` false): the same version landing with other bytes is the intact
+ *  one. The caller has checked that `after` isn't `prev`. */
+export function landedInstead(after: Uint8Array, noteId: string, ours: string | null, prev: Uint8Array | null, prevOpens = true): "whole" | "partial" | null {
+  const p = parseSecureFile(after);
+  const prefix = p.ok ? p.value.prefix : p.prefix;
+  if (!p.ok && !isBackupReason(p.reason)) return "whole";
+  if (!prefix || prefix.noteId !== noteId || prefix.saveId === ours) return null;
+  if (!p.ok && p.reason !== "truncated" && p.reason !== "malformed") return null;
+  if (prev && prefix.saveId === saveIdIn(prev)
+    && ((parseSecureFile(prev).ok && (prevOpens || !p.ok)) || (!p.ok && after.length <= prev.length))) return null;
+  return p.ok ? "whole" : "partial";
 }
 
 /** A save refused because the file isn't the version expected (see
@@ -144,6 +172,12 @@ function rememberCutAt(path: string, saveId: string): void {
     brokenOffAt.delete(first);
   }
 }
+/** 0.661.0: `left` is a write of one of `ours` broken off: its first bytes and
+ *  no more. Anything else there after a failed write (the file never touched,
+ *  another device's bytes) doesn't make a later file naming no version ours. */
+function cutShortOf(left: Uint8Array, ...ours: Uint8Array[]): boolean {
+  return ours.some((o) => left.length < o.length && sameBytes(left, o.subarray(0, left.length)));
+}
 function rememberBrokenOff(saveId: string, path?: string, before?: string | null): void {
   brokenOffSaves.delete(saveId);
   brokenOffSaves.add(saveId);
@@ -162,6 +196,12 @@ function rememberBrokenOff(saveId: string, path?: string, before?: string | null
 function bufferOf(u: Uint8Array): ArrayBuffer {
   return u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) as ArrayBuffer;
 }
+
+/** Where a read's answer came from. `fromBackup`: a stand-in for the file.
+ *  `repair` (0.669.0): the file is cut short and the staged copy of its very
+ *  version answered; whether putting that in place worked. Never rejects.
+ *  `damage` (0.669.4): with `fromBackup`, what's wrong with the file. */
+export interface ReadFrom { fromBackup: boolean; damage?: SecureFailure; repair?: Promise<boolean> }
 
 export class SecureNoteStore {
   constructor(private app: App) {}
@@ -195,10 +235,14 @@ export class SecureNoteStore {
   /** Read `path`, and if it's damaged and a `.bak` exists, the `.bak`. The
    *  `.bak` is checked against the NOTE's file name, so it can only ever answer
    *  for the note it was made from. */
-  private async readWith<T>(path: string, decode: (bytes: Uint8Array, expected: string | null) => Promise<SecureResult<T>>): Promise<SecureResult<T & { fromBackup: boolean }>> {
+  private async readWith<T>(path: string, decode: (bytes: Uint8Array, expected: string | null) => Promise<SecureResult<T>>): Promise<SecureResult<T & ReadFrom>> {
     const expected = secureNoteIdFromPath(path);
+    const brokenBefore = brokenOffAt.get(path);
     const primary = await this.bytesOf(path);
     const first = primary.ok ? await decode(primary.value, expected) : primary;
+    // 0.661.3: whole after all (the broken-off save never reached it, or it
+    // was replaced since): a file emptying later isn't that save's doing.
+    if (first.ok && brokenBefore !== undefined && brokenOffAt.get(path) === brokenBefore) brokenOffAt.delete(path);
     if (first.ok) return { ok: true, value: { ...first.value, fromBackup: false } };
     if (!BACKUP_REASONS.has(first.reason)) return first;
     // Fix review 5 of 0.648.8: a file CUT SHORT whose staged copy names the
@@ -237,7 +281,7 @@ export class SecureNoteStore {
         // round 4: SecureNoteSave.expectStandIn); a header change likewise.
         if (whole.ok && named === null) {
           console.warn(`[Stashpad] ${path} is cut short before naming any version; showing the whole copy staged by its last save.`);
-          return { ok: true, value: { ...whole.value, fromBackup: true } };
+          return { ok: true, value: { ...whole.value, fromBackup: true, damage: first.reason } };
         }
         if (whole.ok) {
           console.warn(`[Stashpad] ${path} is cut short; showing the whole copy of that version staged by its save, and putting it in place.`);
@@ -246,8 +290,8 @@ export class SecureNoteStore {
           // the only whole copy was a hidden file, other devices couldn't
           // open the note, and a later save's staging wrote over it.
           const bytes = staged.value;
-          void withLock(this.a, path, () => this.placeStaged(path, tmp, id, bytes, false)).catch(() => undefined);
-          return { ok: true, value: { ...whole.value, fromBackup: false } };
+          const repair = withLock(this.a, path, () => this.placeStaged(path, tmp, id, bytes, false)).catch(() => false);
+          return { ok: true, value: { ...whole.value, fromBackup: false, repair } };
         }
       }
     }
@@ -257,7 +301,7 @@ export class SecureNoteStore {
     const second = await decode(backup.value, expected);
     if (!second.ok) return first;
     console.warn(`[Stashpad] ${path} is damaged (${first.reason}); showing the copy kept from before its last save.`);
-    return { ok: true, value: { ...second.value, fromBackup: true } };
+    return { ok: true, value: { ...second.value, fromBackup: true, damage: first.reason } };
   }
 
   /** What the plain prefix says (note id, key id, save id), without any key.
@@ -275,12 +319,12 @@ export class SecureNoteStore {
   }
 
   /** Open a note's header only (to list it). The body is not decrypted. */
-  async readHeader(path: string, key: SecureKey): Promise<SecureResult<{ prefix: SecurePrefix; header: SecureNoteHeader; fromBackup: boolean }>> {
+  async readHeader(path: string, key: SecureKey): Promise<SecureResult<{ prefix: SecurePrefix; header: SecureNoteHeader } & ReadFrom>> {
     return this.readWith(path, (bytes, expected) => decodeSecureHeader(bytes, key, { expectedNoteId: expected }));
   }
 
   /** Open a whole note. */
-  async read(path: string, key: SecureKey): Promise<SecureResult<{ prefix: SecurePrefix; header: SecureNoteHeader; body: string; fromBackup: boolean }>> {
+  async read(path: string, key: SecureKey): Promise<SecureResult<{ prefix: SecurePrefix; header: SecureNoteHeader; body: string } & ReadFrom>> {
     const r = await this.readWith(path, (bytes, expected) => decodeSecureNote(bytes, key, { expectedNoteId: expected }));
     // Fix review 5: not awaited, so a read never waits behind a save queued
     // on this note (one stuck on a dead share, say). It never throws.
@@ -297,16 +341,22 @@ export class SecureNoteStore {
    *  just read and the backup is another version. Body reads only (opening a
    *  note), so listing a folder costs nothing extra. Never throws. */
   private async dropSupersededBackup(path: string, saveId: string): Promise<void> {
-    const { bak } = secureNoteStagingPaths(path);
+    const { tmp, bak } = secureNoteStagingPaths(path);
     try {
-      if (!(await this.a.exists(bak))) return;
+      if (!(await this.a.exists(bak)) && !(await this.a.exists(tmp))) return;
       await withLock(this.a, path, async () => {
-        const b = await this.bytesOf(bak);
-        if (!b.ok || saveIdIn(b.value) === saveId) return;      // gone, or this very version
         const cur = await this.bytesOf(path);
         if (!cur.ok) return;
         const p = parseSecureFile(cur.value);                    // whole (exact lengths) and still the version read
         if (!p.ok || p.value.prefix.saveId !== saveId) return;
+        // 0.661.0: a staged copy whose removal failed after its save is the
+        // same bytes as the file: it goes, or it would answer later for a file
+        // another device's newer version has just emptied. One holding any
+        // OTHER version stays (hidden files sync: it may be a newer one).
+        const t = await this.bytesOf(tmp);
+        if (t.ok && sameBytes(t.value, cur.value)) await this.removeQuietly(tmp);
+        const b = await this.bytesOf(bak);
+        if (!b.ok || saveIdIn(b.value) === saveId) return;      // gone, or this very version
         // Only a backup under the note's own key: one under another key (a
         // re-key's copy of the old-key version, kept until its new bytes are
         // proven in place) can't stand in for this note's reads, and is the
@@ -372,20 +422,26 @@ export class SecureNoteStore {
    *  being written. */
   private async placeStaged(path: string, tmp: string, saveId: string, bytes: Uint8Array, blankOk: boolean): Promise<boolean> {
     try {
+      const t = await this.bytesOf(tmp);
+      if (!t.ok || !sameBytes(t.value, bytes)) return false;
+      // 0.661.0: the note itself is looked at last, right before the write:
+      // another device's whole version landing while the staged copy was read
+      // used to be written over.
       const now = await this.bytesOf(path);
       if (!now.ok || !SecureNoteStore.stagedStandsIn(now.value, saveId)) return false;
       if (!blankOk && saveIdIn(now.value) === null) return false;
-      const t = await this.bytesOf(tmp);
-      if (!t.ok || !sameBytes(t.value, bytes)) return false;
       // Confirming round 4 (e), 0.648.13: from here a failure may leave the
       // file cut short by this very write: a save expecting `saveId` may then
       // still repair it (brokenOffAt), as after one of its own saves.
-      let wrote = false;
-      try {
-        await this.a.writeBinary(path, bufferOf(bytes));
-        wrote = sameBytes(new Uint8Array(await this.a.readBinary(path)), bytes);
-      } catch { wrote = false; }
-      if (!wrote) { rememberCutAt(path, saveId); return false; }
+      // 0.661.0: only when what's there now IS this write cut short.
+      let left: Uint8Array | null = null;
+      try { await this.a.writeBinary(path, bufferOf(bytes)); } catch { /* checked below */ }
+      try { left = new Uint8Array(await this.a.readBinary(path)); } catch { left = null; }
+      if (!left || !sameBytes(left, bytes)) {
+        // Couldn't be looked at (the share went away mid-write): it may be.
+        if (!left || (!sameBytes(left, now.value) && cutShortOf(left, bytes))) rememberCutAt(path, saveId);
+        return false;
+      }
       await this.removeQuietly(tmp);
       return true;
     } catch { return false; }
@@ -481,6 +537,7 @@ export class SecureNoteStore {
         // (The session's own check uses its index, which hears of another
         // device's save only once that file's vault event is handled.)
         let prev: Uint8Array | null = null;
+        let prevOpens = true;
         let wroteBak = false;
         try {
           const there = await this.a.exists(path);
@@ -496,6 +553,7 @@ export class SecureNoteStore {
           // damaged ciphertext still has the right shape.
           const fail = prev !== null ? await this.failureWith(prev, key, noteId) : null;
           const opens = prev !== null && fail === null;
+          prevOpens = opens;
           // Confirming round (e): "damaged" exactly as reads decide it
           // (BACKUP_REASONS). A file sealed with a key this device doesn't have
           // yet, or in a newer format, isn't damaged: it's another device's
@@ -517,7 +575,10 @@ export class SecureNoteStore {
             // (brokenOffSaves). After a restart the read answers that version
             // from its staged copy, so a save expects it (the first test).
             const there = saveIdIn(prev);
-            const arriving = fail === "truncated" && there !== null && !brokenOffSaves.has(there);
+            // 0.661.0: also "malformed" naming another version: a sync tool
+            // that rewrites the file without emptying it first leaves a new
+            // beginning with the old version's tail until it's done.
+            const arriving = (fail === "truncated" || fail === "malformed") && there !== null && !brokenOffSaves.has(there);
             // Fix review 7: cut short before naming any version, with a
             // staged copy reads answer from: that staged version is the one
             // read (not the backup's, which a save would otherwise accept and
@@ -530,9 +591,13 @@ export class SecureNoteStore {
             // can hold the very version read from the whole file; the file
             // emptying afterwards is then another device's version arriving,
             // which this save would have written over.
+            // 0.661.3: nor when the staged copy is whole but can't be opened here
+            // (another device's key): it may be the only copy of its version,
+            // and this save's staging would replace it. Overwrite still can.
+            const stagedLocked = there === null && leftover !== null && !answers && !brokenOffSaves.has(leftover);
             const same = there === expect
               || (stagedRead ? expect === leftover && standInOk
-                : damaged && !arriving && (there !== null || standInOk) && await this.backupIs(bak, expect, key, noteId));
+                : !stagedLocked && damaged && !arriving && (there !== null || standInOk) && await this.backupIs(bak, expect, key, noteId));
             if (!same) {
               // Fix review 4: as the later refusals, a backup a WHOLE other
               // version supersedes goes (damaged, or another note: it stays).
@@ -626,10 +691,9 @@ export class SecureNoteStore {
         // or removing a new note, would throw theirs away: it stays, and the
         // save is refused as changed elsewhere (the caller keeps its text).
         if (!ok && after && !sameBytes(after, prev ?? new Uint8Array(0))) {
-          const theirs = parseSecureFile(after);
-          if (theirs.ok && theirs.value.prefix.noteId === noteId
-            && theirs.value.prefix.saveId !== prefix.saveId
-            && (!prev || theirs.value.prefix.saveId !== saveIdIn(prev))) {
+          // 0.661.2: or the beginning of one, still arriving (it already names
+          // its version). Cut shorter than that it can't be told from ours.
+          if (landedInstead(after, noteId, prefix.saveId, prev, prevOpens)) {
             // The backup stays only if theirs is damaged (as for the refusal
             // above): the fallback for it. Theirs whole: superseded, it goes.
             await this.removeQuietly(tmp);
@@ -640,10 +704,11 @@ export class SecureNoteStore {
         if (!ok) {
           let restored = false;
           if (prev) {
-            try {
-              await this.a.writeBinary(path, bufferOf(prev));
-              restored = sameBytes(new Uint8Array(await this.a.readBinary(path)), prev);
-            } catch { restored = false; }
+            // 0.661.0: looked at even when this write fails too: a file no
+            // write ever touched still holds the old bytes.
+            let left: Uint8Array | null = null;
+            try { await this.a.writeBinary(path, bufferOf(prev)); } catch { /* checked below */ }
+            try { left = new Uint8Array(await this.a.readBinary(path)); restored = sameBytes(left, prev); } catch { restored = false; }
             // The backup this save made is now a duplicate of the restored file.
             // One left by an EARLIER save stays: it may be the last good copy.
             if (restored && wroteBak) await this.removeQuietly(bak);
@@ -651,7 +716,16 @@ export class SecureNoteStore {
             // copy stays (fix reviews 3 and 5: the whole version, which reads
             // answer from); put back, it goes.
             if (restored) await this.removeQuietly(tmp);
-            else rememberBrokenOff(prefix.saveId, path, saveIdIn(prev));
+            else {
+              // What the retry expects. 0.669.0: `prev` can itself be a save of
+              // ours cut short (0.661.3), naming that save or nothing, so it's
+              // the version this save expected; with none (Overwrite), the one
+              // the kept backup holds.
+              let before: string | null = typeof expect === "string" ? expect : null;
+              if (!before && !wroteBak) { const b = await this.bytesOf(bak); if (b.ok) before = saveIdIn(b.value); }
+              rememberBrokenOff(prefix.saveId, path, !left || cutShortOf(left, bytes, prev)
+                ? before ?? saveIdIn(prev) ?? brokenOffAt.get(path) ?? null : null);
+            }
           } else {
             await this.removeQuietly(tmp);
             // A new note that didn't land intact: don't leave a broken file

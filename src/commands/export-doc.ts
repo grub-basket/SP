@@ -1,4 +1,7 @@
-import { isAttachedFile } from "../stash-package";
+import { bundleNamer, isAttachedFile } from "../stash-package";
+import { exportTarget } from "../export-folder";
+import { notify } from "../notify";
+import { lockedLeftOutWords } from "./io-cmds";
 import { Component, MarkdownRenderer, Notice, Platform, TFile, moment, parseLinktext } from "obsidian";
 import type { StashpadId, TreeNode } from "../types";
 import type { StashpadView } from "../view";
@@ -51,10 +54,11 @@ function base64(bytes: ArrayBuffer): string {
   return btoa(bin);
 }
 
-/** Resolve what to export for the chosen scope. */
-function resolveItems(view: StashpadView, scope: ExportScope): ExportItem[] {
+/** Resolve what to export for the chosen scope. `targets`: the notes the dialog
+ *  was opened for. */
+export function resolveItems(view: StashpadView, scope: ExportScope, targets: TreeNode[]): ExportItem[] {
   if (scope === "thread") {
-    const anchor = view.getActionTargets()[0] ?? view.tree.get(view.focusId) ?? null;
+    const anchor = targets[0];
     if (!anchor) return [];
     const t = view.contextThread(anchor.id);
     const ordered = [...t.upstream, ...(t.self ? [t.self] : []), ...t.downstream];
@@ -67,7 +71,7 @@ function resolveItems(view: StashpadView, scope: ExportScope): ExportItem[] {
     }
     return out;
   }
-  const roots = view.collapseNestedTargets(view.getActionTargets());
+  const roots = view.collapseNestedTargets(targets);
   if (scope === "selection") {
     return roots.filter((n) => !!n.file).map((n) => ({ node: n, depth: 0 }));
   }
@@ -84,6 +88,10 @@ function resolveItems(view: StashpadView, scope: ExportScope): ExportItem[] {
   return out;
 }
 
+/** One export's attached files: their names in its `_assets` folder, the ones
+ *  written there, and the paths that couldn't be. */
+interface AssetRun { nameFor: (f: TFile) => string; copied: Set<string>; failed: Set<string>; }
+
 /** Copy/embed referenced attachments and rewrite the rendered body. Mutates
  *  `bodyEl`. Returns the set of source paths handled (for the count). In
  *  "folder" mode images/files become relative links into `<assetsRelDir>` and
@@ -96,28 +104,31 @@ async function handleAttachments(
   mode: AssetMode,
   assetsAbsFolder: string,
   assetsRelDir: string,
-  copied: Map<string, string>,
+  assets: AssetRun,
 ): Promise<void> {
   const ensureFolder = async (): Promise<void> => {
     if (!(await view.app.vault.adapter.exists(assetsAbsFolder))) await view.app.vault.adapter.mkdir(assetsAbsFolder);
   };
   const copyToFolder = async (dest: TFile): Promise<string> => {
-    let name = copied.get(dest.path);
-    if (name) return name;
-    let candidate = dest.name;
-    const taken = new Set(copied.values());
-    if (taken.has(candidate)) {
-      const dot = candidate.lastIndexOf(".");
-      const stem = dot > 0 ? candidate.slice(0, dot) : candidate;
-      const suf = dot > 0 ? candidate.slice(dot) : "";
-      let i = 2;
-      while (taken.has(`${stem}-${i}${suf}`)) i++;
-      candidate = `${stem}-${i}${suf}`;
-    }
+    const name = assets.nameFor(dest);
+    if (assets.copied.has(name)) return name;
+    const bytes = await view.app.vault.readBinary(dest);
     await ensureFolder();
-    await view.app.vault.adapter.writeBinary(`${assetsAbsFolder}/${candidate}`, await view.app.vault.readBinary(dest));
-    copied.set(dest.path, candidate);
-    return candidate;
+    await view.app.vault.adapter.writeBinary(`${assetsAbsFolder}/${name}`, bytes);
+    assets.copied.add(name);
+    return name;
+  };
+  // 0.666.0 (TODO L312): one file that can't be read is named in its place, and
+  // counted. It stopped the rest of the note's pictures, and nothing said so.
+  const swap = async (el: HTMLElement, dest: TFile, make: () => Promise<HTMLElement>): Promise<void> => {
+    try { el.replaceWith(await make()); }
+    catch (e) {
+      console.warn("[Stashpad] export: couldn't include", dest.path, e);
+      assets.failed.add(dest.path);
+      const gone = el.ownerDocument.createElement("em");
+      gone.textContent = `[${dest.name}: couldn't be included]`;
+      el.replaceWith(gone);
+    }
   };
   const dataUri = async (dest: TFile, ext: string): Promise<string> => {
     const bytes = await view.app.vault.readBinary(dest);
@@ -147,6 +158,14 @@ async function handleAttachments(
     return fig;
   };
 
+  const linkFor = async (dest: TFile, text: string): Promise<HTMLElement> => {
+    const a = doc.createElement("a");
+    a.className = "sp-export-asset-link";
+    a.setAttribute("href", `${assetsRelDir}/${encodeURIComponent(await copyToFolder(dest))}`);
+    a.textContent = text;
+    return a;
+  };
+
   const embeds = Array.from(bodyEl.querySelectorAll<HTMLElement>(".internal-embed[src]"));
   for (const span of embeds) {
     const linkpath = span.getAttribute("src") || "";
@@ -157,14 +176,10 @@ async function handleAttachments(
     if (!dest || (hash > 0 && dest.extension === "md")) continue; // note transclusion / unresolved — leave as-is
     const ext = (dest.extension || "").toLowerCase();
     if (IMG_EXTS.has(ext)) {
-      span.replaceWith(await figureFor(dest, ext, linkpath));
+      await swap(span, dest, () => figureFor(dest, ext, linkpath));
     } else {
       // Non-image file: copy to the helper folder + link (can't render in-doc).
-      const a = doc.createElement("a");
-      a.className = "sp-export-asset-link";
-      a.setAttribute("href", `${assetsRelDir}/${encodeURIComponent(await copyToFolder(dest))}`);
-      a.textContent = linkpath;
-      span.replaceWith(a);
+      await swap(span, dest, () => linkFor(dest, linkpath));
     }
   }
   // 0.653.49 (review (n) r16 M1): files attached as plain links.
@@ -172,11 +187,7 @@ async function handleAttachments(
     const linkpath = (a.getAttribute("data-href") || "").split("#")[0];
     const dest = linkpath ? view.app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath) : null;
     if (!dest || dest.extension === "md" || !isAttachedFile(dest)) continue;
-    const link = doc.createElement("a");
-    link.className = "sp-export-asset-link";
-    link.setAttribute("href", `${assetsRelDir}/${encodeURIComponent(await copyToFolder(dest))}`);
-    link.textContent = a.textContent;
-    a.replaceWith(link);
+    await swap(a, dest, () => linkFor(dest, a.textContent ?? dest.name));
   }
   // Bare markdown images (`![](path)` → app:// URL): resolve via alt/filename.
   for (const img of Array.from(bodyEl.querySelectorAll<HTMLImageElement>("img"))) {
@@ -188,7 +199,7 @@ async function handleAttachments(
     const dest = view.app.metadataCache.getFirstLinkpathDest(guess, sourcePath);
     if (!dest) continue;
     const ext = (dest.extension || "").toLowerCase();
-    img.replaceWith(await figureFor(dest, ext, guess));
+    await swap(img, dest, () => figureFor(dest, ext, guess));
   }
 }
 
@@ -263,8 +274,9 @@ async function renderPieces(
   assetMode: AssetMode,
   assetsAbsFolder: string,
   assetsRelDir: string,
-): Promise<{ pieces: RenderedPiece[]; assetCount: number }> {
-  const copied = new Map<string, string>();
+): Promise<{ pieces: RenderedPiece[]; assets: AssetRun; problems: string }> {
+  const assets: AssetRun = { nameFor: bundleNamer(), copied: new Set(), failed: new Set() };
+  let unrendered = 0;
   const comp = new Component();
   comp.load();
   const pieces: RenderedPiece[] = [];
@@ -279,7 +291,7 @@ async function renderPieces(
       let titleHtml: string | undefined;
       try {
         await MarkdownRenderer.render(view.app, promoted ?? rawMd, bodyEl, file.path, comp);
-        await handleAttachments(view, bodyEl, file.path, assetMode, assetsAbsFolder, assetsRelDir, copied);
+        await handleAttachments(view, bodyEl, file.path, assetMode, assetsAbsFolder, assetsRelDir, assets);
         // The promoted line is the first block, so the first heading is it.
         const h = promoted ? bodyEl.querySelector<HTMLElement>(`h${level}`) : null;
         if (h) {
@@ -291,6 +303,7 @@ async function renderPieces(
           if (wrap && wrap !== bodyEl && !wrap.textContent?.trim() && !wrap.querySelector("img")) wrap.remove();
         }
       } catch (e) {
+        unrendered++;
         console.warn("[Stashpad] export: render failed for", file.path, e);
       }
       pieces.push({ title: view.titleForNode(node).trim() || file.basename, depth, bodyEl, titleHtml });
@@ -298,7 +311,10 @@ async function renderPieces(
   } finally {
     comp.unload();
   }
-  return { pieces, assetCount: copied.size };
+  const files = assets.failed.size;
+  const problems = (files ? `\n${files} attached file${files === 1 ? "" : "s"} couldn't be included.` : "")
+    + (unrendered ? `\n${unrendered} note${unrendered === 1 ? "" : "s"} may be incomplete: drawing ${unrendered === 1 ? "it" : "them"} failed.` : "");
+  return { pieces, assets, problems };
 }
 
 /** Serialize rendered pieces into one HTML document string. */
@@ -419,7 +435,7 @@ async function buildHandoffMarkdown(view: StashpadView, items: ExportItem[], tit
 /** Mobile PDF: write the export as a plain note in the export folder, open it,
  *  and start Obsidian's own Export to PDF (share sheet). The note has no
  *  frontmatter, so Stashpad never treats it as one of its notes. */
-async function exportPdfViaObsidian(view: StashpadView, items: ExportItem[], c: DocExportChoice, exportFolder: string, outBase: string): Promise<void> {
+async function exportPdfViaObsidian(view: StashpadView, items: ExportItem[], c: DocExportChoice, exportFolder: string, outBase: string, locked: string): Promise<void> {
   const mdPath = `${exportFolder}/${outBase}.md`;
   const md = await buildHandoffMarkdown(view, items, c.baseName, c.splitPerItem, mdPath);
   const file = await view.app.vault.create(mdPath, md);
@@ -427,8 +443,8 @@ async function exportPdfViaObsidian(view: StashpadView, items: ExportItem[], c: 
   const started = await openAndExportPdf(view, file);
   view.plugin.notifications.show({
     message: started
-      ? `Opened ${items.length} note${items.length === 1 ? "" : "s"} as one note and started Obsidian's Export to PDF. The note is kept at \`${mdPath}\`.`
-      : `Opened ${items.length} note${items.length === 1 ? "" : "s"} as one note at \`${mdPath}\`. To make the PDF, use the ⋯ menu → Export to PDF.`,
+      ? `Opened ${items.length} note${items.length === 1 ? "" : "s"} as one note and started Obsidian's Export to PDF. The note is kept at \`${mdPath}\`.${locked}`
+      : `Opened ${items.length} note${items.length === 1 ? "" : "s"} as one note at \`${mdPath}\`. To make the PDF, use the ⋯ menu → Export to PDF.${locked}`,
     kind: started ? "success" : "info", category: "export",
     affectedPaths: [mdPath], folder: view.noteFolder,
   });
@@ -454,7 +470,7 @@ export function cmdExportDoc(view: StashpadView): void {
     defaultBaseName: defaultBase,
     noteCount: targets.length,
     hasThread,
-    onConfirm: (c) => void runExport(view, c),
+    onConfirm: (c) => void runExport(view, c, targets),
   }).open();
 }
 
@@ -482,27 +498,25 @@ function toArrayBuffer(u: Uint8Array): ArrayBuffer {
   return u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) as ArrayBuffer;
 }
 
-async function runExport(view: StashpadView, c: DocExportChoice): Promise<void> {
-  const items = resolveItems(view, c.scope);
+async function runExport(view: StashpadView, c: DocExportChoice, targets: TreeNode[]): Promise<void> {
+  const items = resolveItems(view, c.scope, targets);
   if (items.length === 0) { new Notice("Nothing to export for that scope."); return; }
 
-  const exportSub = (view.plugin.settings.exportFolder || "_exports").trim().replace(/^\/+|\/+$/g, "");
-  const exportFolder = `${view.noteFolder}/${exportSub}`;
-  await view.ensureFolder(exportFolder);
-
   const stamp = (moment as unknown as () => { format(f: string): string })().format("YYYYMMDD-HHmmss");
-  const outBase = `${safeBaseName(c.baseName)}-${stamp}`;
-  const assetsRelDir = `${outBase}_assets`;
-  const assetsAbsFolder = `${exportFolder}/${assetsRelDir}`;
+  const locked = c.scope === "subtree" ? lockedLeftOutWords(view.plugin, view.noteFolder, items.map((i) => i.node)) : "";
 
   try {
+    const { folder: exportFolder, base: outBase } = await exportTarget(view.app, view.noteFolder, view.plugin.settings.exportFolder,
+      `${safeBaseName(c.baseName)}-${stamp}`, [".html", ".pdf", ".png", "-1.png", ".md", "_assets"]);
+    const assetsRelDir = `${outBase}_assets`;
+    const assetsAbsFolder = `${exportFolder}/${assetsRelDir}`;
     if (c.format === "html") {
-      const { pieces, assetCount } = await renderPieces(view, items, "folder", assetsAbsFolder, assetsRelDir);
+      const { pieces, assets, problems } = await renderPieces(view, items, "folder", assetsAbsFolder, assetsRelDir);
       const html = piecesToHtml(c.baseName, pieces, c.splitPerItem);
       const htmlPath = `${exportFolder}/${outBase}.html`;
       await view.app.vault.create(htmlPath, html);
-      await maybeSaveDialog(view, htmlPath, html, "html", c.saveDialog);
-      finishNotice(view, items[0].node.id, htmlPath, "html", items.length, assetCount);
+      await maybeSaveDialog(view, htmlPath, html, "html", c.saveDialog, { dir: assetsAbsFolder, names: [...assets.copied] });
+      await finishNotice(view, items[0].node.id, htmlPath, "html", items.length, assets.copied.size, problems + locked);
       return;
     }
     // Desktop PDF and PNG render via a hidden Electron window. Images embed as
@@ -512,7 +526,7 @@ async function runExport(view: StashpadView, c: DocExportChoice): Promise<void> 
     // guard anyway.
     if (Platform.isMobile) {
       if (c.format === "pdf" && obsidianPdfExportAvailable(view.app)) {
-        await exportPdfViaObsidian(view, items, c, exportFolder, outBase);
+        await exportPdfViaObsidian(view, items, c, exportFolder, outBase, locked);
         return;
       }
       view.plugin.notifications.show({
@@ -523,7 +537,8 @@ async function runExport(view: StashpadView, c: DocExportChoice): Promise<void> 
       });
       return;
     }
-    const { pieces, assetCount } = await renderPieces(view, items, "datauri", assetsAbsFolder, assetsRelDir);
+    const { pieces, assets, problems } = await renderPieces(view, items, "datauri", assetsAbsFolder, assetsRelDir);
+    const assetCount = assets.copied.size;
 
     if (c.format === "pdf") {
       const pdf = await htmlToPdf(view, piecesToHtml(c.baseName, pieces, c.splitPerItem));
@@ -537,7 +552,7 @@ async function runExport(view: StashpadView, c: DocExportChoice): Promise<void> 
       const pdfPath = `${exportFolder}/${outBase}.pdf`;
       await view.app.vault.createBinary(pdfPath, toArrayBuffer(pdf));
       await maybeSaveDialog(view, pdfPath, pdf, "pdf", c.saveDialog);
-      finishNotice(view, items[0].node.id, pdfPath, "pdf", items.length, assetCount);
+      await finishNotice(view, items[0].node.id, pdfPath, "pdf", items.length, assetCount, problems + locked);
       return;
     }
 
@@ -560,12 +575,12 @@ async function runExport(view: StashpadView, c: DocExportChoice): Promise<void> 
       if (groups.length === 1) await maybeSaveDialog(view, pngPath, png, "png", c.saveDialog);
     }
     if (written.length === 1) {
-      finishNotice(view, items[0].node.id, written[0], "png", items.length, assetCount);
+      await finishNotice(view, items[0].node.id, written[0], "png", items.length, assetCount, problems + locked);
     } else {
       await view.log.append({ type: "stash_export", id: items[0].node.id, payload: { paths: written, format: "png", noteCount: items.length, attachments: assetCount } });
       view.plugin.notifications.show({
-        message: `Exported ${written.length} images (one per item) → \`${exportFolder}\``,
-        kind: "success", category: "export",
+        message: `Exported ${written.length} images (one per item) → \`${exportFolder}\`${problems}${locked}`,
+        kind: problems || locked ? "warning" : "success", category: "export",
         affectedPaths: written, folder: view.noteFolder,
         actions: view.actionsForFile(written[0]), duration: 0,
       });
@@ -579,20 +594,21 @@ async function runExport(view: StashpadView, c: DocExportChoice): Promise<void> 
   }
 }
 
-async function finishNotice(view: StashpadView, anchorId: StashpadId, path: string, fmt: ExportFormat, count: number, assets: number): Promise<void> {
+async function finishNotice(view: StashpadView, anchorId: StashpadId, path: string, fmt: ExportFormat, count: number, assets: number, problems: string): Promise<void> {
   await view.log.append({ type: "stash_export", id: anchorId, payload: { path, format: fmt, noteCount: count, attachments: assets } });
   const assetNote = assets ? ` (+ ${assets} attachment${assets === 1 ? "" : "s"})` : "";
   view.plugin.notifications.show({
-    message: `Exported ${count} note${count === 1 ? "" : "s"} to ${fmt.toUpperCase()}${assetNote} → \`${path}\``,
-    kind: "success", category: "export",
+    message: `Exported ${count} note${count === 1 ? "" : "s"} to ${fmt.toUpperCase()}${assetNote} → \`${path}\`${problems}`,
+    kind: problems ? "warning" : "success", category: "export",
     affectedPaths: [path], folder: view.noteFolder,
     actions: view.actionsForFile(path), duration: 0,
   });
 }
 
 /** Desktop: after writing to the vault, offer a system Save dialog to copy the
- *  file out to anywhere. No-op / silent on mobile (share sheet is a later add). */
-async function maybeSaveDialog(view: StashpadView, vaultPath: string, data: string | Uint8Array, fmt: ExportFormat, want: boolean): Promise<void> {
+ *  file out to anywhere. 0.666.0 (TODO L217): a web page's `_assets` folder goes
+ *  beside the copy, which had no pictures without it. No-op / silent on mobile (share sheet is a later add). */
+async function maybeSaveDialog(view: StashpadView, vaultPath: string, data: string | Uint8Array, fmt: ExportFormat, want: boolean, assets?: { dir: string; names: string[] }): Promise<void> {
   if (!want || Platform.isMobile) return;
   try {
     const req = (window as unknown as { require?: (m: string) => unknown }).require;
@@ -601,15 +617,22 @@ async function maybeSaveDialog(view: StashpadView, vaultPath: string, data: stri
     const remote = electron?.remote ?? (tryRequire(req, "@electron/remote") as { dialog?: any; getCurrentWindow?: () => unknown } | null);
     const dialog = remote?.dialog;
     if (!dialog?.showSaveDialog) return;
-    const fs = req("fs") as { promises: { writeFile(p: string, d: Uint8Array | string): Promise<void> } };
+    const fs = req("fs") as { promises: { writeFile(p: string, d: Uint8Array | string): Promise<void>; mkdir(p: string, o: { recursive: boolean }): Promise<unknown> } };
     const res = await dialog.showSaveDialog(remote.getCurrentWindow?.() ?? undefined, {
       defaultPath: vaultPath.split("/").pop(),
       filters: [{ name: fmt.toUpperCase(), extensions: [fmt] }],
     });
     if (res?.canceled || !res?.filePath) return;
     await fs.promises.writeFile(res.filePath, typeof data === "string" ? data : Buffer.from(data));
+    if (assets?.names.length) {
+      const cut = Math.max(res.filePath.lastIndexOf("/"), res.filePath.lastIndexOf("\\"));
+      const to = `${res.filePath.slice(0, cut + 1)}${assets.dir.split("/").pop()}`;
+      await fs.promises.mkdir(to, { recursive: true });
+      for (const n of assets.names) await fs.promises.writeFile(`${to}/${n}`, new Uint8Array(await view.app.vault.adapter.readBinary(`${assets.dir}/${n}`)));
+    }
     new Notice(`Saved a copy → ${res.filePath}`);
   } catch (e) {
+    notify(`Couldn't save the copy: ${(e as Error).message}. The export itself is in \`${vaultPath}\`.`, { kind: "error" });
     console.warn("[Stashpad] save dialog failed", e);
   }
 }

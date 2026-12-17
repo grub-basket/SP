@@ -13,8 +13,10 @@ export function planInboxAdoption(
   /** id → parent of every note now in the folder (the dropped ones left out). */
   live: ReadonlyMap<string, string | null>,
   mint: () => string,
+  /** Ids inside locked files (0.695.3): in use, but nothing can go under them. */
+  locked: Iterable<string> = [],
 ): Map<string, { id: string; parent: string }> {
-  const taken = new Set(live.keys());
+  const taken = new Set([...live.keys(), ...locked]);
   const idMap = new Map<string, string>(); // the id it came with → the id it gets
   const ids = new Map<string, string>();
   for (const n of notes) {

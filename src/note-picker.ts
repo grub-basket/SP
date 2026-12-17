@@ -1,4 +1,4 @@
-import { stripInlineMarkdown, titleFromBasename } from "./slug-service";
+import { createdMsOf, stripInlineMarkdown, titleFromBasename } from "./slug-service";
 import { parseNaturalDate } from "./natural-date";
 import { App, FuzzySuggestModal, Platform, Scope, SuggestModal, TFile, moment, setIcon } from "obsidian";
 import { notify } from "./notify";
@@ -7,6 +7,10 @@ import type { TreeNode } from "./types";
 import { ROOT_ID } from "./types";
 import { buildTimePickerInto, formatWhenTime } from "./time-picker";
 import { keepMatchInClamp } from "./suggest-match";
+import { formatDateOnly, formatDateTime } from "./format";
+import { readSearch, type Reading } from "./typed-reading";
+import { showReading } from "./typed-reading-line";
+import { COVERED_TITLE, isCoveredFile } from "./cover";
 // Obsidian types `moment` as the namespace (not callable); a callable view for
 // the call sites. Type usage like `moment.unitOfTime` keeps using `moment`.
 const momentFn = moment as unknown as (...args: unknown[]) => moment.Moment;
@@ -22,6 +26,8 @@ interface ParsedQuery {
     after?: number;    // epoch ms — exclusive lower bound on created date
     on?: { start: number; end: number }; // same-day window
   };
+  /** Filters whose date wasn't understood; their text is in `text`. */
+  unread: string[];
 }
 
 
@@ -44,7 +50,7 @@ function parseDateToken(raw: string): number | null {
 }
 
 export function parseSearchQuery(query: string): ParsedQuery {
-  const out: ParsedQuery = { text: [], filters: {} };
+  const out: ParsedQuery = { text: [], filters: {}, unread: [] };
   const raw = (query || "").trim();
   if (!raw) return out;
   // 0.64.5: filter values can be wrapped in square brackets to make
@@ -107,11 +113,22 @@ export function parseSearchQuery(query: string): ParsedQuery {
     // Only strip the slice once the filter actually applied — an unparseable
     // date stays in the query as free text (see `applied` above). 0.140.14
     if (applied) for (let k = m.index; k < m.index + m[0].length; k++) rawChars[k] = " ";
+    else out.unread.push(key);
   }
   for (const tok of rawChars.join("").split(/\s+/)) {
     if (tok) out.text.push(tok.toLowerCase());
   }
   return out;
+}
+
+/** RL-8: what a search's `in:` and date filters were understood as. In the device's
+ *  own time zone (never the display one): that's how the dates are read. */
+export function searchReading(query: string): Reading {
+  const q = parseSearchQuery(query);
+  return readSearch(q.filters, q.unread, (ms) => {
+    const d = new Date(ms);
+    return d.getHours() || d.getMinutes() ? formatDateTime(ms, {}) : formatDateOnly(ms, {});
+  });
 }
 
 export interface PickerItem {
@@ -207,14 +224,10 @@ interface NoteIndex {
   cross: Map<string, Map<string, NoteBody>>;
 }
 
-/** 0.653.60 (review (r) r2 M3): which notes are covered, set once by the plugin.
- *  A covered note can be found and picked, but a result never shows its words:
- *  not its title, first line or matching lines, nor its title as the parent or
- *  in the path of another result. */
-let isCovered: (file: TFile) => boolean = () => false;
-export function setCoverCheck(f: (file: TFile) => boolean): void { isCovered = f; }
-export const COVERED_TITLE = "Hidden note";
-const coveredTitle = (file: TFile | null | undefined): string | null => (file && isCovered(file) ? COVERED_TITLE : null);
+/** 0.653.60 (review (r) r2 M3): a covered note can be found and picked, but a
+ *  result never shows its words: not its title, first line or matching lines, nor
+ *  its title as the parent or in the path of another result. */
+const coveredTitle = (file: TFile | null | undefined): string | null => (file && isCoveredFile(file) ? COVERED_TITLE : null);
 
 export class StashpadSuggest extends SuggestModal<PickerItem> {
   private notes: NoteBody[] = [];
@@ -412,18 +425,20 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     // didn't contain the words (a renamed note showing its filename slug, or a
     // match deeper in the body) stayed missing until you typed again.
     // loadExcludedNotes does the same after its merge.
-    if (bodyReads.length) {
-      void Promise.allSettled(bodyReads).then(() => {
-        if (this.closed) return;
-        const ie = (this as any).inputEl as HTMLInputElement | undefined;
-        if (ie && ie.value.trim()) ie.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    }
+    if (bodyReads.length) void Promise.allSettled(bodyReads).then(() => this.rerunQuery());
+  }
+
+  /** Run the typed query again, now that more bodies are in. */
+  private rerunQuery(): void {
+    if (this.closed) return;
+    const ie = (this as any).inputEl as HTMLInputElement | undefined;
+    if (ie && ie.value.trim()) ie.dispatchEvent(new Event("input", { bubbles: true }));
   }
 
   /** Best-effort `created` epoch ms for filter matching. Local notes use
-   *  `node.created` (ISO string from frontmatter). Cross-folder notes
-   *  fall back to the TFile's ctime if available. 0.64.0. */
+   *  `node.created` (ISO string from frontmatter). Cross-folder notes read the
+   *  same key (0.696.0, T3213: a synced or copied file's ctime is the day it
+   *  arrived) and fall back to the TFile's ctime. 0.64.0. */
   private createdMsFor(n: NoteBody): number | null {
     if (n.node?.created) {
       const ms = Date.parse(n.node.created);
@@ -433,8 +448,9 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
       const ms = Date.parse(n.locked.created);
       if (!Number.isNaN(ms)) return ms;
     }
-    if (n.cross?.file?.stat?.ctime != null) return n.cross.file.stat.ctime;
-    return null;
+    const file = n.cross?.file;
+    if (!file) return null;
+    return createdMsOf(this.app.metadataCache.getFileCache(file)?.frontmatter?.created) ?? file.stat?.ctime ?? null;
   }
 
   private stripFm(md: string): string {
@@ -812,16 +828,22 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     // Same for the row lookup (0.518.5, perf P86) — its length check would
     // catch the merge anyway; dropping it here keeps the two in step.
     this.noteIndex = null;
+    const reads: Promise<void>[] = [];
     for (const n of this.notes) {
       if (!n.cross || n.body || !n.cross.file) continue;
-      this.app.vault.cachedRead(n.cross.file).then((md) => { n.body = this.stripFm(md); });
+      reads.push(this.app.vault.cachedRead(n.cross.file).then((md) => { n.body = this.stripFm(md); }));
     }
     const ie = (this as any).inputEl as HTMLInputElement | undefined;
     if (ie) {
       ie.dispatchEvent(new Event("input", { bubbles: true }));
-      // Bodies arrive async; re-run shortly so body matches surface too.
-      window.setTimeout(() => ie.dispatchEvent(new Event("input", { bubbles: true })), 250);
     }
+    // Bodies arrive async; re-run so body matches surface too. 0.696.0 (T3214):
+    // once they are all in, with one earlier run when that takes a while. It was
+    // only ever after 250 ms, so slower reads never showed.
+    if (!reads.length) return;
+    let done = false;
+    void Promise.allSettled(reads).then(() => { done = true; this.rerunQuery(); });
+    window.setTimeout(() => { if (!done) this.rerunQuery(); }, 250);
   }
 
   private previewFromBody(body: string, matchLine: number, tokens: string[] = []): string {
@@ -1165,6 +1187,10 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
 
   onOpen(): void {
     super.onOpen();
+    const line = this.resultContainerEl.ownerDocument.createElement("div");
+    line.className = "stashpad-search-reading";
+    this.resultContainerEl.parentElement?.insertBefore(line, this.resultContainerEl);
+    showReading(this.inputEl, line, searchReading);
     // 0.64.0: filter chips rendered between the input and the results
     // list. Each chip click inserts the filter prefix at the input's
     // current caret. Free-text typing still works the same — chips

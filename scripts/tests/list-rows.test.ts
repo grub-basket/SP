@@ -4,8 +4,10 @@
 (globalThis as any).window ??= globalThis;
 import { TFile } from "obsidian";
 import { StashpadView } from "../../src/view";
+import { ListPick } from "../../src/list-pick";
 import { MediaViewerModal } from "../../src/media-viewer";
 import * as picker from "../../src/note-picker";
+import { setCoverCheck } from "../../src/cover";
 import StashpadPlugin from "../../src/main";
 
 declare const __eq: (a: unknown, b: unknown, m: string) => void;
@@ -24,9 +26,10 @@ function view(rows: string[]): { v: any; show: (ids: string[]) => void } {
   Object.defineProperty(v, "noteFolder", { value: "S" });
   const list: any = { scrollTop: 0, clientHeight: 0, scrollHeight: 100, empty() { /* none */ } };
   Object.assign(v, {
-    selection: new Set(), firstSelectedId: null, lastSelected: null, currentChildren: [], cursorIdx: -1, cursorOnHeading: false, rowsLevel: "",
+    pick: new ListPick(), currentChildren: [],
     focusId: "__root__", contextView: null, inListPicker: null, listEl: list, viewRoot: {},
     tree: { get: (i: string) => nodes[i], getRoot: () => nodes.__root__, getChildren: () => [] },
+    said: 0, plugin: { notifyStashpadSelectionChanged() { v.said++; } },
     syncLevelScopedState() { /* none */ }, populateListBody() { /* none */ }, populateContextBody() { /* none */ },
     collectViewItems: () => raw, filterChildren: (x: any[]) => x, contextViewItems: () => raw,
   });
@@ -34,9 +37,10 @@ function view(rows: string[]): { v: any; show: (ids: string[]) => void } {
   return { v, show: (ids) => { raw = ids.map((id) => nodes[id]); v.refreshList(); } };
 }
 const acts = (v: any): string[] => v.getActionTargets().map((n: any) => n.id);
+// (Every way a pick ends, against what Delete then takes: list-pick.test.ts.)
 {
   const { v, show } = view(["A", "B", "C"]);
-  v.cursorIdx = 1;
+  v.pick.only(["B"]); v.pick.unselect(); // only the ring, nothing selected
   show(["N", "A", "B", "C"]);
   __eq(acts(v), ["B"], "a row added above: the cursor stays on its note");
   show(["C", "B", "A"]);
@@ -45,7 +49,7 @@ const acts = (v: any): string[] => v.getActionTargets().map((n: any) => n.id);
   __eq(acts(v), ["A"], "its note is gone: the place in the list stays");
   show(["C"]);
   __eq(v.cursorIdx, 0, "and never points past the end");
-  v.cursorIdx = -1; show(["A", "C"]);
+  v.pick.none(); show(["A", "C"]);
   __eq(v.cursorIdx, -1, "no cursor stays no cursor");
 }
 {
@@ -56,30 +60,29 @@ const acts = (v: any): string[] => v.getActionTargets().map((n: any) => n.id);
 }
 {
   const { v, show } = view(["A", "B", "C"]);
-  v.cursorIdx = 1; v.focusId = "A"; // opened another level, which put the cursor on its 2nd row
+  v.pick.only(["K"]); v.focusId = "A"; // opened another level, which put the cursor on its 2nd row
   show(["N", "K", "B"]);
   __eq(v.cursorIdx, 1, "another level's list: the cursor set for it stands");
 }
 {
   const { v, show } = view(["A", "B", "C"]);
-  v.selection = new Set(["B", "C"]); v.lastSelected = "B"; v.firstSelectedId = "B"; v.cursorIdx = 1;
+  v.pick.only(["B", "C"]);
   show(["A", "C"]);
   __eq([acts(v), v.cursorIdx, v.lastSelected, v.firstSelectedId], [["C"], 1, null, null], "a selected note a filter hides is no longer acted on");
   show(["A"]);
-  __eq([v.selection.size, acts(v)], [0, ["A"]], "all of them hidden: only what's shown");
-}
-{
-  const { v, show } = view(["A", "B"]);
-  v.selection = new Set(["new1", "A"]); v.focusId = "A"; v.selection.add("Z");
-  show(["K"]);
-  __eq([...v.selection].sort(), ["A", "Z", "new1"], "not yet in the tree, the heading, or elsewhere: kept");
+  __eq([v.selection.size, acts(v)], [0, []], "all of them hidden: the note that took the place isn't acted on");
+  __eq(v.said, 2, "the side panel hears of it each time");
 }
 
 {
   // r3 M1: a covered note is "Hidden note" in the breadcrumb.
-  const b: any = Object.create(StashpadView.prototype);
+  const b: any = Object.create(StashpadView.prototype); b.coveredWhenRead = new WeakSet();
   b.isObscured = (n: any) => n.id === "A"; b.titleForNode = (n: any) => `title-${n.id}`;
-  __eq([b.crumbTitle(nodes.A), b.crumbTitle(nodes.B)], ["Hidden note", "title-B"], "a covered crumb hides its title");
+  __eq([b.shownTitle(nodes.A), b.shownTitle(nodes.B)], ["Hidden note", "title-B"], "a covered crumb hides its title");
+  // 0.667.1: deleted since, its own setting can't be read any more.
+  let live: any = nodes.B.file; b.app = { vault: { getAbstractFileByPath: () => live } }; b.coveredWhenRead.add(nodes.B.file);
+  const there = b.shownTitle(nodes.B); live = null;
+  __eq([there, b.shownTitle(nodes.B)], ["title-B", "Hidden note"], "a note covered when it was deleted stays unnamed in the message");
 }
 
 // --- a text file's preview
@@ -87,14 +90,14 @@ async function preview(linkText: string, now?: any): Promise<string> {
   const f = mk("S/_attachments/log-1.csv"); let shown = "";
   const el: any = () => ({ createDiv: () => el(), createEl: () => el(), createSpan: () => el(), toggleClass() { /* */ }, addClass() { /* */ }, setText: (t: string) => { shown = t; }, style: { setProperty() { /* */ } } });
   const m: any = Object.create(MediaViewerModal.prototype);
-  Object.assign(m, { app: { vault: { cachedRead: async () => "a,b" } }, items: [{ path: linkText, file: now ?? f }], idx: 0, panEl: el(), applyTransform() { /* */ }, renderFileFacts() { /* */ } });
+  Object.assign(m, { app: { vault: { cachedRead: async () => { if (now) { m.items = [{ path: linkText, file: now }]; m.slideNo = 1; } return "a,b"; } } }, items: [{ path: linkText, file: f }], idx: 0, panEl: el(), applyTransform() { /* */ }, renderFileFacts() { /* */ } });
   await m.showTextPreview(f, "csv");
   return shown;
 }
 
 // --- pickers
 function drawn(item: any, notes: any[], covered: string[], q: string): string {
-  picker.setCoverCheck((f) => covered.includes(f.path));
+  setCoverCheck((f) => covered.includes(f.path));
   const out: string[] = [];
   const el = (): any => ({ addClass() { /* */ }, appendText: (t: string) => { out.push(t); }, setText: (t: string) => { out.push(t); }, createDiv: (o: any) => { if (o?.text) out.push(o.text); return el(); }, createSpan: (o: any) => { if (o?.text) out.push(o.text); return el(); }, createEl: (_t: string, o: any) => { if (o?.text) out.push(o.text); return el(); } });
   const s: any = Object.create(picker.StashpadSuggest.prototype);

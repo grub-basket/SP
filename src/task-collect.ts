@@ -1,6 +1,7 @@
+import { readId } from "./id-service";
 import { App, TFile } from "obsidian";
 import type StashpadPlugin from "./main";
-import { ROOT_ID, fmHasTag, parseAssignees, parseAuthorRef } from "./types";
+import { ROOT_ID, fmHasTag, fmTagList, parseAssignees, parseAuthorRef } from "./types";
 import { parseDueString } from "./due-warmth";
 import { splitDatePrefix } from "./slug-service";
 
@@ -54,14 +55,15 @@ export function titleFromTaskFile(file: TFile, id?: string | null): string {
 /** Scan every Stashpad folder for task-flagged notes (the `task` tag, the legacy
  *  `task: true` boolean, a bare `completed` field, or any `due`). */
 export function collectTasks(app: App, plugin: StashpadPlugin): TaskItem[] {
-  const folderSet = new Set(plugin.discoverStashpadFolders());
+  // 0.710.0 (T3245): a plain subfolder's tasks too, under the Stashpad whose list shows them.
+  const ofDir = plugin.stashpadFolderOfDir();
   const out: TaskItem[] = [];
   for (const f of app.vault.getMarkdownFiles()) {
-    const dir = f.parent?.path?.replace(/\/+$/, "") ?? "";
-    if (!folderSet.has(dir)) continue;
+    const dir = ofDir(f.parent?.path ?? "");
+    if (dir === null) continue;
     const cache = app.metadataCache.getFileCache(f);
     const fm = (cache?.frontmatter ?? {}) as any;
-    const id = typeof fm.id === "string" ? fm.id : null;
+    const id = readId(fm.id);
     if (!id || id === ROOT_ID) continue;
     const completed = fm.completed === true;
     const task = fmHasTag(fm, "task") || fm.task === true || fm.completed !== undefined;
@@ -82,8 +84,7 @@ export function collectTasks(app: App, plugin: StashpadPlugin): TaskItem[] {
     // "events" / "sagas" / product-outage tags, etc. Excludes the "task" marker
     // tag itself (it's on every task, so useless as a filter).
     const tagSet = new Set<string>();
-    const fmTags: unknown[] = Array.isArray(fm.tags) ? fm.tags : typeof fm.tags === "string" ? fm.tags.split(/[,\s]+/) : [];
-    for (const t of fmTags) if (typeof t === "string" && t) tagSet.add(t.replace(/^#/, ""));
+    for (const t of fmTagList(fm.tags)) tagSet.add(t.replace(/^#/, ""));
     for (const t of cache?.tags ?? []) tagSet.add(t.tag.replace(/^#/, ""));
     tagSet.delete("task");
     out.push({

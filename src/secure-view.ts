@@ -16,7 +16,7 @@
  *    and rendered with Obsidian's MarkdownRenderer. Nothing here writes a
  *    file, a cache or a setting. Clicking a row zooms into it.
  *  The composer (adding notes) and the keyboard come in later 4b commits. */
-import { Component, MarkdownRenderer, Menu, Modal, Platform, SuggestModal, getLinkpath, moment, resolveSubpath, setIcon, type App } from "obsidian";
+import { Component, Menu, Modal, Platform, SuggestModal, getLinkpath, moment, resolveSubpath, setIcon, type App } from "obsidian";
 import { secureReorderAmong, secureReorderPositions, type SecureHeaderPatch } from "./secure-header-patch";
 import {
   hoistSecurePinned, isSecureColor, secureColorPatch, secureCompletePatch, secureIsCompleted, secureIsTaskTagged, secureListPinPatch,
@@ -34,11 +34,14 @@ import { notify } from "./notify";
 import { isSecureNoteId, type SecureNoteHeader } from "./secure-note-format";
 import { buildSecureTree, nextSecurePosition, secureSubtreeIds, secureTitleFromBody, type SecureTreeEntry, type SecureTreeNode } from "./secure-tree";
 import { deletedFilesGoTo } from "./trash";
+import { renderWithCovers } from "./embed-sources";
 import { SECURE_FILE_MAX_BYTES, secureFileTooBigMessage, type SecureFileRef } from "./secure-file-format";
 import {
-  SecureFileViewer, SecurePreviews, filesInTransfer, loadSecurePreviews, renderSecureFileStrip, securePreviewCap, transferHasFiles, transferIsRichText,
+  SecureFileViewer, SecurePreviews, filesInTransfer, loadSecurePreviews, renderSecureFileStrip, securePreviewCap, transferHasFiles,
   type SecureStripOpts,
 } from "./secure-files-ui";
+import { transferIsRichText } from "./clipboard-kind";
+import { pasteTextInto } from "./rich-paste";
 import type { TreeIndex } from "./tree-index";
 import { ROOT_ID, siftMatch, type StashpadId, type TreeNode } from "./types";
 
@@ -146,16 +149,16 @@ class SecureProblemsModal extends Modal {
   onOpen(): void {
     this.titleEl.setText(this.inTrash
       ? `Deleted notes in “${this.folderName}” that couldn't be opened`
-      : `Notes in “${this.folderName}” that couldn't be opened`);
+      : `Notes in “${this.folderName}” with a problem`);
     const p = this.contentEl.createEl("p", { cls: "setting-item-description" });
     p.setText(this.inTrash
       ? "These files are in the secure folder's deleted notes, but they couldn't be opened, so they can't be restored here. They are left exactly as they are; Empty deleted notes removes them too."
-      : "These files are in the secure folder, but they couldn't be opened. They are left exactly as they are.");
+      : "These files are in the secure folder, but they couldn't be read. A note marked “shown from a copy” is in the list, but its text may be an older version.");
     const list = this.contentEl.createEl("ul", { cls: "stashpad-secure-problems-list" });
     for (const x of this.problems) {
       const li = list.createEl("li");
       li.createEl("code", { text: x.path.split("/").pop() ?? x.path });
-      li.appendText(` — ${problemReason(x)}`);
+      li.appendText(` — ${problemReason(x)}${x.shown ? " (shown from a copy)" : ""}`);
     }
   }
   onClose(): void { this.contentEl.empty(); }
@@ -494,8 +497,10 @@ export class SecureListView {
   }
 
   /** Paste and drop of files on a box: sealed onto `onto()` (null: ignored).
-   *  A folder is refused (its files have to be added one by one). Text pastes
-   *  and drags of text are left alone. */
+   *  A folder is refused (its files have to be added one by one). 0.697.1 (blind
+   *  review): pasted text keeps its formatting, as in the other boxes; it only
+   *  goes into the box, and no picture linked from the web comes along (showing
+   *  it would download it). Plain text and drags of text are left alone. */
   private takeFilesIn(ta: HTMLTextAreaElement, onto: () => { session: SecureSession; note?: string; keepEdit?: boolean; after?: () => void } | null): void {
     const take = (dt: DataTransfer | null, e: Event): void => {
       // Rich text that also carries a picture of itself (Office, a web page)
@@ -509,7 +514,12 @@ export class SecureListView {
       if (!o || !files.length) return;
       void this.addFiles(o.session, files, o).then((n) => { if (n) o.after?.(); });
     };
-    ta.addEventListener("paste", (e) => take(e.clipboardData, e));
+    ta.addEventListener("paste", (e) => {
+      if (e.clipboardData && pasteTextInto(ta, e.clipboardData, this.host.app, true)) {
+        e.preventDefault();
+        e.stopPropagation();
+      } else take(e.clipboardData, e);
+    });
     ta.addEventListener("drop", (e) => take(e.dataTransfer, e));
     ta.addEventListener("dragover", (e) => {
       if (!transferHasFiles(e.dataTransfer)) return;
@@ -835,7 +845,11 @@ export class SecureListView {
     const problems = session.problems();
     if (problems.length) {
       const line = wrap.createDiv({ cls: "stashpad-secure-problems" });
-      line.createSpan({ text: problems.length === 1 ? "1 note couldn't be opened." : `${problems.length} notes couldn't be opened.` });
+      const shown = problems.filter((p) => p.shown).length, closed = problems.length - shown;
+      line.createSpan({ text: [
+        closed ? `${closed === 1 ? "1 note" : `${closed} notes`} couldn't be opened.` : "",
+        shown ? `${shown === 1 ? "1 note's file" : `${shown} notes' files`} can't be read: a copy is shown, which may be an older version.` : "",
+      ].filter(Boolean).join(" ") });
       const det = line.createEl("button", { text: "Details", cls: "stashpad-secure-problems-details" });
       det.addEventListener("click", () => new SecureProblemsModal(h.app, name, problems).open());
     }
@@ -1680,8 +1694,8 @@ export class SecureListView {
   /** 0.620.5: the secure composer (step 4b, commit 6). A plain textarea with
    *  the Markdown typing helpers (MarkdownInput) and nothing else: no slash
    *  commands, link or tag suggestions, templates or attachments (they route
-   *  through plain-file paths). Unsent text lives in session.draft only
-   *  (memory, cleared on lock: Q7-A), never in the synced composer drafts.
+   *  through plain-file paths). Unsent text lives in session.draft (0.685.0:
+   *  kept encrypted on this device), never in the synced composer drafts.
    *  Files pasted or dropped are refused. Enter sends (Shift+Enter, or Enter
    *  on a phone, adds a line); the new note goes at the end of the note this
    *  tab is zoomed into, sealed through session.saveNote. */
@@ -1985,11 +1999,11 @@ export class SecureListView {
           session.setPendingFiles(session.pendingFiles.filter((f) => !sent.has(f.id)));
           this.repaintComposerFiles();
         }
-        await session.saveNote({ header, body: noteBody });
+        await session.sendNote({ header, body: noteBody }, text);
       } catch (e) {
-        // Locked meanwhile: the lock dropped the draft on purpose (Q7-A).
+        // Locked meanwhile: the lock kept the text (sendNote).
         if (session.isLocking) {
-          notify("Couldn't save the note: the secure folder was locked.");
+          notify(`Couldn't save the note: the secure folder was locked.${text.trim() ? " Its text is back in the box when you open the folder again." : ""}`);
           // 0.631.0: its files went with the draft (the note wasn't written,
           // so they are on no note).
           if (pending.length) void session.discardFiles(pending.map((f) => f.id));
@@ -2117,7 +2131,7 @@ export class SecureListView {
     bar.createDiv({
       cls: "stashpad-secure-stuck-text",
       text: edit.stuck === "gone"
-        ? "This note was deleted somewhere else while you were editing it."
+        ? "While you were editing this note it was deleted somewhere else, or a new version of it only partly arrived."
         : "This note was changed somewhere else while you were editing it.",
     });
     const actions = bar.createDiv({ cls: "stashpad-secure-stuck-actions" });
@@ -2947,7 +2961,7 @@ export class SecureListView {
       // or the rows were rebuilt, unloading their component).
       if (!el.isConnected || (comp !== this.renderComp && comp !== this.listComp)) return;
       el.empty();
-      void MarkdownRenderer.render(this.host.app, body, el, this.host.homePath(folder), comp);
+      void renderWithCovers(this.host.app, body, el, this.host.homePath(folder), comp);
     };
     if (cached) { paint(cached.text); return; }
     if (!el.hasChildNodes()) el.setText(this.titleOf(session, node));

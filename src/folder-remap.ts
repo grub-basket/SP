@@ -11,3 +11,15 @@ export function remapKeys<T>(rec: Record<string, T>, remap: (path: string) => st
   }
   return out;
 }
+
+/** 0.669.1: where a secure marker at `path` goes when the folder `from` becomes
+ *  `to`, or null. A marker can be spelled in another case than the folder (made
+ *  on another device), and holds it all the same (secureFolderOf ignores case),
+ *  so it moves too, unless a folder spelled like the marker exists (`exists`:
+ *  a disk that tells case apart has both). */
+export function movedMarkerPath(path: string, from: string, to: string, exists: (path: string) => boolean): string | null {
+  const head = path.slice(0, from.length), rest = path.slice(from.length);
+  if (rest && !rest.startsWith("/")) return null;
+  if (head !== from && (head.toLowerCase() !== from.toLowerCase() || exists(path))) return null;
+  return to + rest;
+}

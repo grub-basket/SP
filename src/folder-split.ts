@@ -28,12 +28,14 @@ import { undoListEntry, undoRefusedWords, type OperationUndoResult } from "./und
 import { readFolderSubtreeNodes, readLockedMeta, type SubtreeNode } from "./encryption-ops";
 import { noteEditedSince, serializeNote, splitFrontmatter } from "./stash-package";
 import { ConfirmModal } from "./modals";
+import { inLockBatch, type LockBatch } from "./lock-batch";
 import { notify } from "./notify";
 import { safeFileName } from "./safe-filename";
 import {
   FOLD_MANIFEST, FOLD_SUBFOLDER_PREFIX, ensureFolder, isEncryptedFile, remapLockedRegistry, removeEmptyFolders,
   runUndoSteps, transferReEncryptWatch, uniqueFilePath, type FoldDirMapEntry, type FoldManifest, type UndoStep,
 } from "./folder-fold";
+import { writeOwnProps } from "./own-props-write";
 
 const clean = (p: string): string => (p || "").replace(/^\/+|\/+$/g, "");
 const baseName = (p: string): string => clean(p).split("/").pop() || clean(p);
@@ -108,7 +110,7 @@ function subtreeIds(nodes: readonly SubtreeNode[], rootId: StashpadId): Set<stri
  *  already happened (0.562.1 — the list used to come back only on success). */
 export async function moveSubtreeToFolder(
   plugin: StashpadPlugin, fromRaw: string, rootId: StashpadId, toRaw: string,
-  opts: { dissolveRoot: boolean; skipIds?: StashpadId[] },
+  opts: { dissolveRoot: boolean; skipIds?: StashpadId[]; batch: LockBatch },
   undoSteps: UndoStep[],
 ): Promise<SubtreeMoveResult> {
   const app = plugin.app;
@@ -152,7 +154,7 @@ export async function moveSubtreeToFolder(
     const meta = await readLockedMeta(app, b.path);
     if (!meta?.parentId || !ids.has(String(meta.parentId))) continue;
     if (skip.has(String(meta.rootId))) continue;
-    const r = await plugin.relockBundleInto(b.path, to, { reparentTo: ROOT_ID, parentRemap: result.idRemap });
+    const r = await plugin.relockBundleInto(b.path, to, { reparentTo: ROOT_ID, parentRemap: result.idRemap, batch: opts.batch });
     if (r.status === "moved" && r.undo) { result.relocked++; undoSteps.push({ label: `put “${b.basename}” back`, run: r.undo }); if (r.check) result.relockChecks.push(r.check); }
     else if (r.status === "plaintext") { result.plaintext.push(`${b.basename}: ${r.reason}`); if (r.rootId) { result.ownUnder.set(String(r.rootId), null); result.leftoverRoots.add(String(r.rootId)); } }
     else result.left.push(`${b.basename}: ${r.reason}`);
@@ -161,7 +163,7 @@ export async function moveSubtreeToFolder(
   if (opts.dissolveRoot && root.file instanceof TFile) {
     const snap = await plugin.snapshotPaths([root.file.path]);
     await trashVaultFile(app, root.file);
-    undoSteps.push({ label: "bring the note back", run: () => plugin.restoreSnapshot(snap) });
+    undoSteps.push({ label: "bring the note back", run: async () => { await plugin.restoreSnapshot(snap); } });
     result.takenChecks.push(takenSince(app, snap));
   }
   return result;
@@ -242,7 +244,10 @@ export async function unfoldRefusal(plugin: StashpadPlugin, src: string, m: Fold
 export interface UnfoldResult { noteCount: number; relocked: number; problems: string[]; undo: () => Promise<OperationUndoResult> }
 
 /** Reverse a fold from its manifest. Null when refused or rolled back. */
-export async function unfoldStashpadFolder(plugin: StashpadPlugin, srcRaw: string): Promise<UnfoldResult | null> {
+export function unfoldStashpadFolder(plugin: StashpadPlugin, srcRaw: string): Promise<UnfoldResult | null> {
+  return inLockBatch(plugin, (batch) => unfoldNow(plugin, srcRaw, batch));
+}
+async function unfoldNow(plugin: StashpadPlugin, srcRaw: string, batch: LockBatch): Promise<UnfoldResult | null> {
   const app = plugin.app;
   const a = app.vault.adapter;
   const src = clean(srcRaw);
@@ -250,6 +255,7 @@ export async function unfoldStashpadFolder(plugin: StashpadPlugin, srcRaw: strin
   const refusal = await unfoldRefusal(plugin, src, m);
   if (refusal || !m) { notify(refusal ?? "Can't unmerge."); return null; }
   const { dest, shell, containerId } = m;
+  if (await plugin.stopForSubfolders(dest, [containerId], "unmerge")) return null;
   const name = baseName(src);
   const safe = sanitizeManifest(m, src, dest, foldDirMap(plugin, m));
   const steps: UndoStep[] = [];
@@ -430,14 +436,14 @@ export async function unfoldStashpadFolder(plugin: StashpadPlugin, srcRaw: strin
         if (settingsId !== null) {
           const snap = await plugin.snapshotPaths([f.path]);
           await trashVaultFile(app, f);
-          steps.push({ label: "bring the settings note back", run: () => plugin.restoreSnapshot(snap) });
+          steps.push({ label: "bring the settings note back", run: async () => { await plugin.restoreSnapshot(snap); } });
           takenChecks.push(takenSince(app, snap));
         }
       }
     }
     const containerThere = (await readFolderSubtreeNodes(app, dest)).some((n) => String(n.id) === String(containerId));
     if (containerThere) {
-      const r = await moveSubtreeToFolder(plugin, dest, containerId, src, { dissolveRoot: true, skipIds: settingsId !== null ? [String(settingsId)] : [] }, steps);
+      const r = await moveSubtreeToFolder(plugin, dest, containerId, src, { dissolveRoot: true, skipIds: settingsId !== null ? [String(settingsId)] : [], batch }, steps);
       movedChanged = r.changedSinceMove ?? null;
       // Confirming review 2: a container with no plain children pastes
       // nothing, so the move gives no check; the archived notes moved back
@@ -474,7 +480,7 @@ export async function unfoldStashpadFolder(plugin: StashpadPlugin, srcRaw: strin
         for (const b of app.vault.getFiles().filter((f) => f.path.startsWith(`${d.to}/`) && f.extension === "stashenc")) {
           const rel = (b.parent?.path ?? d.to).slice(d.to.length);
           await ensureFolder(app, `${d.from}${rel}`, createdDirs);
-          const r = await plugin.relockBundleInto(b.path, src, { reparentTo: ROOT_ID, blobFolder: `${d.from}${rel}` });
+          const r = await plugin.relockBundleInto(b.path, src, { reparentTo: ROOT_ID, blobFolder: `${d.from}${rel}`, batch });
           if (r.status === "moved" && r.undo) { relocked++; steps.push({ label: `put “${b.basename}” back`, run: r.undo }); if (r.check) relockChecks.push(r.check); }
           else {
             problems.push(`${b.basename}: ${r.reason}`);
@@ -532,7 +538,7 @@ export async function unfoldStashpadFolder(plugin: StashpadPlugin, srcRaw: strin
         // note's, a leftover's): a duplicate id refused every Undo.
         if (archivedId) { if (!movedOwn?.has(String(archivedId))) movedOwn?.set(String(archivedId), mv.to); movedParents?.add(String(archivedId)); }
         if (String(fm.parent) !== String(containerId)) continue;
-        await app.fileManager.processFrontMatter(f, (x) => { x.parent = ROOT_ID; });
+        await writeOwnProps(app, f, (x) => { x.parent = ROOT_ID; });
         reparented.push(mv.to);
       }
     }
@@ -541,7 +547,7 @@ export async function unfoldStashpadFolder(plugin: StashpadPlugin, srcRaw: strin
       run: async () => {
         for (const p of reparented) {
           const f = app.vault.getAbstractFileByPath(p);
-          if (f instanceof TFile) await app.fileManager.processFrontMatter(f, (x) => { x.parent = containerId; });
+          if (f instanceof TFile) await writeOwnProps(app, f, (x) => { x.parent = containerId; });
         }
       },
     });
@@ -798,17 +804,31 @@ class SplitOutModal extends Modal {
 /** `undo` resolves `false` when it refused (edited since; see FoldResult). */
 export interface SplitOutResult { folder: string; noteCount: number; problems: string[]; undo: () => Promise<OperationUndoResult> }
 
+/** The file of the note to split out, or null (said). 0.710.0 (T3249): from what
+ *  the move itself reads, so a note in a plain subfolder is found too; it was
+ *  looked for right in the folder only, and "isn't in the folder any more". */
+async function fileToSplitOut(plugin: StashpadPlugin, from: string, noteId: StashpadId, nodes: readonly SubtreeNode[]): Promise<TFile | null> {
+  const node = nodes.find((n) => String(n.id) === String(noteId));
+  if (node) return node.file;
+  const other = plugin.resolveNoteFileInFolder(from, noteId, { subfolders: true })?.parent?.path;
+  notify(other ? `That note belongs to “${other}”, a Stashpad of its own. Open that folder to split it out.` : "That note isn't in the folder any more.");
+  return null;
+}
+
 /** Move note `noteId` of `from` into a NEW Stashpad folder `target` (a path):
  *  its children become the top level, its own text goes on the new Home, and
  *  the note itself goes to the trash. Undo moves everything back and parks the
  *  new folder in the vault's .trash. Null when refused or rolled back. */
-export async function splitNoteOut(plugin: StashpadPlugin, fromRaw: string, noteId: StashpadId, target: string): Promise<SplitOutResult | null> {
+export function splitNoteOut(plugin: StashpadPlugin, fromRaw: string, noteId: StashpadId, target: string): Promise<SplitOutResult | null> {
+  return inLockBatch(plugin, (batch) => splitNow(plugin, fromRaw, noteId, target, batch));
+}
+async function splitNow(plugin: StashpadPlugin, fromRaw: string, noteId: StashpadId, target: string, batch: LockBatch): Promise<SplitOutResult | null> {
   const app = plugin.app;
   const a = app.vault.adapter;
   const from = clean(fromRaw);
   if (await a.exists(target)) { notify(`“${target}” already exists — pick another name.`); return null; }
-  const file = plugin.resolveNoteFileInFolder(from, noteId) ?? await plugin.findNoteFileOnDisk(from, noteId);
-  if (!file) { notify("That note isn't in the folder any more."); return null; }
+  const file = await fileToSplitOut(plugin, from, noteId, await readFolderSubtreeNodes(app, from));
+  if (!file || await plugin.stopForSubfolders(from, [noteId], "split")) return null;
   const noteBody = splitFrontmatter(await app.vault.read(file)).body.replace(/\s+$/, "");
   const steps: UndoStep[] = [];
   let created: string;
@@ -892,7 +912,7 @@ export async function splitNoteOut(plugin: StashpadPlugin, fromRaw: string, note
       }
     }
     try { homeText = await a.read(homePath); } catch (e) { console.warn("[Stashpad] split: couldn't read the new Home note back", homePath, e); }
-    const r = await moveSubtreeToFolder(plugin, from, noteId, created, { dissolveRoot: true }, steps);
+    const r = await moveSubtreeToFolder(plugin, from, noteId, created, { dissolveRoot: true, batch }, steps);
     const problems = [...r.left, ...r.plaintext];
     // 0.648.0 (fix review): counts only in the notice; names to the console.
     if (r.plaintext.length) { console.warn("[Stashpad] split: now unlocked (re-locking failed)", r.plaintext); notify(`⚠️ Split: ${r.plaintext.length} locked note${r.plaintext.length === 1 ? " is" : "s are"} now UNLOCKED in “${baseName(created)}” — re-locking failed. Lock them by hand: listed in the “Previously encrypted” view.`, { duration: 0 }); }
@@ -1036,11 +1056,11 @@ export async function splitNoteOut(plugin: StashpadPlugin, fromRaw: string, note
 export async function runSplitOutFlow(plugin: StashpadPlugin, fromRaw: string, noteId: StashpadId): Promise<void> {
   const app = plugin.app;
   const from = clean(fromRaw);
-  const file = plugin.resolveNoteFileInFolder(from, noteId) ?? await plugin.findNoteFileOnDisk(from, noteId);
-  if (!file) { notify("That note isn't in the folder any more."); return; }
+  const nodes = await readFolderSubtreeNodes(app, from);
+  const file = await fileToSplitOut(plugin, from, noteId, nodes);
+  if (!file || await plugin.stopForSubfolders(from, [noteId], "split")) return;
   const body = splitFrontmatter(await app.vault.read(file)).body;
   const title = folderNameFromTitle(body);
-  const nodes = await readFolderSubtreeNodes(app, from);
   const ids = subtreeIds(nodes, noteId);
   const children = nodes.filter((n) => String(n.parent) === String(noteId)).length;
   let locked = 0;

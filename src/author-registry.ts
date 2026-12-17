@@ -35,6 +35,20 @@ interface RegistryFile {
 
 const REGISTRY_VERSION = 1;
 
+/** Records by id, without Object's own names in it: a page called
+ *  "Ann-constructor.md" gives the id "constructor" (0.667.0). */
+const byIdMap = (from: Record<string, AuthorRecord> = {}): Record<string, AuthorRecord> =>
+  Object.assign(Object.create(null) as Record<string, AuthorRecord>, from);
+
+/** The one name for an author whose pages (one per folder) say different ones:
+ *  the page changed last. Asked page by page, the name went back and forth, with
+ *  two renames in the history each time (0.667.0). */
+export function nameFromPages(pages: ReadonlyArray<{ name: string; mtime: number }>): string {
+  let best: { name: string; mtime: number } | null = null;
+  for (const p of pages) if (p.name && (!best || p.mtime > best.mtime || (p.mtime === best.mtime && p.name < best.name))) best = p;
+  return best?.name ?? "";
+}
+
 /** AuthorRegistry — a REBUILDABLE cache + append-only rename history of
  *  every author the plugin has ever seen, persisted as `authors.json` in
  *  the plugin's private dir (next to log.jsonl / state.json).
@@ -51,7 +65,7 @@ const REGISTRY_VERSION = 1;
  */
 export class AuthorRegistry {
   private readonly path: string;
-  private data: RegistryFile = { version: REGISTRY_VERSION, authors: {} };
+  private data: RegistryFile = { version: REGISTRY_VERSION, authors: byIdMap() };
   private loading: Promise<void> | null = null;
   /** 0.653.38 (review (p) r1 M4): nothing is written before the file has been
    *  read, and records made earlier (a settings save during startup) wait for
@@ -97,7 +111,7 @@ export class AuthorRegistry {
       if (present) {
         this.keepFile = true;
         console.warn("[Stashpad] author registry load failed; starting empty", e);
-        this.data = { version: REGISTRY_VERSION, authors: {} };
+        this.data = { version: REGISTRY_VERSION, authors: byIdMap() };
       }
       return;
     }
@@ -106,13 +120,13 @@ export class AuthorRegistry {
       if (parsed && typeof parsed === "object" && parsed.authors) {
         this.data = {
           version: typeof parsed.version === "number" ? parsed.version : REGISTRY_VERSION,
-          authors: parsed.authors,
+          authors: byIdMap(parsed.authors),
         };
       }
     } catch (e) {
       this.keepFile = true;
       console.warn("[Stashpad] author registry load failed; starting empty", e);
-      this.data = { version: REGISTRY_VERSION, authors: {} };
+      this.data = { version: REGISTRY_VERSION, authors: byIdMap() };
     }
   }
 
@@ -236,7 +250,7 @@ export class AuthorRegistry {
    *  firstSeen + rename history for ids that already existed. */
   replaceAll(records: Array<{ id: string; name?: string; role?: string; department?: string; bot?: boolean }>, at?: string): void {
     const now = at ?? new Date().toISOString();
-    const next: Record<string, AuthorRecord> = {};
+    const next = byIdMap();
     for (const rec of records) {
       const id = (rec.id ?? "").trim();
       if (!id) continue;

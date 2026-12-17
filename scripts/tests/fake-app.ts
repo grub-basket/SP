@@ -43,7 +43,10 @@ export function fakeApp() {
     f.stat = { ...t, size: files.get(p)?.length ?? 0 };
     return f;
   };
-  const folderObj = (p: string): TFolder => { const d = new TFolder(); d.path = p === "" ? "/" : p; d.name = p.slice(p.lastIndexOf("/") + 1); return d; };
+  const folderObj = (p: string): TFolder => { const d = new TFolder(); d.path = p === "" ? "/" : p; d.name = p.slice(p.lastIndexOf("/") + 1);
+    const here = (x: string): boolean => x !== "" && parentOf(x) === p;
+    Object.defineProperty(d, "children", { configurable: true, set: (v) => Object.defineProperty(d, "children", { value: v, writable: true }), get: () => [...[...files.keys()].filter(here).map(fileObj), ...[...dirs].filter(here).map(folderObj)] });
+    return d; };
 
   const adapter = {
     async exists(p: string): Promise<boolean> { return files.has(p) || dirs.has(p); },
@@ -125,7 +128,8 @@ export function fakeApp() {
     },
   };
 
-  const app = { vault, metadataCache, fileManager };
+  const workspace = { getLeavesOfType: (): unknown[] => [] }; // no open tabs
+  const app = { vault, metadataCache, fileManager, workspace };
   return {
     app: app as unknown as import("obsidian").App,
     files, dirs, hooks, trashed,

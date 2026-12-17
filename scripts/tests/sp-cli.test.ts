@@ -418,3 +418,72 @@ for (const [args, want, what] of [
   const dd = sp(["ls", "/", "--vault", V, "--folder", "--"]);
   assert(dd.status === 1 && dd.err.includes("--folder needs a value"), `--folder -- is a missing value (${dd.status}: ${dd.err.trim()})`);
 }
+
+// ---- 0.670.0: targets for the verbs that change notes, help, the default folder ----
+// Slot "nope": a call whose target is accepted dies at the slot check, before
+// any connection, so "isn't an obs-dev slot" means the target was taken.
+{
+  const W = join(V, "Writes");
+  mkdirSync(W);
+  writeFileSync(join(W, "Home.md"), note("__root__", "", "Home"));
+  writeFileSync(join(W, "a.md"), note("buyx12", "created: 2026-01-01\n", "Groceries"));
+  writeFileSync(join(W, "b.md"), note("n2", "created: 2026-01-02\n", "Buy eggs"));
+  writeFileSync(join(W, "c.md"), note("n3", "created: 2026-01-03\n", "## Stuff to Add"));
+  writeFileSync(join(W, "d.md"), note("zq9", "created: 2026-01-04\n", "Twice"));
+  writeFileSync(join(W, "e.md"), note("zr8", "created: 2026-01-05\n", "twice"));
+  const run = (...a: string[]) => sp(["--vault", V, "--folder", "Writes", ...a]);
+  const TAKEN = "isn't an obs-dev slot";
+  for (const [args, want, what] of [
+    // L388: an empty target isn't the root.
+    [["move", "n2", ""], "target is empty", "move to an empty destination"],
+    [["move", "n2", "///"], "target is empty", "move to ///"],
+    [["add", "", "text"], "target is empty", "add under an empty parent"],
+    [["add", "  ", "text"], "target is empty", "add under spaces"],
+    [["ls", ""], "target is empty", "ls of an empty target"],
+    [["done", ""], "target is empty", "done with an empty target"],
+    [["move", "n2", "/"], TAKEN, "move to /"],
+    [["move", "n2", "."], "target is empty", "move to ."],
+    [["move", "n2", "Groceries/"], "has an empty part", "move to a path ending in an unset variable"],
+    [["add", "/Groceries/", "x"], "has an empty part", "add under one"],
+    [["done", "Groceries//x"], "has an empty part", "done with an empty part inside"],
+    [["move", "n2", "/."], "has a . or .. part", "move to /."],
+    [["done", "Groceries/.."], "has a . or .. part", "done with .."],
+    [["add", "/.", "x"], "has a . or .. part", "add under /."],
+    // L389: add wants its parent spelled out.
+    [["add", "buy", "milk"], "nothing was added", "add with the / forgotten"],
+    [["add", "buyx", "milk"], "nothing was added", "add under part of an id"],
+    [["add", "twice", "x"], "more than one note is titled", "add under a title two notes have"],
+    [["add", "/", "buy milk"], TAKEN, "add at the top"],
+    [["add", "buyx12", "milk"], TAKEN, "add under a whole id"],
+    [["add", "stuff to add", "x"], TAKEN, "add under a whole title (case and # ignored)"],
+    [["add", "/stuff", "x"], TAKEN, "add under a /path matched by words"],
+    // L389: an id prefix that is also in a title.
+    [["done", "buy"], "Give the whole id", "done with a word that starts an id and is in a title"],
+    [["move", "buy", "/"], "Give the whole id", "move of one"],
+    [["move", "n3", "buy"], "Give the whole id", "move to one"],
+    [["done", "buyx"], TAKEN, "done with an unambiguous id prefix"],
+    [["done", "eggs"], TAKEN, "done with a word of one title"],
+    // L391: help only on its own.
+    [["add", "/", "-h"], "put -- before it", "add of the text -h"],
+    [["find", "eggs", "--help"], "put -- before it", "--help after other words"],
+    [["add", "/", "--", "-h"], TAKEN, "-h after --"],
+    [["add", "/", " "], "needs note text", "add of blank text"],
+    [["find", " "], "needs a query", "find of a blank query"],
+  ] as Array<[string[], string, string]>) {
+    const r = run(...args);
+    assert(r.status === 1 && r.err.includes(want), `${what}: “${want}” (got ${r.status}: ${r.err.trim()} ${r.out.slice(0, 60)})`);
+    eq(r.out, "", `${what}: nothing printed to stdout`);
+  }
+  const read = run("cat", "buy");
+  assert(read.status === 0 && read.out.includes("id: buyx12"), "reads still take an id prefix first");
+  eq(run("ls", "Groceries/").status, 0, "reads still take a trailing slash");
+  for (const a of [["-h"], ["add", "--help"], ["help"]]) eq([sp(a).status, sp(a).out.includes("Default folder: Alpha")], [0, true], `${a.join(" ")} prints the help`);
+  const def = sp(["ls", "--vault", V]);
+  assert(def.status === 1 && def.err.includes("Alpha is the default"), `no --folder: the test folder, named when it's missing (${def.err.trim()})`);
+  mkdirSync(join(V, "Stashpad"));
+  mkdirSync(join(V, "Alpha"));
+  writeFileSync(join(V, "Stashpad", "r.md"), note("real1", "", "real note"));
+  writeFileSync(join(V, "Alpha", "t.md"), note("test1", "", "test note"));
+  const d2 = sp(["ls", "--vault", V]);
+  assert(d2.status === 0 && d2.out.includes("test1") && !d2.out.includes("real1"), "no --folder reads Alpha, not Stashpad");
+}

@@ -65,8 +65,11 @@ interface LoadedFile { name: string; size: number; text: string; kind: "notes" |
 
 export interface AppImporterState { files: LoadedFile[]; opts: AppImportOptions; destination?: string; newFolder?: string }
 
+export interface ExistingSourceIds { all: ReadonlySet<string>; away: ReadonlySet<string> }
+
 export interface AppImporterCallbacks {
-  onImport: (notes: AppImportNote[], helpers: HelperNote[], destination: string) => void | Promise<void>;
+  /** Resolves when the import is over, with how many notes were made. */
+  onImport: (notes: AppImportNote[], helpers: HelperNote[], destination: string) => Promise<number>;
   close: () => void;
   popOut?: (state: AppImporterState) => void;
   /** Where in the chosen folder the top-level notes go, after "go". */
@@ -77,13 +80,14 @@ export interface AppImporterCallbacks {
   folders?: Array<{ path: string; isStashpad: boolean }>;
   /** The folder the importer opened on — the default destination. */
   currentFolder?: string;
-  /** Stashpad ids already in a given folder, for the re-run guard. Takes the
+  /** Stashpad ids already in a given folder (`away`: those that are archived or
+   *  in the trash), for the re-run guard. Takes the
    *  folder because the destination is chosen in this UI, not before it opens.
    *  0.224.0: a GETTER, not a snapshot. It used to be a Set captured when the
    *  importer opened, so every re-parse in that session compared against the
    *  pre-import state — hitting Import twice duplicated everything even with
    *  "Skip notes already imported" on. */
-  existingSourceIds?: (folder: string) => ReadonlySet<string>;
+  existingSourceIds?: (folder: string) => ExistingSourceIds;
   /** Create (or return) a vault folder by path. Lets the destination picker
    *  offer "New folder…" instead of making the user leave the importer, create
    *  a folder by hand, and come back. */
@@ -191,7 +195,7 @@ export class AppImporterUI {
     // ---- options -----------------------------------------------------------
     const rootSetting = new Setting(c)
       .setName("What to bring across")
-      .setDesc("Trash is off by default — those notes were deleted in Stashpad.");
+      .setDesc("Everything is ticked to start with, Trash included. Untick what you don't want, for example Trash: those notes were deleted in Stashpad.");
     const rootBox = c.createDiv({ cls: "stashpad-appimport-roots" });
     for (const root of APP_ROOTS) {
       const label = rootBox.createEl("label", { cls: "stashpad-appimport-root" });
@@ -213,7 +217,7 @@ export class AppImporterUI {
     };
     toggle("Completed notes become tasks", "Stashpad marked a note done without a checkbox. On, those arrive as completed tasks; off, the flag is dropped. Checkboxes already inside a note's text are untouched either way.", "doneAsTask");
     toggle("Keep original dates", "Use each note's Stashpad created and modified time instead of the time of import.", "keepTimestamps");
-    toggle("Use the old app's exact colours", "Off (recommended) maps colours onto this plugin's palette, so imported notes match the rest of your vault. On reproduces the old app's hexes exactly.", "faithfulColors");
+    toggle("Use the old app's exact colours", "On, the notes keep the colours they had in the old app. Off, each colour is replaced with one from this plugin's palette, so they match the notes you already have.", "faithfulColors");
     toggle("Group the recovered notes together", "Notes that were unreachable in Stashpad (findable only by search) are filed under one clearly-labelled parent instead of being scattered.", "groupOrphans");
     toggle("Keep the app\u2019s sections separate", "File Trash, Todos, Shared and the like under their own labelled parent, so it stays obvious what each note was in Stashpad. Home stays at the top level either way.", "sectionParents");
     toggle("Turn :shortcodes: into emoji", "Stashpad kept emoji as literal text like :pancakes: and only drew them when rendering, so they arrive as raw text. On, each known one becomes the emoji with its name beside it — 🥞 (pancakes) — so it stays searchable and a wrong mapping is obvious. Unknown codes are left alone.", "expandEmoji");
@@ -277,7 +281,8 @@ export class AppImporterUI {
     if (this.cbs.popOut) {
       const pop = btns.createEl("button", { text: "Open in a tab" });
       setIcon(pop.createSpan({ cls: "stashpad-import-popicon" }), "external-link");
-      pop.onclick = () => this.cbs.popOut!(this.getState());
+      // Not while importing: the tab would offer the same notes to import again.
+      pop.onclick = () => { if (!this.busy) this.cbs.popOut!(this.getState()); };
     }
     this.importBtn = btns.createEl("button", { cls: "mod-cta", text: "Import" });
     this.importBtn.onclick = () => {
@@ -428,7 +433,8 @@ export class AppImporterUI {
     this.result = null;
     if (nf) {
       try {
-        this.result = buildAppImport(JSON.parse(nf.text), this.opts, this.cbs.existingSourceIds?.(this.destination) ?? new Set<string>());
+        const existing = this.cbs.existingSourceIds?.(this.destination);
+        this.result = buildAppImport(JSON.parse(nf.text), this.opts, existing?.all, existing?.away);
       } catch (e) {
         this.result = null;
         this.summaryEl?.setText(`Could not read ${nf.name}: ${(e as Error).message}`);
@@ -487,7 +493,7 @@ export class AppImporterUI {
     if (this.doneEl) {
       if (this.lastImported > 0) {
         this.doneEl.setText(
-          `✅ Imported ${this.lastImported.toLocaleString()} notes. `
+          `✅ Imported ${this.lastImported.toLocaleString()} note${this.lastImported === 1 ? "" : "s"}. `
           + "Use “Show imported notes” on the notification to jump to them. "
           + "Your files and settings are still here — adjust and import again, or Cancel to close.",
         );
@@ -515,14 +521,14 @@ export class AppImporterUI {
     // leave an empty folder behind even if the button was somehow enabled.
     if (this.cbs.checkFolder?.(this.destination)) { this.refresh(); return; }
     this.busy = true;
+    this.lastImported = 0;
     this.refresh();
     try {
       if (this.newFolder && this.cbs.ensureFolder) {
         await this.cbs.ensureFolder(this.newFolder);
         this.newFolder = "";
       }
-      await this.cbs.onImport(notes, helpers, this.destination);
-      this.lastImported = notes.length;
+      this.lastImported = await this.cbs.onImport(notes, helpers, this.destination);
     } catch (e) {
       console.warn("[Stashpad] app import failed", e);
       notify(`The import stopped: ${(e as Error)?.message ?? String(e)}.`, 10000);
@@ -550,10 +556,10 @@ export class AppImportModal extends Modal {
   constructor(
     app: App,
     private destinationLabel: string,
-    private onImport: (notes: AppImportNote[], helpers: HelperNote[], destination: string) => void | Promise<void>,
+    private onImport: AppImporterCallbacks["onImport"],
     private popOut?: (state: AppImporterState) => void,
     private init: Partial<AppImporterState> = {},
-    private existingSourceIds: (folder: string) => ReadonlySet<string> = () => new Set<string>(),
+    private existingSourceIds?: (folder: string) => ExistingSourceIds,
     private folders: Array<{ path: string; isStashpad: boolean }> = [],
     private currentFolder = "",
     private ensureFolder?: (path: string) => Promise<void>,
@@ -581,8 +587,8 @@ export class AppImportModal extends Modal {
 export interface AppImporterViewContext {
   state: Partial<AppImporterState>;
   destinationLabel: string;
-  onImport: (notes: AppImportNote[], helpers: HelperNote[], destination: string) => void | Promise<void>;
-  existingSourceIds?: (folder: string) => ReadonlySet<string>;
+  onImport: AppImporterCallbacks["onImport"];
+  existingSourceIds?: (folder: string) => ExistingSourceIds;
   folders?: Array<{ path: string; isStashpad: boolean }>;
   ensureFolder?: (path: string) => Promise<void>;
   checkFolder?: (path: string) => string | null;

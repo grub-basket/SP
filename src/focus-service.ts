@@ -1,23 +1,29 @@
 import { TFile, setIcon } from "obsidian";
 import type StashpadPlugin from "./main";
+import { idsOfNote } from "./id-service";
 import { ROOT_ID, fmAddTag, fmHasTag, type StashpadId } from "./types";
-import { applyCompleteFm, finishCompletion, undoCompletionCopies, afterUncomplete, respawnOccurrences, sameDue, shownDueMs, STALE_TASK_MESSAGE, type CompletionPlan } from "./task-complete";
+import { applyCompleteFm, applyUncompleteFm, finishCompletion, undoCompletionCopies, afterUncomplete, respawnOccurrences, sameDue, shownDueMs, STALE_TASK_MESSAGE, type CompletionPlan } from "./task-complete";
 import { archiveOccurrenceSnapshot } from "./recurrence-spawn";
 
 /** The archive half of a roll from `from` (to take back that day's snapshot). */
-const unrollPlan = (from: string): CompletionPlan => ({ dueBefore: from, rolledTo: null, spawnNextIso: null, archive: true, nextWhen: null });
+/** The plan of a roll that's being taken back (its archive copy, the notes under it). */
+interface Unrolled { from: string; to: string; archive: boolean; children?: string }
+const unrollPlan = (u: Unrolled): CompletionPlan => ({ dueBefore: u.from, rolledTo: u.to, spawnNextIso: null, archive: u.archive, children: u.children, nextWhen: null });
 import { titleFromTaskFile } from "./task-collect";
 import { stripInlineMarkdown } from "./slug-service";
-import { stashpadLeaves } from "./leaf-lookup";
 import { notify } from "./notify";
-import { snapKeys, restoreKeys, completionKept } from "./fm-undo";
-import { REPEAT_DAY_KEY } from "./recurrence";
+import { readId } from "./id-service";
+import { goneNotes, liveNote } from "./live-note";
+import { errorWords } from "./fs-error-words";
+import { snapKeys, restoreKeys, completionKept, TASK_UNDO_KEYS } from "./fm-undo";
+import { REPEAT_DAY_KEY, REOPENED_KEY } from "./recurrence";
 import {
   FOCUS_DATE_KEY, FOCUS_DONE_KEY, FOCUS_ROLLED_KEY, TIME_LOG_KEY, TIME_SPENT_KEY, MIN_LOG_SECONDS,
   dayKey, normFocusDate, formatLogEntry, appendLogEntry, logSeconds, spentMinutes, formatClock,
   phaseElapsed, phaseLength, breakLengthMs, displayMs,
   type FocusMode, type FocusTimerConfig, type FocusTimerState,
 } from "./focus-time";
+import { writeOwnProps } from "./own-props-write";
 
 /** One Stashpad note as the Focus view sees it (metadata cache only — no reads). */
 export interface FocusNote {
@@ -58,7 +64,7 @@ export function titleFromText(text: string): string {
 export const focusKey = (folder: string, id: string): string => `${folder}::${id}`;
 
 /** Frontmatter keys a Focus write can touch — snapshotted for exact undo. */
-const UNDO_KEYS = [FOCUS_DATE_KEY, FOCUS_DONE_KEY, FOCUS_ROLLED_KEY, "tags", "completed", "completedAt", "task", "due", "missed", "missedAt", REPEAT_DAY_KEY] as const;
+const UNDO_KEYS: readonly string[] = [FOCUS_DATE_KEY, "task", ...TASK_UNDO_KEYS];
 type FmSnap = Partial<Record<(typeof UNDO_KEYS)[number], unknown>>;
 
 /** 0.577.0: plugin-level half of the Focus view — owns the timer (so it keeps
@@ -220,16 +226,6 @@ export class FocusService {
     void this.plugin.saveSettings();
   }
 
-  /** Make every open Stashpad view on `folder` treat our next frontmatter write
-   *  as its own (no "edited outside Stashpad" log entry; the row still repaints). */
-  private markSelfWrite(file: TFile): void {
-    const folder = file.parent?.path ?? "";
-    for (const leaf of stashpadLeaves(this.plugin.app)) {
-      const v = leaf.view as unknown as { noteFolder?: string; markFmSelfWrite?: (p: string) => void };
-      if (typeof v?.markFmSelfWrite === "function" && (v.noteFolder ?? "").replace(/\/+$/, "") === folder) v.markFmSelfWrite(file.path);
-    }
-  }
-
   /** Apply `fn` to each note's frontmatter, snapshotting UNDO_KEYS first, and
    *  push ONE undo entry per folder (that's how Stashpad's undo is scoped). */
   private async mutate(
@@ -243,15 +239,17 @@ export class FocusService {
     // back only keys still as the step left them (a snooze or tag made since,
     // from another view or device, stays) — like the list and the board.
     const wrote = new Map<TFile, FmSnap>();
+    const ids = new Map<TFile, string | null>();
     const apply = async (f: TFile, g: (fm: Record<string, unknown>) => void): Promise<boolean> => {
-      try { this.markSelfWrite(f); await app.fileManager.processFrontMatter(f, g); return true; }
-      catch (e) { notify(`Stashpad Focus: couldn't update ${f.basename} (${(e as Error).message})`, { kind: "error" }); return false; }
+      try { await writeOwnProps(app, f, g); return true; }
+      catch (e) { notify(`Stashpad Focus: couldn't update ${this.nameIn(f, `“${f.basename}”`)}${this.whyIn(f, e)}`, { kind: "error", affectedIds: idsOfNote(this.plugin.app, f), folder: f.parent?.path }); return false; }
     };
     for (const f of files) {
       await apply(f, (fm) => {
         const snap: FmSnap = {};
         for (const k of UNDO_KEYS) snap[k] = k in fm ? structuredClone(fm[k]) : undefined;
         snaps.set(f, snap);
+        ids.set(f, readId(fm.id));
         fn(fm);
         wrote.set(f, snapKeys(fm, UNDO_KEYS));
       });
@@ -280,10 +278,24 @@ export class FocusService {
       // changes nothing, and must not leave an empty "Complete task" undo).
       const fs = all.filter((f) => JSON.stringify(snaps.get(f)) !== JSON.stringify(wrote.get(f)));
       if (fs.length === 0) continue;
+      const step = async (to: Map<TFile, FmSnap>, from: Map<TFile, FmSnap>, after?: (f: TFile) => Promise<void>): Promise<void> => {
+        let gone = 0;
+        for (const f of fs) {
+          const s = to.get(f), w = from.get(f);
+          if (!s || !w) continue;
+          // 0.696.1 (T3122): by id when a synced rename replaced the file.
+          const live = await liveNote(this.plugin, f, folder, ids.get(f) ?? null);
+          if (!live) { gone++; continue; }
+          if (await apply(live, back(f, s, w)) && after && !completionChanged.has(f)) await after(live);
+        }
+        if (gone) notify(goneNotes(gone, fs.length));
+        sayKept();
+        this.emit();
+      };
       this.plugin.getUndoStack(folder).push({
         label,
-        undo: async () => { for (const f of fs) { const s = snaps.get(f), w = wrote.get(f); if (s && w && await apply(f, back(f, s, w)) && hooks?.afterUndo && !completionChanged.has(f)) await hooks.afterUndo(f); } sayKept(); this.emit(); },
-        redo: async () => { for (const f of fs) { const s = snaps.get(f), w = wrote.get(f); if (s && w && await apply(f, back(f, w, s)) && hooks?.afterRedo && !completionChanged.has(f)) await hooks.afterRedo(f); } sayKept(); this.emit(); },
+        undo: () => step(snaps, wrote, hooks?.afterUndo),
+        redo: () => step(wrote, snaps, hooks?.afterRedo),
       });
     }
     this.emit();
@@ -350,7 +362,7 @@ export class FocusService {
     let respawn: string[] = [];
     // 0.653.25 (review (o) r8 M1): an untick that moved a rolled due back —
     // the due it went back to, and whether that day's archive snapshot goes too.
-    let unrolled = null as { from: string; archive: boolean } | null;
+    let unrolled = null as CompletionPlan | null; // one object: it remembers which copy it took back (0.696.5)
     // 0.653.34 (review (o) r10 M1): the due Focus shows; a roll since (a
     // double click on Done, another surface) isn't rolled a second time.
     const shown = shownDueMs(app, file);
@@ -360,15 +372,17 @@ export class FocusService {
         if (shown !== undefined && !sameDue(fm.due, shown)) { stale = true; return; }
         plan = applyCompleteFm(fm); return;
       }
-      if (fm.completed === true) { fm.completed = false; delete fm.completedAt; reopened = true; }
+      reopened = fm.completed === true;
+      applyUncompleteFm(fm);
       // A rolled repeat shows as done today; unticking it un-rolls it (only
       // while the due is still where that roll put it). Ticking again then
       // rolls the same occurrence, instead of skipping one.
-      const r = fm[FOCUS_ROLLED_KEY] as { from?: unknown; to?: unknown; day?: unknown } | undefined;
+      const r = fm[FOCUS_ROLLED_KEY] as { from?: unknown; to?: unknown; day?: unknown; auto?: unknown } | undefined;
       if (r && typeof r === "object" && r.from != null && String(fm.due ?? "") === String(r.to ?? "")) {
         fm.due = r.from;
         if (r.day != null) fm[REPEAT_DAY_KEY] = r.day; // 0.653.36: its month-end day too
-        unrolled = { from: String(r.from), archive: fm.repeatMode === "archive" };
+        if (r.auto === true) fm[REOPENED_KEY] = true; // 0.665.3: or the next sweep rolls it again
+        unrolled = unrollPlan({ from: String(r.from), to: String(r.to), archive: fm.repeatMode === "archive", children: fm.repeatChildren ? String(fm.repeatChildren) : undefined });
       }
       delete fm[FOCUS_ROLLED_KEY];
       delete fm[FOCUS_DONE_KEY];
@@ -376,12 +390,12 @@ export class FocusService {
       rolled: () => done?.rolledTo != null, // 0.653.24 (review (o) r7 M2)
       afterUndo: async (f) => {
         if (done) await undoCompletionCopies(app, f, done);
-        else if (unrolled?.archive) await archiveOccurrenceSnapshot(app, f, unrolled.from, mint);
+        else if (unrolled) await finishCompletion(app, f, unrolled, mint);
         else await respawnOccurrences(app, f, respawn, mint);
       },
       afterRedo: async (f) => {
-        if (done) { if (done.spawnNextIso || done.archive) await finishCompletion(app, f, done, mint); }
-        else if (unrolled?.archive) await undoCompletionCopies(app, f, unrollPlan(unrolled.from));
+        if (done) await finishCompletion(app, f, done, mint);
+        else if (unrolled) await undoCompletionCopies(app, f, unrolled);
         else if (respawn.length > 0) respawn = (await afterUncomplete(app, f)).removedDues;
       },
     });
@@ -390,9 +404,9 @@ export class FocusService {
       done = plan;
       await finishCompletion(app, file, plan, mint);
       plan = null; // redo re-runs the callback above; afterRedo does the spawn
-    } else if ((unrolled as { from: string; archive: boolean } | null)?.archive) {
+    } else if (unrolled) {
       // that day's snapshot was filed by the roll being reversed
-      await undoCompletionCopies(app, file, unrollPlan((unrolled as unknown as { from: string }).from));
+      await undoCompletionCopies(app, file, unrolled);
     } else if (reopened) {
       respawn = (await afterUncomplete(app, file)).removedDues;
     }
@@ -415,6 +429,15 @@ export class FocusService {
   }
   private device: string | null = null;
 
+  /** The note's name in a message: not a covered one's, or one that can't be asked
+   *  (gone, or just renamed: the metadata cache follows a moment later). */
+  private nameIn(f: TFile | null, name: string): string { return !f || !this.plugin.app.metadataCache.getFileCache(f) ? "a note" : this.plugin.isFileObscured(f) ? "Hidden note" : name; }
+  /** 0.672.1: an error's words for a message. A covered note's error gives only
+   *  its code: the words can hold the file's name or the note's properties. */
+  private whyIn(f: TFile, e: unknown): string {
+    console.warn("[Stashpad] focus timer: couldn't write to a note", e);
+    return errorWords(e, this.nameIn(f, "") !== "");
+  }
   private resolveFile(st: FocusTimerState): TFile | null {
     const { app } = this.plugin;
     const byPath = app.vault.getAbstractFileByPath(st.path);
@@ -432,16 +455,15 @@ export class FocusService {
     const seconds = (endMs - startMs) / 1000;
     if (seconds < MIN_LOG_SECONDS) return;
     const file = this.resolveFile(st);
-    if (!file) { notify(`Stashpad Focus: couldn't find "${st.title}" to log ${Math.round(seconds / 60)}m of time.`, { kind: "warning" }); return; }
+    if (!file) { notify(`Stashpad Focus: couldn't find the note to log ${Math.round(seconds / 60)}m of time.`, { kind: "warning" }); return; }
     try {
-      this.markSelfWrite(file);
-      await this.plugin.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+      await writeOwnProps(this.plugin.app, file, (fm: Record<string, unknown>) => {
         const log = appendLogEntry(fm[TIME_LOG_KEY], formatLogEntry(startMs, seconds));
         fm[TIME_LOG_KEY] = log;
         fm[TIME_SPENT_KEY] = spentMinutes(log);
       });
     } catch (e) {
-      notify(`Stashpad Focus: couldn't log time to ${file.basename} (${(e as Error).message})`, { kind: "error" });
+      notify(`Stashpad Focus: couldn't log time to ${this.nameIn(file, `“${file.basename}”`)}${this.whyIn(file, e)}`, { kind: "error", affectedIds: idsOfNote(this.plugin.app, file), folder: file.parent?.path });
     }
     this.emit();
   }
@@ -468,13 +490,13 @@ export class FocusService {
         st.rounds += 1;
         st.breakMs = breakLengthMs(st.rounds, this.cfg());
         Object.assign(st, { phase: "break", elapsedMs: 0, segStart: end, running: true });
-        notify(`🍅 Pomodoro done on **${st.title}** — take a ${Math.round(st.breakMs / 60_000)} min break.`, {
+        notify(`🍅 Pomodoro done on **${this.nameIn(this.resolveFile(st), st.title)}** — take a ${Math.round(st.breakMs / 60_000)} min break.`, {
           kind: "success", category: "reminder", duration: 10_000, desktop: true,
           open: { folder: st.folder, id: st.id as StashpadId, button: "Open note" },
         });
       } else {
         Object.assign(st, { phase: "work", elapsedMs: 0, segStart: null, running: false, breakMs: 0, workMs: this.workMsFor(st.mode) });
-        notify(`Break's over — press play to start the next pomodoro on **${st.title}**.`, {
+        notify(`Break's over — press play to start the next pomodoro on **${this.nameIn(this.resolveFile(st), st.title)}**.`, {
           kind: "info", category: "reminder", duration: 10_000, desktop: true,
           open: { folder: st.folder, id: st.id as StashpadId, button: "Open note" },
         });
@@ -587,7 +609,7 @@ export class FocusService {
     const st = this.state;
     if (!st) { el.hide(); this.lastStatus = ""; return; }
     const icon = !st.running ? "pause" : st.phase === "break" ? "coffee" : st.mode === "pomodoro" ? "timer" : "watch";
-    const text = `${this.clockText(now)} · ${st.title}`;
+    const text = `${this.clockText(now)} · ${this.nameIn(this.resolveFile(st), st.title)}`;
     const key = `${icon}|${text}`;
     el.show();
     if (key === this.lastStatus) return;

@@ -1,4 +1,5 @@
 import { Notice, Platform } from "obsidian";
+import { editText } from "./edit-text";
 
 /** 0.510.0: "Insert at multiple points" for a plain <textarea>.
  *
@@ -281,15 +282,12 @@ export class MultiInsert {
     const points = [...new Set(this.marks)].map((m) => Math.max(0, Math.min(this.ta.value.length, m))).sort((a, b) => b - a);
     let value = this.ta.value;
     for (const p of points) value = value.slice(0, p) + text + value.slice(p);
-    this.ta.value = value;
-    // Put the caret after the last (lowest-offset) insertion.
-    const firstPoint = points[points.length - 1];
-    const caret = firstPoint + text.length;
-    try { this.ta.setSelectionRange(caret, caret); } catch { /* detached */ }
-    this.ta.dispatchEvent(new Event("input", { bubbles: true }));
-    new Notice(`Inserted at ${points.length} point${points.length === 1 ? "" : "s"}.`);
+    // Back in the box first, so the insertion can be undone there (editText).
     this.teardown();
     this.ta.focus();
+    // Put the caret after the last (lowest-offset) insertion.
+    editText(this.ta, 0, this.ta.value.length, value, points[points.length - 1] + text.length);
+    new Notice(`Inserted at ${points.length} point${points.length === 1 ? "" : "s"}.`);
   }
 
   private cancel(): void {

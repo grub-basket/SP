@@ -330,3 +330,19 @@ export async function resolveStashBytes(
     }
   }
 }
+
+/** 0.685.2: a JSON value sealed with a folder's key, as text for a settings file.
+ *  `what` (its kind, id and key id) must be the same to open it. */
+export async function sealJson(value: unknown, dek: Uint8Array, what: string): Promise<string> {
+  const e = new TextEncoder(), b = await encryptWithKey(e.encode(JSON.stringify(value)), dek, e.encode(what));
+  let s = "";
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+/** Null when it won't open (another key, another `what`, or damaged). */
+export async function openJson(data: string, dek: Uint8Array, what: string): Promise<unknown> {
+  try {
+    const b = await decryptWithKey(Uint8Array.from(atob(data), (c) => c.charCodeAt(0)), dek, new TextEncoder().encode(what));
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(b)) as unknown;
+  } catch { return null; }
+}

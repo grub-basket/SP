@@ -13,5 +13,21 @@
 // old key's entries on purpose (auto-unlock's sweep tries every saved value),
 // and the rollback would bring the replaced key's secret back.
 
-export const ownPasswordBusy = new Set<string>();
-export const replaceKeyBusy = new Set<string>();
+/** Folder paths held by a window or an operation. 0.669.1: a hold follows its
+ *  folder through a rename, so it's released by what `hold` returned (any
+ *  number of times), never by path. */
+export class FolderHolds {
+  private held = new Set<{ path: string }>();
+  has(path: string): boolean { return [...this.held].some((h) => h.path === path); }
+  hold(path: string): () => void {
+    const h = { path };
+    this.held.add(h);
+    return () => { this.held.delete(h); };
+  }
+  renamed(from: string, to: string): void {
+    for (const h of this.held) if (h.path === from || h.path.startsWith(`${from}/`)) h.path = to + h.path.slice(from.length);
+  }
+}
+
+export const ownPasswordBusy = new FolderHolds();
+export const replaceKeyBusy = new FolderHolds();

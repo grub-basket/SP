@@ -31,7 +31,7 @@ export class SweepSettle {
   static WAKE_MS = 30_000;
   static MAX_WAIT_MS = 30 * 60_000;
   /** Longer than this between two sweeps (they run every five minutes) = it slept. */
-  static GAP_MS = 8 * 60_000;
+  static GAP_MS = 6.5 * 60_000; // 0.665.1: was 8, so a sleep of 5 to 8 minutes went unnoticed
   private last: number;
   private woke = false;
   private busySince: number | null = null;

@@ -108,6 +108,25 @@ assert(swapsCaught / swaps > 0.99, `swapped neighbours caught: ${swapsCaught}/${
 // A user-chosen generated PASSPHRASE is never mistaken for a recovery key (so
 // unlock never tries an altered form of it).
 for (let i = 0; i < 200; i++) eq(normalizeRecoveryKey(generatePassphrase(5)), null, "a passphrase isn't key-shaped");
+{ // 0.711.0: one that happens to read as a recovery key (about 1 in 80,000) is drawn again.
+  const real = crypto.getRandomValues.bind(crypto), queue: number[] = [];
+  const draw = (numbers: number[], words: number): string => {
+    queue.splice(0, queue.length, ...numbers);
+    crypto.getRandomValues = ((b: Uint32Array) => { b[0] = queue.shift() ?? 0; return b; }) as typeof crypto.getRandomValues;
+    try { return generatePassphrase(words); } finally { crypto.getRandomValues = real; }
+  };
+  const words: string[] = [];
+  for (let i = 0; ; i++) { const w = draw([i], 1).split("-")[0]; if (w === words[0]) break; words.push(w); }
+  const six = words.map((w, i) => i).filter((i) => words[i].length === 6 && !words[i].includes("u"));
+  let found: number[] | null = null;
+  for (let a = 0; a < six.length && !found; a++) for (let n = 0; n < 90 && !found; n++) {
+    const pick = [six[a], six[0], six[1], six[2], six[3], n];
+    if (normalizeRecoveryKey([...pick.slice(0, 5).map((i) => words[i]), 10 + n].join("-")) !== null) found = pick;
+  }
+  assert(found !== null, "(there is one that reads as a key)");
+  const again = [0, 1, 2, 3, 4, 5];
+  eq(draw([...found!, ...again], 5), [...again.slice(0, 5).map((i) => words[i]), 15].join("-"), "a passphrase that reads as a recovery key is drawn again");
+}
 
 // --- keychain ids ----------------------------------------------------------------
 // Today's lockable folders: byte-identical to 0.616.0's folderKcId.

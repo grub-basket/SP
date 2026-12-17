@@ -19,7 +19,7 @@
 
 import { FuzzySuggestModal, TFile, TFolder, type App } from "obsidian";
 import { ROOT_ID } from "./types";
-import { newId } from "./id-service";
+import { newId, readId } from "./id-service";
 
 /** Frontmatter key on a Stashpad's Home note. */
 export const FOLDER_ID_KEY = "stashpadFolderId";
@@ -117,8 +117,8 @@ export function findMovedFolder(app: App, oldFolder: string, noteIds: Set<string
     const homeFolders = new Set(homes.map((h) => norm(h.folder)));
     const hits = new Map<string, number>();
     for (const f of app.vault.getMarkdownFiles()) {
-      const nid = app.metadataCache.getFileCache(f)?.frontmatter?.id;
-      if (typeof nid !== "string" || !noteIds.has(nid)) continue;
+      const nid = readId(app.metadataCache.getFileCache(f)?.frontmatter?.id);
+      if (!nid || !noteIds.has(nid)) continue;
       let p: TFolder | null = f.parent;
       while (p && !homeFolders.has(norm(p.path))) p = p.parent;
       if (!p || p.isRoot()) continue;

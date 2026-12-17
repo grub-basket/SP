@@ -5,8 +5,10 @@ import { isUnderAnyConfigFolder } from "./config-layout";
 import { HIGHLIGHT_COLORS, takeLeadingColor } from "./highlight-colors";
 import { getSettings, getTemplatesFormats } from "./settings";
 import { expandSnippet } from "./snippets";
+import { endsInCode } from "./md-text";
+import { editText } from "./edit-text";
 import { MarkdownInput, type MarkdownInputOptions } from "./markdown-input";
-import { enterPicks, siftRank, tagKeyAction } from "./suggest-match";
+import { enterPicks, newTagFor, siftRank, tagKeyAction } from "./suggest-match";
 
 /**
  * Composer autocomplete: a lightweight popup attached to a plain
@@ -77,6 +79,9 @@ function frontmatterAliases(app: App, file: TFile): string[] {
  *  "@sep 12 at 3pm" work without the Natural Language Dates plugin. NLD is still
  *  asked first when installed (it honours that plugin's format + link settings). */
 
+/** The input types of typing (not deleting, pasting, dropping or undoing). */
+const TYPED = new Set(["insertText", "insertCompositionText", "insertReplacementText", "insertLineBreak", "insertParagraph"]);
+
 /** Commands withheld from the `/` popup.
  *
  *  The bar for exclusion is "running this from a half-typed line is
@@ -122,6 +127,8 @@ export class ComposerAutocomplete {
    *  matched nothing) rather than real matches — commit is suppressed so it can't
    *  hijack a brand-new tag the user is typing. */
   private tagListIsFallback = false;
+  /** 0.680.0: the first tag row adds what was typed as a new tag. */
+  private hasNewTagRow = false;
   /** 0.353.0: tears down the mobile "reveal when the keyboard settles" timers +
    *  listeners; set while a popup is waiting to be revealed, cleared on reveal/close. */
   private mobileRevealCleanup: (() => void) | null = null;
@@ -320,11 +327,15 @@ export class ComposerAutocomplete {
         }
         return entries;
       });
+    this.buildTagIndex();
+    this.indexBuilt = true;
+  }
+
+  private buildTagIndex(): void {
     const tagsRecord = (this.app.metadataCache as any).getTags?.() ?? {};
     this.tagIndex = Object.keys(tagsRecord).sort((a, b) =>
       (tagsRecord[b] || 0) - (tagsRecord[a] || 0)
     );
-    this.indexBuilt = true;
   }
 
   // ---------- Trigger detection ----------
@@ -548,10 +559,14 @@ export class ComposerAutocomplete {
 
   /** Date preview for a phrase: NLD if it's installed (it honours the user's
    *  NLD format + link settings), otherwise the built-in parser. */
-  private resolvePhrase(phrase: string): { formatted: string; asLink: boolean } | null {
+  private resolvePhrase(phrase: string, typed = false): { formatted: string; asLink: boolean } | null {
     const viaNld = this.nldResolve(phrase);
-    if (viaNld) return viaNld;
     const built = this.builtinDate(phrase);
+    // 0.664.4 (review lows L129): NLD finds a date anywhere in what was typed, so
+    // Enter replaced all of "@today we ship it". When the last word adds nothing
+    // to the date, it's a sentence (our own parser only reads whole phrases).
+    const shorter = typed && viaNld && !built ? phrase.trim().replace(/\s*\S+$/, "") : "";
+    if (viaNld && !(shorter && this.nldResolve(shorter)?.formatted === viaNld.formatted)) return viaNld;
     return built ? { formatted: built, asLink: false } : null;
   }
 
@@ -678,7 +693,14 @@ export class ComposerAutocomplete {
       const matched = siftRank(q, this.tagIndex, (t) => t.slice(1)).slice(0, 30);
       this.tagListIsFallback = state.query !== "" && matched.length === 0;
       const list = this.tagListIsFallback ? this.tagIndex.slice(0, 30) : matched;
-      return list.map((t) => ({ label: t, insert: t, subtitle: "" }));
+      const rows: SuggestItem[] = list.map((t) => ({ label: t, insert: t, subtitle: "" }));
+      // 0.680.0 (RL-13): what was typed, to keep it as it is next to a longer tag.
+      // 0.680.1: not with the caret inside a tag: that's only the first part of it.
+      const inside = TAG_GOES_ON.test(this.ta.value.slice(state.replaceEnd));
+      const added = inside ? null : newTagFor(state.query, this.tagIndex);
+      this.hasNewTagRow = added !== null;
+      if (added) rows.unshift({ label: added, insert: added, subtitle: "Add as new tag" });
+      return rows;
     }
     if (state.kind === "dest") {
       // 0.471.0: existing Stashpad folders, Sift-matched on the display name (and
@@ -719,7 +741,7 @@ export class ComposerAutocomplete {
     // An exact parse of what the user actually typed always ranks first — it
     // covers everything the catalogue can't ("3rd of next month", "in 45 min").
     if (q !== "") {
-      const exact = this.resolvePhrase(state.query);
+      const exact = this.resolvePhrase(state.query, true);
       if (exact) pushPhrase(state.query.trim(), exact);
     }
     // Then catalogue phrases the query is a prefix of (bare `@` shows the head
@@ -754,7 +776,10 @@ export class ComposerAutocomplete {
     if ((e as InputEvent | undefined)?.isComposing) return;
     // 0.338.0: espanso-style snippet auto-expand — when a snippet trigger is
     // committed by a following whitespace, replace it with the expanded value.
-    if (this.tryExpandSnippet()) { this.close(); return; }
+    // 0.664.3 (review lows L94, L180): only whitespace the user typed. Backspace, a
+    // paste or a cut can also leave a trigger with a space after it.
+    // (No event: an IME just committed its text.)
+    if ((!e || TYPED.has((e as InputEvent).inputType)) && this.tryExpandSnippet()) { this.close(); return; }
     // 0.406.0: a tag can't contain a space, so as soon as whitespace follows the
     // caret's token, dismiss the tag popover — robust on mobile, where the space
     // arrives as an input event without the keydown that normally closes it. Tags
@@ -787,6 +812,7 @@ export class ComposerAutocomplete {
     const boundary = before[before.length - 1];
     if (!boundary || !/\s/.test(boundary)) return false; // commit only on whitespace
     const upto = before.slice(0, before.length - 1);
+    if (endsInCode(upto)) return false;
     for (const sn of snippets) {
       // 0.346.0: case-insensitive by default; exact match when caseSensitive.
       if (upto.length < sn.trigger.length) continue;
@@ -797,11 +823,8 @@ export class ComposerAutocomplete {
       if (prevCh !== undefined && !/\s/.test(prevCh)) continue; // trigger must start at a boundary
       const start = upto.length - sn.trigger.length;
       const expanded = expandSnippet(this.app, sn.value, {});
-      this.ta.value = val.slice(0, start) + expanded + boundary + val.slice(caret);
-      const c = start + expanded.length + 1;
-      this.ta.setSelectionRange(c, c);
       this.expandingSnippet = true;
-      try { this.ta.dispatchEvent(new Event("input", { bubbles: true })); } finally { this.expandingSnippet = false; }
+      try { editText(this.ta, start, caret, expanded + boundary, start + expanded.length + 1); } finally { this.expandingSnippet = false; }
       return true;
     }
     return false;
@@ -817,13 +840,14 @@ export class ComposerAutocomplete {
    *  stay input-driven so a stray click after a word doesn't flash a popup. And
    *  ArrowUp/Down are excluded so navigating an OPEN popup never re-searches it. */
   private onCaretMove = (e: Event): void => {
+    // (0.664.4, review lows L209: after a click too.)
+    if (!(e as KeyboardEvent).isComposing) this.closeIfLeft();
     // `e.type` rather than `instanceof KeyboardEvent`: a keyup from a popped-out
     // Obsidian window is an instance of THAT window's KeyboardEvent, so the
     // instanceof check would be false cross-realm and treat every keystroke's
     // keyup like a click (re-searching on each char). Type string is realm-safe.
     if (e.type === "keyup") {
       const k = (e as KeyboardEvent).key;
-      if (!(e as KeyboardEvent).isComposing) this.closeIfLeft();
       if (k !== "ArrowLeft" && k !== "ArrowRight" && k !== "Home" && k !== "End") return;
     }
     const st = this.detectTrigger();
@@ -946,18 +970,26 @@ export class ComposerAutocomplete {
   }
 
   private tagKey(key: "enter" | "tab" | "space"): "pick" | "keep" | "pass" {
+    // 0.680.0: Enter and Tab take the new tag's row; Space just types on (so a
+    // snippet called `#sig` still expands).
+    const onNew = this.hasNewTagRow && this.activeIdx === 0 && key !== "space";
     return tagKeyAction(key, {
       query: this.state?.query ?? "", row: this.items[this.activeIdx]?.insert,
-      moved: this.movedHighlight, fallback: this.tagListIsFallback,
+      moved: this.movedHighlight, fallback: this.tagListIsFallback && !onNew,
     });
   }
 
   // ---------- Popup rendering ----------
 
   private openFor(state: AutocompleteState): void {
+    // 0.680.0: a tag added to an existing note isn't a new one (the index is only
+    // rebuilt when a note comes, goes or is renamed).
+    if (state.kind === "tag" && this.state?.kind !== "tag" && this.indexBuilt) this.buildTagIndex();
     this.state = state;
+    this.hasNewTagRow = false;
     this.items = this.buildItems(state);
-    this.activeIdx = 0;
+    // The best match stays highlighted, with the new tag's row above it.
+    this.activeIdx = this.hasNewTagRow && !this.tagListIsFallback ? 1 : 0;
     this.movedHighlight = false;
     this.openedByCaret = false;
     if (!this.items.length) { this.close(); return; }
@@ -1153,10 +1185,7 @@ export class ComposerAutocomplete {
     // modals and move focus, and leaving a stale popup (or a stray "/delete")
     // behind while one of those runs is how this feature would feel broken.
     if (item.run) {
-      this.ta.value = before + after;
-      const caret = before.length;
-      this.ta.setSelectionRange(caret, caret);
-      this.ta.dispatchEvent(new Event("input", { bubbles: true }));
+      editText(this.ta, before.length, this.state.replaceEnd, "", before.length);
       try { this.onBeforeCommand?.(this.ta.value); } catch { /* never block the command */ }
       const run = item.run;
       this.close();
@@ -1172,11 +1201,8 @@ export class ComposerAutocomplete {
       else trailing = " ";
     }
     const insert = item.insert + trailing;
-    this.ta.value = before + insert + after;
     const caret = before.length + insert.length + skip - (trailing || skip ? 0 : item.caretBack ?? 0);
-    this.ta.setSelectionRange(caret, caret);
-    // Fire input so the composer's draft-save and any other listeners catch up.
-    this.ta.dispatchEvent(new Event("input", { bubbles: true }));
+    editText(this.ta, before.length, this.state.replaceEnd, insert, caret);
     this.close();
     this.ta.focus();
   }
@@ -1193,6 +1219,9 @@ export class ComposerAutocomplete {
     this.popScope();
   }
 }
+
+/** Text that begins with more of a tag (letters of any script, emoji). */
+const TAG_GOES_ON = /^(?:[\p{L}\p{N}\p{M}_/-]|\p{Extended_Pictographic})/u;
 
 interface SuggestItem {
   /** Characters to walk the caret BACK from the end of the inserted text.

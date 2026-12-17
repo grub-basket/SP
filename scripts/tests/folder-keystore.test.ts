@@ -87,7 +87,7 @@ eq(keyRev(old), 0, "pre-0.615 file = rev 0");
 // ---- write: both files, same bytes, primary first ----
 {
   const { app, fs, log } = fakeApp();
-  await new FolderKeystore(app).write("F", old);
+  await new FolderKeystore(app, undefined, () => 0).write("F", old);
   assert(fs.has(P) && fs.has(C), "write creates .stashkey and the visible copy");
   eq(fs.get(C), fs.get(P), "copy is byte-identical to .stashkey");
   assert(typeof JSON.parse(fs.get(P)!).updatedAt === "string", "write stamps updatedAt");
@@ -100,7 +100,7 @@ eq(keyRev(old), 0, "pre-0.615 file = rev 0");
 // ---- write: revision climbs above every file on disk ----
 {
   const { app, fs } = fakeApp({ [P]: json(key("K", "2026-01-01T00:00:00.000Z", { rev: 4 })), [C]: json(key("K", "2026-01-01T00:00:00.000Z", { rev: 7 })) });
-  await new FolderKeystore(app).write("F", key("K", "2026-01-01T00:00:00.000Z", { rev: 4 }));   // built on a stale copy
+  await new FolderKeystore(app, undefined, () => 0).write("F", key("K", "2026-01-01T00:00:00.000Z", { rev: 4 }));   // built on a stale copy
   eq(JSON.parse(fs.get(P)!).rev, 8, "write's rev is one above the highest on disk (7), not its own base (4)");
   eq(fs.get(C), fs.get(P), "both files carry the new rev");
 }
@@ -110,7 +110,7 @@ eq(keyRev(old), 0, "pre-0.615 file = rev 0");
   const other = json(key("OTHER", "2026-01-01T00:00:00.000Z"));
   const { app, fs } = fakeApp({ [C]: other });
   const warn = console.warn; console.warn = () => {};
-  try { await new FolderKeystore(app).write("F", old); } finally { console.warn = warn; }
+  try { await new FolderKeystore(app, undefined, () => 0).write("F", old); } finally { console.warn = warn; }
   eq(fs.get(C), other, "a copy holding another key survives a write");
   eq(JSON.parse(fs.get(P)!).keyId, "K", "the primary is still written");
 }
@@ -134,7 +134,7 @@ eq(keyRev(old), 0, "pre-0.615 file = rev 0");
     }
   };
   const { app, fs } = fakeApp({ [P]: raw, [N]: "note" }, [], {}, gate);
-  const ks = new FolderKeystore(app);
+  const ks = new FolderKeystore(app, undefined, () => 0);
   await Promise.all([ks.ensureCopy("F"), ks.write("F", key("K", NEW))]);
   eq(fs.get(C), fs.get(P), "after racing a backfill and a write, the copy matches the primary");
   assert(fs.get(P)!.includes(NEW), "the write's content won");
@@ -146,7 +146,7 @@ eq(keyRev(old), 0, "pre-0.615 file = rev 0");
   const { app, fs } = fakeApp({}, [`F/${KEY_COPY_TMP}`]);
   let threw = false;
   const warn = console.warn; console.warn = () => {};
-  try { await new FolderKeystore(app).write("F", old); } catch { threw = true; } finally { console.warn = warn; }
+  try { await new FolderKeystore(app, undefined, () => 0).write("F", old); } catch { threw = true; } finally { console.warn = warn; }
   assert(!threw, "a copy failure doesn't throw");
   assert(fs.has(P) && JSON.parse(fs.get(P)!).keyId === "K", "primary written despite copy failure");
   assert(!fs.has(C), "no half copy");
@@ -167,7 +167,7 @@ for (const restoreFails of [true, false]) {
   };
   const next = key("K", "2026-02-01T00:00:00.000Z", { slots: [slot("s2", "2026-02-01T00:00:00.000Z")] });
   let msg = "", nothing = false;
-  try { await new FolderKeystore(app).write("F", next); } catch (e) { msg = (e as Error).message; nothing = wroteNothing(e); }
+  try { await new FolderKeystore(app, undefined, () => 0).write("F", next); } catch (e) { msg = (e as Error).message; nothing = wroteNothing(e); }
   eq(nothing, !restoreFails, `round 49: wroteNothing is ${!restoreFails} when the restore ${restoreFails ? "failed" : "worked"}`);
   if (restoreFails) {
     assert(/failed too/.test(msg) && !/was restored/.test(msg), `restore failed → the error doesn't say restored (${msg})`);
@@ -191,7 +191,7 @@ for (const restoreFails of [true, false]) {
     return read0(p);
   };
   let msg = "";
-  try { await new FolderKeystore(app).write("F", old); } catch (e) { msg = (e as Error).message; }
+  try { await new FolderKeystore(app, undefined, () => 0).write("F", old); } catch (e) { msg = (e as Error).message; }
   assert(/may have been left in place/.test(msg) && !/No key file was created/.test(msg), `placed, no previous file → not "none created" (${msg})`);
   assert(fs.has(P), "…and the file is there");
 }
@@ -202,7 +202,7 @@ for (const restoreFails of [true, false]) {
 // (OperationError). unlock() reads it as "no match"; unlockStrict() must not.
 {
   const { app } = fakeApp();
-  const ks = new FolderKeystore(app);
+  const ks = new FolderKeystore(app, undefined, () => 0);
   eq(await ks.unlock(old, "pw"), null, "unlock: a check that couldn't run reads as no match");
   let msg = "";
   try { await ks.unlockStrict(old, "pw"); } catch (e) { msg = (e as Error).message; }
@@ -214,7 +214,7 @@ for (const restoreFails of [true, false]) {
 {
   const { app } = fakeApp({}, [`${P}.tmp`]);
   let threw = false, nothing = false;
-  try { await new FolderKeystore(app).write("F", old); } catch (e) { threw = true; nothing = wroteNothing(e); }
+  try { await new FolderKeystore(app, undefined, () => 0).write("F", old); } catch (e) { threw = true; nothing = wroteNothing(e); }
   assert(threw, "a primary failure still throws");
   assert(nothing, "round 49: a failed staging step is marked as having written nothing");
 }
@@ -222,32 +222,32 @@ for (const restoreFails of [true, false]) {
 // ---- read / hasFile ----
 {
   const { app } = fakeApp({ [C]: json(old) });
-  const ks = new FolderKeystore(app);
+  const ks = new FolderKeystore(app, undefined, () => 0);
   eq((await ks.read("F"))?.keyId, "K", "read finds a copy-only key (Obsidian Sync device)");
   assert(await ks.hasFile("F"), "hasFile sees a copy-only key");
 }
 {
   const { app } = fakeApp({ [P]: json(old), [C]: json(newer) });
-  eq((await new FolderKeystore(app).readWithSource("F"))?.from, "copy", "read uses the newer copy");
+  eq((await new FolderKeystore(app, undefined, () => 0).readWithSource("F"))?.from, "copy", "read uses the newer copy");
 }
 {
   const { app } = fakeApp({ [P]: json(old), [C]: "{ not json" });
-  eq((await new FolderKeystore(app).readWithSource("F"))?.from, "primary", "a corrupt copy falls back to .stashkey");
+  eq((await new FolderKeystore(app, undefined, () => 0).readWithSource("F"))?.from, "primary", "a corrupt copy falls back to .stashkey");
 }
 {
   const { app } = fakeApp({ [P]: "{ not json", [C]: json(old) });
-  eq((await new FolderKeystore(app).readWithSource("F"))?.from, "copy", "a corrupt .stashkey falls back to the copy");
+  eq((await new FolderKeystore(app, undefined, () => 0).readWithSource("F"))?.from, "copy", "a corrupt .stashkey falls back to the copy");
 }
 {
   const { app } = fakeApp({});
-  assert(!(await new FolderKeystore(app).hasFile("F")), "hasFile false with neither");
+  assert(!(await new FolderKeystore(app, undefined, () => 0).hasFile("F")), "hasFile false with neither");
 }
 
 // ---- ensureCopy: the backfill. NEVER touches the primary. ----
 {
   const raw = json(old);
   const { app, fs, log } = fakeApp({ [P]: raw, [N]: "note" });
-  eq(await new FolderKeystore(app).ensureCopy("F"), "created", "missing copy → created");
+  eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "created", "missing copy → created");
   eq(fs.get(C), raw, "copy gets the primary's exact bytes");
   eq(fs.get(P), raw, "primary unchanged");
   eq(mutations(log, P), [], "primary never written, renamed or removed");
@@ -255,50 +255,50 @@ for (const restoreFails of [true, false]) {
 {
   // Leftover: renamed/removed on another device; only hidden files stayed behind.
   const { app, fs, log } = fakeApp({ [P]: json(old), "F/.stashpad-structure.json": "{}", "F/.stashpad/log/x.jsonl": "" });
-  eq(await new FolderKeystore(app).ensureCopy("F"), "skipped", "folder with only hidden files → no copy");
+  eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "skipped", "folder with only hidden files → no copy");
   assert(!fs.has(C), "no copy synced back into a dead folder");
   eq(writesOnly(log).filter((l) => !l.startsWith("list ")), [], "no writes at all");
 }
 {
   // A live raw-encrypted folder (bundle, no notes) still gets its copy.
   const { app, fs } = fakeApp({ [P]: json(old), "F/F.stashenc": "x", "F/F.stashmeta": "{}" });
-  eq(await new FolderKeystore(app).ensureCopy("F"), "created", "raw-encrypted folder → created");
+  eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "created", "raw-encrypted folder → created");
   assert(fs.has(C), "raw-encrypted folder gets the copy");
 }
 {
   const raw = json(old);
   const { app, fs, log } = fakeApp({ [P]: raw, [C]: raw });
-  eq(await new FolderKeystore(app).ensureCopy("F"), "current", "identical copy → current");
+  eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "current", "identical copy → current");
   eq(writesOnly(log), [], "current → no writes at all");
   eq(fs.get(P), raw, "primary unchanged");
 }
 {
   const { app, fs, log } = fakeApp({ [P]: json(old), [C]: json(newer) });
-  eq(await new FolderKeystore(app).ensureCopy("F"), "current", "newer copy (from another device) is left alone");
+  eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "current", "newer copy (from another device) is left alone");
   eq(fs.get(C), json(newer), "newer copy unchanged");
   eq(mutations(log, P), [], "primary untouched");
 }
 {
-  // An older-LOOKING copy is not overwritten either: with a skewed clock it may be
-  // the other device's newer change (e.g. a removed recovery password).
+  // 0.683.0: two files with the same number: the later date is the one, so every
+  // device ends up on the same password (before, the two were left to differ).
   const olderCopy = key("K", "2025-01-01T00:00:00.000Z");
   const { app, fs, log } = fakeApp({ [P]: json(newer), [C]: json(olderCopy) });
-  eq(await new FolderKeystore(app).ensureCopy("F"), "current", "older-looking readable copy → left alone");
-  eq(fs.get(C), json(olderCopy), "copy not overwritten");
-  eq(writesOnly(log), [], "no writes at all");
+  eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "upgraded", "same number, older date in the copy: the later file goes over it");
+  eq(fs.get(C), json(newer), "the copy says the same as the later one");
+  eq(mutations(log, P), [], "primary untouched");
 }
 {
   const other = json(key("OTHER", "2020-01-01T00:00:00.000Z"));
   const warn = console.warn; console.warn = () => {};
   const { app, fs, log } = fakeApp({ [P]: json(old), [C]: other });
-  try { eq(await new FolderKeystore(app).ensureCopy("F"), "current", "copy with a different key → left alone"); } finally { console.warn = warn; }
+  try { eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "current", "copy with a different key → left alone"); } finally { console.warn = warn; }
   eq(fs.get(C), other, "a copy holding another key is never overwritten");
   eq(mutations(log, P), [], "primary untouched");
 }
 {
   const warn = console.warn; console.warn = () => {};
   const { app, fs } = fakeApp({ [P]: json(old), [C]: "{ half-synced" }, [], { [C]: Date.now() - 1000 });
-  try { eq(await new FolderKeystore(app).ensureCopy("F"), "waiting", "recently-changed unreadable copy (maybe mid-sync) → waiting"); } finally { console.warn = warn; }
+  try { eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "waiting", "recently-changed unreadable copy (maybe mid-sync) → waiting"); } finally { console.warn = warn; }
   eq(fs.get(C), "{ half-synced", "unreadable copy left alone while it may be syncing");
 }
 {
@@ -331,17 +331,17 @@ for (const restoreFails of [true, false]) {
   const warn = console.warn; console.warn = () => {};
   const full = json(old);
   const { app, fs } = fakeApp({ [P]: json(old), [C]: full.slice(0, full.length >> 1) }, [], { [C]: Date.now() - 30 * 60_000 });
-  try { eq(await new FolderKeystore(app).ensureCopy("F"), "waiting", "half-arrived copy, old sender time → waiting"); } finally { console.warn = warn; }
+  try { eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "waiting", "half-arrived copy, old sender time → waiting"); } finally { console.warn = warn; }
   eq(fs.get(C), full.slice(0, full.length >> 1), "left as it is");
 }
 {
   const { app, fs } = fakeApp({ [C]: json(old) });
-  eq(await new FolderKeystore(app).ensureCopy("F"), "skipped", "copy-only device → skipped");
+  eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "skipped", "copy-only device → skipped");
   assert(!fs.has(P), "ensureCopy never creates a .stashkey");
 }
 {
   const { app, fs } = fakeApp({ [P]: "{ corrupt" });
-  eq(await new FolderKeystore(app).ensureCopy("F"), "skipped", "unreadable primary → skipped");
+  eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "skipped", "unreadable primary → skipped");
   assert(!fs.has(C), "an unreadable key is never copied");
   eq(fs.get(P), "{ corrupt", "unreadable primary left alone");
 }
@@ -349,7 +349,7 @@ for (const restoreFails of [true, false]) {
 // ---- remove (remove-encryption): both go, or the folder would look encrypted ----
 {
   const { app, fs } = fakeApp({ [P]: json(old), [C]: json(old) });
-  await new FolderKeystore(app).remove("F");
+  await new FolderKeystore(app, undefined, () => 0).remove("F");
   assert(!fs.has(P) && !fs.has(C), "remove deletes .stashkey and the copy");
 }
 
@@ -410,7 +410,7 @@ for (const restoreFails of [true, false]) {
   // ---- read(): a device with only the old hidden key adopts the new copy ----
   {
     const { app } = fakeApp({ [P]: json(K1), [C]: json(K2) });
-    const r = await new FolderKeystore(app).readWithSource("F");
+    const r = await new FolderKeystore(app, undefined, () => 0).readWithSource("F");
     eq(r?.sk.keyId, "K2", "read() returns the replacing key");
     eq(r?.from, "copy", "…from the visible copy");
   }
@@ -418,13 +418,13 @@ for (const restoreFails of [true, false]) {
     // The copy is mid-sync (unreadable): read() returns the old key. That's why
     // reloadFolderKey must refuse to go back (shouldReloadKey below).
     const { app } = fakeApp({ [P]: json(K1), [C]: "{ half" });
-    eq((await new FolderKeystore(app).read("F"))?.keyId, "K1", "half-synced copy → the old primary (documented)");
+    eq((await new FolderKeystore(app, undefined, () => 0).read("F"))?.keyId, "K1", "half-synced copy → the old primary (documented)");
   }
 
   // ---- write(): the replacing key moves the copy on ----
   {
     const { app, fs } = fakeApp({ [P]: json(K1), [C]: json(K1), [N]: "note" });
-    await new FolderKeystore(app).write("F", K2);
+    await new FolderKeystore(app, undefined, () => 0).write("F", K2);
     eq(JSON.parse(fs.get(P)!).keyId, "K2", "primary now holds the new key");
     eq(fs.get(C), fs.get(P), "the copy holding the REPLACED key is overwritten with the new key's bytes");
     eq(JSON.parse(fs.get(C)!).replaces, ["K1"], "the line travels with the copy");
@@ -432,7 +432,7 @@ for (const restoreFails of [true, false]) {
   {
     // Copy-only device (no .stashkey): the replacing key lands in both files.
     const { app, fs } = fakeApp({ [C]: json(K1) });
-    await new FolderKeystore(app).write("F", K2);
+    await new FolderKeystore(app, undefined, () => 0).write("F", K2);
     eq(JSON.parse(fs.get(C)!).keyId, "K2", "copy-only device: copy moves on to the new key");
   }
   {
@@ -440,7 +440,7 @@ for (const restoreFails of [true, false]) {
     const other = json(key("X", T));
     const warn = console.warn; console.warn = () => {};
     const { app, fs } = fakeApp({ [C]: other });
-    try { await new FolderKeystore(app).write("F", K2); } finally { console.warn = warn; }
+    try { await new FolderKeystore(app, undefined, () => 0).write("F", K2); } finally { console.warn = warn; }
     eq(fs.get(C), other, "a copy holding an UNRELATED key still survives a write");
   }
   // ---- write(): never puts back a key that a file on disk replaced ----
@@ -452,7 +452,7 @@ for (const restoreFails of [true, false]) {
     const before = new Map(Object.entries(files));
     const { app, fs, log } = fakeApp({ ...files });
     let threw = false;
-    try { await new FolderKeystore(app).write("F", stale); } catch { threw = true; }
+    try { await new FolderKeystore(app, undefined, () => 0).write("F", stale); } catch { threw = true; }
     assert(threw, `writing a replaced key refuses when ${label} holds the key that replaced it`);
     eq(writesOnly(log), [], `…and nothing is written (${label})`);
     for (const [p, v] of before) eq(fs.get(p), v, `…${p} unchanged (${label})`);
@@ -461,7 +461,7 @@ for (const restoreFails of [true, false]) {
     // Negative control for the refusal: the same key (a password change on K2)
     // is not refused.
     const { app, fs } = fakeApp({ [P]: json(K2), [C]: json(K2) });
-    await new FolderKeystore(app).write("F", { ...K2, slots: [slot("s2", T)] });
+    await new FolderKeystore(app, undefined, () => 0).write("F", { ...K2, slots: [slot("s2", T)] });
     eq(JSON.parse(fs.get(P)!).slots[0].id, "s2", "a change to the current key still writes");
     eq(fs.get(C), fs.get(P), "…to both files");
   }
@@ -470,20 +470,20 @@ for (const restoreFails of [true, false]) {
   {
     const raw = json(K2);
     const { app, fs, log } = fakeApp({ [P]: raw, [C]: json(K1), [N]: "note" });
-    eq(await new FolderKeystore(app).ensureCopy("F"), "upgraded", "primary replaced the copy's key → upgraded");
+    eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "upgraded", "primary replaced the copy's key → upgraded");
     eq(fs.get(C), raw, "the copy now has the primary's exact bytes");
     eq(mutations(log, P), [], "primary never written, renamed or removed");
   }
   {
     const { app, fs, log } = fakeApp({ [P]: json(K1), [C]: json(K2), [N]: "note" });
-    eq(await new FolderKeystore(app).ensureCopy("F"), "current", "copy replaced the primary's key → left alone");
+    eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "current", "copy replaced the primary's key → left alone");
     eq(fs.get(C), json(K2), "the newer copy is never put back to the old key");
     eq(writesOnly(log), [], "no writes at all");
   }
   {
     const warn = console.warn; console.warn = () => {};
     const { app, fs, log } = fakeApp({ [P]: json(loopA), [C]: json(loopB), [N]: "note" });
-    try { eq(await new FolderKeystore(app).ensureCopy("F"), "current", "files naming each other → left alone"); } finally { console.warn = warn; }
+    try { eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "current", "files naming each other → left alone"); } finally { console.warn = warn; }
     eq(fs.get(C), json(loopB), "copy unchanged");
     eq(writesOnly(log), [], "no writes at all");
   }
@@ -533,7 +533,7 @@ for (const restoreFails of [true, false]) {
     const files = { [P]: json(K1), [C]: "{ half-synced K2" };
     const { app, fs, log } = fakeApp({ ...files }, [], { [C]: Date.now() - 2000 });
     let threw = false;
-    try { await new FolderKeystore(app).write("F", { ...K1, slots: [slot("s9", T)] }); } catch { threw = true; }
+    try { await new FolderKeystore(app, undefined, () => 0).write("F", { ...K1, slots: [slot("s9", T)] }); } catch { threw = true; }
     assert(threw, "write refuses while an unreadable copy may still be syncing");
     eq(writesOnly(log), [], "…and writes nothing");
     eq(fs.get(C), files[C], "…copy untouched");
@@ -623,14 +623,14 @@ for (const restoreFails of [true, false]) {
     const read0 = adapter.read.bind(adapter);
     adapter.read = async (p: string) => { if (p === C) { fs.delete(C); throw new Error("ENOENT"); } return read0(p); };
     const warn = console.warn; console.warn = () => {};
-    try { eq(await new FolderKeystore(app).ensureCopy("F"), "skipped", "copy vanished mid-check → skipped"); } finally { console.warn = warn; }
+    try { eq(await new FolderKeystore(app, undefined, () => 0).ensureCopy("F"), "skipped", "copy vanished mid-check → skipped"); } finally { console.warn = warn; }
     assert(!fs.has(C), "…and not written back");
     eq(writesOnly(log), [], "…no writes at all");
   }
   {
     // No copy at all: written as before.
     const { app, fs } = fakeApp({ [P]: json(K1) });
-    await new FolderKeystore(app).write("F", K1);
+    await new FolderKeystore(app, undefined, () => 0).write("F", K1);
     assert(fs.has(C), "missing copy → created by the write");
   }
 
@@ -652,12 +652,12 @@ for (const restoreFails of [true, false]) {
 // another device making the folder secure) must survive.
 {
   const { app, fs } = fakeApp({ [P]: JSON.stringify(key("K1", "2026-01-01T00:00:00.000Z")), [C]: JSON.stringify(key("K1", "2026-01-01T00:00:00.000Z")) });
-  const kept = await new FolderKeystore(app).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
+  const kept = await new FolderKeystore(app, undefined, () => 0).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
   assert(!fs.has(P) && !fs.has(C) && kept.length === 0, "remove(checked): the checked key's files go");
 }
 {
   const { app, fs } = fakeApp({ [P]: JSON.stringify(key("K2", "2026-01-01T00:00:00.000Z")), [C]: JSON.stringify(key("K1", "2026-01-01T00:00:00.000Z")) });
-  const kept = await new FolderKeystore(app).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
+  const kept = await new FolderKeystore(app, undefined, () => 0).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
   // Confirming review 6: a folder with a file kept keeps both (the old copy
   // still holds the key the index may be on until the next walk).
   assert(fs.has(P) && fs.has(C), "remove(checked): a file holding another key stays, and so does the old copy");
@@ -665,7 +665,7 @@ for (const restoreFails of [true, false]) {
 }
 {
   const { app, fs } = fakeApp({ [P]: "{ half-synced", [C]: JSON.stringify(key("K1", "2026-01-01T00:00:00.000Z")) });
-  const kept = await new FolderKeystore(app).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
+  const kept = await new FolderKeystore(app, undefined, () => 0).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
   assert(fs.has(P) && kept.includes(P), "remove(checked): a file it can't read is kept (it may be a new key arriving)");
   // Confirming review 6: and the readable copy of the checked key stays too
   // (the folder is kept; its key must still be on disk).
@@ -673,7 +673,7 @@ for (const restoreFails of [true, false]) {
 }
 {
   const { app, fs } = fakeApp({ [P]: JSON.stringify(key("K2", "2026-01-01T00:00:00.000Z")) });
-  await new FolderKeystore(app).remove("F");
+  await new FolderKeystore(app, undefined, () => 0).remove("F");
   assert(!fs.has(P), "remove() without a key id removes whatever is there (other callers unchanged)");
 }
 {
@@ -683,7 +683,7 @@ for (const restoreFails of [true, false]) {
   // start and its copy synced to every device.
   const k2 = key("K2", "2026-02-01T00:00:00.000Z", { replaces: ["K1"] } as Partial<StashKey>);
   const { app, fs } = fakeApp({ [P]: JSON.stringify(key("K1", "2026-01-01T00:00:00.000Z")), [C]: JSON.stringify(k2) });
-  const kept = await new FolderKeystore(app).remove("F", k2);
+  const kept = await new FolderKeystore(app, undefined, () => 0).remove("F", k2);
   assert(!fs.has(P) && !fs.has(C) && kept.length === 0, "remove(checked): a key the checked one replaced goes too");
 }
 {
@@ -692,7 +692,7 @@ for (const restoreFails of [true, false]) {
   const { app, fs } = fakeApp({ [P]: JSON.stringify(key("K1", "2026-01-01T00:00:00.000Z")), [C]: JSON.stringify(key("K1", "2026-01-01T00:00:00.000Z")) });
   const a = app.vault.adapter; const rm = a.remove;
   a.remove = async (p: string) => { if (p === C) throw new Error("EBUSY: resource busy or locked"); return rm(p); };
-  const kept = await new FolderKeystore(app).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
+  const kept = await new FolderKeystore(app, undefined, () => 0).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
   a.remove = rm;
   assert(!fs.has(P) && fs.has(C), "remove(checked): the busy copy is still there");
   eq(kept, [C], "remove(checked): a file it couldn't delete is reported as kept");
@@ -702,7 +702,7 @@ for (const restoreFails of [true, false]) {
   // converted the folder to secure: same key id, higher rev) stays; an older
   // or equal revision goes.
   const { app, fs } = fakeApp({ [P]: JSON.stringify(key("K1", "2026-01-01T00:00:00.000Z", { rev: 5 })), [C]: JSON.stringify(key("K1", "2026-01-01T00:00:00.000Z", { rev: 2 })) });
-  const kept = await new FolderKeystore(app).remove("F", key("K1", "2026-01-01T00:00:00.000Z", { rev: 3 }));
+  const kept = await new FolderKeystore(app, undefined, () => 0).remove("F", key("K1", "2026-01-01T00:00:00.000Z", { rev: 3 }));
   assert(fs.has(P) && fs.has(C), "remove(checked): a newer revision stays, and the older copy with it");
   eq(kept, [P, C], "remove(checked): both are reported as kept");
 }
@@ -713,7 +713,7 @@ for (const restoreFails of [true, false]) {
   const a = app.vault.adapter; const ex = a.exists; let removed = false;
   const rm = a.remove; a.remove = async (p: string) => { await rm(p); if (p === C) removed = true; };
   a.exists = async (p: string) => { if (p === C && removed) throw new Error("EIO: i/o error, stat '/v/F/_stashpad-key.stashkey'"); return ex(p); };
-  const kept = await new FolderKeystore(app).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
+  const kept = await new FolderKeystore(app, undefined, () => 0).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
   a.exists = ex; a.remove = rm;
   assert(!fs.has(P) && !fs.has(C), "remove(checked): both files went");
   eq(kept, [], "remove(checked): a failing check after a delete that worked isn't 'kept'");
@@ -725,7 +725,7 @@ for (const restoreFails of [true, false]) {
   const k6 = key("K1", "2026-01-01T00:00:00.000Z", { rev: 6, updatedAt: "2026-12-10T10:00:00.000Z" } as Partial<StashKey>);
   const k6other = key("K1", "2026-01-01T00:00:00.000Z", { rev: 6, updatedAt: "2026-12-10T10:00:05.000Z" } as Partial<StashKey>);
   const { app, fs } = fakeApp({ [P]: JSON.stringify(k6), [C]: JSON.stringify(k6other) });
-  const kept = await new FolderKeystore(app).remove("F", k6);
+  const kept = await new FolderKeystore(app, undefined, () => 0).remove("F", k6);
   assert(fs.has(P) && fs.has(C), "remove(checked): same revision, different content: both stay");
   eq(kept, [P, C], "remove(checked): both reported as kept");
   const two = fakeApp({ [P]: JSON.stringify(k6), [C]: JSON.stringify(k6) });
@@ -757,7 +757,7 @@ for (const restoreFails of [true, false]) {
   // ...but a key that replaced the checked one stays.
   const k2 = key("K2", "2026-02-01T00:00:00.000Z", { replaces: ["K1"] } as Partial<StashKey>);
   const { app, fs } = fakeApp({ [P]: JSON.stringify(k2) });
-  const kept = await new FolderKeystore(app).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
+  const kept = await new FolderKeystore(app, undefined, () => 0).remove("F", key("K1", "2026-01-01T00:00:00.000Z"));
   assert(fs.has(P) && kept.length === 1, "remove(checked): a key that replaced the checked one stays");
 }
 
@@ -773,60 +773,60 @@ for (const restoreFails of [true, false]) {
   {
     const prim = json(key("K", T, { rev: 3 }));
     const { app, fs, log } = fakeApp({ [P]: prim, [C]: json(key("K", T, { rev: 2 })), [N]: "x" });
-    eq(await new FolderKeystore(app).bringCopyUpToDate("F"), "current", "an OLDER revision of the same key → brought up to date");
+    eq(await new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F"), "current", "an OLDER revision of the same key → brought up to date");
     eq(fs.get(C), prim, "the copy now holds the primary's exact bytes");
     eq(mutations(log, P), [], "the primary is never written");
   }
   {
     const newer = json(key("K", T, { rev: 5 }));
     const { app, fs } = fakeApp({ [P]: json(key("K", T, { rev: 3 })), [C]: newer, [N]: "x" });
-    eq(await new FolderKeystore(app).bringCopyUpToDate("F"), "elsewhere", "a NEWER revision (another device's change) → left alone");
+    eq(await new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F"), "elsewhere", "a NEWER revision (another device's change) → left alone");
     eq(fs.get(C), newer, "…unchanged");
   }
   {
     const other = json(key("X", T, { rev: 1 }));
     const { app, fs } = fakeApp({ [P]: json(key("K", T, { rev: 3 })), [C]: other, [N]: "x" });
-    eq(await new FolderKeystore(app).bringCopyUpToDate("F"), "elsewhere", "a copy of an unrelated key → left alone");
+    eq(await new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F"), "elsewhere", "a copy of an unrelated key → left alone");
     eq(fs.get(C), other, "…unchanged");
   }
   {
     const prim = json(key("K2", T, { replaces: ["K"] }));
     const { app, fs } = fakeApp({ [P]: prim, [C]: json(key("K", T, { rev: 9 })), [N]: "x" });
-    eq(await new FolderKeystore(app).bringCopyUpToDate("F"), "current", "a copy of a key the primary REPLACED → brought forward");
+    eq(await new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F"), "current", "a copy of a key the primary REPLACED → brought forward");
     eq(fs.get(C), prim, "…to the primary's bytes");
   }
   {
     const repl = json(key("K2", T, { replaces: ["K"] }));
     const { app, fs } = fakeApp({ [P]: json(key("K", T, { rev: 9 })), [C]: repl, [N]: "x" });
-    eq(await new FolderKeystore(app).bringCopyUpToDate("F"), "elsewhere", "a copy of the key that replaced the primary's → left alone");
+    eq(await new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F"), "elsewhere", "a copy of the key that replaced the primary's → left alone");
     eq(fs.get(C), repl, "…unchanged");
   }
   {
     const prim = json(key("K", T, { rev: 1 }));
     const { app, fs } = fakeApp({ [P]: prim, [N]: "x" });
-    eq(await new FolderKeystore(app).bringCopyUpToDate("F"), "current", "a missing copy → created");
+    eq(await new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F"), "current", "a missing copy → created");
     eq(fs.get(C), prim, "…with the primary's bytes");
   }
   {
     const prim = json(key("K", T, { rev: 1 }));
     const { app, log } = fakeApp({ [P]: prim, [C]: prim, [N]: "x" });
-    eq(await new FolderKeystore(app).bringCopyUpToDate("F"), "current", "an identical copy → current");
+    eq(await new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F"), "current", "an identical copy → current");
     eq(writesOnly(log), [], "…and nothing is written");
   }
   {
     const { app, fs } = fakeApp({ [P]: json(key("K", T, { rev: 3 })), [C]: "{ half", [N]: "x" }, [], { [C]: Date.now() - 60 * 60_000 });
-    eq(await quiet(() => new FolderKeystore(app).bringCopyUpToDate("F")), "failed", "an unreadable copy first seen now (may be arriving), even with an old file time → left alone");
+    eq(await quiet(() => new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F")), "failed", "an unreadable copy first seen now (may be arriving), even with an old file time → left alone");
     eq(fs.get(C), "{ half", "…unchanged");
   }
   {
     const old = json(key("K", T, { rev: 2 }));
     const { app, fs } = fakeApp({ [P]: json(key("K", T, { rev: 3 })), [C]: old, [N]: "x" }, [C, `F/${KEY_COPY_TMP}`]);
-    eq(await quiet(() => new FolderKeystore(app).bringCopyUpToDate("F")), "failed", "a copy write that fails → failed (the caller warns)");
+    eq(await quiet(() => new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F")), "failed", "a copy write that fails → failed (the caller warns)");
     eq(fs.get(C), old, "…and the old copy is still there");
   }
   {
     const { app } = fakeApp({ [C]: json(key("K", T, { rev: 2 })), [N]: "x" });
-    eq(await new FolderKeystore(app).bringCopyUpToDate("F"), "failed", "no primary (a copy-only device) → failed, nothing written");
+    eq(await new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F"), "failed", "no primary (a copy-only device) → failed, nothing written");
   }
 }
 
@@ -850,28 +850,28 @@ for (const restoreFails of [true, false]) {
   {
     const repl = json(key("K2", T, { replaces: ["K"] }));
     const { app, fs } = racing({ [P]: json(key("K", T)), [C]: repl.slice(0, 20), [N]: "x" }, (n, fs) => { if (n === 2) fs.set(C, repl); });
-    const r = await quiet(() => new FolderKeystore(app).ensureCopy("F"));
+    const r = await quiet(() => new FolderKeystore(app, undefined, () => 0).ensureCopy("F"));
     eq(r, "current", "ensureCopy: a half copy that finishes arriving (a key that REPLACED this one) is judged as readable");
     eq(fs.get(C), repl, "…and not written over with the older key");
   }
   {
     const newer = json(key("K", T, { rev: 9 }));
     const { app, fs } = racing({ [P]: json(key("K", T, { rev: 3 })), [C]: newer, [N]: "x" }, (n) => { if (n === 1) throw new Error("EBUSY"); });
-    const r = await quiet(() => new FolderKeystore(app).ensureCopy("F"));
+    const r = await quiet(() => new FolderKeystore(app, undefined, () => 0).ensureCopy("F"));
     eq(r, "current", "ensureCopy: a passing read error, then a newer revision → current");
     eq(fs.get(C), newer, "…left alone");
   }
   {
     const newer = json(key("K", T, { rev: 9 }));
     const { app, fs } = racing({ [P]: json(key("K", T, { rev: 3 })), [C]: "{ half", [N]: "x" }, (n, fs) => { if (n === 2) fs.set(C, newer); });
-    eq(await quiet(() => new FolderKeystore(app).bringCopyUpToDate("F")), "elsewhere", "bringCopyUpToDate: a copy that finishes arriving as a NEWER revision → elsewhere");
+    eq(await quiet(() => new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F")), "elsewhere", "bringCopyUpToDate: a copy that finishes arriving as a NEWER revision → elsewhere");
     eq(fs.get(C), newer, "…never written over");
   }
   {
     const older = json(key("K", T, { rev: 2 }));
     const prim = json(key("K", T, { rev: 3 }));
     const { app, fs } = racing({ [P]: prim, [C]: "{ half", [N]: "x" }, (n, fs) => { if (n === 2) fs.set(C, older); });
-    eq(await quiet(() => new FolderKeystore(app).bringCopyUpToDate("F")), "current", "bringCopyUpToDate: one that finishes arriving as an OLDER revision is brought up to date");
+    eq(await quiet(() => new FolderKeystore(app, undefined, () => 0).bringCopyUpToDate("F")), "current", "bringCopyUpToDate: one that finishes arriving as an OLDER revision is brought up to date");
     eq(fs.get(C), prim, "…to the primary's bytes");
   }
   {
@@ -880,7 +880,7 @@ for (const restoreFails of [true, false]) {
     const repl = json(key("K2", T, { replaces: ["K"] }));
     const { app, fs, log } = racing({ [P]: json(key("K", T, { rev: 1 })), [C]: repl.slice(0, 20), [N]: "x" }, (n, fs) => { if (n === 2) fs.set(C, repl); });
     let threw = false;
-    try { await quiet(() => new FolderKeystore(app).write("F", key("K", T, { rev: 1 }))); } catch { threw = true; }
+    try { await quiet(() => new FolderKeystore(app, undefined, () => 0).write("F", key("K", T, { rev: 1 }))); } catch { threw = true; }
     assert(threw, "write(): a copy that turns out to hold the key that replaced this one → refused");
     eq(writesOnly(log), [], "…nothing written");
     eq(fs.get(C), repl, "…the copy kept");

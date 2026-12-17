@@ -26,8 +26,9 @@
 type Align = "l" | "c" | "r";
 
 const COL_DELIM = "\t";
-/** A `^l` / `^c` / `^r` prefix on a HEADER cell sets that column's alignment. */
-const ALIGN_RE = /^\^([lcr])/i;
+/** A `^l` / `^c` / `^r` prefix on a HEADER cell sets that column's alignment.
+ *  Small letters only (0.677.0, review lows): "^Revenue" came in as "evenue". */
+const ALIGN_RE = /^\^([lcr])/;
 
 // U+0085 (NEL), U+2028 (line separator), U+2029 (paragraph separator) — the
 // exotic row separators some apps emit. Built via char codes so this source
@@ -54,6 +55,12 @@ export function parseSpreadsheetTSV(text: string): string[][] {
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
+  // 0.664.4 (review lows L210): a spreadsheet only quotes a cell that holds a tab,
+  // a line break or a quote. Copied from a web page, a cell's quotes are its text.
+  const quoting = (at: number): boolean => {
+    const m = /^"((?:[^"]|"")*)"(?=[\t\n]|$)/.exec(t.slice(at));
+    return !!m && /[\t\n]|""/.test(m[1]);
+  };
   for (let i = 0; i < t.length; i++) {
     const c = t[i];
     if (inQuotes) {
@@ -65,7 +72,7 @@ export function parseSpreadsheetTSV(text: string): string[][] {
       }
       continue;
     }
-    if (c === '"' && field === "") inQuotes = true; // opening quote (field start only)
+    if (c === '"' && field === "" && quoting(i)) inQuotes = true; // opening quote (field start only)
     else if (c === COL_DELIM) { row.push(field); field = ""; }
     else if (c === "\n") { row.push(field); rows.push(row); row = []; field = ""; }
     else field += c;
@@ -153,6 +160,16 @@ export function clipboardToMarkdownTable(data: DataTransfer): string | null {
   const html = data.getData("text/html");
   if (!htmlIsOneTable(html)) return null;
   return gridToMarkdown(parseHtmlTable(html));
+}
+
+/** A pasted table as it goes into `value` in place of [start, end) (0.671.0,
+ *  review lows L232). Markdown reads a table only with an empty line above it, and
+ *  takes the text right below it for another row. Plain lines go in as they are. */
+export function tableForCaret(value: string, start: number, end: number, table: string): string {
+  if (!table.startsWith("|")) return table + "\n";
+  const before = value.slice(0, start), after = value.slice(end);
+  const above = /(^|\n)[ \t]*\n$/.test(before) || !before ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+  return above + table + "\n" + (!after || after.startsWith("\n") ? "" : "\n");
 }
 
 /** 0.653.28: a spreadsheet range is always rectangular (every row has every

@@ -15,7 +15,7 @@ g.createDiv = () => {
   const el: any = { innerHTML: "", embeds: [] as Embed[], ownerDocument: g.document };
   const nodes = new Map<Embed, any>();
   const node = (e: Embed): any => {
-    if (!nodes.has(e)) nodes.set(e, { getAttribute: () => e.src, parentElement: { closest: () => (e.outer ? node(e.outer) : null) } });
+    if (!nodes.has(e)) nodes.set(e, { children: [], setAttribute: () => undefined, getAttribute: () => e.src, parentElement: { closest: () => (e.outer ? node(e.outer) : null) } });
     return nodes.get(e);
   };
   el.querySelectorAll = (sel: string) => (sel.startsWith(".internal-embed") ? el.embeds.map(node) : []);

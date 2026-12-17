@@ -178,3 +178,76 @@ const base = new Disk();
 __eq(keepAdditions({ x: 1 }, { x: 2, d: 0, y: 3 }, { x: 1, d: 0 }), { x: 1, y: 3 }, "maps: theirs, plus what was added here");
 __eq(keepAdditions(["p"], ["q"], []), ["p"], "plain lists: theirs");
 __eq([pointerOf({ configFolder: " A ", configMirrors: ["A", "B", 3] }), pointerOf({ configMirrors: ["B"] })], [{ folder: "A", mirrors: ["B"] }, { folder: null, mirrors: [] }], "the pointer");
+// --- 0.693.1 (T3216): after a save, "what the other device may have changed" is judged against what was WRITTEN
+{
+  const d = new Disk();
+  const { st, s } = await open(d);
+  s.authorRole = "one"; s.noteTemplates = { A: "x" };
+  // The save begins with "one"; "two" is typed while history.json is being written, and goes into data.json.
+  const atStart = JSON.stringify(s.authorRole);
+  s.authorRole = "two";
+  await st.saveCore({ ...s });
+  __eq([st.savedAll(s).authorRole, atStart], [JSON.stringify("two"), JSON.stringify("one")], "the baseline is what went into the file");
+  // Typed while data.json itself is being written: not in the file, so not saved.
+  d.onWrite = (p) => { if (p === D) { d.onWrite = null; s.authorRole = "four"; } };
+  s.authorRole = "three";
+  await st.saveCore({ ...s });
+  __eq([st.savedAll(s).authorRole, st.coreDirty(s)], [JSON.stringify("three"), true], "and a change made during the write still counts as unsaved");
+}
+// --- 0.693.1 (T3192): a setting that's gone isn't "changed" for ever
+{
+  const d = new Disk();
+  d.f.set(D, JSON.stringify({ authorName: "Ann", defaultArchiveFolder: "Old" }));
+  const { st, s } = await open(d);
+  s.defaultArchiveFolder = undefined;
+  __eq(st.coreDirty(s), true, "taking it out is a change");
+  await st.saveCore({ ...s });
+  __eq([st.coreDirty(s), "defaultArchiveFolder" in d.json(D)], [false, false], "saved once, then nothing more to save");
+}
+// --- 0.693.1 (T3217): a file that can't be saved is reported, and the others are
+{
+  const d = new Disk(base);
+  const { st, s } = await open(d);
+  s.focusTimer = { run: 1 }; s.snippets = [a];
+  d.onWrite = (p) => { if (p.startsWith(H)) throw new Error("EBUSY"); };
+  __eq([(await st.saveSplit(s)).unsaved, snips(d)], [["history.json"], [a]], "history.json is held: the snippets are saved all the same");
+  d.onWrite = null;
+  d.onRead = (p) => { if (p === SN) throw new Error("EBUSY"); };
+  s.snippets = [a, c];
+  __eq((await st.saveSplit(s)).unsaved, ["snippets/snippets.json"], "one that can't be read either");
+  __eq((await st.saveSplit(s)).unsaved, ["snippets/snippets.json"], "still, while it lasts");
+  d.onRead = null;
+  __eq([(await st.saveSplit(s)).unsaved, snips(d), d.json(H).focusTimer], [[], [a, c], { run: 1 }], "then everything is there");
+  d.onRead = (p) => { if (p === SN) throw new Error("EBUSY"); };
+  __eq((await st.saveSplit(s)).unsaved, [], "a file with nothing to save isn't missed");
+}
+// --- 0.693.8 (M3): another device's change taken over, then undone here
+{
+  const d = new Disk();
+  const { st, s } = await open(d);
+  s.enableNoteHistory = false;
+  await st.saveCore({ ...s });
+  d.f.set(D, JSON.stringify({ ...d.json(D), enableNoteHistory: true, settingsSeen: { ...(d.json(D).settingsSeen as Bag), other: 1 } }));
+  const disk = (await st.readCoreIfForeign())!;
+  s.enableNoteHistory = disk.enableNoteHistory;
+  st.fileHolds("enableNoteHistory", JSON.stringify(disk.enableNoteHistory));
+  __eq(st.coreDirty(s), false, "taken over: nothing to write");
+  s.enableNoteHistory = false;
+  __eq([st.coreDirty(s), st.savedAll(s).enableNoteHistory], [true, "true"], "set back to what it was before: a change, to be written");
+  await st.saveCore({ ...s });
+  __eq([d.json(D).enableNoteHistory, st.coreDirty(s)], [false, false], "written");
+}
+// --- 0.693.8: the same for a split file merged by a save that then fails
+{
+  const d = new Disk(base);
+  const { st, s } = await open(d), was = s.snippets as Bag[];
+  const other = await open(d);
+  other.s.snippets = [...was, { id: "z", value: "Z" }]; await other.st.saveSplit(other.s);
+  s.snippets = [...was, c];
+  d.onWrite = (p) => { if (p.startsWith(SN)) throw new Error("EBUSY"); };
+  await st.saveSplit(s);
+  d.onWrite = null;
+  other.s.snippets = was; await other.st.saveSplit(other.s);
+  await st.saveSplit(s);
+  __eq([s.snippets, snips(d)], [[...was, c], [...was, c]], "what the other device added and removed again isn't kept as ours");
+}

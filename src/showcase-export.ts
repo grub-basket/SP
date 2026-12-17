@@ -278,11 +278,15 @@ export async function buildShowcaseHtml(
             card.appendChild(doc.createElement("div")).className = "file";
             (card.lastElementChild as HTMLElement).textContent = text;
           };
-          const overBudget = used + a.file.stat.size > TOTAL_BUDGET;
+          // A PDF goes in as pictures of its pages, much larger or smaller than
+          // the file: weighed once they're made (0.671.0), and not
+          // made at all when nothing more fits.
+          const overBudget = used + (ext === "pdf" ? 1 : a.file.stat.size) > TOTAL_BUDGET;
+          const tooMuch = `${a.file.name} — left out to keep this file a reasonable size (${Math.round(a.file.stat.size / 1048576)} MB).`;
           if (!mime || a.file.stat.size > INLINE_LIMIT || overBudget) {
             if (mime) skipped.push(a.file.name);
             note(!mime ? `${a.file.name} — this file type can't be shown in a web page.`
-              : overBudget ? `${a.file.name} — left out to keep this file a reasonable size (${Math.round(a.file.stat.size / 1048576)} MB).`
+              : overBudget ? tooMuch
               : `${a.file.name} — too large to include (${Math.round(a.file.stat.size / 1048576)} MB).`);
           } else {
             opts.onProgress?.(`Section ${i + 1} of ${sections.length}: ${a.file.name}`);
@@ -295,11 +299,17 @@ export async function buildShowcaseHtml(
               if (opts.includeFeedback && a.reactions) { card.appendChild(doc.createElement("div")).className = "reacts"; (card.lastElementChild as HTMLElement).textContent = a.reactions; }
               continue;
             }
-            const pages = ext === "pdf" ? await rasterisePdf(bytes, (n, total) => opts.onProgress?.(`Section ${i + 1} of ${sections.length}: ${a.file.name} — page ${n} of ${total}`)) : null;
+            let pages = ext === "pdf" ? await rasterisePdf(bytes, (n, total) => opts.onProgress?.(`Section ${i + 1} of ${sections.length}: ${a.file.name} — page ${n} of ${total}`)) : null;
             const pagesBytes = pages ? pages.reduce((n, p) => n + p.length * 0.75, 0) : 0;
-            used += pages ? pagesBytes : bytes.byteLength;
-            const b64 = pages ? "" : arrayBufferToBase64(bytes);
-            if (pages) {
+            if (used + pagesBytes > TOTAL_BUDGET) pages = null; // the file itself may still fit
+            const size = pages ? pagesBytes : bytes.byteLength;
+            const fits = used + size <= TOTAL_BUDGET;
+            if (fits) used += size;
+            const b64 = pages || !fits ? "" : arrayBufferToBase64(bytes);
+            if (!fits) {
+              skipped.push(a.file.name);
+              note(tooMuch);
+            } else if (pages) {
               pages.forEach((src, pi) => {
                 // 0.532.2: each page in its own box so pins on that page sit on it.
                 const box = card.appendChild(doc.createElement("div")); box.className = "imgbox pagebox";
