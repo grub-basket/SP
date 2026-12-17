@@ -115,6 +115,7 @@ const ENTRIES = [
   "scripts/tests/secure-note-state.test.ts",
   "scripts/tests/secure-help.test.ts",
   "scripts/tests/secure-file.test.ts",
+  "scripts/tests/secure-web-pictures.test.ts",
   "scripts/tests/secure-snapshot-scrub.test.ts",
   "scripts/tests/secure-tags.test.ts",
   "scripts/tests/secure-leftovers.test.ts",

@@ -52,7 +52,7 @@ const world = async (o: { hide?: boolean; off?: boolean } = {}) => {
   app.fileManager.processFrontMatter = async (q: any, fn: any) => { if (q.path === refuse) throw new Error("EBUSY"); const was = f.text(q.path); await pf(q, fn); if (f.text(q.path) !== was) wrote.push(q.path); };
   const x: any = Object.create(StashpadPlugin.prototype), none = (): undefined => undefined;
   const own = {
-    app, settings: { lockedSubtrees: [], folderEncPrefs: { S: { encryptFilenames: !!o.hide, archiveEncryptFilenames: !!o.hide, trashEncryptFilenames: !!o.hide } }, writeRecoveryLinks: !o.off, reEncryptWatch: [] },
+    undoStacks: new Map(), app, settings: { lockedSubtrees: [], folderEncPrefs: { S: { encryptFilenames: !!o.hide, archiveEncryptFilenames: !!o.hide, trashEncryptFilenames: !!o.hide } }, writeRecoveryLinks: !o.off, reEncryptWatch: [] },
     notifications: { show: (m: any) => { said.push(m.message); return null; } }, secureFolderOf: () => null, secureOrConvertingFolderOf: () => null, isArchiveFolder: () => false, refreshOpenViewsForFolder: none, newLog: () => ({ append: async () => undefined }),
     ensureFolderUnlocked: async () => new Uint8Array(K), pendingEncBlobs: new Set(), goneEncBlobs: new Set(), stillReadable: { add: none }, lockRecords: { add: none }, replies: { wentAway: none, unlocked: none }, saveSettings: async () => undefined,
     encryption: { isConfigured: () => true, hasFolderKey: () => true, isFolderUnlocked: () => true, recheckFolderKeyOnDisk: async () => true, whenKeysReady: async () => undefined, folderKeyEntry: () => ({ keyId: "k" }), folderPathByKeyId: () => "S" },

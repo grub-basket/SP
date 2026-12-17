@@ -106,7 +106,7 @@ export function applyHeaderPatch(h: SecureNoteHeader, p: SecureHeaderPatch): { n
       const bad = validateSecureFileRef(f);
       if (bad) throw new Error(`Can't add that file: ${bad}.`);
       if (files.some((x) => x.id === f.id)) continue;
-      files.push({ id: f.id, name: f.name, type: f.type, size: f.size });
+      files.push({ id: f.id, name: f.name, type: f.type, size: f.size, ...(f.web ? { web: f.web } : {}) });
       came.push(f.id);
     }
     if (gone.length || came.length) {

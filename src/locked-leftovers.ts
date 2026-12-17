@@ -315,6 +315,7 @@ async function trashItems(plugin: StashpadPlugin, folder: string, items: Leftove
     const taken = snaps;
     plugin.getUndoStack(folder).push({
       label: "Clean up leftover encrypted copies",
+      ids: () => [], // it goes by the files (0.713.0)
       undo: async () => {
         // 0.647.0 (review low): parts and sidecars first, locked files last,
         // so an Undo cut short never leaves an index pointing at missing parts.

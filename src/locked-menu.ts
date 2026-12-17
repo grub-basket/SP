@@ -6,6 +6,9 @@ import { copyText } from "./cross-vault-clipboard";
 import type StashpadPlugin from "./main";
 import { buildStashpadLink } from "./deep-link";
 import { ConfirmModal } from "./modals";
+import { parentFollows } from "./locked-along";
+import { readLockedMeta } from "./encryption-ops";
+import { readId } from "./id-service";
 
 /** Normalised descriptor for a locked (`.stashenc`) bundle, shared by every
  *  locked-menu site (the folder-view `openLockedMenu` and the two aggregate
@@ -49,7 +52,11 @@ export async function deleteLockedBundleWithUndo(
     if (tf) { try { await trashVaultFile(app, tf); return; } catch { /* fall through */ } }
     try { if (await adapter.exists(path)) await adapter.remove(path); } catch { /* non-fatal */ }
   };
+  // 0.713.3: the note above it, as its sidecar says, and the id that note has now.
+  const under = readId((await readLockedMeta(app, blobPath))?.parentId);
+  let underNow = under, deleted = false;
   const doDelete = async (): Promise<void> => {
+    deleted = true;
     // The handle first: once it's gone nothing shows this locked note, and
     // the parts left (if a trash below fails) are sealed and harmless.
     await trashByPath(blobPath);
@@ -89,11 +96,17 @@ export async function deleteLockedBundleWithUndo(
       plugin.settings.lockedSubtrees = [...(plugin.settings.lockedSubtrees ?? []), prevEntry];
       await plugin.saveSettings();
     }
+    deleted = false;
+    if (under && underNow && under !== underNow) await parentFollows(plugin, blobPath, new Map([[under, underNow]]));
     onChange();
   };
 
   await doDelete();
   plugin.getUndoStack(d.folder).push({
+    // It goes by the file, whatever ids notes have (0.713.0), but what it puts back
+    // names the note above it (0.713.3).
+    ids: () => (underNow ? [underNow] : []), away: () => (deleted ? [d.rootId ?? ""] : []),
+    follow: (renames) => { underNow = renames.get(underNow ?? "") ?? underNow; },
     label: d.count > 1 ? "Delete encrypted notes" : "Delete encrypted note",
     undo: doRestore,
     redo: doDelete,

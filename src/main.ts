@@ -1,5 +1,5 @@
 import { deletedFilesGoTo, trashHiddenFile, trashVaultFile } from "./trash";
-import { anyLocked, lockedUnder } from "./locked-along";
+import { anyLocked, joinUnder, lockedFollow, lockedUnder, marksUnder } from "./locked-along";
 import { parentIsIn } from "./parent-here";
 import { inLockBatch, type LockBatch } from "./lock-batch";
 import { exportSubpath, exportTarget } from "./export-folder";
@@ -148,7 +148,7 @@ import { collectMarkdown } from "./tree-index";
 import { StructureSnapshotStore, indexByPath, lostIdentity, parentForFrontmatter, type StructureEntry, type StructureSnapshot } from "./structure-snapshot";
 import { asNewNoteIfTaken, liveIdHolder } from "./live-id";
 import type { Opened } from "./undo-lock";
-import { UndoRefused, UndoStack, countPutUnder, countLockedPutUnder, lockedBaseline, type UndoAction } from "./undo-stack";
+import { takesIn, UndoRefused, UndoStack, countPutUnder, countLockedPutUnder, lockedBaseline, type UndoAction } from "./undo-stack";
 import { rebootstrapFolderFrontmatter } from "./frontmatter-sync";
 import { planDatePrefixRenames, executeDatePrefixRenames, DatePrefixConfirmModal, datePrefixProgressNotice, describeRun, type DatePrefixMode } from "./date-prefix-rename";
 import { createAliasesForFolder, deriveCleanTitle } from "./alias-service";
@@ -5855,6 +5855,21 @@ export default class StashpadPlugin extends Plugin {
       const had = this.undoStacks.get(k);
       if (had && had !== st) had.clear();
       this.undoStacks.set(k, st); this.parkedUndo.delete(k);
+    }
+  }
+
+  /** 0.713.0: a locked or deleted file was opened into `folder`. When a step of its
+   *  undo list did that, the list goes by the new ids (UndoStack.cameBackAs). In every
+   *  other list the steps that can be about those notes are stopped: the folder's own
+   *  when the person opened the file, and (0.713.4) the other folders', whose notes can
+   *  have been moved here (a cross-folder move, "Lock again" after an archive). */
+  private async undoFollows(folder: string, idRemap: Record<string, StashpadId>): Promise<void> {
+    const renames = new Map(Object.entries(idRemap).filter(([was, now]) => was !== now));
+    if (!renames.size) return;
+    for (const [k, s] of this.undoStacks) {
+      const own = takesIn(k, folder);
+      if (own && s.isBusy()) await s.cameBackAs(renames);
+      else s.stopAbout(renames, undefined, own || s.isBusy() ? undefined : folder); // one that's running did it
     }
   }
 
@@ -14262,7 +14277,7 @@ export default class StashpadPlugin extends Plugin {
       }
       await this.links.settled();
       const covered = this.noteTitleIn(folder, rootId, "x") === "a note";
-      const r = await lockSubtree(this.app, folder, rootId, dek, prevSibling, hideTitle, opts.blobFolder, this.settings.encryptCompanionExts ?? [], { split: this.isSplitLockFolder(keyFolder), history: this.history, leaveElsewhere: opts.leaveElsewhere, reader: opts.reader ?? opts.batch?.reader(folder) });
+      const r = await lockSubtree(this.app, folder, rootId, dek, prevSibling, hideTitle, opts.blobFolder, this.settings.encryptCompanionExts ?? [], { split: this.isSplitLockFolder(keyFolder), history: this.history, leaveElsewhere: opts.leaveElsewhere, reader: opts.reader ?? opts.batch?.reader(folder), marksUnder: (ids) => marksUnder(this, folder, ids) });
       this.pendingEncBlobs.add(r.blobPath); this.goneEncBlobs.delete(r.blobPath); // fast-state index: cover the pre-vault-index window
       // Record a placeholder registry entry so the list shows a 🔒 stub where
       // the note was. The blob may live in a different folder than the note's
@@ -14277,6 +14292,7 @@ export default class StashpadPlugin extends Plugin {
       this.unwatchReEncrypt(folder, r.rootId);
       this.unwatchReEncrypt(blobFolder, r.rootId);
       await this.saveSettings();
+      await joinUnder(this, r.blobPath).catch((e: unknown) => { console.warn("[Stashpad] lock: the locked note above it wasn't told", e); }); // it is locked
       this.stillReadable.add(r.stillReadable); // 0.678.2: silent locks too
       this.encryptedAway(r.away, hideTitle, r.parentId); // 0.692.3 (T3203): its names in the logs
       if (!opts.batch) await this.links.clear(); // a batch does it once, at its end
@@ -14403,9 +14419,12 @@ export default class StashpadPlugin extends Plugin {
     }
     // Round 58: an attached file is never reused from inside a secure folder
     // (a plain leftover there): the unlocked note gets its own copy.
+    const under = (await readLockedMeta(this.app, blobPath))?.under ?? []; // 0.713.0: read before the unlock removes it
     const r = await unlockBundle(this.app, blobPath, dek, existing, destFolder, this.stashpadFolderTest(), { allowMissing, noReuse: (p) => !!this.secureOrConvertingFolderOf(p), putHistory: this.putHistory, parentHere: this.parentHereIn(folder, blobPath) });
     this.replies.unlocked(r.createdPaths, r.idRemap);
     this.links.cameBack(destFolder ?? folder, Object.values(r.idRemap));
+    await lockedFollow(this, folder, under, r.idRemap).catch((e: unknown) => { console.warn("[Stashpad] unlock: the locked notes under it keep its old id", e); }); // it is unlocked
+    await this.undoFollows(folder, r.idRemap);
     this.reportDamagedUnlock(r, !!rootBefore && r.damaged > 0 && r.idRemap[rootBefore] === undefined);
     return r;
   }
@@ -15209,6 +15228,7 @@ export default class StashpadPlugin extends Plugin {
         const r = await restorePlaintextDeleted(this.app, blobPath, existing, this.stashpadFolderTest(), container, (p) => !!this.secureOrConvertingFolderOf(p), this.parentHereIn(destGuess));
         this.encBlobGone(blobPath);
         this.links.cameBack(r.restoredTo, Object.values(r.idRemap));
+        await this.undoFollows(r.restoredTo, r.idRemap); // 0.713.0
         try { await this.newLog().append({ type: "restore", id: meta?.rootId || ROOT_ID, payload: { to: r.restoredTo, from: "trash", encrypted: false } }); } catch { /* log best-effort */ }
         // Sixth fix review of round 2: all or nothing, so a restore that
         // returns brought everything back (an incomplete one throws).
@@ -15269,6 +15289,7 @@ export default class StashpadPlugin extends Plugin {
       const r = await restoreDeleted(this.app, blobPath, dek, existing, this.stashpadFolderTest(), (p) => !!this.secureOrConvertingFolderOf(p), this.putHistory, this.parentHereIn(dest));   // round 60
       this.encBlobGone(blobPath);
       this.links.cameBack(r.restoredTo, Object.values(r.idRemap));
+      await this.undoFollows(r.restoredTo, r.idRemap); // 0.713.0
       try { await this.newLog().append({ type: "restore", id: meta?.rootId || ROOT_ID, payload: { to: r.restoredTo, from: "trash", encrypted: true } }); } catch { /* log best-effort */ }
       // 0.138.0: restore-from-trash counts as an unlock (user decision) — the
       // note WAS encrypted and is plaintext again. Sidecar carries the identity.

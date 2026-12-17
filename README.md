@@ -273,8 +273,10 @@ files on disk. That's a design goal, not a guarantee:
 - Your operating system can move memory to disk (swap or sleep images), and your
   keyboard's suggestions can learn words you type.
 - While a note is shown, other plugins that change how notes look can see its text on
-  screen, and pictures it links from the web are downloaded and may stay in your
-  system's web cache.
+  screen. Stashpad doesn't download pictures from the web until you press **Load
+  picture**, and then keeps an encrypted copy; a plugin that draws its own content can
+  still fetch from the web, and so can an ordinary note that's embedded. Loading a
+  picture shows the site it's on your device's address.
 - Adding a file encrypts a copy of it. The original stays where it was (your Downloads
   folder, the clipboard, another app): delete it there if it shouldn't stay readable.
 - PDFs open in your system's own PDF viewer, whose shortcuts can still print or save a

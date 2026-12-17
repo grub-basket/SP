@@ -15,6 +15,7 @@
 import { Modal, Platform, setIcon, type App } from "obsidian";
 import type { SecureSession } from "./secure-session";
 import type { SecureFileRef } from "./secure-file-format";
+import { webSource } from "./secure-web-pictures";
 
 /** Pictures this size or smaller get a preview on their chip (F). */
 export const SECURE_PREVIEW_MAX_BYTES = 5 * 1024 * 1024;
@@ -180,6 +181,21 @@ export function renderSecureFileStrip(parent: HTMLElement, files: readonly Secur
     }
   }
   return strip;
+}
+
+/** 0.714.0: the copies of web pictures in a note's strip: not shown while the note's text
+ *  shows the picture itself. `shown`: the addresses in the text (null: not read yet). */
+export function hideShownCopies(strip: HTMLElement | null, files: readonly SecureFileRef[], shown: ReadonlySet<string> | null): void {
+  if (!strip) return;
+  let left = 0;
+  for (const chip of Array.from(strip.querySelectorAll<HTMLElement>(".stashpad-secure-file"))) {
+    const f = files.find((x) => x.id === chip.dataset.fileId), url = f ? webSource(f) : null;
+    const hide = url !== null && (!shown || shown.has(url));
+    chip.toggleClass("is-shown-in-text", hide);
+    if (!hide) left++;
+  }
+  strip.toggleClass("is-empty", !left);
+  strip.setAttr("aria-label", left === 1 ? "1 attached file" : `${left} attached files`);
 }
 
 /** Decrypt and show the previews of the pictures in `strip` (memory only).

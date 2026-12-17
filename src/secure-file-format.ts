@@ -109,6 +109,11 @@ export interface SecureFileRef {
   type: string;
   /** Its size in bytes. */
   size: number;
+  /** 0.714.0, only in a note's header: this is a copy of a web picture the note shows
+   *  (secure-web-pictures.ts). `url`: its address. `at`: since when it's the one shown.
+   *  `got`: when it was downloaded, if that was earlier. Not checked when a header is
+   *  read: one that's wrong only makes it an ordinary file. */
+  web?: { url: string; at: string; got?: string };
 }
 
 export interface SecureFileInfo extends SecureFileRef {

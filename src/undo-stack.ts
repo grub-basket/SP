@@ -1,3 +1,5 @@
+import { inNoteTree } from "./types";
+
 export interface UndoAction {
   label: string;
   undo: () => Promise<void>;
@@ -5,6 +7,16 @@ export interface UndoAction {
    *  for those instead of crashing on a missing handler (was a latent bug — a few
    *  push sites omit redo, so redoing them called `undefined()`). */
   redo?: () => Promise<void>;
+  /** 0.713.0, for `cameBackAs`. `ids`: every note id it goes by (left out: it
+   *  can't tell, so any new id stops it). `away`: the ids of the notes it has put
+   *  away right now (locked, deleted). `follow`: go by the new
+   *  ids from now on; only asked of one that has notes put away. */
+  ids?: () => Iterable<string>;
+  away?: () => Iterable<string> | Promise<Iterable<string>>;
+  follow?: (renames: ReadonlyMap<string, string>) => void | Promise<void>;
+  /** 0.713.4: the other folders its notes can be in: they were moved there, or come
+   *  from there. Left out: only the folder whose list it's on. */
+  folders?: readonly string[];
 }
 
 /** 0.648.1 (fix review of round 2): thrown by an action's undo that REFUSED
@@ -29,6 +41,15 @@ export class UndoRefused extends Error {
   readonly unsaid: boolean;
   constructor(message = "Undo refused", busy = false, unsaid = false) { super(message); this.name = "UndoRefused"; this.busy = busy; this.unsaid = unsaid; }
 }
+
+/** 0.713.0: what an entry that can't follow a note's new id says. */
+/** 0.713.5: do the notes of the Stashpad folder `list` take in those right in `folder`:
+ *  the same one, or a plain subfolder of it? */
+export function takesIn(list: string, folder: string): boolean {
+  const bare = (f: string): string => f.replace(/^\/+|\/+$/g, "");
+  return bare(list) === bare(folder) || inNoteTree(bare(list), `${bare(folder)}/x.md`);
+}
+const OLD_ID_MESSAGE = "Nothing was changed: a note this step may be about came back under a new id, because another note has its old one by now. Going on could change that other note.";
 
 /** What a press of Undo or Redo says while the list is still running one. */
 export const UNDO_BUSY_MESSAGE = "Still working on the last Undo or Redo. Try again in a moment.";
@@ -79,6 +100,50 @@ export class UndoStack {
    *  running. They came AFTER the running one, so it goes back BELOW them,
    *  and a new action clears what could be redone (as any push does). */
   private pushedDuringRun = 0;
+  /** 0.713.0: what runs is a Redo. */
+  private redoing = false;
+  /** 0.713.0: entries that still go by an id a note no longer has. */
+  private oldId = new WeakSet<UndoAction>();
+
+  /** 0.713.0: the step that is running brought notes back under new ids, because other
+   *  notes have theirs by now (old id → new id). Whether another entry means the notes
+   *  that came back or the ones that have those ids now can't be told for sure: either
+   *  can have gone and come back in ways this list knows nothing of. So an entry that
+   *  goes by such an id is stopped (0.713.6). Only one that has notes put away goes by
+   *  the new ids: all its Undo does is put those back, at worst under the other note.
+   *  Not past an entry that has a note with that id put away itself: the ones before
+   *  that mean its note. What is left to redo after an Undo was made after the notes
+   *  went away, so there it's stopped too. */
+  async cameBackAs(renames: ReadonlyMap<string, string>): Promise<void> {
+    if (!this.running) return;
+    if (!this.redoing) this.stopAbout(renames, this.redoStack);
+    for (const list of this.redoing ? [this.undoStack, this.redoStack] : [this.undoStack]) {
+      const left = new Map(renames);
+      for (const a of [...list].reverse()) {
+        // Never throws: the notes are back, and that isn't undone by this.
+        try {
+          const away = [...(await a.away?.()) ?? []];
+          for (const id of away) left.delete(id);
+          if (!away.length || !a.follow) this.stopAbout(renames, [a]);
+          else if (left.size) await a.follow(left);
+        } catch (e) { console.warn("Stashpad: an undo entry couldn't go by a new id", e); this.oldId.add(a); }
+      }
+    }
+  }
+  /** 0.713.3: notes came back under new ids (as in cameBackAs) without a step of this list
+   *  doing it. Which of its entries mean them and which the notes that have those ids now
+   *  can't be told: each that goes by one is stopped. `elsewhere` (0.713.4): they came
+   *  back in that folder, which isn't this list's: an entry that can't tell its ids is
+   *  stopped only when it reaches there. */
+  stopAbout(ids: ReadonlyMap<string, string>, entries: readonly UndoAction[] = [...this.undoStack, ...this.redoStack], elsewhere?: string): void {
+    for (const a of entries) {
+      if (a.ids ? [...a.ids()].some((id) => ids.has(id)) : elsewhere === undefined || a.folders?.some((f) => takesIn(f, elsewhere))) this.oldId.add(a);
+    }
+  }
+  /** 0.713.4: for a button that does what entry `a` does without this list: why `a` is
+   *  stopped, or null. */
+  stoppedWhy(a: UndoAction): string | null { return this.oldId.has(a) ? OLD_ID_MESSAGE : null; }
+  private refuseOldId(a: UndoAction): void { if (this.oldId.has(a)) throw new UndoRefused(OLD_ID_MESSAGE, false, true); }
 
   push(action: UndoAction): void {
     if (this.running) this.pushedDuringRun++;
@@ -118,11 +183,12 @@ export class UndoStack {
     const a = this.undoStack.pop();
     if (!a) return null;
     this.running = true;
+    this.redoing = false;
     this.pushedDuringRun = 0;
     // On failure (e.g. a file transiently locked on a network vault) push the
     // action BACK onto the undo stack so it stays retryable — otherwise it's
     // lost from both stacks, possibly after a partial mutation. (0.140.5)
-    try { await a.undo(); }
+    try { this.refuseOldId(a); await a.undo(); }
     catch (e) {
       const pushed = this.pushedDuringRun > 0;
       if (e instanceof UndoRefused && e.busy) { this.putUnder(a); throw e; }
@@ -156,8 +222,8 @@ export class UndoStack {
     // A refused redo (it already said why) stays on top of the redo list,
     // unless a newer action came meanwhile (that clears the redo list).
     if (a.redo) {
-      this.running = true;
-      try { await a.redo(); }
+      this.running = this.redoing = true;
+      try { this.refuseOldId(a); await a.redo(); }
       catch (e) { if (this.pushedDuringRun === 0) this.redoStack.push(a); if (!(e instanceof UndoRefused)) console.error("Stashpad: redo failed", e); throw e; }
       finally { this.running = false; }
     }

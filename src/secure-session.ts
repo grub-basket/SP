@@ -1121,11 +1121,11 @@ export class SecureSession {
    *  again, into the trash). `keepEdit`: the note may be the one being
    *  edited (the edit box), and stays so. When the change fails, the files
    *  are deleted (they are on no note). */
-  async attachFiles(noteId: string, refs: readonly SecureFileRef[], opts: { keepEdit?: boolean } = {}): Promise<number> {
+  async attachFiles(noteId: string, refs: readonly SecureFileRef[], opts: { keepEdit?: boolean; label?: string } = {}): Promise<number> {
     if (!refs.length) return 0;
     try {
       const n = await this.changeHeaders([{ id: noteId, patch: { filesAdd: [...refs] } }],
-        refs.length === 1 ? "Add file" : `Add ${refs.length} files`, opts);
+        opts.label ?? (refs.length === 1 ? "Add file" : `Add ${refs.length} files`), opts);
       if (!n) await this.discardFiles(refs.map((r) => r.id));
       return n;
     } catch (err) {

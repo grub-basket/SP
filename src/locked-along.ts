@@ -6,16 +6,17 @@
  *
  *  Order, for every caller: `unlockAlong` (asks, unlocks) → the action →
  *  `offerLockAgain`, or `relockAlong` when the action didn't happen. */
+import { followSet, goesBy } from "./undo-follow";
 import { TFile } from "obsidian";
 import type StashpadPlugin from "./main";
 import { inNoteTree, ROOT_ID, type StashpadId } from "./types";
-import { readFolderSubtreeNodes, readLockedMeta } from "./encryption-ops";
+import { readFolderSubtreeNodes, readLockedMeta, sidecarPath, type LockedMeta } from "./encryption-ops";
 import { readId, sameId } from "./id-service";
 import { companionMoves, idsUnder, type LockedHere, lockedAt } from "./locked-along-rules";
 import { inLockBatch, type LockBatch } from "./lock-batch";
 import { ConfirmModal } from "./modals";
 import { notify } from "./notify";
-import { bringBack, canRedo, followIds, type PutAway, sayGone } from "./undo-lock";
+import { bringBack, canRedo, followIds, followsIds, type PutAway, sayGone } from "./undo-lock";
 import { UndoRefused } from "./undo-stack";
 
 export type AlongVerb = "moved" | "merged" | "deleted" | "archived";
@@ -32,6 +33,13 @@ export interface TakenAlong {
 }
 /** Every note that was inside one of the locked files. */
 export const wasLocked = (t: TakenAlong): Set<StashpadId> => new Set(t.items.flatMap((i) => i.ids));
+
+/** 0.713.1: what an undo-list entry keeps ids in besides its own notes: the locked
+ *  notes that went along, and the notes above (`around`). See followsIds. */
+export function alongGoBy(along: TakenAlong | null | undefined, around: Set<StashpadId>): { ids: () => string[]; follow: (renames: ReadonlyMap<string, string>) => void } {
+  const rows = goesBy(along?.items ?? [], "rootId", "prevSibling", "ids");
+  return { ids: () => [...rows.ids(), ...around], follow: (renames) => { rows.follow(renames); followSet(around, renames); } };
+}
 
 const clean = (f: string): string => f.replace(/\/+$/, "");
 const nameOf = (f: string): string => f.split("/").pop() || f;
@@ -62,6 +70,57 @@ export async function lockedUnder(plugin: StashpadPlugin, folder: string, roots:
   // An entry whose file is gone (unlocked on another device) holds nothing back.
   for (const e of lockedAt(nested, ids)) if (await plugin.app.vault.adapter.exists(e.blob)) out.push(e);
   return out;
+}
+
+/** 0.713.0: how a locked file is named in LockedMeta.under: its mark, or its top note
+ *  for one made before there were marks. */
+const markOf = (m: LockedMeta): string => m.mark ?? `id:${readId(m.rootId) ?? ""}`;
+
+/** 0.713.0: the marks of the locked files right under the notes `ids` of `folder`. */
+export async function marksUnder(plugin: StashpadPlugin, folder: string, ids: ReadonlySet<string>): Promise<string[]> {
+  const out: string[] = [];
+  for (const e of lockedAt(await lockedIn(plugin, clean(folder)), ids)) { const m = await readLockedMeta(plugin.app, e.blob); if (m) out.push(markOf(m)); }
+  return out;
+}
+
+/** 0.713.1: the note in `blob` was locked while the note above it was locked already
+ *  (it was unlocked on its own, and locked again): that one's file names it too. Not
+ *  when a note here has that id: it can be under either. */
+export async function joinUnder(plugin: StashpadPlugin, blob: string): Promise<void> {
+  const m = await readLockedMeta(plugin.app, blob), parent = readId(m?.parentId), dir = blob.replace(/\/?[^/]*$/, "");
+  if (!m || !parent || parent === ROOT_ID) return;
+  const above = (await plugin.historySweep.lockedFiles.all()).filter((l) => l.dir === dir && l.blob !== blob && !l.deleted && l.ids.includes(parent));
+  if (above.length !== 1 || (await plugin.idsInFolder(dir)).has(parent as StashpadId)) return;
+  const a = await readLockedMeta(plugin.app, above[0].blob), mark = markOf(m);
+  if (!a || a.under?.includes(mark)) return;
+  await plugin.app.vault.adapter.write(sidecarPath(above[0].blob), JSON.stringify({ ...a, under: [...(a.under ?? []), mark] }));
+}
+
+/** 0.713.0: a locked file was opened and its notes have new ids. The locked files
+ *  that were under them (`under`: their marks) name the old ones, so they'd show, and
+ *  later open, under the other notes that have those ids now. */
+export async function lockedFollow(plugin: StashpadPlugin, folder: string, under: readonly string[], idRemap: Record<string, StashpadId>): Promise<void> {
+  const renames = new Map(Object.entries(idRemap).filter(([was, now]) => was !== now));
+  if (!under.length || !renames.size) return;
+  for (const e of await lockedIn(plugin, clean(folder))) {
+    if (!e.parentId || !renames.has(e.parentId)) continue;
+    const m = await readLockedMeta(plugin.app, e.blob);
+    if (m && under.includes(markOf(m))) await parentFollows(plugin, e.blob, renames);
+  }
+}
+
+/** 0.713.0: the note above a put-away one (locked, or deleted into a file) has a new
+ *  id: its sidecar says so, and it opens under that note (parentNow). */
+export async function parentFollows(plugin: StashpadPlugin, blob: string, renames: ReadonlyMap<string, string>): Promise<void> {
+  const m = await readLockedMeta(plugin.app, blob), was = readId(m?.parentId), parentId = was ? renames.get(was) : undefined;
+  if (!m || !was || !parentId) return;
+  const prevSibling = renames.get(readId(m.prevSibling) ?? "") ?? m.prevSibling;
+  try { await plugin.app.vault.adapter.write(sidecarPath(blob), JSON.stringify({ ...m, parentId, parentWas: m.parentWas ?? was, prevSibling })); }
+  catch (e) { console.warn("[Stashpad] a locked note couldn't follow the note above it", e); return; }
+  const all = plugin.settings.lockedSubtrees ?? [];
+  if (!all.some((r) => r.blob === blob)) return;
+  plugin.settings.lockedSubtrees = all.map((r) => (r.blob === blob ? { ...r, parentId: parentId as StashpadId, prevSibling: prevSibling as StashpadId | null } : r));
+  await plugin.saveSettings();
 }
 
 /** 0.695.3: the ids of every note inside a locked file of `folder` (or of a plain
@@ -280,6 +339,7 @@ async function lockAgain(plugin: StashpadPlugin, taken: TakenAlong, undoFolder: 
   plugin.refreshOpenViewsForFolder(taken.folder);
   plugin.getUndoStack(undoFolder).push({
     label: `Lock ${n === 1 ? "a note" : `${n} notes`} again`,
+    ...followsIds(plugin, put, goesBy(taken.items, "rootId", "prevSibling", "ids")), folders: [taken.folder],
     undo: async () => {
       // Outermost first: the others are inside it.
       const { stay: left, gone, idRemap } = await bringBack(plugin.app, put, (b) => plugin.unlockBundleAtResult(b, { silent: true }));

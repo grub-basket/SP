@@ -13651,6 +13651,7 @@ body.is-mobile .stashpad-secure-heading-more {
   text-align: center;
   color: var(--text-muted);
 }
+.stashpad-secure-plain-body { white-space: pre-wrap; }
 .stashpad-secure-unreadable {
   color: var(--text-error);
 }
@@ -13903,6 +13904,137 @@ body.is-mobile.stashpad-has-navbar .stashpad-secure-trash .stashpad-secure-list:
   height: 14px;
   min-width: 14px;
   flex: 0 0 auto;
+}
+.stashpad-secure-file.is-shown-in-text,
+.stashpad-secure-files.is-empty {
+  display: none;
+}
+/* 0.714.0: a web picture in a secure note's text: the place with its Load button, or the
+   saved copy with a menu in its corner. */
+.stashpad-web-picture {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 8px;
+  border: 1px dashed var(--background-modifier-border-hover);
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  vertical-align: middle;
+}
+.stashpad-web-picture.is-saved {
+  position: relative;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.stashpad-web-picture-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+.stashpad-web-picture-icon .svg-icon {
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  flex: 0 0 auto;
+}
+.stashpad-web-picture-words {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 10ch;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.stashpad-web-picture-site {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+.stashpad-web-picture-failed {
+  color: var(--text-error);
+  font-size: var(--font-ui-smaller);
+}
+.stashpad-web-picture-load {
+  flex: 0 0 auto;
+}
+/* Over Obsidian's button styles, also those for phones. */
+.stashpad-web-picture button.stashpad-web-picture-open:not(.clickable-icon) {
+  display: block;
+  height: auto;
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-s);
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-accent);
+  cursor: pointer;
+}
+.stashpad-web-picture-open img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-s);
+}
+.stashpad-web-picture-more {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  opacity: 0;
+}
+.stashpad-web-picture-more .svg-icon {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  flex: 0 0 auto;
+}
+.stashpad-web-picture:hover .stashpad-web-picture-more,
+.stashpad-web-picture-more:focus-visible,
+body.is-mobile .stashpad-web-picture-more {
+  opacity: 1;
+}
+body.is-mobile .stashpad-web-picture-more,
+body.is-mobile .stashpad-web-picture-load {
+  min-width: 44px;
+  min-height: 44px;
+}
+.stashpad-web-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+}
+.stashpad-web-copy + .stashpad-web-copy {
+  border-top: 1px solid var(--background-modifier-border);
+}
+.stashpad-web-copy-picture {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 64px;
+  height: 64px;
+  color: var(--text-muted);
+}
+.stashpad-web-copy-picture img {
+  width: 64px;
+  height: 64px;
+  object-fit: cover;
+  border-radius: var(--radius-s);
+}
+.stashpad-web-copy-words {
+  flex: 1 1 14ch;
+  min-width: 0;
+}
+.stashpad-web-copy-size {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
 }
 /* The boxes: the new-note box is a row (text box, paperclip, Send), so its
    files take a full line of their own above; the edit box is a column. */

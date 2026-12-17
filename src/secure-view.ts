@@ -35,9 +35,11 @@ import { isSecureNoteId, type SecureNoteHeader } from "./secure-note-format";
 import { buildSecureTree, nextSecurePosition, secureSubtreeIds, secureTitleFromBody, type SecureTreeEntry, type SecureTreeNode } from "./secure-tree";
 import { deletedFilesGoTo } from "./trash";
 import { renderWithCovers } from "./embed-sources";
+import { placeWebPictures, type WebPicture } from "./secure-web-pictures";
+import { drawMath, SecureWebPictures, withoutWeb } from "./secure-web-pictures-ui";
 import { SECURE_FILE_MAX_BYTES, secureFileTooBigMessage, type SecureFileRef } from "./secure-file-format";
 import {
-  SecureFileViewer, SecurePreviews, filesInTransfer, loadSecurePreviews, renderSecureFileStrip, securePreviewCap, transferHasFiles,
+  SecureFileViewer, SecurePreviews, filesInTransfer, hideShownCopies, loadSecurePreviews, renderSecureFileStrip, securePreviewCap, transferHasFiles,
   type SecureStripOpts,
 } from "./secure-files-ui";
 import { transferIsRichText } from "./clipboard-kind";
@@ -388,7 +390,14 @@ export class SecureListView {
   private dropPreviews(): void {
     this.previews?.clear();
     this.previews = null;
+    this.webPictures = null;
     this.previewsFor = null;
+  }
+  /** 0.714.0: the web pictures in the notes' texts, for the same session. */
+  private webPictures: SecureWebPictures | null = null;
+  private webPicturesOf(session: SecureSession): SecureWebPictures {
+    const previews = this.previewsOf(session); // another session's go with it
+    return this.webPictures ??= new SecureWebPictures({ app: this.host.app, session, previews, passRedraws: () => this.passRedraws() });
   }
   /** Files being sealed right now, from this tab (a line in the box says so). */
   private addingFiles = 0;
@@ -871,13 +880,16 @@ export class SecureListView {
       this.paintColor(heading, session, focus.id, false);
       const fhd = session.header(focus.id);
       heading.toggleClass("is-completed", secureIsCompleted(fhd));
-      this.fillBody(heading.createDiv({ cls: "stashpad-secure-heading-body" }), folder, session, focus);
+      const headingBody = heading.createDiv({ cls: "stashpad-secure-heading-body" });
       // 0.631.0: the note's attached files (A1: chips under its text).
       const hfiles = fhd?.files ?? [];
       if (hfiles.length) {
         const opts = this.stripOpts(session);
-        loadSecurePreviews(renderSecureFileStrip(heading, hfiles, opts), hfiles, opts);
+        const strip = renderSecureFileStrip(heading, hfiles, opts);
+        hideShownCopies(strip, hfiles, null);
+        loadSecurePreviews(strip, hfiles, opts);
       }
+      this.fillBody(headingBody, folder, session, focus); // it looks for the strip
       // 0.623.0: Edit and Delete for the note zoomed into (on a phone, the
       // only way to them: there are no keys).
       const ha = heading.createDiv({ cls: "stashpad-secure-heading-actions" });
@@ -969,6 +981,7 @@ export class SecureListView {
       // 0.631.0 (A1): the note's attached files, as chips under its text.
       const rowFiles = hd?.files ?? [];
       const strip = rowFiles.length ? renderSecureFileStrip(row, rowFiles, this.stripOpts(session)) : null;
+      hideShownCopies(strip, rowFiles, null);
       row.toggleClass("has-files", !!strip);
       if (node.children.length) {
         const more = row.createDiv({ cls: "stashpad-secure-children" });
@@ -2956,18 +2969,26 @@ export class SecureListView {
     const comp = into ?? this.renderComp;
     if (!comp) return;
     const cached = session.bodies.get(node.id);
+    /** Not listed as attached: the saved copies of the pictures shown in the text. */
+    const hideCopies = (urls: string[]): void => hideShownCopies(el.parentElement?.querySelector<HTMLElement>(":scope > .stashpad-secure-files") ?? null,
+      session.header(node.id)?.files ?? [], new Set(urls));
     const paint = (body: string): void => {
       // Only into this render's screen (a newer render unloaded `comp`; 0.628.0:
       // or the rows were rebuilt, unloading their component).
       if (!el.isConnected || (comp !== this.renderComp && comp !== this.listComp)) return;
       el.empty();
-      void renderWithCovers(this.host.app, body, el, this.host.homePath(folder), comp);
+      // 0.714.0 (RL-19): showing a note downloads no picture (secure-web-pictures.ts).
+      const pictures: WebPicture[] = [], web = this.webPicturesOf(session);
+      const drawn = withoutWeb(() => renderWithCovers(this.host.app, body, el, this.host.homePath(folder), comp,
+        () => { placeWebPictures(el, pictures, (p) => web.draw(node.id, p, el.ownerDocument)); drawMath(el); }), pictures);
+      if (!drawn) el.createDiv({ cls: "stashpad-secure-plain-body", text: body }); // never drawn in a way that could fetch
+      hideCopies(pictures.map((p) => p.url));
     };
     if (cached) { paint(cached.text); return; }
     if (!el.hasChildNodes()) el.setText(this.titleOf(session, node));
     void session.readBody(node.id).then((r) => {
       if (r.ok) paint(r.value);
-      else if (el.isConnected) { el.empty(); el.createSpan({ cls: "stashpad-secure-unreadable", text: "This note couldn't be opened." }); }
+      else if (el.isConnected) { el.empty(); el.createSpan({ cls: "stashpad-secure-unreadable", text: "This note couldn't be opened." }); hideCopies([]); }
     });
   }
 }

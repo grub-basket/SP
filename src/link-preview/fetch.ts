@@ -1,4 +1,4 @@
-import { requestUrl } from "obsidian";
+import { requestUrl, type RequestUrlResponse } from "obsidian";
 import { extractLinkMeta, type LinkMeta } from "./parse-og";
 
 /** Outcome of one fetch. Never throws — a link that fails is a normal,
@@ -47,29 +47,34 @@ export function isFetchableUrl(raw: string): boolean {
   } catch { return false; }
 }
 
-/** Fetch a URL and extract its metadata.
+/** GET `url`, for the kinds of thing in `accept`. Throws when there's no answer in
+ *  time; an answer like 404 is returned.
  *
  *  `requestUrl` rather than `fetch` deliberately: it bypasses CORS on BOTH
  *  desktop and mobile, and on iOS plain fetch runs from a
  *  `capacitor://localhost` origin that most hosts reject. This is the reason
- *  the whole feature can live in the plugin instead of a server. */
+ *  the whole feature can live in the plugin instead of a server.
+ *
+ *  `private`: for something that will be encrypted. On desktop, Obsidian keeps what it
+ *  downloads in a cache on disk, also with `Cache-Control: no-store`. Chromium leaves its
+ *  cache out altogether (reading and writing) for a request with a condition of its own,
+ *  so this one has a condition that's always met. Checked on disk in Obsidian 1.15.1. */
+export async function getFromWeb(url: string, accept: string, opts: { private?: boolean } = {}): Promise<RequestUrlResponse> {
+  const headers = { "User-Agent": UA, "Accept": accept, ...(opts.private ? { "If-Unmodified-Since": "Fri, 31 Dec 2100 00:00:00 GMT" } : {}) };
+  return Promise.race([
+    requestUrl({ url, method: "GET", headers, throw: false }),
+    new Promise<never>((_, reject) =>
+      window.setTimeout(() => reject(new Error(`timed out after ${TIMEOUT_MS / 1000}s`)), TIMEOUT_MS)),
+  ]);
+}
+
+/** Fetch a URL and extract its metadata. */
 export async function fetchLinkMeta(url: string): Promise<FetchResult> {
   if (!isFetchableUrl(url)) return { ok: false, reason: "not an http(s) URL" };
 
   let res: { status: number; text: string; headers: Record<string, string> };
   try {
-    res = await Promise.race([
-      requestUrl({
-        url,
-        method: "GET",
-        headers: { "User-Agent": UA, "Accept": "text/html,application/xhtml+xml" },
-        // We handle non-2xx ourselves — the default throws, which would turn a
-        // recordable 404 into an exception the caller has to unpick.
-        throw: false,
-      }),
-      new Promise<never>((_, reject) =>
-        window.setTimeout(() => reject(new Error(`timed out after ${TIMEOUT_MS / 1000}s`)), TIMEOUT_MS)),
-    ]);
+    res = await getFromWeb(url, "text/html,application/xhtml+xml");
   } catch (e) {
     return { ok: false, reason: (e as Error).message || "request failed" };
   }

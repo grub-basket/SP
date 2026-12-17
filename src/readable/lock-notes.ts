@@ -5,7 +5,7 @@ import { readId, sameId } from "../id-service";
 import { inLockBatch, type LockBatch } from "../lock-batch";
 import { OrderStore } from "../order-store";
 import { ROOT_ID, type StashpadId } from "../types";
-import { canRedo, undoLock, type PutAway } from "../undo-lock";
+import { canRedo, followsIds, undoLock, type PutAway } from "../undo-lock";
 import { UndoRefused } from "../undo-stack";
 import { homeOf } from "./rules";
 
@@ -65,6 +65,7 @@ async function lockEach(plugin: StashpadPlugin, refs: readonly NoteRef[], batch:
     plugin.refreshOpenViewsForFolder(dir);
     plugin.getUndoStack(dir).push({
       label: `Lock ${items.length === 1 ? "a note" : `${items.length} notes`}`,
+      ...followsIds(plugin, items),
       undo: () => undoLock(plugin, dir, items, () => plugin.refreshOpenViewsForFolder(dir)),
       redo: async () => {
         if (!canRedo(items)) return; // 0.712.1

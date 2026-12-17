@@ -59,10 +59,10 @@ export const coveredPath = (app: App) => (path: string): boolean => {
 
 /** MarkdownRenderer for a body that stays live (its embeds load bit by bit, and
  *  draw themselves again when their note changes): covered ones are hidden each
- *  time, before anything is painted. Until `comp` unloads. */
-export async function renderWithCovers(app: App, md: string, el: HTMLElement, sourcePath: string, comp: Component): Promise<void> {
+ *  time, before anything is painted. Until `comp` unloads. `also` is done each time too. */
+export async function renderWithCovers(app: App, md: string, el: HTMLElement, sourcePath: string, comp: Component, also?: () => void): Promise<void> {
   const resolve = linkResolver(app), covered = coveredPath(app);
-  const pass = (): void => { markEmbeds(el, sourcePath, resolve); hideCoveredEmbeds(el, sourcePath, covered); };
+  const pass = (): void => { markEmbeds(el, sourcePath, resolve); hideCoveredEmbeds(el, sourcePath, covered); also?.(); };
   const watch = new MutationObserver(pass);
   watch.observe(el, { childList: true, subtree: true });
   comp.register(() => watch.disconnect());

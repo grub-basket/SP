@@ -153,6 +153,9 @@ export interface StashImportOptions {
    *  locked (parentIsIn)? Then the note under it keeps it as its parent. Asked when it
    *  isn't right in the folder; not when the caller says where the top notes go. */
   parentHere?: (id: string) => Promise<boolean>;
+  /** 0.713.0 (unlock): the note `was`, which a top note of the bundle names as its
+   *  parent, has the id `now`. A note with the id `was` is another one. */
+  parentNow?: { was: string; now: string };
   /** 0.648.0 (continuous review, round 1): OUT-param. Every file this import
    *  creates (attachments, their companions, notes, note companions) is
    *  pushed here the moment it lands, so a caller whose import must be all or
@@ -932,7 +935,8 @@ async function importFromFileMapImpl(
     // 0.648.0 (review round 1): readId here too, so a `parent:` that YAML
     // turned into a number still finds its parent INSIDE the bundle (idRemap
     // keys are strings); it used to miss it and land at the top.
-    const oldParent = readId(p.fm.parent);
+    const named = readId(p.fm.parent);
+    const oldParent = named && named === opts.parentNow?.was && !idRemap.has(named) ? opts.parentNow.now : named; // 0.713.0
     let newParent: string | null = oldParent;
     if (!oldParent || oldParent === ROOT_ID) {
       // Top-level in the source → a bundle root. Honor reparentRootsTo (cross-

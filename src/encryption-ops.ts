@@ -7,7 +7,7 @@ import { encryptWithKey, decryptWithKey, isEncryptedStash } from "./stash-crypto
 import { inNoteTree, ROOT_ID, type StashpadId } from "./types";
 import { dirOf, nestedStashpadOf, notesElsewhere, reachIn, rightIn, withoutShadowed, type ElsewhereKind, type StashpadNotes } from "./stashpad-notes";
 import { inSecureFolder } from "./secure-write-guard";
-import { readId } from "./id-service";
+import { newId, readId } from "./id-service";
 import { heldBackParents, splitRejoin, pickRejoinTarget, rejoinWouldCycle, sameInstant, type NoteLink, type RejoinPair, type RejoinCandidate } from "./locked-rejoin";
 import { OWN_BUNDLE_CAPS, unzipCapsProblem, unzipFiles, zipFiles } from "./zip";
 import { safeFileName } from "./safe-filename";
@@ -45,6 +45,14 @@ export interface LockedMeta {
    *  own version histories belong to a locked note (history-sweep.ts). Ids say
    *  nothing about the notes, so hidden titles don't leave them out. */
   ids?: string[];
+  /** 0.713.0: this lock's own random mark, and the marks of the locked files that
+   *  hung off its notes then. When its notes come back under new ids those files go
+   *  along, and not another note's (locked-along.ts, lockedFollow). */
+  mark?: string;
+  under?: string[];
+  /** 0.713.0: the parent the note inside still names, when `parentId` was changed
+   *  since because that parent came back under a new id. */
+  parentWas?: string;
 }
 
 /** 0.306.0: the subset of a locked note's frontmatter that is safe (per the
@@ -60,10 +68,15 @@ export interface LockedItemState {
   due?: string;
   completed?: boolean;
 }
-function sidecarPath(blobPath: string): string { return blobPath.replace(/\.(stashenc|stashpack)$/, `.${STASHMETA_EXT}`); }
+export function sidecarPath(blobPath: string): string { return blobPath.replace(/\.(stashenc|stashpack)$/, `.${STASHMETA_EXT}`); }
 export async function readLockedMeta(app: App, blobPath: string): Promise<LockedMeta | null> {
   try { return JSON.parse(await app.vault.adapter.read(sidecarPath(blobPath))) as LockedMeta; }
   catch { return null; }
+}
+/** 0.713.0: StashImportOptions.parentNow, from the sidecar of a put-away note. */
+function parentNow(m: { parentId: string | null; parentWas?: string } | null): { parentNow?: { was: string; now: string } } {
+  const was = readId(m?.parentWas), now = readId(m?.parentId);
+  return was && now && was !== now ? { parentNow: { was, now } } : {};
 }
 
 type PutHistory = (folder: string, id: string, raw: string) => Promise<string | null>;
@@ -748,7 +761,7 @@ export async function lockSubtree(
   hideTitle = false, blobFolder?: string, companionExts: string[] = [],
   /** 0.636.0: write a split locked subtree (one sealed file per note,
    *  locked-group.ts) instead of one `.stashenc` bundle. */
-  lockOpts: { split?: boolean; history?: LockHistory; /** See collectForBundle. */ leaveElsewhere?: boolean; /** The action's, when it takes several notes. */ reader?: FolderReader } = {},
+  lockOpts: { split?: boolean; history?: LockHistory; /** See collectForBundle. */ leaveElsewhere?: boolean; /** The action's, when it takes several notes. */ reader?: FolderReader; /** 0.713.0: see LockedMeta.under. */ marksUnder?: (ids: ReadonlySet<string>) => Promise<string[]> } = {},
 ): Promise<LockResult> {
   const sub = await collectForBundle(app, folder, rootId, lockOpts.reader, lockOpts.leaveElsewhere);
   if (!sub) throw new Error("Couldn't find that note to lock.");
@@ -758,7 +771,7 @@ export async function lockSubtree(
 }
 async function lockCollected(
   app: App, folder: string, rootId: StashpadId, dek: Uint8Array, prevSibling: StashpadId | null, hideTitle: boolean,
-  blobFolder: string | undefined, companionExts: string[], lockOpts: { split?: boolean },
+  blobFolder: string | undefined, companionExts: string[], lockOpts: { split?: boolean; marksUnder?: (ids: ReadonlySet<string>) => Promise<string[]> },
   sub: NonNullable<Awaited<ReturnType<typeof collectSubtree>>>, historyByPath: ReadonlyMap<string, string>,
 ): Promise<Omit<LockResult, "left">> {
   const { rootNote, descendants, parentId } = sub;
@@ -841,11 +854,12 @@ async function lockCollected(
     }
     if (surfaced.length) { items = surfaced; bundlePinned = surfaced.some((i) => i.pinned) || undefined; }
   }
+  const under = await lockOpts.marksUnder?.(new Set(all.map((n) => String(n.id)))).catch((e: unknown) => { console.warn("[Stashpad] lock: the locked files under it weren't read", e); return []; }) ?? [];
   const meta: LockedMeta = {
     // Empty title when hiding — the real title lives ONLY inside the encrypted
     // blob. Placement uses parentId/rootId/prevSibling, so "" doesn't break it.
     v: items ? 2 : 1, parentId, title: hideTitle ? "" : titleFromFile(rootNote.file), count: all.length,
-    created: rootNote.created, rootId, prevSibling, ids: all.map((n) => String(n.id)),
+    created: rootNote.created, rootId, prevSibling, ids: all.map((n) => String(n.id)), mark: newId(16), ...(under.length ? { under } : {}),
     ...(items ? { items, bundlePinned } : {}),
   };
   try { await app.vault.adapter.write(sidecarPath(blobPath), JSON.stringify(meta)); }
@@ -942,8 +956,10 @@ export async function unlockBundle(
   // anything short of a clean import removes exactly the files it created
   // (they're all still in the locked copy) and refuses, changing nothing.
   const created: string[] = [];
+  const followed = parentNow(await readLockedMeta(app, blobPath));
   try {
     summary = await importFromFileMap(app, toImport, folder, existingIds, {
+      ...followed,
       dedupeExisting: true, isStashpadFolder, importDate, createdPaths: created,
       ...(opts.reparentRootsTo ? { reparentRootsTo: opts.reparentRootsTo } : {}),
       ...(opts.noReuse ? { noReuse: opts.noReuse } : {}),
@@ -1414,6 +1430,8 @@ export interface DeletedMeta {
   rootId: string; deletedAt: string;
   /** 0.653.48: as LockedMeta.ids. */
   ids?: string[];
+  /** 0.713.0: as LockedMeta.parentWas. */
+  parentWas?: string;
   /** Per-folder trash keys: the FOLDER key id this blob was encrypted under
    *  (plaintext — just an identifier, safe to expose). Absent ⇒ encrypted under the
    *  vault DEK (legacy / vault-keyed folders). Restore resolves the right key by this
@@ -1605,7 +1623,7 @@ export async function restoreDeleted(
   const created: string[] = [];
   let summary: Awaited<ReturnType<typeof importFromFileMap>>;
   try {
-    summary = await importFromFileMap(app, entries, dest, existingIds, { dedupeExisting: true, isStashpadFolder, createdPaths: created, ...(noReuse ? { noReuse } : {}), ...(putHistory ? { putHistory } : {}), ...(parentHere ? { parentHere } : {}) });
+    summary = await importFromFileMap(app, entries, dest, existingIds, { ...parentNow(meta), dedupeExisting: true, isStashpadFolder, createdPaths: created,...(noReuse ? { noReuse } : {}), ...(putHistory ? { putHistory } : {}), ...(parentHere ? { parentHere } : {}) });
     assertCompleteImport(summary, entries);
   } catch (e) {
     throw withLeftovers(e, await removeCreated(app, created));
@@ -1686,7 +1704,7 @@ export async function deletePlaintextSubtree(
     originalFolder: cleanedFolder,
     parentId,
     title: titleFromFile(rootNote.file), count: allNodes.length,
-    created: rootNote.created, rootId, deletedAt,
+    created: rootNote.created, rootId, deletedAt, ids: allNodes.map((n) => String(n.id)),
     encrypted: false,
   };
   try { await app.vault.adapter.write(sidecarPath(blobPath), JSON.stringify(meta)); }
@@ -1732,7 +1750,7 @@ export async function restorePlaintextDeleted(
   const created: string[] = [];
   let summary: Awaited<ReturnType<typeof importStashZip>>;
   try {
-    summary = await importStashZip(app, zip, dest, existingIds, { dedupeExisting: true, isStashpadFolder, ownBundle: true, createdPaths: created, ...(reparentRootsTo ? { reparentRootsTo } : {}), ...(noReuse ? { noReuse } : {}), ...(parentHere ? { parentHere } : {}) });
+    summary = await importStashZip(app, zip, dest, existingIds, { ...parentNow(meta), dedupeExisting: true, isStashpadFolder, ownBundle: true, createdPaths: created, ...(reparentRootsTo ? { reparentRootsTo } : {}), ...(noReuse ? { noReuse } : {}), ...(parentHere ? { parentHere } : {}) });
   } catch (e) {
     throw withLeftovers(e, await removeCreated(app, created), "trash item");
   }

@@ -61,8 +61,9 @@ import { StashpadSuggest } from "./note-picker";
 import { buildStashpadLink } from "./deep-link";
 import { populateLockedMenu } from "./locked-menu";
 import { inLockBatch } from "./lock-batch";
-import { bringBack, canRedo, dropGone, followIds, isGone, sayGone, undoLock, type PutAway } from "./undo-lock";
-import { lockedIds, lockedUnder, offerLockAgain, relockAlong, unlockAlong, alongRunning, finishAlong, undoAlong, refuseIfLocked, refuseIfLockedUnder, wasLocked, type AlongVerb, type TakenAlong } from "./locked-along";
+import { bringBack, canRedo, dropGone, followIds, followsIds, isGone, sayGone, undoLock, type PutAway } from "./undo-lock";
+import { followList, followSet, followTexts, idsIn } from "./undo-follow";
+import { alongGoBy, lockedIds, lockedUnder, offerLockAgain, relockAlong, unlockAlong, alongRunning, finishAlong, undoAlong, refuseIfLocked, refuseIfLockedUnder, wasLocked, type AlongVerb, type TakenAlong } from "./locked-along";
 import { StashpadCommandPalette } from "./command-palette";
 import { setActiveView, clearActiveView } from "./active-view";
 import { FloatingCaptureWindow } from "./floating-capture";
@@ -3192,6 +3193,25 @@ export class StashpadView extends ItemView {
     this.plugin.getUndoStack(folder).push(action);
   }
 
+  /** "Unlock note" on the undo list: the Undo locks it again (into a new file, which
+   *  the next Redo opens), the Redo is the Undo of a lock: one that stays locked isn't
+   *  done, and the next Undo goes by the id the note comes back with. */
+  private pushUnlockUndo(folder: string, rootId: StashpadId, prevSibling: StashpadId | null): void {
+    const items: PutAway[] = [{ rootId, blob: null, prevSibling }];
+    this.pushUndo(folder, {
+      label: "Unlock note",
+      ...followsIds(this.plugin, items),
+      undo: async () => {
+        if (!canRedo(items, true)) return; // unlocked by hand after the last Undo
+        const it = items[0], rr = await this.plugin.lockNoteSubtree(folder, it.rootId, it.prevSibling ?? null, { silent: true, leaveElsewhere: true });
+        this.render();
+        if (!rr) throw new UndoRefused("It couldn't be locked again.");
+        it.blob = rr.blobPath;
+      },
+      redo: () => undoLock(this.plugin, folder, items, () => this.render()),
+    });
+  }
+
   /** Run one Undo / Redo step of an entry this tab pushed for `folder`. When
    *  the tab still shows `folder`, as it always did. Otherwise against a tree
    *  built for `folder` just now, with this tab's drawing and input held and
@@ -4912,10 +4932,8 @@ export class StashpadView extends ItemView {
       // whose left-neighbor was B) — so we iterate until every placeholder whose
       // anchor is already placed gets inserted. Without this, the 2nd lock's
       // anchor wouldn't resolve and the placeholder floated to the top.
-      const idxOfNote = new Map<StashpadId, number>(this.currentChildren.map((n, i) => [n.id, i]));
-      const lockByRoot = new Map<StashpadId, Lk>();
-      for (const { lk } of lockItems) if (lk.rootId) lockByRoot.set(lk.rootId, lk);
-      const seq: StashpadId[] = this.currentChildren.map((n) => n.id);
+      // 0.713.1: by what it is, not by its id alone: a note here can have a locked one's.
+      const seq: { id: StashpadId; ni?: number; lk?: Lk }[] = this.currentChildren.map((n, ni) => ({ id: n.id, ni }));
       // Newest-first so multiple placeholders sharing one anchor end up oldest-
       // closest-to-anchor after repeated insert-at(anchor+1).
       const pending = lockItems.map(({ lk }) => lk).filter((lk) => lk.rootId)
@@ -4928,17 +4946,16 @@ export class StashpadView extends ItemView {
           const prev = lk.prevSibling ?? null;
           let at: number;
           if (prev == null) at = 0;                       // genuinely first → top
-          else { const p = seq.indexOf(prev); if (p < 0) continue; at = p + 1; }
-          seq.splice(at, 0, lk.rootId!);
+          else { const p = seq.findIndex((s) => s.id === prev); if (p < 0) continue; at = p + 1; }
+          seq.splice(at, 0, { id: lk.rootId!, lk });
           pending.splice(i, 1); i--; progress = true;
         }
       }
       // Anchor pointed at something no longer present → trail at the end.
-      for (const lk of pending) seq.push(lk.rootId!);
-      for (const id of seq) {
-        const ni = idxOfNote.get(id);
+      for (const lk of pending) seq.push({ id: lk.rootId!, lk });
+      for (const { ni, lk } of seq) {
         if (ni !== undefined) this.renderNote(list, this.currentChildren[ni], ni);
-        else { const lk = lockByRoot.get(id); if (lk) this.renderLockedPlaceholder(list, lk); }
+        else if (lk) this.renderLockedPlaceholder(list, lk);
       }
       // 0.659.7: one known only by its file has no id to place it by. It wasn't drawn at all.
       for (const { lk } of lockItems) if (!lk.rootId) this.renderLockedPlaceholder(list, lk);
@@ -5035,23 +5052,7 @@ export class StashpadView extends ItemView {
           this.pendingCursorId = rootId;
         }
         this.render();
-        // Undo = re-lock the just-decrypted subtree; redo = unlock again. A
-        // re-lock mints a new blob path, so track it for the next redo.
-        if (rootId) {
-          const undoFolder = this.noteFolder;
-          let curBlob = lk.blob;
-          let curRoot: StashpadId = rootId;
-          this.pushUndo(undoFolder, {
-            label: "Unlock note",
-            undo: async () => { const rr = await this.plugin.lockNoteSubtree(undoFolder, curRoot, prevSibling, { silent: true, leaveElsewhere: true }); this.render(); if (!rr) throw new UndoRefused("It couldn't be locked again."); curBlob = rr.blobPath; },
-            // 0.642.0: a redo can rename the root again (another note took its
-            // id meanwhile): the next undo follows it.
-            redo: async () => {
-              try { const rr = await this.plugin.unlockBundleAtResult(curBlob, { silent: true }); if (rr.ok) curRoot = (rr.idRemap[curRoot] ?? curRoot) as StashpadId; } catch { /* leave */ }
-              this.render();
-            },
-          });
-        }
+        if (rootId) this.pushUnlockUndo(this.noteFolder, rootId, prevSibling);
       }
     };
     unlockBtn.onclick = doUnlock;
@@ -16019,6 +16020,7 @@ export class StashpadView extends ItemView {
       const folder = this.noteFolder;
       this.pushUndo(folder, {
         label: `Lock ${locked} stash${locked === 1 ? "" : "es"}`,
+        ...followsIds(this.plugin, lockedItems),
         undo: () => undoLock(this.plugin, folder, lockedItems, () => this.render()),
         redo: async () => {
           if (!canRedo(lockedItems)) return; // 0.712.1
@@ -16182,7 +16184,8 @@ export class StashpadView extends ItemView {
     const name = dest.split("/").pop() || dest;
     this.plugin.notifications.show({ message: `Archived ${n} note${n === 1 ? "" : "s"} → “${name}”. Undo to bring ${n === 1 ? "it" : "them"} back.`, kind: "success", category: "system", folder: src, actions: [{ label: "All archived", onClick: () => void openAggregateView(this.plugin, "archived") }] });
     this.pushUndo(src, {
-      label: `Archive (${n})`,
+      label: `Archive (${n})`, folders: [dest],
+      ...followsIds(this.plugin, items, alongGoBy(along, around)),
       undo: () => undoAlong(along, async () => {
         // Restore the blobs back to the SOURCE folder (not the archive folder).
         // 0.140.2: one that failed (key prompt declined, error) stays in `items`
@@ -16235,7 +16238,7 @@ export class StashpadView extends ItemView {
     const nm = cleanDest.split("/").pop() || cleanDest;
     this.plugin.notifications.show({ message: `Moved ${moves.length} note${moves.length === 1 ? "" : "s"} → plaintext archive “${nm}” (de-indexed, not encrypted). Undo to bring ${moves.length === 1 ? "it" : "them"} back.`, kind: "success", category: "system", folder: src, actions: [{ label: "All archived", onClick: () => void openAggregateView(this.plugin, "archived") }] });
     this.pushUndo(src, {
-      label: `Archive (plaintext, ${roots0.length})`,
+      label: `Archive (plaintext, ${roots0.length})`, folders: [cleanDest],
       undo: async () => { await refuseIfLocked(this.plugin, cleanDest, seen0, "undone"); await refuseIfLocked(this.plugin, src, around, "undone"); for (const m of moves) { const fl = this.app.vault.getAbstractFileByPath(m.to); if (fl instanceof TFile) { try { await this.app.fileManager.renameFile(fl, m.from); } catch (e) { console.warn("[Stashpad] plaintext archive undo failed", m.to, e); } } } this.tree.rebuild(src); this.render(); await offerLockAgain(this.plugin, along, src, src); },
       // 0.140.9: re-apply the archive move on redo. Without a redo the entry
       // was undo-only — Cmd+Shift+Z would "succeed" without re-archiving, then
@@ -16331,6 +16334,7 @@ export class StashpadView extends ItemView {
     this.plugin.notifications.show({ message: `Securely deleted ${this.deletedCountPhrase(items.length, noteTotal)} → encrypted trash. Undo to bring ${noteTotal === 1 ? "it" : "them"} back.`, kind: "success", category: "system", folder, actions: [{ label: "Open Trash", onClick: () => this.plugin.openEncryptedTrash() }] });
     this.pushUndo(folder, {
       label: `Secure delete (${noteTotal})`,
+      ...followsIds(this.plugin, items, alongGoBy(along, around)),
       undo: () => undoAlong(along, async () => {
         gone.push(...await dropGone(this.app, items)); // 0.711.3
         await refuseIfLocked(this.plugin, folder, aroundThem(), "undone"); // 0.686.5
@@ -16415,6 +16419,7 @@ export class StashpadView extends ItemView {
     // Which bundle each deleted root is in (a root whose bundle wasn't
     // written was never deleted, so an Undo has nothing of it to put back).
     const blobOf = new Map<StashpadId, string>();
+    const inTrash = (): PutAway[] => [...blobOf].map(([id, blob]) => ({ rootId: id, blob }));
     for (const id of rootIds) { const b = await this.plugin.plaintextDeleteSubtree(folder, id, reader); if (b) { blobOf.set(id, b); blobs.push(b); noteTotal += subtreeSize.get(id) ?? 1; await this.log.append({ type: "delete", id, payload: { to: "trash", bundle: b } }); } }
     if (blobs.length === 0) { this.render(); return; } // 0.710.0: the rows above come back
 
@@ -16422,6 +16427,14 @@ export class StashpadView extends ItemView {
     this.plugin.notifications.show({ message: `Deleted ${this.deletedCountPhrase(blobs.length, noteTotal)} → Trash. Undo to bring ${noteTotal === 1 ? "it" : "them"} back.`, kind: "success", category: "system", folder, actions: [{ label: "Open Trash", onClick: () => this.plugin.openEncryptedTrash() }] });
     this.pushUndo(folder, {
       label: `Delete (${noteTotal})`,
+      ids: () => [...blobOf.keys(), ...restored, ...around],
+      away: () => followsIds(this.plugin, inTrash()).away(),
+      follow: async (renames) => {
+        // 0.713.6: what an Undo that did part of it put back already: can't be told.
+        if (restored.some((id) => renames.has(id)) || was.some((w) => renames.has(w.id))) throw new Error("a note that is back can be either");
+        await followsIds(this.plugin, inTrash()).follow(renames);
+        followSet(around, renames);
+      },
       undo: async () => {
         await refuseIfLocked(this.plugin, folder, around, "undone"); // 0.686.5
         // A bundle restored from the Trash view meanwhile is gone: nothing to do.
@@ -16769,7 +16782,7 @@ export class StashpadView extends ItemView {
     }
     let back: KeptCopy | null = null; // where the undo put the text
     this.pushUndo(sentFrom(), {
-      label: `${verb} to "${where}"`,
+      label: `${verb} to "${where}"`, folders: target.folder ? [target.folder] : undefined,
       // Undo/redo re-slug too, or the filename keeps describing the reverted
       // first line. Then record the file's new path for the next step:
       // fileManager.renameFile updates the TFile's path in place (verified
@@ -17418,6 +17431,7 @@ export class StashpadView extends ItemView {
     const outdentFolder = this.noteFolder;
     this.pushUndo(outdentFolder, {
       label: `Outdent (${moved.length})`,
+      ids: () => idsIn(priorParents, "id", "oldParent", "newParent"),
       undo: async () => {
         this.refuseIfParentLoop(priorParents.map((p) => ({ id: p.id, to: p.oldParent })));
         for (const p of priorParents) {
@@ -17553,6 +17567,7 @@ export class StashpadView extends ItemView {
         };
         this.pushUndo(undoFolder, {
           label: priors.length === 1 ? "Color change" : `Color change (${priors.length})`,
+          ids: () => idsIn(priors, "id"),
           undo: () => applyColors(priors.map((p) => ({ id: p.id, path: p.path, col: p.was }))),
           redo: () => applyColors(priors.map((p) => ({ id: p.id, path: p.path, col: newColor }))),
         });
@@ -17995,7 +18010,7 @@ export class StashpadView extends ItemView {
     };
     let lockedBase = this.plugin.lockedRootsNow(); // 0.686.3: those there already don't count
     this.pushUndo(sourceFolder, {
-      label: `Cross-Stashpad move (${plan.length})`,
+      label: `Cross-Stashpad move (${plan.length})`, folders: [targetDir],
       undo: async () => {
         intoSecure(plan.map((p) => p.oldPath));
         await refuseIdClash(sourceFolder, "undone");
@@ -20236,7 +20251,7 @@ export class StashpadView extends ItemView {
       // with a rebuild + render of THIS folder and a refresh of the source folder.
       const refreshBoth = () => { showHere(); this.plugin.refreshOpenViewsForFolder(srcFolder); };
       this.pushUndo(folder, {
-        label: `${mode === "cut" ? "Move" : "Paste"} ${n} note${n === 1 ? "" : "s"} from ${srcLabel}`,
+        label: `${mode === "cut" ? "Move" : "Paste"} ${n} note${n === 1 ? "" : "s"} from ${srcLabel}`, folders: [srcFolder],
         undo: async () => { await result.undo(); refreshBoth(); await offerLockAgain(this.plugin, along, srcFolder, folder); },
         redo: async () => { await result.redo(); refreshBoth(); await offerLockAgain(this.plugin, along, folder, folder, result.idRemap); },
       });
@@ -20379,7 +20394,7 @@ export class StashpadView extends ItemView {
       // 0.663.2 (L54): on this folder's list, as a paste into the list is, so
       // Undo here undoes it and not whatever came before.
       this.pushUndo(here, {
-        label: `Cut ${rootIds.length} note${rootIds.length === 1 ? "" : "s"} into composer (from ${srcFolder.split("/").pop()})`,
+        label: `Cut ${rootIds.length} note${rootIds.length === 1 ? "" : "s"} into composer (from ${srcFolder.split("/").pop()})`, folders: [srcFolder],
         undo: async () => { await refuseIfLocked(this.plugin, srcFolder, this.idsAndParents(cutNotes), "undone"); await this.plugin.restoreCutSnapshot(snap); this.plugin.refreshOpenViewsForFolder(srcFolder); },
         redo: async () => {
           const d = await this.plugin.cutSubtreeChangedSince(srcFolder, rootIds, cutNotes);
@@ -22232,6 +22247,7 @@ export class StashpadView extends ItemView {
     });
     this.pushUndo(folder, {
       label: anyUnpinned ? `Pin to ${edge} (${changed.length})` : `Unpin from ${edge} (${changed.length})`,
+      ids: () => idsIn(prior, "id"),
       undo: async () => {
         for (const p of prior) {
           const f = this.fileForNote(p.id, p.path); // 0.665.2: by id, and only what's still as this left it
@@ -22379,6 +22395,7 @@ export class StashpadView extends ItemView {
     const paths = (): Set<string> => new Set(priorStates.flatMap((x) => this.fileForNote(x.id, x.path)?.path ?? []));
     this.pushUndo(folder, {
       label: `${newState ? "Mark complete" : "Unmark complete"} (${targets.length})`,
+      ids: () => changedIds,
       undo: async () => {
         const reverted: StashpadId[] = [];
         let keptLater = 0;
@@ -22629,6 +22646,7 @@ export class StashpadView extends ItemView {
     }
     const folder = this.noteFolder;
     this.pushUndo(folder, {
+      ids: () => idsIn(prior, "id"),
       label: iso === undefined ? `Assign / tag (${prior.length})` : iso === null ? `Clear due date (${prior.length})` : `Set due date (${prior.length})`,
       undo: async () => {
         let keptLater = 0;
@@ -22831,6 +22849,7 @@ export class StashpadView extends ItemView {
     };
     this.pushUndo(folder, {
       label: `${makeTask ? "Mark task" : "Unmark task"} (${prior.length})`,
+      ids: () => idsIn(prior, "id"),
       undo: async () => {
         let kept = 0;
         await each((m, p) => {
@@ -22901,6 +22920,7 @@ export class StashpadView extends ItemView {
     const planDone = plan as CompletionPlan | null;
     this.pushUndo(folder, {
       label: was ? "Mark incomplete" : "Mark complete",
+      ids: () => [node.id],
       undo: async () => {
         // 0.653.10 (review (o) M5): by id — a slug rename since mustn't make the undo a no-op.
         const f = this.fileForNote(node.id, path);
@@ -23384,6 +23404,7 @@ export class StashpadView extends ItemView {
       label: makeObscured
         ? (prior.length === 1 ? "Obscure note" : `Obscure ${prior.length} notes`)
         : (prior.length === 1 ? "Unobscure note" : `Unobscure ${prior.length} notes`),
+      ids: () => idsIn(prior, "id"),
       undo: () => apply(prior),
       redo: () => apply(prior.map((r) => ({ ...r, was: makeObscured ? true : undefined }))),
     });
@@ -23661,6 +23682,7 @@ export class StashpadView extends ItemView {
     // Undo: revert each parent change AND restore the order snapshots for every affected parent.
     this.pushUndo(folder, {
       label: `Move + reorder (${sourceIds.length})`,
+      ids: () => [targetParentId, ...sourceIds, ...newOrder, ...priorParents.flatMap((p) => [p.id, p.oldParent ?? ROOT_ID]), ...Object.entries(orderSnapshot).flat(2)],
       undo: async () => {
         this.refuseIfParentLoop(priorParents.map((p) => ({ id: p.id, to: p.oldParent })));
         for (const p of priorParents) {
@@ -23844,6 +23866,7 @@ export class StashpadView extends ItemView {
 
     this.pushUndo(folder, {
       label: `Reorder (drag, ${validSources.length})`,
+      ids: () => [parentId, ...prev, ...newOrder],
       undo: async () => {
         if (prev.length === 0) {
           this.order.clearOrder(folder, parentId);   // 0.653.3: marked, so the write removes it from disk
@@ -23953,6 +23976,7 @@ export class StashpadView extends ItemView {
     // Undo support.
     this.pushUndo(folder, {
       label: `Reorder (${dir})`,
+      ids: () => [parentId, ...prev, ...newOrder],
       undo: async () => {
         if (prev.length === 0) {
           this.order.clearOrder(folder, parentId);   // 0.653.3: marked, so the write removes it from disk
@@ -24282,10 +24306,12 @@ export class StashpadView extends ItemView {
           affectedIds: targets.map((t) => t.id),
           affectedAuthorIds: deletedAuthorIds,
           folder: this.noteFolder,
-          actions: [{ label: "Undo delete", onClick: () => { void mayRestore().then(() => { handledOutOfBand = true; return doRestore(); }, () => { /* said why; the Undo list still has it */ }); } }],
+          actions: [{ label: "Undo delete", onClick: () => { const why = this.plugin.getUndoStack(folder).stoppedWhy(entry); if (why) { notify(why); return; } void mayRestore().then(() => { handledOutOfBand = true; return doRestore(); }, () => { /* said why; the Undo list still has it */ }); } }],
         });
-        this.pushUndo(folder, {
+        const entry: UndoAction = {
           label: `Delete ${targets.length} note${targets.length === 1 ? "" : "s"}`,
+          ids: () => [...this.idsOfSnapshot(snap.notes), ...around], away: () => (restored ? [] : this.idsOfSnapshot(snap.notes)),
+          follow: (renames) => { followTexts(snap.notes, renames); followList(undoFocusIds, renames); followSet(around, renames); },
           undo: async () => { if (handledOutOfBand) return; await mayRestore(); await doRestore(); },
           redo: async () => {
             if (handledOutOfBand) return;
@@ -24304,7 +24330,8 @@ export class StashpadView extends ItemView {
             restored = false;
             await this.trashNotesAndAttachments(snap);
           },
-        });
+        };
+        this.pushUndo(folder, entry);
         this.focusView();
     };
 
@@ -24802,6 +24829,7 @@ export class StashpadView extends ItemView {
     const folder = this.noteFolder;
     this.pushUndo(folder, {
       label: "Edit note",
+      ids: () => this.idsAndParents([{ id: target.id, text: newContent }, { id: target.id, text: replaced }]),
       // 0.211.4: same stale-path class as H6. A save can trigger an auto-reslug, so
       // by the time undo runs the note may sit at neither finalPath nor originalPath;
       // a path-only lookup then silently no-ops while the undo stack advances, and
@@ -25581,6 +25609,7 @@ export class StashpadView extends ItemView {
         let created = fullContent;
         this.pushUndo(folder, {
           label: remote ? "Send note" : "Create note",
+          ids: () => [id, parentId],
           undo: async () => {
             // 0.657.0 (review lows L29, L178): not over an edit made since, or
             // with a note put under it since (the undo step runs on the
@@ -28415,7 +28444,7 @@ export class StashpadView extends ItemView {
       }
       const folder = this.noteFolder;
       const label = `Delete "${this.shownTitle(node)}"`;
-      const undoFocusId = node.id;
+      const undoFocusIds = [node.id];
       const attSuffix = attsRemoved > 0
         ? ` with ${attsRemoved} attachment${attsRemoved === 1 ? "" : "s"}`
         : "";
@@ -28431,7 +28460,7 @@ export class StashpadView extends ItemView {
       const doRestore = async () => {
         if (restored) return; restored = true;
         this.pick.none();
-        await this.restoreSnapshots(snap, [undoFocusId]);
+        await this.restoreSnapshots(snap, undoFocusIds.slice());
       };
       this.plugin.notifications.show({
         message: `Deleted "${this.shownTitle(node)}"${attSuffix}`,
@@ -28441,10 +28470,12 @@ export class StashpadView extends ItemView {
         affectedIds: [node.id],
         affectedAuthorIds: deletedAuthorIds,
         folder: this.noteFolder,
-        actions: [{ label: "Undo delete", onClick: () => { void mayRestore().then(() => { handledOutOfBand = true; return doRestore(); }, () => { /* said why; the Undo list still has it */ }); } }],
+        actions: [{ label: "Undo delete", onClick: () => { const why = this.plugin.getUndoStack(folder).stoppedWhy(entry); if (why) { notify(why); return; } void mayRestore().then(() => { handledOutOfBand = true; return doRestore(); }, () => { /* said why; the Undo list still has it */ }); } }],
       });
-      this.pushUndo(folder, {
+      const entry: UndoAction = {
         label,
+        ids: () => [...this.idsOfSnapshot(snap.notes), ...around], away: () => (restored ? [] : this.idsOfSnapshot(snap.notes)),
+        follow: (renames) => { followTexts(snap.notes, renames); followList(undoFocusIds, renames); followSet(around, renames); },
         undo: async () => { if (handledOutOfBand) return; await mayRestore(); await doRestore(); },
         redo: async () => {
           if (handledOutOfBand) return;
@@ -28456,7 +28487,8 @@ export class StashpadView extends ItemView {
           restored = false;
           await this.trashNotesAndAttachments(snap);
         },
-      });
+      };
+      this.pushUndo(folder, entry);
     };
 
     // Two independent gates (each backed by its own setting):
@@ -28836,6 +28868,7 @@ export class StashpadView extends ItemView {
       const movedId = node.id;
       this.pushUndo(folder, {
         label: "Move note",
+        ids: () => [movedId, oldParent ?? ROOT_ID, newParent ?? ROOT_ID],
         undo: async () => {
           const f = this.fileForNote(movedId, filePath);
           if (!f) return;

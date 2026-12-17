@@ -82,3 +82,6 @@ export const arrayBufferToBase64 = (b: ArrayBuffer): string => Buffer.from(b).to
 export const loadPdfJs = async (): Promise<never> => { throw new Error("no pdf.js in tests"); };
 export const resolveSubpath = (): null => null;
 export const sanitizeHTMLToDom = (): null => null;
+export const loadMathJax = async (): Promise<void> => {};
+export const finishRenderMath = async (): Promise<void> => {};
+export const renderMath = (): null => null;
