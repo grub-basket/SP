@@ -24,22 +24,33 @@ export interface BackupHost {
 export class BackupSchedule {
   private timer: number | null = null;
   private last = -Infinity;
+  private making: Promise<void> | null = null;
   constructor(private host: BackupHost, private first = 90_000, private gap = 15 * 60_000) {}
 
   changed(): void {
     if (this.timer !== null) return;
     this.timer = this.host.later(() => { this.timer = null; void this.run(); }, Math.max(this.first, this.last + this.gap - this.host.now()));
   }
-  /** Closing: the one that's still waiting, now. `hidden`: the app only went to
+  /** One is due later, or being made. */
+  get waiting(): boolean { return this.timer !== null || this.making !== null; }
+  /** One is being made right now. */
+  get busy(): boolean { return this.making !== null; }
+
+  /** Closing: the one that's still waiting, now (or the one being made). `hidden`: the app only went to
    *  the background (a phone may end it there), so not sooner than the gap. */
   async flush(hidden = false): Promise<void> {
+    if (!hidden) await this.making;
     if (this.timer === null || (hidden && this.host.now() < this.last + this.gap)) return;
     this.stop();
     await this.run();
   }
   stop(): void { if (this.timer !== null) { this.host.cancel(this.timer); this.timer = null; } }
 
-  private async run(): Promise<void> {
+  private run(): Promise<void> {
+    const run: Promise<void> = Promise.all([this.making, this.make()]).then(() => { if (this.making === run) this.making = null; });
+    return this.making = run;
+  }
+  private async make(): Promise<void> {
     try { if (await this.host.backUp()) this.last = this.host.now(); }
     catch (e) { console.warn("[Stashpad] couldn't back up the settings", e); }
   }
@@ -70,14 +81,19 @@ export class SettingsBackupStore {
   /** A backup, unless nothing worth one changed since the newest. */
   async saveIfChanged(device: string, core: Record<string, unknown>): Promise<boolean> {
     const sig = backupSignature(core);
+    if (await this.isNewest(device, core) || !(await this.save(device, core))) return false;
+    this.newest.set(device, sig);
+    return true;
+  }
+
+  /** The device's newest backup holds these settings. */
+  async isNewest(device: string, core: Record<string, unknown>): Promise<boolean> {
     if (!this.newest.has(device)) {
       const last = (await this.list()).find((d) => d.device === this.dir(device).slice(this.root.length + 1))?.backups[0];
       const was = last ? await this.read(last.path) : null;
-      this.newest.set(device, was ? backupSignature(was) : "");
+      if (!this.newest.has(device)) this.newest.set(device, was ? backupSignature(was) : ""); // not over one made meanwhile
     }
-    if (this.newest.get(device) === sig || !(await this.save(device, core))) return false;
-    this.newest.set(device, sig);
-    return true;
+    return this.newest.get(device) === backupSignature(core);
   }
 
   async save(device: string, core: Record<string, unknown>): Promise<boolean> {

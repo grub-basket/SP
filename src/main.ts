@@ -17,7 +17,7 @@ import { StashpadDetailView, openStashpadDetailView } from "./detail-view";
 import { StashpadView, properCaseFolderPath, DeletedTrashSuggestModal } from "./view";
 import { QuickCaptureModal } from "./quick-capture";
 import { NoteHistoryStore } from "./note-history";
-import { BackupSchedule, SettingsBackupStore } from "./settings-backup";
+import { BackupSchedule, SettingsBackupStore, backupSignature } from "./settings-backup";
 import { SaveRetry } from "./save-retry";
 import { putPlacementBack, takePlacement, type TakenPlace } from "./folder-placement";
 import { stageEntriesToFolder, importStagedFolder, writeXvFolderPointer, folderTransferAvailable } from "./cross-vault-folder";
@@ -1236,24 +1236,49 @@ export default class StashpadPlugin extends Plugin {
     return this._settingsBackup;
   }
   private lastSavedCore: Record<string, unknown> | null = null;
+  /** 0.723.0: the saved settings the newest backup was made from. Null: not
+   *  known yet since Obsidian started. */
+  private backedUp: string | null = null;
   private backupSchedule = new BackupSchedule({
-    backUp: async () => {
-      if (!this.lastSavedCore || this.settings.settingsBackups === false) return false;
-      // 0.637.1 (Convert to secure folder, blind review round 59): the settings
-      // were saved a while ago, maybe before a folder became secure (here, or by
-      // a marker that synced in) and after that folder's one-off clean-up of the
-      // backups: its entries are dropped as it's written, as a copy (drafts with
-      // text too; the live draft stays). Null: skip this one rather than write
-      // what it should drop; the next save schedules another.
-      const snap = await this.backupCopyOf(this.lastSavedCore);
-      return !!snap && this.settingsBackup.saveIfChanged(this.deviceId(), snap);
-    },
+    backUp: () => this.backUpSettings(),
     now: () => Date.now(), later: (fn, ms) => window.setTimeout(fn, ms), cancel: (id) => window.clearTimeout(id),
   });
+  private async backUpSettings(): Promise<boolean> {
+    if (!this.lastSavedCore || this.settings.settingsBackups === false) return false;
+    // 0.637.1 (Convert to secure folder, blind review round 59): the settings
+    // were saved a while ago, maybe before a folder became secure (here, or by
+    // a marker that synced in) and after that folder's one-off clean-up of the
+    // backups: its entries are dropped as it's written, as a copy (drafts with
+    // text too; the live draft stays). Null: skip this one rather than write
+    // what it should drop; the next save schedules another.
+    const from = backupSignature(this.lastSavedCore);
+    const snap = await this.backupCopyOf(this.lastSavedCore);
+    if (!snap) return false;
+    const made = await this.settingsBackup.saveIfChanged(this.deviceId(), snap);
+    if (await this.settingsBackup.isNewest(this.deviceId(), snap)) this.backedUp = from; // not when it couldn't be written
+    return made;
+  }
   /** Device-local backup of the core settings, after a save (see BackupSchedule). */
   private scheduleSettingsBackup(core: Record<string, unknown>): void {
     this.lastSavedCore = core;
-    if (this.settings.settingsBackups !== false) this.backupSchedule.changed();
+    // 0.723.0: not for a draft or another folder: a backup that's due holds up
+    // quitting ("Saving...").
+    if (this.settings.settingsBackups === false) { this.backupSchedule.stop(); return; }
+    const sig = backupSignature(core);
+    // Back to what the newest backup has: the one that was due isn't needed.
+    // Unless one is being made, which will be the newest with other settings.
+    if (sig === this.backedUp && !this.backupSchedule.busy) { this.backupSchedule.stop(); return; }
+    this.backupSchedule.changed();
+    if (this.backedUp === null) void this.dropNeedlessBackup(sig, core);
+  }
+  /** Until the newest backup is known: maybe the last session's holds these
+   *  settings already. */
+  private async dropNeedlessBackup(sig: string, core: Record<string, unknown>): Promise<void> {
+    const snap = await this.backupCopyOf(core);
+    if (!snap || !(await this.settingsBackup.isNewest(this.deviceId(), snap))) return;
+    if (!this.lastSavedCore || backupSignature(this.lastSavedCore) !== sig || this.backupSchedule.busy) return; // changed meanwhile, or about to
+    this.backedUp = sig;
+    this.backupSchedule.stop();
   }
   /** 0.637.1 (round 59): settings as a backup may hold them: without the
    *  entries about any secure folder (as a copy: drafts with text too).
@@ -1349,7 +1374,7 @@ export default class StashpadPlugin extends Plugin {
         bag.composerDrafts = await this.draftSealer.seal(bag.composerDrafts as DraftMap | undefined, { copy: true });
         this.store.markChosen(bag); await this.saveData(bag);
       });
-      this.writeChain = write.catch(() => {});
+      this.chainWrite(write.catch(() => {}));
       await write;
       notify("Settings restored. Reload Obsidian (Cmd/Ctrl+R) to apply everywhere.");
       return true;
@@ -3657,6 +3682,12 @@ export default class StashpadPlugin extends Plugin {
     if (Platform.isDesktopApp) this.registerDomEvent(window, "beforeunload", (e) => this.saveTypedBeforeReload(e));
     this.registerEvent(this.app.workspace.on("quit", (tasks) => {
       this.quitting = true;
+      // 0.723.0: Obsidian shows "Saving..." for any task, even one with nothing
+      // to do, so it only gets one when something is unsaved. Everything called
+      // here changes the settings and queues their write before its first wait,
+      // so what it started already shows in settingsUnsaved() and
+      // draftHistory.unsaved below.
+      const typed = isTyping();
       saveTyped();
       this.persistSecureIdle();
       // 0.653.57: text typed in an open edit, split or capture window, kept as a draft.
@@ -3665,12 +3696,13 @@ export default class StashpadPlugin extends Plugin {
       const composers = this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE).map((l) => l.view instanceof StashpadView ? l.view.keepForQuit().catch(() => undefined) : undefined);
       this.draftHistory.flushAll();
       const texts = Promise.allSettled([keepOpenTexts(), ...composers]).then(() => { saveTyped(); return Promise.allSettled([this.settleSettings(), this.draftHistory.settled()]); }); // again: typed while waiting
-      tasks.add(() => Promise.race([texts, new Promise<void>((r) => window.setTimeout(r, StashpadPlugin.SECURE_QUIT_WAIT_MS))]));
-      if (!this.secureSessions.size && !this.sessionlessSecureKeys().length && !this.secureLocksRunning.size) return;
+      const locks = this.locksOnQuit();
+      if (typed || locks || this.settingsUnsaved() || this.draftHistory.unsaved) tasks.add(() => Promise.race([texts, new Promise<void>((r) => window.setTimeout(r, StashpadPlugin.SECURE_QUIT_WAIT_MS))]));
+      if (!locks) return;
       for (const f of this.sessionlessSecureKeys()) this.lockOwnFolderKey(f);
-      const locks = [...this.secureSessions.keys()].map((f) => this.lockSecureFolder(f));
+      const locking = [...this.secureSessions.keys()].map((f) => this.lockSecureFolder(f));
       const settle = async (): Promise<void> => {
-        await Promise.allSettled(locks);
+        await Promise.allSettled(locking);
         for (let i = 0; i < 50 && this.secureLocksRunning.size; i++) await Promise.allSettled([...this.secureLocksRunning.values()]);
       };
       const all = settle();
@@ -3681,6 +3713,10 @@ export default class StashpadPlugin extends Plugin {
     }));
   }
   private static readonly SECURE_QUIT_WAIT_MS = 15_000;
+  /** Quitting has a secure folder to lock, or a lock under way to wait for. */
+  private locksOnQuit(): boolean {
+    return this.secureSessions.size > 0 || this.secureLocksRunning.size > 0 || this.sessionlessSecureKeys().length > 0;
+  }
   /** The documents of every open Obsidian window (main + pop-outs). */
   private readonly secureWatchedDocs = new Set<Document>();
   /** Every Obsidian window is hidden (minimized, behind, or the app is in
@@ -20898,6 +20934,8 @@ export default class StashpadPlugin extends Plugin {
    *  early-return after the first wire-up. */
   private notifPersistenceWired = false;
   private notifSaveTimer: number | null = null;
+  /** The history writes under way. */
+  private notifWriting: Promise<void> | null = null;
   private notificationsPath(): string {
     return this.pluginPrivatePath("notifications.json");
   }
@@ -20917,16 +20955,22 @@ export default class StashpadPlugin extends Plugin {
     if (this.notifications.changedBeforeLoad) save();
     // Quitting doesn't unload plugins, so a notice from the last second was lost
     // (0.671.0). Obsidian waits for this, so for 2 s at most.
+    // 0.723.0: only when there's something to write ("Saving..." shows for any
+    // task). A folder that locks on quit can still add to both.
     this.registerEvent(this.app.workspace.on("quit", (tasks) => {
+      if (this.notifSaveTimer == null && !this.notifWriting && !this.lockRecords.unsaved && !this.locksOnQuit()) return;
       tasks.add(() => Promise.race([Promise.all([this.flushNotificationHistory(), this.lockRecords.flush().then(() => this.flushNotificationHistory())]).then(() => undefined), new Promise<void>((r) => window.setTimeout(r, 2000))]));
     }));
   }
-  /** Write a history change that still waits for its moment, now. */
+  /** Write a history change that still waits for its moment, now, and let a
+   *  write under way finish. */
   private async flushNotificationHistory(): Promise<void> {
-    if (this.notifSaveTimer == null) return;
-    window.clearTimeout(this.notifSaveTimer);
-    this.notifSaveTimer = null;
-    await this.persistNotificationHistory();
+    if (this.notifSaveTimer != null) {
+      window.clearTimeout(this.notifSaveTimer);
+      this.notifSaveTimer = null;
+      void this.persistNotificationHistory();
+    }
+    await this.notifWriting;
   }
   /** False while the saved history can't be read: it isn't written over then
    *  (0.667.1), and the next save tries again. A file that stays unreadable as
@@ -20945,9 +20989,13 @@ export default class StashpadPlugin extends Plugin {
     this.notifications.loadHistory(Array.isArray(parsed) ? parsed : []);
     return true;
   }
-  private async persistNotificationHistory(): Promise<void> {
-    if (!(await this.loadNotificationHistory())) return;
+  private persistNotificationHistory(): Promise<void> {
+    const run: Promise<void> = Promise.all([this.notifWriting, this.writeNotificationHistory()]).then(() => { if (this.notifWriting === run) this.notifWriting = null; });
+    return this.notifWriting = run;
+  }
+  private async writeNotificationHistory(): Promise<void> {
     try {
+      if (!(await this.loadNotificationHistory())) return;
       const records = this.notifications.recent().slice().reverse(); // oldest-first on disk
       const path = this.notificationsPath();
       const dir = path.replace(/\/[^/]+$/, "");
@@ -21128,9 +21176,24 @@ export default class StashpadPlugin extends Plugin {
     return Promise.race([done, new Promise<void>((r) => window.setTimeout(r, 2000))]);
   }
 
+  /** 0.723.0: settingsWrites: writes queued or under way. */
+  private settingsWrites = 0;
+  /** The queue now ends with `last`, which never rejects. */
+  private chainWrite(last: Promise<void>): void {
+    this.settingsWrites++;
+    this.writeChain = last.then(() => { this.settingsWrites--; });
+  }
+  /** Whether settleSettings() has anything to wait for or do. `reloadHeld`: the
+   *  close itself was stopped (below), and only a task makes Obsidian close the
+   *  window after all. */
+  private settingsUnsaved(): boolean {
+    return this.settingsWrites > 0 || this.saveRetry.waiting || this.backupSchedule.waiting || this.reloadHeld;
+  }
+
   /** Obsidian is closing: it waits for our tasks (the "quit" handler) and then
    *  closes the window. */
   private quitting = false;
+  private reloadHeld = false;
   /** "Reload app without saving" (Cmd+R) waits for nothing, so a settings field
    *  still being typed in would be lost. Hold the reload until it's saved. A quit
    *  comes through here too, BEFORE Obsidian says it's one: it's held by Obsidian
@@ -21141,7 +21204,8 @@ export default class StashpadPlugin extends Plugin {
     saveTyped(); // also when `quitting` is left over from a quit something cancelled
     if (this.quitting) return;
     e.preventDefault();
-    void this.settleSettings().finally(() => { if (!this.quitting) window.location.reload(); });
+    this.reloadHeld = true;
+    void this.settleSettings().finally(() => { this.reloadHeld = false; if (!this.quitting) window.location.reload(); });
   }
 
   private queueWrite(): Promise<void> {
@@ -21171,7 +21235,7 @@ export default class StashpadPlugin extends Plugin {
         (e: unknown) => { this.saveRetry.failed(); throw e; },
       );
     });
-    this.writeChain = run.catch(() => {});
+    this.chainWrite(run.catch(() => {}));
     this.trailingWrite = run;
     return run;
   }
@@ -21221,7 +21285,7 @@ export default class StashpadPlugin extends Plugin {
    *  from another device could later be deleted without a deletion record). */
   private externalReloadDebounced = debounce(() => {
     const run = this.writeChain.then(() => this.onExternalDataJsonChange());
-    this.writeChain = run.catch(() => {});
+    this.chainWrite(run.catch(() => {}));
   }, 600, false);
 
   // 0.378.0: public wrappers for the config-folder feature (the settings UI +
@@ -21242,7 +21306,7 @@ export default class StashpadPlugin extends Plugin {
       for (const k of Object.keys(s)) if (k !== "settingsRev") this.settingsBaseline[k] = this.store.savedJson(k);
       return r;
     });
-    this.writeChain = run.then(() => {}, () => {});
+    this.chainWrite(run.then(() => {}, () => {}));
     try {
       const r = await run;
       if (r.ok) { setSettings(this.settings, true); await this.saveSettings(); }

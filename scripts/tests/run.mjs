@@ -239,6 +239,7 @@ const ENTRIES = [
   "scripts/tests/folder-placement.test.ts",
   "scripts/tests/save-retry.test.ts",
   "scripts/tests/settings-backup.test.ts",
+  "scripts/tests/quiet-quit.test.ts",
   "scripts/tests/live-list.test.ts",
   "scripts/tests/stashpad-notes.test.ts",
 ];

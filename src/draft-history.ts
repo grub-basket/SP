@@ -99,9 +99,13 @@ export class DraftHistory {
   private path(id: string): string { return `${this.dir()}/${id}.json`; }
   private queue<T>(job: () => Promise<T>): Promise<T> {
     const run = this.chain.then(async () => { await this.load(); return await job(); });
-    this.chain = run.catch((e: unknown) => { console.warn("[Stashpad] draft history", (e as Error)?.name ?? "error"); });
+    this.jobs++;
+    this.chain = run.catch((e: unknown) => { console.warn("[Stashpad] draft history", (e as Error)?.name ?? "error"); }).then(() => { this.jobs--; });
     return run;
   }
+  private jobs = 0;
+  /** A file change is under way or waits its turn; counts from the moment it's asked. */
+  get unsaved(): boolean { return this.jobs > 0; }
   /** Resolves once what was asked so far is on disk. */
   settled(): Promise<void> { return this.chain.then(() => undefined); }
 

@@ -249,6 +249,9 @@ export function noticeWithout(r: NotificationRecord, a: Away): NotificationRecor
  *  effort: the lock is done, whatever happens here. */
 export class LockRecords {
   private waiting: LockedAway[] = [];
+  private running = 0;
+  /** Records still to clear, or being cleared. */
+  get unsaved(): boolean { return this.waiting.length > 0 || this.running > 0; }
   private timer = 0;
   private chain: Promise<void> = Promise.resolve();
 
@@ -264,11 +267,12 @@ export class LockRecords {
   /** Do what waits, now. Resolves when it (and any pass before it) is done. */
   flush(): Promise<void> {
     window.clearTimeout(this.timer);
+    this.running++;
     this.chain = this.chain.then(async () => {
       const away = this.waiting;
       this.waiting = [];
       if (away.length) await this.clear(away);
-    }).catch((e) => { console.warn("[Stashpad] clearing the records of a locked note failed", e); });
+    }).catch((e) => { console.warn("[Stashpad] clearing the records of a locked note failed", e); }).then(() => { this.running--; });
     return this.chain;
   }
 

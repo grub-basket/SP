@@ -299,3 +299,19 @@ const SECRET = "The secret plan for the northern bridge";
   v.st.full = true; await type(v, b, "F", "The first part of the note and the second"); v.h.release(b); await v.h.settled();
   assert(v.raw().includes("The first part"), "still there");
 }
+
+// ---- quitting: "Saving..." only when an entry isn't on disk yet (0.723.0)
+{
+  const v = vault(), slot = {}, seen: boolean[] = [v.h.unsaved];
+  v.h.typed(slot, "A", "Call mom"); seen.push(v.h.unsaved);
+  v.h.flushAll(); seen.push(v.h.unsaved);
+  await v.h.settled(); seen.push(v.h.unsaved);
+  v.h.flushAll(); seen.push(v.h.unsaved);
+  eq(seen, [false, false, true, false, false], "unsaved from the moment it's asked until it's there; nothing new: not");
+  assert(v.raw().includes("Call mom"), "and it is there");
+  v.h.typed(slot, "A", "Call mom today"); v.st.full = true; v.h.flushAll(); await v.h.settled();
+  eq(v.h.unsaved, false, "a failed write is over");
+  v.st.full = false; v.h.flushAll();
+  eq(v.h.unsaved, true, "and is asked again"); await v.h.settled();
+  assert(v.raw().includes("Call mom today"), "the second try is there");
+}
