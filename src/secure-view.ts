@@ -115,6 +115,8 @@ export interface SecureViewHost {
   mintId(): string;
   /** Put keyboard focus on the tab itself (the list). */
   focusRoot(): void;
+  /** 0.717.0: the "focus composer after send" setting. */
+  focusAfterSend(): boolean;
   /** The folder's tab was used (the idle lock counts from here). False when
    *  it had already been idle past the limit, so it locked instead. */
   markUsed(folder: string): boolean;
@@ -2054,7 +2056,13 @@ export class SecureListView {
         send.disabled = false;
       }
     };
-    send.addEventListener("click", () => { void submit(); });
+    send.addEventListener("click", () => {
+      // 0.717.0 (mobile): a tap on Send no longer takes focus by itself, so with
+      // "focus composer after send" off, put the keyboard away here (before the
+      // send's redraw, which gives a focused box its focus back).
+      if (Platform.isMobile && ta.value.trim() && !this.host.focusAfterSend()) ta.blur();
+      void submit();
+    });
     ta.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" || e.isComposing || e.shiftKey || e.altKey || Platform.isMobile) return;
       e.preventDefault();
@@ -2926,6 +2934,10 @@ export class SecureListView {
   /** The composer box currently on screen, and the session it writes to. */
   private composerBox: HTMLElement | null = null;
   private composerTa: HTMLTextAreaElement | null = null;
+  /** 0.717.0: the box and the list on screen, for the view's rule about which
+   *  taps close the phone keyboard (StashpadView.onOpen). */
+  get composerField(): HTMLTextAreaElement | null { return this.composerTa; }
+  get listField(): HTMLElement | null { return this.listEl; }
   private composerSession: SecureSession | null = null;
   /** What the box is for: `new:<zoom id>` or `edit:<note id>`. */
   private composerKey = "";

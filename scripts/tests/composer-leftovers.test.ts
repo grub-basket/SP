@@ -23,7 +23,7 @@ function view(extra: Record<string, unknown> = {}, drafts: Record<string, any> =
   };
   Object.assign(v, {
     plugin, composerInputEl: { value: "", focus() { /* none */ }, setSelectionRange() { /* none */ } }, composerDraft: "", boundDraftId: null, boundDraftText: null, viewClosed: false,
-    debouncedSaveDraft: { cancel() { /* none */ } }, debouncedDupSearch: null, replyTarget: null, appendTarget: null, folderLoadToken: 0, folderLoadingFrom: null, folderLoad: null,
+    debouncedSaveDraft: { cancel() { /* none */ } }, debouncedDupSearch: null, replyTarget: null, appendTarget: null, folderLoadToken: 0, leftTexts: new Map(), leftTextShown: null, leftDrafts: new Set(), folderLoadingFrom: null, folderLoad: null,
     holdDraftSaves: null, heldDraftText: null, quitCopy: null, renameFollow: null, draftKeptThroughRename: null, savingEdits: new Set(), draftsLoadedFor: "S",
     focusId: "__root__", tree: { get: () => null, rebuild() { /* none */ } }, viewRoot: {}, folderOverride: null,
     app: { workspace: { getLeavesOfType: () => [], requestSaveLayout() { v.saves = (v.saves ?? 0) + 1; } }, vault: { getAbstractFileByPath: () => null } },
@@ -53,6 +53,27 @@ async function run(): Promise<void> {
       `a load that failed, the box then holding “${typed}”: what was typed meanwhile isn't lost`);
     v.abandonFolderLoad(at);
     __eq(v.composerInputEl.value, typed === "old and new" ? "and new" : "", "a second clean-up does nothing");
+  }
+  // 0.719.0: a slow load overtaken by a later one leaves that one's box alone.
+  for (const rename of [false, true]) {
+    const home = rename ? "B" : "S"; // renaming S, the tab moves to B, where it left the draft
+    const v = view({}, { d1: { id: "d1", folder: home, text: "mine", modified: 1 } });
+    const p = Object.getPrototypeOf(StashpadView.prototype), was = p.setState;
+    p.setState = async () => { /* base class */ };
+    let go = (): void => { /* set below */ };
+    const slow = new Promise<void>((res) => { go = res; });
+    Object.assign(v, {
+      refreshHeaderTitle() { /* none */ }, loadConfig() { /* none */ }, bootstrapFolder: () => slow, healTreeAfterIndex() { /* none */ }, backfillFrontmatterSync() { /* none */ }, defaultCursorToLast() { /* none */ },
+      lastCursorByFocus: { clear() { throw new Error("stop"); } }, applyTimeFilterState() { /* none */ }, restoreFolderChips() { /* none */ },
+    });
+    if (rename) { v.leftDrafts.add("d1"); v.beforeFolderRename("T"); }
+    else { v.boundDraftId = "d1"; v.boundDraftText = v.composerInputEl.value = v.composerDraft = "mine"; }
+    const first = v.setState({ folderOverride: "T", tagFilter: null }, {}).catch((e: Error) => { if (e.message !== "stop") throw e; });
+    const at = v.beginFolderLoad(); v.noteFolder = home; await v.loadDraftsForFolder(); v.endFolderLoad(at); // back there first
+    __eq([v.boundDraftId, v.composerInputEl.value], ["d1", "mine"], `back before the slow folder loaded (rename: ${rename})`);
+    go(); await first;
+    p.setState = was;
+    __eq([v.boundDraftId, v.composerInputEl.value], ["d1", "mine"], `the slow load finishing late: the box keeps its draft (rename: ${rename})`);
   }
   // setState on the folder the tab shows.
   for (const folderOverride of [null, "S", "T"]) {

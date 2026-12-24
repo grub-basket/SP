@@ -1,6 +1,7 @@
 /** Small rules about Markdown text that the composer, the split, the text import
  *  and the send clean-ups share (0.664.3). Pure: no Obsidian imports. */
 
+import { charBefore, matchesUnless } from "./regex-guard";
 /** Follows fenced code blocks line by line: ``` or ~~~, at any indent. A block
  *  ends at a bare run of the same character at least as long, or runs to the
  *  end. A line like "```code``` and more" is inline code, not a fence. 0.697.1
@@ -53,7 +54,7 @@ export const lineStart = (text: string, at: number): number => (at <= 0 ? 0 : te
 
 /** The inline code in `line`: a run of backticks up to the next run as long. */
 export function codeSpans(line: string): { start: number; end: number; ticks: number }[] {
-  return [...line.matchAll(/(?<![`\\])(`+)(?!`)(?:.*?[^`])\1(?!`)/g)].map((m) => ({ start: m.index, end: m.index + m[0].length, ticks: m[1].length }));
+  return matchesUnless(line, /(`+)(?!`)(?:.*?[^`])\1(?!`)/g, (c) => /[`\\]/.test(charBefore(c))).map((m) => ({ start: m.index, end: m.index + m[0].length, ticks: m[1].length }));
 }
 
 /** Cut `text` at `at`. A cut inside a line takes the spaces at the cut away; a

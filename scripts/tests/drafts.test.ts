@@ -1,5 +1,5 @@
 /* Pure tests for src/drafts.ts (cross-device draft merge) */
-import { mergeDraftMaps } from "../../src/drafts";
+import { draftLeftIn, mergeDraftMaps, visibleDrafts } from "../../src/drafts";
 import type { ComposerDraft } from "../../src/types";
 
 declare const __assert: (c: boolean, m: string) => void;
@@ -72,3 +72,27 @@ const M = dr("m", "mac draft", 1, "desktop-b");
 // Undefined inputs are tolerated.
 __eq(mergeDraftMaps(undefined, undefined, undefined), {}, "all undefined");
 __assert(Object.keys(mergeDraftMaps(undefined, { p: P }, { m: M })).length === 2, "no base = union");
+
+// 0.716.0: opened from a composer, the Drafts manager leads with that folder but
+// still lists the rest: a draft left behind by switching folders isn't hidden.
+{
+  const at = (id: string, folder: string, modified: number): ComposerDraft => ({ ...dr(id, id, modified), folder });
+  const map = { a: at("a", "A", 1), b1: at("b1", "B", 1), b2: at("b2", "B", 2), c: at("c", "C", 9) };
+  const ids = (first?: string): string[] => visibleDrafts(map, first).map((d) => d.id);
+  __eq(ids(), ["a", "b2", "b1", "c"], "no folder: by folder, newest first");
+  __eq(ids("B"), ["b2", "b1", "c", "a"], "the composer's folder comes first, then the most recently edited");
+  __eq(ids("Empty"), ["c", "b2", "b1", "a"], "a folder with no drafts shows the others', the one just left on top");
+}
+
+// 0.719.0: back in a folder, the tab shows the draft it left there unsent.
+{
+  const at = (id: string, folder: string, more: Partial<ComposerDraft> = {}): ComposerDraft => ({ ...dr(id, id, 1), folder, ...more });
+  const map = { a: at("a", "A"), a2: at("a2", "A"), b: at("b", "B", { text: "  " }), c: at("c", "C", { sealed: { keyId: "k" } as ComposerDraft["sealed"] }) };
+  __eq(draftLeftIn(map, ["a"], "A"), "a", "the draft left in the folder");
+  __eq(draftLeftIn(map, [], "A"), null, "nothing left here: other drafts of the folder stay in the list");
+  __eq(draftLeftIn(map, ["a"], "B"), null, "left in another folder");
+  __eq(draftLeftIn(map, ["gone"], "A"), null, "sent or discarded since");
+  __eq(draftLeftIn(map, ["b"], "B"), null, "no text in it");
+  __eq(draftLeftIn(map, ["c"], "C"), null, "locked: its text can't be read");
+  __eq(draftLeftIn(undefined, ["a"], "A"), null, "no drafts at all");
+}

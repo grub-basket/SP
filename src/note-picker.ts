@@ -11,6 +11,10 @@ import { formatDateOnly, formatDateTime } from "./format";
 import { readSearch, type Reading } from "./typed-reading";
 import { showReading } from "./typed-reading-line";
 import { COVERED_TITLE, isCoveredFile } from "./cover";
+import { charBefore, matchesUnless, replaceUnless } from "./regex-guard";
+
+/** A filter word that starts inside a longer (or hyphenated) word: `check-in:`. */
+const midWord = (m: RegExpExecArray): boolean => /[\w-]/.test(charBefore(m));
 // Obsidian types `moment` as the namespace (not callable); a callable view for
 // the call sites. Type usage like `moment.unitOfTime` keeps using `moment`.
 const momentFn = moment as unknown as (...args: unknown[]) => moment.Moment;
@@ -63,15 +67,14 @@ export function parseSearchQuery(query: string): ParsedQuery {
   // Patterns:
   //   bracketed:  key: [value with spaces]
   //   greedy:     key: value (multi-word; stops at next key: or $)
-  // (?<![\w-]) not \b: a plain \b matches right after a hyphen, so free text like
+  // midWord, not \b: a plain \b matches right after a hyphen, so free text like
   // `check-in: desk` was hijacked into an `in:` filter. Require the qualifier to
   // start at a real word boundary (not mid-hyphenated-word). 0.140.17
-  const filterRe = /(?<![\w-])(in|before|after|on):\s*(?:\[([^\]]*)\]|([^]*?)(?=\s+(?:in|before|after|on):|$))/gi;
+  const filterRe = /(in|before|after|on):\s*(?:\[([^\]]*)\]|([^]*?)(?=\s+(?:in|before|after|on):|$))/gi;
   // Blank matched spans by their exact index in `raw` (a `.replace(m[0])` hit the
   // FIRST occurrence in a diverging copy, which could be the wrong slice). 0.140.17
   const rawChars = raw.split("");
-  let m: RegExpExecArray | null;
-  while ((m = filterRe.exec(raw)) != null) {
+  for (const m of matchesUnless(raw, filterRe, midWord)) {
     const key = m[1].toLowerCase();
     // m[2] = bracketed value; m[3] = greedy value. Prefer brackets when
     // present (allows empty `[]` as a "no value" placeholder).
@@ -269,8 +272,8 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
       mode: "pick" | "search";
       placeholder?: string;
       allowCreate?: boolean;
-      onPick: (item: PickerItem) => void;
-      onCreate?: (query: string) => void;
+      onPick: (item: PickerItem) => void | Promise<void>;
+      onCreate?: (query: string) => void | Promise<void>;
       /** 0.85.10: fired from onClose (any close — pick or dismiss). The
        *  destination picker uses it to refocus the composer on dismiss. */
       onClose?: () => void;
@@ -345,8 +348,8 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     if (!this.opts.allowCreate || !this.opts.onCreate) return false;
     const rawTitle = ((this as any).inputEl as HTMLInputElement | undefined)?.value ?? "";
     if (!rawTitle.trim()) return false;
-    const cleanTitle = rawTitle.replace(/(?<![\w-])(in|before|after|on):\s*(?:\[[^\]]*\]|[^]*?(?=\s+(?:in|before|after|on):|$))/gi, " ").replace(/\s+/g, " ").trim();
-    this.opts.onCreate(cleanTitle || rawTitle);
+    const cleanTitle = replaceUnless(rawTitle, /(in|before|after|on):\s*(?:\[[^\]]*\]|[^]*?(?=\s+(?:in|before|after|on):|$))/gi, midWord, () => " ").replace(/\s+/g, " ").trim();
+    void this.opts.onCreate(cleanTitle || rawTitle);
     return true;
   }
 
@@ -2068,7 +2071,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
       const onPicked = (folder: string): void => {
         picked = true;
         const last = folder.split("/").pop() ?? folder;
-        this.opts.onPick({
+        void this.opts.onPick({
           id: `folder:${folder}`,
           label: `Open folder “${last}” in a new tab`,
           node: null,
@@ -2117,7 +2120,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
       notify("That note no longer exists.");
       return;
     }
-    this.opts.onPick(item);
+    void this.opts.onPick(item);
   }
 }
 

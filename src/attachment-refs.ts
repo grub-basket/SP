@@ -2,6 +2,7 @@
  *  preview both use (0.678.0; each had its own, so a file shown under the note
  *  could be missing from its preview). Pure: no Obsidian, no vault. */
 
+import { charBefore, matchesUnless } from "./regex-guard";
 /** 0.653.39 (review (n) r11 M1): the file part of an embed's target, and what
  *  follows it. `![[doc.pdf#page=2]]` names doc.pdf, and `![[x.png\|100]]` (how a
  *  table writes a size) names x.png; looked up whole, neither resolved, so the
@@ -47,10 +48,10 @@ export function splitAttachments(body: string): { text: string; attachments: str
     attachments.push(f);
     return m.slice(1);              // `![[file]]` -> `[[file]]` (link, no preview)
   });
-  // Plain file links → rail (text already visible). Lookbehind skips the `[[`
+  // Plain file links → rail (text already visible). The check before skips the `[[`
   // inside any remaining `![[…]]` (there are none after the replace, but a
   // note embed's inner brackets must not be miscounted).
-  for (const m of text.matchAll(/(?<!!)\[\[(?=[^\]|]*[^\s\]|])([^\]|]+)(?:\|[^\]]+)?\]\]/g)) {
+  for (const m of matchesUnless(text, /\[\[(?=[^\]|]*[^\s\]|])([^\]|]+)(?:\|[^\]]+)?\]\]/g, (l) => charBefore(l) === "!")) {
     const f = isFile(m[1]); if (f) attachments.push(f);
   }
   // De-dupe: the same file embedded and linked is one rail chip.

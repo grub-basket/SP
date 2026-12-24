@@ -42,7 +42,7 @@ export function prettifyChord(chord: string): string {
  *  while active. Calling the returned function aborts capture. */
 export function startHotkeyRecording(
   input: HTMLInputElement,
-  onCapture: (chord: string) => void,
+  onCapture: (chord: string) => void | Promise<void>,
   opts: { allowSingleKey?: boolean } = { allowSingleKey: true },
 ): () => void {
   const placeholderBefore = input.placeholder;
@@ -113,7 +113,7 @@ export function startHotkeyRecording(
     const chord = parts.join("+");
     committed = true;
     cleanup();
-    onCapture(chord);
+    void onCapture(chord);
   };
 
   const onBlur = () => cleanup();

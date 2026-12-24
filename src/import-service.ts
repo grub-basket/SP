@@ -1391,7 +1391,7 @@ export class ImportService {
     const input = activeDocument.createElement("input");
     input.type = "file";
     input.multiple = true;
-    input.setCssStyles({ display: "none" });
+    input.hide();
     input.onchange = async () => {
       const picked = Array.from(input.files ?? []);
       input.remove();

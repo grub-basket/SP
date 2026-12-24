@@ -9,6 +9,7 @@
  *  glyph is worse than a visible `:shortcode:` you can still search for.
  */
 
+import { charBefore, replaceUnless } from "./regex-guard";
 /** The ones actually seen in the two Stashpad archives, plus the common set
  *  people type. Names follow the GitHub/Slack convention Stashpad used. */
 export const EMOJI_SHORTCODES: Readonly<Record<string, string>> = {
@@ -46,12 +47,14 @@ export const EMOJI_SHORTCODES: Readonly<Record<string, string>> = {
  *  Two traps this must avoid, both hit by the Windows session's first attempt:
  *
  *  1. **Times.** `10:00:15` contains `:00:`. Requiring a letter kills it, and a
- *     `(?<!\d)` guard stops `:15:` matching off the back of a number.
+ *     check for a digit before it (afterDigit) stops `:15:` matching off the
+ *     back of a number.
  *  2. **URLs and code.** `http://x` and `a:b:c` in code — the letter requirement
  *     plus the length cap keeps the damage bounded, and an unknown code is left
  *     exactly as it was, so a false positive costs nothing.
  */
-const SHORTCODE = /(?<!\d):([a-z0-9][a-z0-9_+-]{0,30}):/gi;
+const SHORTCODE = /:([a-z0-9][a-z0-9_+-]{0,30}):/gi;
+const afterDigit = (m: RegExpExecArray): boolean => /\d/.test(charBefore(m));
 
 /** True when the token looks like a shortcode rather than a fragment of a
  *  timestamp or a ratio — it has to contain at least one letter. */
@@ -77,7 +80,7 @@ export function expandShortcodes(text: string, annotate = true): ShortcodeResult
   const unknown: string[] = [];
   if (!text || !text.includes(":")) return { text, replaced, unknown };
 
-  const out = text.replace(SHORTCODE, (whole, code: string) => {
+  const out = replaceUnless(text, SHORTCODE, afterDigit, ([whole, code]) => {
     if (!hasLetter(code)) return whole;
     const glyph = EMOJI_SHORTCODES[code.toLowerCase()];
     if (!glyph) {

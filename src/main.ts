@@ -1557,7 +1557,11 @@ export default class StashpadPlugin extends Plugin {
     return this._renderCacheStore;
   }
 
-  async onunload(): Promise<void> {
+  /** Obsidian doesn't wait for this; all up to closeDown's first `await` is done
+   *  before it goes on. */
+  onunload(): void { void this.closeDown(); }
+
+  private async closeDown(): Promise<void> {
     saveTyped();
     stopStamps();
     this.stillReadable.stop();
@@ -4209,6 +4213,8 @@ export default class StashpadPlugin extends Plugin {
     const dek = e.getFolderKey(folder);
     return dek ? { state: "open", keyId: entry.keyId, dek } : { state: "closed", keyId: entry.keyId };
   }
+  /** 0.719.1: `folder` keeps its drafts encrypted and isn't unlocked. */
+  draftsLockedIn(folder: string): boolean { return this.draftKey(folder).state === "closed"; }
   private draftSealer = new DraftSealer((f) => this.draftKey(f), (id) => this.encryption?.openKeyById(id) ?? null);
   /** 0.709.0: drafts of protected folders that are saved as readable text, because
    *  the key wasn't open then. */
@@ -4492,6 +4498,7 @@ export default class StashpadPlugin extends Plugin {
    *  for other devices to take the new folder (mergeDraftsNewest) and too
    *  little to beat text typed there since. Synchronous: the tabs switch next. */
   private remapDraftFolders(remap: (p: string | null | undefined) => string | null): void {
+    for (const { view } of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) if (view instanceof StashpadView) view.remapLeftTexts(remap);
     const s = this.settings;
     this.protectedSent = remapKeys(this.protectedSent, (p) => remap(p) ?? p);
     const r = remapDrafts({ drafts: s.composerDrafts, append: s.draftAppendTargets, sent: s.lastSubmitted }, remap);
@@ -11142,7 +11149,7 @@ export default class StashpadPlugin extends Plugin {
     });
   }
 
-  /** 0.319.0: the drafts review modal (all folders, or one). */
+  /** 0.319.0: the drafts review modal. Lists every folder; `folder` comes first. */
   openComposerDrafts(folder?: string): void {
     new ComposerDraftsModal(this.app, this, folder).open();
   }
@@ -12127,7 +12134,8 @@ export default class StashpadPlugin extends Plugin {
           body.createDiv({ cls: "stashpad-suggest-preview", text: item.folder });
         }
       }
-      async onChooseSuggestion(item: Item): Promise<void> {
+      onChooseSuggestion(item: Item): void { void this.choose(item); }
+      private async choose(item: Item): Promise<void> {
         if (item.kind === "trash") { plugin.openEncryptedTrash(); return; }
         if (item.kind === "blocked") { plugin.explainNestBlock(item.verdict, { modal: true }); return; }
         if (item.kind === "pinned" || item.kind === "note") { await plugin.revealNoteInStashpad(item.file); return; }
@@ -22605,13 +22613,13 @@ class BotPickerModal extends FuzzySuggestModal<BotDef> {
 }
 
 class NamePromptModal extends Modal {
-  constructor(app: App, private title: string, private label: string, private initial: string, private onSubmit: (name: string) => void) { super(app); }
+  constructor(app: App, private title: string, private label: string, private initial: string, private onSubmit: (name: string) => void | Promise<void>) { super(app); }
   onOpen(): void {
     this.titleEl.setText(this.title);
     let value = this.initial;
     const setting = new Setting(this.contentEl).setName(this.label);
-    setting.addText((t) => { t.setValue(this.initial).onChange((v) => { value = v; }); t.inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); this.onSubmit(value); this.close(); } }); window.setTimeout(() => { t.inputEl.focus(); t.inputEl.select(); }, 0); });
-    new Setting(this.contentEl).addButton((b) => b.setButtonText("Save").setCta().onClick(() => { this.onSubmit(value); this.close(); }));
+    setting.addText((t) => { t.setValue(this.initial).onChange((v) => { value = v; }); t.inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); void this.onSubmit(value); this.close(); } }); window.setTimeout(() => { t.inputEl.focus(); t.inputEl.select(); }, 0); });
+    new Setting(this.contentEl).addButton((b) => b.setButtonText("Save").setCta().onClick(() => { void this.onSubmit(value); this.close(); }));
   }
   onClose(): void { this.contentEl.empty(); }
 }

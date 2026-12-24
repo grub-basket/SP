@@ -563,16 +563,13 @@ export function buildJdPreviewNotice(
 ): Notice {
   const frag = createFragment(); // main-window fragment: Notice rejects a pop-out's (0.575.1)
   // Heading-style title row.
-  const title = frag.createEl("div", { text: "Home note updated" });
-  title.setCssStyles({ fontWeight: "600", marginBottom: "6px" });
+  frag.createEl("div", { cls: "stashpad-jd-notice-title", text: "Home note updated" });
   // Bulleted summary.
-  const ul = frag.createEl("ul");
-  ul.setCssStyles({ margin: "0 0 8px 0", paddingLeft: "18px" });
+  const ul = frag.createEl("ul", { cls: "stashpad-jd-notice-list" });
   ul.createEl("li", { text: `${result.indexed.length} indexed` });
   ul.createEl("li", { text: `${result.nonIndex.length + result.skippedStashpadNotes.length} excluded` });
   // Small Open button.
-  const openBtn = frag.createEl("button", { text: "Open", cls: "mod-cta" });
-  openBtn.setCssStyles({ padding: "2px 10px", fontSize: "var(--font-ui-smaller)" });
+  const openBtn = frag.createEl("button", { text: "Open", cls: "mod-cta stashpad-jd-notice-open" });
   let notice: Notice;
   openBtn.onclick = async (ev) => {
     ev.stopPropagation();

@@ -4,6 +4,7 @@ import { editText } from "./edit-text";
 import { blankCode, lineStart } from "./md-text";
 import { type Snippet, expandSnippet } from "./snippets";
 import { MultiInsert } from "./multi-insert";
+import { charBefore, matchesUnless } from "./regex-guard";
 
 /** 0.336.0: the composer/edit-modal formatting toolbar, shared so every textarea
  *  surface gets the same buttons. Buttons wrap the selection (or insert at the
@@ -100,11 +101,12 @@ export interface FormatSpan {
 }
 
 /** The format vocabulary the inspector understands. `re` matches one, marks
- *  included (null: inline code has its own rule, codeSpans). Order matters: bold
+ *  included (null: inline code has its own rule, codeSpans), unless it comes right
+ *  after a `notAfter`. Order matters: bold
  *  before italic so `**x**` reads as bold. */
-export const FORMAT_KINDS: { type: string; label: string; icon: string; open: string; close: string; re: RegExp | null }[] = [
+export const FORMAT_KINDS: { type: string; label: string; icon: string; open: string; close: string; re: RegExp | null; notAfter?: string }[] = [
   { type: "bold", label: "Bold", icon: "bold", open: "**", close: "**", re: /\*\*([^*\n]+?)\*\*/g },
-  { type: "italic", label: "Italic", icon: "italic", open: "*", close: "*", re: /(?<!\*)\*([^*\n]+?)\*(?!\*)/g },
+  { type: "italic", label: "Italic", icon: "italic", open: "*", close: "*", re: /\*([^*\n]+?)\*(?!\*)/g, notAfter: "*" },
   { type: "highlight", label: "Highlight", icon: "highlighter", open: "==", close: "==", re: /==([^=\n]+?)==/g },
   { type: "spoiler", label: "Spoiler", icon: "eye-off", open: "||", close: "||", re: /\|\|([^|\n]+?)\|\|/g },
   { type: "strikethrough", label: "Strikethrough", icon: "strikethrough", open: "~~", close: "~~", re: /~~([^~\n]+?)~~/g },
@@ -125,7 +127,7 @@ export function parseFormatSpans(text: string): FormatSpan[] {
   // code blanked out, as long as the text, and the code in a line is found first.
   const codeKind = FORMAT_KINDS.find((k) => k.type === "code")!;
   const marks = blankCode(text, (start, end, n) => { const ticks = "`".repeat(n); add(codeKind, start, end, ticks, ticks); });
-  for (const k of FORMAT_KINDS) if (k.re) for (const m of marks.matchAll(k.re)) add(k, m.index, m.index + m[0].length);
+  for (const k of FORMAT_KINDS) if (k.re) for (const m of matchesUnless(marks, k.re, (f) => !!k.notAfter && charBefore(f) === k.notAfter)) add(k, m.index, m.index + m[0].length);
   found.sort((a, b) => a.outerStart - b.outerStart || (b.outerEnd - b.outerStart) - (a.outerEnd - a.outerStart));
   const out: FormatSpan[] = [];
   let lastEnd = -1;

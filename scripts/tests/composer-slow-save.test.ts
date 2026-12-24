@@ -12,7 +12,7 @@ function view(extra: Record<string, unknown> = {}): any {
   Object.defineProperty(v, "noteFolder", { value: "S", writable: true });
   Object.assign(v, {
     composerInputEl: { value: "", focus() { /* none */ } }, composerDraft: "", activeDraftId: null, viewClosed: false,
-    debouncedSaveDraft: { cancel() { /* none */ } }, debouncedDupSearch: null, replyTarget: null, folderLoadToken: 0, folderLoadingFrom: null, savingEdits: new Set(),
+    debouncedSaveDraft: { cancel() { /* none */ } }, debouncedDupSearch: null, replyTarget: null, folderLoadToken: 0, folderLoadingFrom: null, savingEdits: new Set(), leftDrafts: new Set(), leftTexts: new Map(), leftTextShown: null,
     focusId: "__root__", tree: { get: () => null },
     setDraftPointer() { /* none */ }, resolveDraftReply: () => null, refreshReplyChip() { /* none */ },
     refreshDraftsChip() { /* none */ }, refreshDupPanel() { /* none */ }, navigateTo() { /* none */ },
@@ -322,7 +322,7 @@ await runSetState();
 async function runFolderLoad(): Promise<void> {
   const mk = () => {
     const saved: string[] = [], kept: string[] = [];
-    const v = view({ draftsLoadedFor: "S", boundDraftText: "old" });
+    const v = view({ draftsLoadedFor: "S", boundDraftText: "old", plugin: { settings: { composerDrafts: {} } } });
     v.activeDraftId = "d1";
     v.composerInputEl.value = "old";
     v.flushDrafts = async () => { saved.push(`flush:${v.noteFolder}|${v.composerInputEl.value}`); };
@@ -413,3 +413,271 @@ async function runFolderLoad(): Promise<void> {
   }
 }
 await runFolderLoad();
+
+/* 0.719.0: a tab that comes back to a folder shows the text it left there. */
+async function runComeBack(): Promise<void> {
+  let n = 0;
+  const mk = (drafts: Record<string, any> = {}) => {
+    const settings: any = { composerDrafts: drafts, draftAppendTargets: {}, lastSubmitted: {} };
+    const v = view({
+      plugin: { settings, saveSettings: async () => { /* none */ }, persistSettingsQuiet: async () => { /* none */ }, deviceId: () => "dev" },
+      app: { workspace: { getLeavesOfType: () => [] }, vault: { getAbstractFileByPath: () => null }, loadLocalStorage: () => null },
+      draftsRefusedHere: () => false, secureHoldHere: () => false, newDraftId: () => `c${++n}`, captureDraftOrigin: () => null,
+      refreshAppendButton() { /* none */ }, buildFolderNoteBlurbs: async () => { /* none */ }, draftsLoadedFor: "S",
+    });
+    const type = async (t: string): Promise<void> => { v.composerInputEl.value = t; v.composerDraft = t; await v.saveDraft(t); };
+    const go = async (f: string): Promise<void> => { const at = v.beginFolderLoad(); v.noteFolder = f; await v.loadDraftsForFolder(); v.endFolderLoad(at); };
+    const texts = (): string[] => Object.values(settings.composerDrafts).map((d: any) => `${d.folder}|${d.text}`).sort();
+    return { v, settings, type, go, texts, box: () => v.composerInputEl.value };
+  };
+  {
+    const { v, type, go, texts, box } = mk();
+    await type("in S"); await go("T");
+    __eq(box(), "", "a folder with nothing left in it starts empty");
+    await type("in T"); await go("S");
+    __eq([box(), v.composerDraft], ["in S", "in S"], "back: the text left there is in the box");
+    await type("in S, more"); await go("T");
+    __eq([box(), texts()], ["in T", ["S|in S, more", "T|in T"]], "each folder keeps its own, and typing on changes that draft, not a copy");
+    await type(""); await go("S"); await go("T");
+    __eq([box(), texts()], ["", ["S|in S, more"]], "left empty: empty on coming back");
+  }
+  {
+    const { v, settings, type, go, box } = mk({ o: { id: "o", folder: "S", text: "older draft", kind: "new", created: 1, modified: 1 } });
+    await go("T"); await go("S");
+    __eq(box(), "", "a saved draft this tab didn't leave stays in the list");
+    await type("mine"); const id = v.activeDraftId; await go("T");
+    delete settings.composerDrafts[id]; await go("S");
+    __eq(box(), "", "sent or discarded meanwhile: not put back");
+    await type("again"); await go("T");
+    settings.lastSubmitted = { S: [{ text: "again", at: Date.now() + 5 }] };
+    await go("S");
+    __eq(box(), "", "text sent since some other way: not put back");
+    await type("call mom #home"); await go("T");
+    settings.lastSubmitted = { S: [{ text: "call mom #work", at: Date.now() + 5 }, { text: "call mom #home and dad", at: Date.now() + 5 }] };
+    await go("S");
+    __eq(box(), "call mom #home", "a send that differs in a tag, or says more, isn't this text: put back");
+  }
+  {
+    const { v, settings, type, go, box } = mk();
+    await type("mine"); await go("T");
+    v.draftsLoadedFor = null; v.noteFolder = "S"; await v.loadDraftsForFolder();
+    __eq(v.activeDraftId, null, "outside a folder change (after a send) nothing is put back");
+    v.noteFolder = "T"; v.draftsLoadedFor = "T";
+    const id = Object.keys(settings.composerDrafts)[0];
+    settings.composerDrafts = { [id]: { ...settings.composerDrafts[id], folder: "S2" } }; // renamed meanwhile
+    await go("S2");
+    __eq(box(), "mine", "the folder was renamed meanwhile: still put back");
+  }
+  {
+    const { v, type, box, texts } = mk();
+    await type("old");
+    const at1 = v.beginFolderLoad(); v.noteFolder = "T"; v.composerInputEl.value = "old and more";
+    const at2 = v.beginFolderLoad(); v.noteFolder = "S"; await v.loadDraftsForFolder();
+    v.endFolderLoad(at1); v.endFolderLoad(at2);
+    __eq([box(), texts()], ["old and more", ["S|old and more"]], "away and back before the other folder loaded: the box is as it was, one draft");
+  }
+  for (const [now, kept] of [["", []], ["changed", ["S|changed"]]] as const) {
+    const { v, type, go, box } = mk();
+    const extra: string[] = [];
+    v.keepAsDraft = async (f: string, t: string) => { if (t.trim()) extra.push(`${f}|${t}`); };
+    await type("mine");
+    const at = v.beginFolderLoad(); v.noteFolder = "T"; v.composerInputEl.value = now; // sent, emptied or edited while T loads
+    await v.loadDraftsForFolder(); v.endFolderLoad(at); await go("S");
+    __eq([box(), extra], ["", kept], `the box then held “${now}” while the next folder loaded: the older text doesn't come back`);
+  }
+  {
+    const { v, type, box, texts } = mk();
+    await type("mine");
+    const at1 = v.beginFolderLoad(); v.noteFolder = "T"; v.composerInputEl.value = ""; await v.saveDraft(""); // sent while T loads
+    const at2 = v.beginFolderLoad(); v.noteFolder = "S"; await v.loadDraftsForFolder();
+    v.endFolderLoad(at1); v.endFolderLoad(at2);
+    __eq([box(), texts()], ["", []], "sent, and back before the other folder loaded: empty, and no draft of it left");
+  }
+  for (const [old, more, kept] of [["mine", "", []], ["mine", " more", []], ["mine changed", "", ["S|mine changed"]], ["", "", []]] as const) {
+    const { v, type, go, box, texts } = mk();
+    const extra: string[] = [];
+    v.keepAsDraft = async (f: string, t: string) => { if (t.trim()) extra.push(`${f}|${t}`); };
+    await type("in T"); v.noteFolder = "S"; v.draftsLoadedFor = null; // (typed below belongs to S)
+    v.plugin.settings.composerDrafts[v.activeDraftId].folder = "T"; v.leftDrafts.add(v.activeDraftId); v.activeDraftId = null;
+    await type("mine");
+    const at1 = v.beginFolderLoad(); v.noteFolder = "U"; // U is slow...
+    v.composerInputEl.value = old;
+    const at2 = v.beginFolderLoad(); v.noteFolder = "T"; // ...then T, slower
+    await v.loadDraftsForFolder(); v.endFolderLoad(at1); // U's change ends first, and renders
+    v.composerInputEl = { value: v.composerDraft + more, focus() { /* none */ } };
+    await v.loadDraftsForFolder(); v.endFolderLoad(at2);
+    __eq([box(), extra, texts()], [`in T${more}`, kept, ["S|mine", `T|in T${more}`]], `an overtaken change finishing first (old box “${old}”, typed “${more}”): the box's own draft isn't kept twice`);
+    await go("S");
+    __eq(box(), old === "mine" ? "mine" : "", "and S shows what was left there only if it still stood");
+  }
+  {
+    const { v, type, texts } = mk();
+    await type("mine"); v.composerInputEl = null; // a page with no composer box
+    v.keepAsDraft = async (_f: string, t: string) => { if (t.trim()) throw new Error("nothing was typed"); };
+    const at1 = v.beginFolderLoad(); v.noteFolder = "T";
+    const at2 = v.beginFolderLoad(); v.noteFolder = "S"; await v.loadDraftsForFolder();
+    v.endFolderLoad(at1); v.endFolderLoad(at2);
+    __eq(texts(), ["S|mine"], "no composer box on the page: the draft isn't taken for emptied");
+  }
+}
+await runComeBack();
+
+// 0.719.1: text with no draft, because it matches a recent note or send.
+async function runLeftText(): Promise<void> {
+  let n = 0;
+  const mk = () => {
+    const settings: any = { composerDrafts: {}, draftAppendTargets: {}, lastSubmitted: { S: [{ text: "Call mom about Friday", at: 5 }] } };
+    const extra: string[] = [], locked = new Set<string>(), secure = new Set<string>();
+    const v = view({
+      plugin: { settings, saveSettings: async () => { /* none */ }, persistSettingsQuiet: async () => { /* none */ }, deviceId: () => "dev", draftsLockedIn: (f: string) => locked.has(f) },
+      app: { workspace: { getLeavesOfType: () => [] }, vault: { getAbstractFileByPath: () => null }, loadLocalStorage: () => null },
+      draftsRefusedHere: () => secure.has(v.noteFolder), secureHoldHere: () => false, newDraftId: () => `t${++n}`, captureDraftOrigin: () => null,
+      refreshAppendButton() { /* none */ }, buildFolderNoteBlurbs: async () => { /* none */ }, draftsLoadedFor: "S",
+      keepAsDraft: async (f: string, t: string) => { if (t.trim()) extra.push(`${f}|${t}`); }, resolveDraftReply: (d: any) => d?.replyTo ?? null,
+    });
+    const type = async (t: string): Promise<void> => { v.composerInputEl.value = t; v.composerDraft = t; await v.saveDraft(t); };
+    const go = async (f: string): Promise<void> => { const at = v.beginFolderLoad(); v.noteFolder = f; await v.loadDraftsForFolder(); v.endFolderLoad(at); };
+    const texts = (): string[] => Object.values(settings.composerDrafts).map((d: any) => `${d.folder}|${d.text}`).sort();
+    return { v, settings, extra, locked, secure, type, go, texts, box: () => v.composerInputEl.value };
+  };
+  {
+    const { v, type, go, box, texts, extra } = mk();
+    v.replyTarget = { id: "r", title: "R", path: "S/r.md" };
+    await type("Call mom"); await go("T");
+    __eq([box(), v.replyTarget, texts()], ["", null, []], "the next folder starts empty, and nothing is in Drafts");
+    await type("in T"); await go("S");
+    __eq([box(), v.composerDraft, v.replyTarget?.id, texts()], ["Call mom", "Call mom", "r", ["T|in T"]], "back: the text and its reply target are in the box, and not in Drafts");
+    await go("T"); await go("S");
+    __eq([box(), texts(), extra], ["Call mom", ["T|in T"], []], "and again, untouched");
+    await type("Call mom today"); await go("T"); await go("S");
+    __eq([box(), texts()], ["Call mom today", ["S|Call mom today", "T|in T"]], "typed on: a draft like any other");
+    await type(""); await go("T"); await go("S");
+    __eq(box(), "", "emptied: stays empty");
+  }
+  {
+    // The box losing focus before the folder's notes were read.
+    const { v, settings, type, go, texts } = mk();
+    settings.lastSubmitted = {}; v.folderNoteBlurbs = { folder: "S", blurbs: [{ ...matchText("Call mom about Friday"), since: 5 }] };
+    await type("Call mom"); await go("T"); v.folderNoteBlurbs = { folder: "T", blurbs: [] }; await go("S");
+    await v.saveDraft("Call mom");
+    __eq(texts(), [], "shown again, it isn't saved as a draft while the notes load");
+    v.folderNoteBlurbs = { folder: "S", blurbs: [] }; await v.saveDraft("Call mom");
+    __eq(texts(), ["S|Call mom"], "once they're read and none matches, it's a draft");
+  }
+  for (const why of ["sent", "locked", "secure", "after a send", "blank"] as const) {
+    const { v, settings, locked, secure, type, go, box } = mk();
+    if (why === "secure") secure.add("S");
+    await type(why === "blank" ? "[[]]" : "Call mom"); await go("T");
+    if (why === "sent") settings.lastSubmitted.S.unshift({ text: "Call mom", at: Date.now() + 5 });
+    if (why === "locked") locked.add("S");
+    if (why === "after a send") { v.draftsLoadedFor = null; v.noteFolder = "S"; await v.loadDraftsForFolder(); __eq([v.composerDraft, v.leftTextShown], ["", null], "outside a folder change: not put back"); continue; }
+    await go("S");
+    __eq(box(), "", `not put back: ${why}`);
+  }
+  {
+    const { v, type, go, box } = mk();
+    v.replyTarget = { id: "r", title: "R", path: "S/r.md" };
+    await type("Call mom"); await go("T");
+    v.remapLeftTexts((f: string) => f === "S/r.md" ? "S/r2.md" : null); // the note it replies to
+    v.remapLeftTexts((f: string) => f === "S" || f.startsWith("S/") ? `S2${f.slice(1)}` : null); await go("S2");
+    __eq([box(), v.replyTarget?.path], ["Call mom", "S2/r2.md"], "note and folder renamed meanwhile: put back there, still a reply to that note");
+  }
+  for (const more of ["", "Call"]) {
+    const { v, locked, type, go, box } = mk();
+    v.replyTarget = { id: "r", title: "R", path: "S/r.md" };
+    await type("Call mom"); await go("T"); locked.add("S"); await go("S");
+    __eq(box(), "", "drafts locked: held back");
+    if (more) await type(more);
+    await go("T"); locked.delete("S"); await go("S");
+    __eq([box(), v.replyTarget?.id], [more ? "Call mom\n\nCall" : "Call mom", "r"], `left again with “${more}”: still there once unlocked`);
+    await type(""); await go("T"); await go("S");
+    __eq(box(), "", "emptied after it was shown: gone");
+  }
+  // Held back in S (locked), then another visit there while it's still locked.
+  const hold = async () => {
+    const m = mk();
+    await m.type("Call mom"); await m.go("T"); m.locked.add("S"); await m.go("S");
+    return { ...m, unlock: async () => { await m.go("T"); m.locked.delete("S"); await m.go("S"); }, sent: (t: string) => { m.settings.lastSubmitted.S.unshift({ text: t, at: Date.now() + 5 }); } };
+  };
+  for (const [typed, now] of [["Buy milk", "Ring"], ["Call", ""]] as const) {
+    const { v, type, unlock, box } = await hold();
+    await type(typed);
+    const at = v.beginFolderLoad(); v.noteFolder = "T"; v.composerInputEl.value = now;
+    await v.loadDraftsForFolder(); v.endFolderLoad(at); await unlock();
+    __eq(box(), "Call mom", `“${typed}” changed to “${now}” while T loaded: what was held stays`);
+  }
+  {
+    const { v, type, unlock, box, extra, go } = await hold();
+    await go("T"); await type("in T"); await go("S"); await type("Call");
+    const at1 = v.beginFolderLoad(); v.noteFolder = "U"; v.composerInputEl.value = "Ring";
+    const at2 = v.beginFolderLoad(); v.noteFolder = "T"; await v.loadDraftsForFolder(); v.endFolderLoad(at1);
+    v.composerInputEl = { value: v.composerDraft, focus() { /* none */ } };
+    await v.loadDraftsForFolder(); v.endFolderLoad(at2); await unlock();
+    __eq([box(), extra], ["Call mom", ["S|Ring"]], "the same with the box rebuilt meanwhile");
+  }
+  {
+    const { type, unlock, box, sent } = await hold();
+    await type("Call mom"); sent("Call mom"); await type("Call"); await unlock();
+    __eq(box(), "Call", "the held text typed again and sent: only the rest comes back");
+  }
+  {
+    const { type, unlock, box } = await hold();
+    await type("Call mom"); await unlock();
+    __eq(box(), "Call mom", "typed again, not sent: once");
+  }
+  {
+    const { type, go, unlock, box, sent } = await hold();
+    await type("Call"); await go("T"); await go("S"); sent("Call"); await unlock();
+    __eq(box(), "Call mom", "the later one sent on a later visit: only the first comes back");
+  }
+  {
+    const { v, type, go, box } = mk();
+    await type("Call mom"); await go("T");
+    const at = v.beginFolderLoad(); v.noteFolder = "S"; v.abandonFolderLoad(at); // failed before the drafts loaded
+    await go("T"); await go("S");
+    __eq(box(), "Call mom", "a load that failed: still there on the next visit");
+  }
+  {
+    const { v, settings, type, go, box } = mk();
+    await type("Call mom"); await go("T");
+    settings.lastSubmitted.S.unshift({ text: "Call mom", at: Date.now() + 5 }); await go("S"); await go("T");
+    settings.lastSubmitted.S = []; await go("S");
+    __eq(box(), "", "sent: gone for good, also once that send is no longer listed");
+  }
+  for (const [now, inT, kept, back] of [["", "", [], ""], ["Ring mom", "", ["S|Ring mom"], ""], ["Call mom", "", [], "Call mom"], ["Call mom and T", "and T", [], "Call mom"]] as const) {
+    const { v, type, go, box, extra } = mk();
+    await type("Call mom");
+    const at = v.beginFolderLoad(); v.noteFolder = "T"; v.composerInputEl.value = now;
+    await v.loadDraftsForFolder(); v.endFolderLoad(at);
+    const t = box(); await go("S");
+    __eq([t.trim(), extra, box()], [inT, kept, back], `the box then held “${now}” while the next folder loaded`);
+  }
+  for (const more of ["", " now"]) {
+    const { v, type, box, texts, extra } = mk();
+    await type("Call mom");
+    const at1 = v.beginFolderLoad(); v.noteFolder = "T"; v.composerInputEl.value += more;
+    const at2 = v.beginFolderLoad(); v.noteFolder = "S"; await v.loadDraftsForFolder();
+    v.endFolderLoad(at1); v.endFolderLoad(at2);
+    __eq([box(), texts(), extra], [`Call mom${more}`, more ? ["S|Call mom now"] : [], []], `away and back before the other folder loaded, typing “${more}”`);
+  }
+  {
+    // Back in S by a slow change, typing into the old folder's box meanwhile.
+    const { v, type, go, box, extra } = mk();
+    await type("Call mom"); await go("T"); await type("in T");
+    const at = v.beginFolderLoad(); v.noteFolder = "S"; v.composerInputEl.value = "in T plus";
+    await v.loadDraftsForFolder(); v.endFolderLoad(at);
+    __eq([box(), extra], ["Call mom", ["S|plus"]], "what's typed while it comes back is kept beside it");
+  }
+  {
+    // An overtaken change finishing first rebuilt the box with that text.
+    const { v, type, go, box, extra } = mk();
+    await type("Call mom"); await go("T"); await type("in T");
+    const at1 = v.beginFolderLoad(); v.noteFolder = "U";
+    const at2 = v.beginFolderLoad(); v.noteFolder = "S";
+    await v.loadDraftsForFolder(); v.endFolderLoad(at1);
+    v.composerInputEl = { value: v.composerDraft, focus() { /* none */ } };
+    await v.loadDraftsForFolder(); v.endFolderLoad(at2);
+    __eq([box(), extra], ["Call mom", []], "the rebuilt box keeps it, with no copy in Drafts");
+  }
+}
+await runLeftText();

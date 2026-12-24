@@ -392,7 +392,7 @@ export function moveFolderFlow(plugin: StashpadPlugin, folder: string): void {
 /** Tiny single-input modal for renaming a folder. */
 class RenameFolderModal extends Modal {
   private delivered = false;
-  constructor(app: App, private current: string, private onSubmit: (next: string) => void) {
+  constructor(app: App, private current: string, private onSubmit: (next: string) => void | Promise<void>) {
     super(app);
   }
   onOpen(): void {
@@ -405,7 +405,7 @@ class RenameFolderModal extends Modal {
     const footer = this.contentEl.createDiv({ cls: "stashpad-folderpanel-rename-footer" });
     footer.createEl("button", { text: "Cancel" }).onclick = () => this.close();
     const go = footer.createEl("button", { cls: "mod-cta", text: "Rename" });
-    const submit = () => { this.delivered = true; const v = input.value; this.close(); this.onSubmit(v); };
+    const submit = () => { this.delivered = true; const v = input.value; this.close(); void this.onSubmit(v); };
     go.onclick = submit;
     this.scope.register([], "Enter", (e) => { e.preventDefault(); if (input.value.trim()) submit(); });
     window.requestAnimationFrame(() => { input.focus(); input.select(); });

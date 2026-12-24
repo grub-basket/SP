@@ -121,7 +121,7 @@ export class LiveRefresh {
     if (this.running) {
       if (!manual) return this.running;
       await this.running.catch(() => undefined);
-      if (this.running) return this.running;
+      if (this.running !== null) return this.running;
     }
     this.running = this.run(manual, onlyFolders).finally(() => {
       this.running = null;

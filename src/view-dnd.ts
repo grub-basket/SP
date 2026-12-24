@@ -216,7 +216,6 @@ export class ViewDnD {
       // Pre-create the placeholder once per drag (kept detached until first dragover).
       if (this.host.listEl) {
         this.dragPlaceholder = this.host.listEl.createDiv({ cls: "stashpad-drop-placeholder" });
-        this.dragPlaceholder.setCssStyles({ height: "0px" });
         // Make the placeholder a valid drop target so dropping in the gap actually
         // fires a drop event (without this it'd be inert and the drop would be lost).
         this.dragPlaceholder.addEventListener("dragover", (de: DragEvent) => {
@@ -362,9 +361,9 @@ export class ViewDnD {
     this.rowCache = null;
     // Always restore visibility — drop-into → drop-above transitions had been
     // leaving the placeholder at opacity 0 / height 0 from a previous animated remove.
-    this.dragPlaceholder.setCssStyles({ opacity: "1" });
+    this.dragPlaceholder.removeClass("is-closing");
     if (!wasMounted) {
-      this.dragPlaceholder.setCssStyles({ height: "0px" });
+      this.dragPlaceholder.setCssStyles({ height: "" }); // closed (styles.css)
       // Force layout, then animate to full height.
       this.dragPlaceholder.getBoundingClientRect();
       this.dragPlaceholder.setCssStyles({ height: `${this.dragRowHeight}px` });
@@ -378,7 +377,8 @@ export class ViewDnD {
     const ph = this.dragPlaceholder;
     // Animate collapse, then remove. Keep a reference so a fast next-drag isn't
     // confused (we null out below regardless).
-    ph.setCssStyles({ height: "0px", opacity: "0" });
+    ph.addClass("is-closing");
+    ph.setCssStyles({ height: "" });
     window.setTimeout(() => { if (ph.parentElement) ph.remove(); }, 150);
   }
 

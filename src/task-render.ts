@@ -315,7 +315,7 @@ function parentContextForTask(plugin: StashpadPlugin, t: TaskItem): string | nul
 
 function renderRow(
   parent: HTMLElement, t: TaskItem, now: number, plugin: StashpadPlugin,
-  acts: { toggleCompleted: (t: TaskItem) => void; snooze: (t: TaskItem) => void; onOpen: (folder: string, id: string) => void },
+  acts: { toggleCompleted: (t: TaskItem) => void | Promise<void>; snooze: (t: TaskItem) => void; onOpen: (folder: string, id: string) => void },
 ): void {
   const row = parent.createDiv({ cls: "stashpad-review-row" });
   if (t.completed) row.addClass("is-completed");
@@ -324,7 +324,7 @@ function renderRow(
   setIcon(check, t.completed ? "square-check-big" : "square");
   if (t.color) check.style.color = t.color;
   check.title = t.completed ? "Mark not done" : "Mark done";
-  check.onclick = () => acts.toggleCompleted(t);
+  check.onclick = () => void acts.toggleCompleted(t);
 
   const main = row.createDiv({ cls: "stashpad-review-main" });
   const title = main.createDiv({ cls: "stashpad-review-title", text: t.title });

@@ -1,6 +1,7 @@
 /** 0.605.0: pure helpers for splitting shared attachments (no DOM, unit-tested).
  *  The vault work and the UI are in attachment-split.ts. */
 
+import { charBefore, matchesUnless } from "./regex-guard";
 /** Given a link's path, the vault path it should now point at, or null to leave
  *  that link as it is. */
 export type Retarget = (linkpath: string) => string | null;
@@ -64,8 +65,8 @@ export function nonLinkRanges(text: string): [number, number][] {
   // Inline code, within the prose between fences.
   for (const [from, to] of prose) {
     const part = text.slice(from, to);
-    for (const m of part.matchAll(/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)/g)) {
-      const start = from + (m.index ?? 0);
+    for (const m of matchesUnless(part, /(`+)(?!`)[^\n]*?[^`\n]\1(?!`)/g, (c) => charBefore(c) === "`")) {
+      const start = from + m.index;
       ranges.push([start, start + m[0].length]);
     }
   }

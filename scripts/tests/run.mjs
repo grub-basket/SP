@@ -52,6 +52,7 @@ const stubs = {
 };
 
 const ENTRIES = [
+  "scripts/tests/regex-guard.test.ts",
   "scripts/tests/folder-remap-settings.test.ts",
   "scripts/tests/new-tag-row.test.ts",
   "scripts/tests/leftover-rest-text.test.ts",

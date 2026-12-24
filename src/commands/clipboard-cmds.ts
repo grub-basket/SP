@@ -105,7 +105,8 @@ export async function cmdCopyCodeBlock(view: StashpadView): Promise<void> {
     renderSuggestion(item: Item, el: HTMLElement): void {
       el.createDiv({ cls: "stashpad-suggest-title", text: item.label });
     }
-    async onChooseSuggestion(item: Item): Promise<void> {
+    onChooseSuggestion(item: Item): void { void this.copy(item); }
+    private async copy(item: Item): Promise<void> {
       const text = item.kind === "all"
         ? blocks.map((b) => b.code).join("\n\n")
         : blocks[item.idx].code;
@@ -162,7 +163,8 @@ export async function cmdCopyLinks(view: StashpadView): Promise<void> {
     renderSuggestion(item: Item, el: HTMLElement): void {
       el.createDiv({ cls: "stashpad-suggest-title", text: item.label });
     }
-    async onChooseSuggestion(item: Item): Promise<void> {
+    onChooseSuggestion(item: Item): void { void this.copy(item); }
+    private async copy(item: Item): Promise<void> {
       const text = item.kind === "all" ? links.map((l) => l.url).join("\n") : links[item.idx].url;
       if (!(await copyText(text))) return;
       notify(item.kind === "all"

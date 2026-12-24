@@ -6,7 +6,7 @@ interface PickCommand { id: string; name: string; }
  *  the star menu / item buttons / context menu). Returns the full command id
  *  (e.g. "editor:toggle-bold" or "stashpad:stashpad-copy-tree"). */
 export class CommandPickModal extends FuzzySuggestModal<PickCommand> {
-  constructor(app: App, private onPick: (id: string, name: string) => void, private exclude: ReadonlySet<string> = new Set()) {
+  constructor(app: App, private onPick: (id: string, name: string) => void | Promise<void>, private exclude: ReadonlySet<string> = new Set()) {
     super(app);
     this.setPlaceholder("Pick a command to add…");
   }
@@ -18,5 +18,5 @@ export class CommandPickModal extends FuzzySuggestModal<PickCommand> {
       .sort((a, b) => a.name.localeCompare(b.name));
   }
   getItemText(c: PickCommand): string { return c.name; }
-  onChooseItem(c: PickCommand): void { this.onPick(c.id, c.name); }
+  onChooseItem(c: PickCommand): void { void this.onPick(c.id, c.name); }
 }

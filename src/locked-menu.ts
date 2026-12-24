@@ -121,7 +121,7 @@ export interface LockedMenuConfig {
   /** Unlock item label — "Decrypt (unlock)" (in place) or "Unlock & restore". */
   unlockLabel: string;
   /** What the unlock item does (in-place decrypt vs restore-to-parent). */
-  onUnlock: () => void;
+  onUnlock: () => void | Promise<void>;
   /** Repaint after a delete / change. */
   onChange: () => void;
   /** Folder view (true) renders the full openNoteMenu-parity item set including
@@ -170,7 +170,7 @@ export function populateLockedMenu(menu: Menu, cfg: LockedMenuConfig): void {
       }
     });
   };
-  const addUnlock = (): void => { menu.addItem((i: any) => i.setTitle(cfg.unlockLabel).setIcon("unlock").onClick(() => cfg.onUnlock())); };
+  const addUnlock = (): void => { menu.addItem((i: any) => i.setTitle(cfg.unlockLabel).setIcon("unlock").onClick(() => void cfg.onUnlock())); };
   const addShowInFinder = (): void => {
     if (Platform.isMobile) return;
     const osManager = Platform.isMacOS ? "Finder" : Platform.isWin ? "File Explorer" : "file manager";

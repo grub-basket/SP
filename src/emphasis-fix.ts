@@ -1,4 +1,5 @@
 import { FenceTracker } from "./md-text";
+import { charBefore, replaceUnless } from "./regex-guard";
 
 /** 0.353.0: post-send cleanup for a mobile autopair bug: on some mobile
  *  keyboards, producing a closing emphasis pair leaves the OPENING marker
@@ -44,8 +45,10 @@ function fixSpans(seg: string): string {
     // 0.653.25 (review (m) r6 M1): not a path or glob — the opener isn't after
     // `/` or `\`, the inner text doesn't start with `/`, `\` or `.` nor end
     // with `/` or `\` (`src/**/*.ts`, `**/*.md` were rewritten to `*/`).
-    const re = new RegExp(`(?<![\\p{L}\\p{N}_/\\\\${e}])(${e}{2,})(?=[^\\s/\\\\.${e}])([^${e}\\n]*[^\\s/\\\\${e}])(${e}+)(?![\\p{L}\\p{N}_${e}])`, "gu");
-    out = out.replace(re, (full: string, open: string, inner: string, close: string, at: number, whole: string) => {
+    const re = new RegExp(`(${e}{2,})(?=[^\\s/\\\\.${e}])([^${e}\\n]*[^\\s/\\\\${e}])(${e}+)(?![\\p{L}\\p{N}_${e}])`, "gu");
+    const glued = new RegExp(`[\\p{L}\\p{N}_/\\\\${e}]`, "u");
+    out = replaceUnless(out, re, (s) => glued.test(charBefore(s)), (s) => {
+      const [full, open, inner, close] = s;
       if (open.length <= close.length) return full;
       // 0.664.3 (review lows L70): `*`, `~` and `=` are only paired two at a time,
       // so a single one isn't a closer whose opener was doubled (`**1*`, `==mark= x`).
@@ -53,8 +56,9 @@ function fixSpans(seg: string): string {
       // 0.653.25 (review (m) r6 M2): nested emphasis — `***bold** then italic*`
       // closes the rest of the opener later on the line; that's valid, not a slip.
       const extra = open.length - close.length;
-      const eol = whole.indexOf("\n", at + full.length);
-      const rest = whole.slice(at + full.length, eol < 0 ? undefined : eol);
+      const end = s.index + full.length;
+      const eol = s.input.indexOf("\n", end);
+      const rest = s.input.slice(end, eol < 0 ? undefined : eol);
       if (new RegExp(`[^\\s${e}]${e}{${extra}}(?![\\p{L}\\p{N}_${e}])`, "u").test(rest)) return full;
       return close + inner + close;
     });

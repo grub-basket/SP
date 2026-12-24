@@ -426,12 +426,18 @@
 /* 0.494.0: the template-path popover is now Obsidian's AbstractInputSuggest
    (StringSuggest), styled by Obsidian — the hand-rolled .stashpad-note-template-suggest
    rules were removed with it. */
+textarea.stashpad-slug-stopwords { font-family: var(--font-monospace); }
 .stashpad-note-template-warn {
   flex: 1 0 100%;
   font-size: var(--font-ui-smaller);
   color: var(--text-warning, #d6a32a);
   padding: 4px 0 0 0;
 }
+
+/* "Home note updated" notice (buildJdPreviewNotice). */
+.stashpad-jd-notice-title { font-weight: 600; margin-bottom: 6px; }
+.notice ul.stashpad-jd-notice-list { margin: 0 0 8px 0; padding-left: 18px; }
+.notice button.stashpad-jd-notice-open { padding: 2px 10px; font-size: var(--font-ui-smaller); }
 
 /* Color filter — custom button + popover (replaces native <select>
    so per-row colored swatches actually paint). */
@@ -526,6 +532,9 @@
 }
 
 .stashpad-sort-popover {
+  /* Sized to its content, capped so a long row never runs off the screen. */
+  width: max-content;
+  max-width: min(280px, calc(100vw - 16px));
   position: fixed;
   z-index: var(--layer-popover, 30);
   background: var(--background-primary);
@@ -585,6 +594,9 @@
 }
 
 .stashpad-view-popover {
+  /* Sized to its content, capped so a long row never runs off the screen. */
+  width: max-content;
+  max-width: min(320px, calc(100vw - 16px));
   position: fixed;
   z-index: var(--layer-popover, 30);
   background: var(--background-primary);
@@ -727,6 +739,11 @@
    (expanded). Bodies host the same row markup the desktop popovers
    use — see populate*MenuBody methods. */
 .stashpad-mobile-filters-popover {
+  /* Wider than the per-button popovers so the section headers and option rows
+     have room. */
+  width: max-content;
+  min-width: 260px;
+  max-width: min(360px, calc(100vw - 16px));
   position: fixed;
   z-index: var(--layer-popover, 30);
   background: var(--background-primary);
@@ -740,6 +757,8 @@
      instead of clipping below the viewport. */
   max-height: calc(100vh - 80px);
 }
+/* The phone toolbar's menu, which opens beside the composer. */
+.stashpad-mobile-filters-popover.is-short { max-height: min(60vh, 420px); }
 .stashpad-mobile-filters-section + .stashpad-mobile-filters-section {
   border-top: 1px solid var(--background-modifier-border);
 }
@@ -846,6 +865,9 @@
 }
 
 .stashpad-color-filter-popover {
+  /* Sized to its content, capped so a long row never runs off the screen. */
+  width: max-content;
+  max-width: min(280px, calc(100vw - 16px));
   position: fixed;
   z-index: var(--layer-popover, 30);
   background: var(--background-primary);
@@ -904,6 +926,9 @@
 .stashpad-view.is-mobile .stashpad-tag-filter-btn { height: 28px; }
 
 .stashpad-tag-filter-popover {
+  /* Sized to its content, capped so a long row never runs off the screen. */
+  width: max-content;
+  max-width: min(320px, calc(100vw - 16px));
   position: fixed;
   z-index: var(--layer-popover, 30);
   display: flex;
@@ -1887,9 +1912,10 @@ body.is-phone .modal.stashpad-compact-modal.stashpad-breadcrumb-modal {
   box-shadow: 0 0 0 2px var(--color-green) inset;
 }
 /* Drop placeholder — a stable element that occupies the gap so the target row
-   doesn't shift under the cursor (no bounce). Height is set in JS to match the
+   doesn't shift under the cursor (no bounce). Its open height is set in JS to match the
    dragged row's actual height. */
 .stashpad-drop-placeholder {
+  height: 0; /* closed; the JS sets the open height, and clears it to close */
   background: rgba(255, 200, 0, 0.10);
   border: 2px dashed var(--color-yellow);
   border-radius: 8px;
@@ -1910,6 +1936,7 @@ body.is-phone .modal.stashpad-compact-modal.stashpad-breadcrumb-modal {
      so the rows above and below smoothly slide apart instead of snapping. */
   transition: height 0.14s ease, opacity 0.14s ease, border-width 0.14s ease;
 }
+.stashpad-drop-placeholder.is-closing { opacity: 0; }
 .stashpad-note:hover { background: var(--background-modifier-hover); }
 .stashpad-note.is-selected {
   background: var(--background-modifier-active-hover);
@@ -3124,6 +3151,7 @@ body.is-phone .modal.stashpad-compact-modal.stashpad-breadcrumb-modal {
 .stashpad-split-section.is-collapsed .stashpad-split-section-body { display: none; }
 /* Editor textarea fills its section body; the section provides the frame. */
 .stashpad-split-cursor-ta {
+  height: auto;
   display: block;
   width: 100%;
   /* Height is set inline by the modal's auto-fit code (capped at ~3 lines on
@@ -3945,39 +3973,46 @@ body.stashpad-has-navbar .stashpad-view.is-mobile .stashpad-composer {
 }
 .stashpad-view.is-mobile .stashpad-composer-btn-rail {
   /* 0.142.7: a static full-width row directly below the textarea (was an absolute
-     overlay). nav cluster sits at the LEFT (margin-right:auto below), the
-     collapse chevron + secondary group + send anchor to the RIGHT. */
+     overlay).
+     0.720.0: ONE evenly spaced row, folder button to Send. The nav cluster and
+     the secondary group are `display: contents` here, so every button is a
+     direct item of this flex row and `space-between` shares the spare width out
+     equally. (They used to be two clusters, one pinned left and one right, which
+     left all the spare width in the single gap between them.) `gap` is the
+     minimum; the ::after below stands in for Send. */
   width: 100%;
   margin-top: 4px;
-  /* 0.162.0: one flex gap spaces EVERY rail item — the secondary group, the
-     collapse chevron, and Send — by the same amount, at any width. (The nav
-     cluster stays hard-left via its own margin-right:auto below, so this gap only
-     governs the right-hand run.) Previously the gap was 0 and Send carried its own
-     margin, which lined up at desktop width but drifted on a real phone. */
   gap: 6px;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
+  /* Matches Send's own `right` offset. */
+  padding-right: calc(4px + var(--sp-safe-right));
 }
-/* 0.119.8 (item 4): order the collapsible group BEFORE the toggle so it
-   expands to the LEFT of the chevron. With the cluster right-anchored, the
-   toggle + send then stay put (toggle = rightEdge − send − toggle) regardless
-   of whether the group is showing — no more chevron jump on expand/collapse. */
-.stashpad-view.is-mobile .stashpad-composer-btn-group { order: 1; }
+/* Send is pinned over the rail's right end, out of flow (see the ungrouped Send
+   rule below). This empty item is its 32px box in the row, so the gap before
+   Send is the same as every other gap. Keep its width equal to Send's. */
+.stashpad-view.is-mobile .stashpad-composer-btn-rail::after {
+  content: "";
+  flex: 0 0 32px;
+  order: 3;
+}
+.stashpad-view.is-mobile .stashpad-composer-nav { display: contents; }
+/* The toggle comes before the group in the DOM; show it after, next to Send. */
 .stashpad-view.is-mobile .stashpad-composer-rail-toggle { order: 2; }
-/* 0.270.3: Send used to be `order: 3` here, as the last rail item. It is no
-   longer a rail item at all (see the ungrouped Send rule below), so the rail's
-   right-hand run ends at the toggle and the reserved padding holds Send's spot. */
-/* nav cluster pushed to the far left; everything after it (collapse chevron,
-   secondary group, send) stays on the right. */
-.stashpad-view.is-mobile .stashpad-composer-nav { margin-right: auto; gap: 6px; }
+/* Collapsed (tiny widths only): nav stays left, toggle + Send stay right. */
+.stashpad-view.is-mobile .stashpad-composer-btn-rail:not(.is-expanded) .stashpad-composer-rail-toggle { margin-left: auto; }
+/* When the row is too tight, the folder name gives way first (its huge shrink
+   factor, below), then the icon buttons narrow a little. Nothing is cut off. */
+.stashpad-view.is-mobile .stashpad-composer-nav .stashpad-composer-btn { flex-shrink: 1; }
 /* 0.119.4 / 0.119.5: the composer folder button shows the folder NAME so you know
    which folder you're in. The button must GROW to fit the name — use the compound
    `.stashpad-composer-btn.stashpad-composer-nav-folder` (both classes, no space)
    so width:auto out-specifies the generic mobile `width: 32px` for composer-btn. */
 .stashpad-view.is-mobile .stashpad-composer-btn.stashpad-composer-nav-folder {
   width: auto;
-  min-width: 0;
+  flex-shrink: 1000;
+  min-width: 36px; /* icon + padding, once the name has shrunk away */
   padding: 0 8px;
   gap: 4px;
 }
@@ -4013,21 +4048,18 @@ body.stashpad-has-navbar .stashpad-view.is-mobile .stashpad-composer {
    now, not a rail item, and is pinned over the rail's right end on its own
    layer. Nothing else in the composer can paint or hit-test above it: the
    z-index puts it last within the composer's stacking context, and being out of
-   flow it can no longer be clipped or reordered by the rail (whose collapsible
-   group carries `overflow: hidden` + an `opacity` stacking context).
-   The geometry is deliberately IDENTICAL to what it replaced: the button's right
-   edge sat 4px inside the rail, and the rail now reserves 42px on the right
-   (32px box + the 6px flex gap + that 4px) so the toggle and the secondary group
-   land exactly where they did. */
+   flow it can't be clipped or reordered by the rail.
+   Its right edge sits 4px inside the composer; the rail keeps a 32px stand-in
+   (its ::after) in the same spot, so the buttons space themselves around it. */
 .stashpad-view.is-mobile .stashpad-composer { position: relative; }
 .stashpad-view.is-mobile .stashpad-composer-send {
   background: var(--interactive-accent);
   color: var(--text-on-accent);
-  /* 0.162.0: Send is the SAME 32px box as every other rail button, so the rail's
-     6px flex gap puts its icon on the exact same 38px rhythm as every other pair —
-     equidistant at any width, no per-element margin to drift. The accent fill
-     alone marks it as the primary action; an invisible ::before (below) extends
-     the tap target well past the box so it stays easy to hit near the edge. */
+  /* 0.162.0: Send is the SAME 32px box as every other rail button, so it lands
+     exactly on the rail's stand-in for it and keeps the row's even spacing. The
+     accent fill alone marks it as the primary action; an invisible ::before
+     (below) extends the tap target well past the box so it stays easy to hit
+     near the edge. */
   border-radius: 8px;
   position: absolute;
   /* The rail is the composer's last row and the composer's own bottom padding is
@@ -4056,9 +4088,6 @@ body.stashpad-has-navbar .stashpad-view.is-mobile .stashpad-composer {
   /* No double-tap-zoom delay, and an explicit statement that touches here are a
      press — not the start of a pan or a browser gesture. */
   touch-action: manipulation;
-}
-.stashpad-view.is-mobile .stashpad-composer-btn-rail {
-  padding-right: calc(42px + var(--sp-safe-right));
 }
 .stashpad-view.is-mobile .stashpad-composer-send:hover { color: var(--text-on-accent); }
 /* 0.162.0: invisible hit-area extender — grows the tappable region ~8px in every
@@ -4091,24 +4120,10 @@ body.stashpad-has-navbar .stashpad-view.is-mobile .stashpad-composer {
 /* Bottom-left nav cluster inside the composer: folder · search · route. */
 .stashpad-composer-nav { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
 .stashpad-composer-nav .stashpad-composer-btn { flex: 0 0 auto; }
-/* Collapsible secondary-options group. Default state: width 0,
-   contents clipped — only the toggle chevron + send are visible.
-   Expanded: width grows to fit children, contents fade in. */
-.stashpad-view.is-mobile .stashpad-composer-btn-group {
-  display: inline-flex;
-  align-items: center;
-  /* 0.161.0: 6px between the secondary buttons so the whole rail is evenly
-     spaced (icon centres 38px apart) and Send's 4px margin matches that rhythm. */
-  gap: 6px;
-  max-width: 0;
-  overflow: hidden;
-  opacity: 0;
-  transition: max-width 0.2s ease, opacity 0.15s ease;
-}
-.stashpad-view.is-mobile .stashpad-composer-btn-rail.is-expanded .stashpad-composer-btn-group {
-  max-width: 200px;
-  opacity: 1;
-}
+/* Collapsible secondary-options group: its buttons are items of the rail itself
+   (see the rail rule above). Collapsing is `display: none` on the group, in the
+   `.is-narrow` rules further down. */
+.stashpad-view.is-mobile .stashpad-composer-btn-group { display: contents; }
 .stashpad-view.is-mobile .stashpad-composer-rail-toggle .svg-icon { transition: transform 0.2s ease; }
 /* Desktop: no group collapsing — keep flat layout. */
 .stashpad-view:not(.is-mobile) .stashpad-composer-btn-group {
@@ -6082,6 +6097,11 @@ body.is-hidden-frameless .stashpad-tiny-header .stashpad-folder-btn {
   display: block; padding: 5px 9px; border-radius: 5px;
   background: var(--background-secondary); font-size: var(--font-ui-smaller); line-height: 1.4;
 }
+/* 0.715.0: a merge confirm's kept / discarded file names. Plain green and red are
+   too pale for small text on a light background, so each is mixed with the
+   normal text colour, which darkens it in light mode and lightens it in dark. */
+.stashpad-confirm-line > code.is-keep { color: color-mix(in srgb, var(--color-green) 55%, var(--text-normal)); }
+.stashpad-confirm-line > code.is-discard { color: color-mix(in srgb, var(--color-red) 65%, var(--text-normal)); }
 
 /* Clickable file rows under a confirm's message. Own scroll region so an
    unbounded list (hundreds of shared attachments) never grows the modal. */
@@ -7328,6 +7348,8 @@ body.is-hidden-frameless .stashpad-tiny-header .stashpad-folder-btn {
   gap: 4px;
   white-space: nowrap;
 }
+/* The due window's clock: hosted in the window, placed on the screen, above it. */
+.stashpad-when-popover.stashpad-due-time-pop { position: fixed; z-index: 9999; }
 .stashpad-when-pop-row {
   display: flex;
   gap: 4px;
@@ -7561,6 +7583,8 @@ body.is-hidden-frameless .stashpad-tiny-header .stashpad-folder-btn {
   min-height: 0;
   flex: 1 1 50%;            /* split the panel in half */
 }
+/* Folders takes whatever the Pinned section leaves (the divider sizes Pinned). */
+.stashpad-folderpanel-section.stashpad-folderpanel-folders { flex: 1 1 0; }
 /* draggable divider between Pinned and Folders */
 .stashpad-folderpanel-divider {
   flex: 0 0 auto;

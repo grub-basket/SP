@@ -132,7 +132,7 @@ import { openSaveRecoveryKey } from "./secure-key-reminder";
 import { holdsNoPlain, inSecureFolder, noPlainReason } from "./secure-write-guard";
 import { SecureListView, type SecureListRoute } from "./secure-view";
 import { setIconSafe, isAnyModalOpen, properCaseFolderPath, computeReorder, arraysEqual, splitIntoChunks, SPLIT_MODE_LABELS, settleNewTab, buildHomeFilename, fileNameOf, planSplit, type SplitMode, rankTags, TAG_FILTER_TAGGED, TAG_FILTER_UNTAGGED } from "./view-helpers";
-import { absorbDuplicate, dedupeDrafts, draftHasContent, draftDedupKey, withLinks } from "./drafts";
+import { absorbDuplicate, dedupeDrafts, draftHasContent, draftDedupKey, draftLeftIn, withLinks } from "./drafts";
 import { matchText, isLeftoverOf, readSent, withSend, withoutSend, type MatchText, type SentText } from "./draft-match";
 import { fixDuplicatedEmphasisOpeners, straightenCurlyQuotes } from "./markdown-input";
 import { paintKeyboardLockButton, renderFormattingToolbar, resolveToolbarButtons, showsOnThisDevice, wrapSelection } from "./formatting-toolbar";
@@ -174,6 +174,16 @@ const RENDER_STORM_DELAY_MS = 700;
  *  immediately (optimistic) before the async trash + rebuild. Below it, the
  *  normal render is already snappy, so we don't alter single/small deletes. */
 const OPTIMISTIC_ROWS = 4;
+
+/** 0.717.0: does this element take typing (or open its own picker, for a select)?
+ *  Checkboxes, radios, sliders and button-like inputs don't, so tapping one needn't
+ *  move focus off the composer. */
+function isTextField(el: Element): boolean {
+  if (el.instanceOf(HTMLInputElement)) {
+    return !["checkbox", "radio", "range", "button", "submit", "reset", "color", "file", "image"].includes(el.type);
+  }
+  return el.instanceOf(HTMLTextAreaElement) || el.instanceOf(HTMLSelectElement) || (el.instanceOf(HTMLElement) && el.isContentEditable);
+}
 
 /** Below this the list is too short to position anything inside — see the
  *  scroll-to-id re-assert chain, which otherwise churns forever trying. */
@@ -356,6 +366,9 @@ const LINK_RAIL_SPLIT_AT = 5;
 type DupHit = { id: string; title: string; folder: string; crossFolder: boolean; file?: TFile };
 
 /** 0.656.5: a folder change in progress (beginFolderLoad → endFolderLoad). */
+/** Text without a draft, left in a folder at `at` with this reply target.
+ *  `shown`: the box was given it back since. */
+type LeftText = { text: string; replyTo: ComposerDraft["replyTo"]; at: number; shown: boolean };
 type FolderLoad = { folder: string; text: string; el: HTMLTextAreaElement | null; token: number; ended: boolean };
 
 export class StashpadView extends ItemView {
@@ -706,6 +719,11 @@ export class StashpadView extends ItemView {
   private caretGuardObserver: MutationObserver | null = null;
   /** 0.317.4: style observers on the two mobile drawers (see setupComposerCaretGuard #3). */
   private drawerCaretObservers: MutationObserver[] = [];
+  /** 0.717.0: the composer lost focus while the keyboard lock was on, and is owed
+   *  it back (see retakeComposerFocus). */
+  private composerFocusLost = false;
+  /** 0.717.0: true only during a deliberate exit (see leaveComposerForList). */
+  private leavingComposer = false;
   // Composer controls whose appearance depends on split/enter mode. Held so a
   // mode toggle can update them IN PLACE instead of a full render() (which
   // rebuilds the list — scroll jump + collapses the button group).
@@ -958,6 +976,18 @@ export class StashpadView extends ItemView {
   private folderLoadingFrom: string | null = null;
   private folderLoadToken = 0;
   private folderLoad: FolderLoad | null = null;
+  /** 0.719.0: the drafts this tab left unsent by moving to another folder, at
+   *  most one per folder: back in that folder, the box shows it again. Ids, so
+   *  a renamed folder still matches. In memory only: a tab that just opened
+   *  starts empty (0.395.0). */
+  private readonly leftDrafts = new Set<string>();
+  /** 0.719.1: the same for text that has no draft because it matches a recent
+   *  note or send (draftMatchesRecent), by folder. Usually one; more when some
+   *  was held back on a visit while the drafts were locked. In memory only, so it never
+   *  reaches the Drafts list. */
+  private readonly leftTexts = new Map<string, LeftText[]>();
+  /** The text from there the box was given (it has no draft), else null. */
+  private leftTextShown: string | null = null;
   /** A load that threw before endFolderLoad. Its old text was saved at the
    *  start and leaves the box; what was typed since stays, as after a load that
    *  worked (0.673.0, review lows: it was cleared with the rest). */
@@ -1217,24 +1247,31 @@ export class StashpadView extends ItemView {
     this.registerEvent(this.app.vault.on("create", dropDupCross));
     this.registerEvent(this.app.vault.on("delete", dropDupCross));
     this.registerEvent(this.app.vault.on("rename", dropDupCross));
-    // 0.601.0: keyboard lock (mobile). A tap's default mousedown action moves
-    // focus off the composer, which closes the keyboard. While the lock is on
-    // and the composer has focus, cancel that default for taps on anything that
-    // isn't itself a text field — the same trick the toolbar buttons use. Only
-    // the default is cancelled (not propagation), so a tap still selects the
-    // row, presses the button, etc. Capture phase so it runs before any
-    // handler below that stops propagation.
-    this.viewRoot.addEventListener("mousedown", (e) => {
-      if (!this.keyboardLocked()) return;
-      const ta = this.composerInputEl;
+    // 0.601.0: keep the keyboard open (mobile). A tap's default mousedown action
+    // moves focus off the composer, which closes the keyboard. While the
+    // composer has focus, cancel that default for taps on anything that isn't
+    // itself a text field — the same trick the toolbar buttons use. Only the
+    // default is cancelled (not propagation), so a tap still selects the row,
+    // presses the button, etc. Capture phase so it runs before any handler
+    // below that stops propagation.
+    // 0.717.0 (user): also without the lock, except on the list. Tapping the
+    // list is how you put the keyboard away; a tap beside the composer isn't.
+    // On the whole tab, not viewRoot, so the padding and the header bar count
+    // as "beside" too.
+    this.registerDomEvent(this.containerEl, "mousedown", (e) => {
+      if (!Platform.isMobile) return;
+      // A secure folder draws its own list and composer, with no toolbar and so
+      // no lock button: the list rule applies there, the lock doesn't.
+      const secure = this.composerInputEl ? null : this.secureView;
+      const ta = this.composerInputEl ?? secure?.composerField;
       if (!ta || ta.ownerDocument.activeElement !== ta) return;
       const t = e.target as HTMLElement | null;
-      // Text fields still take focus. Checkboxes, radios, sliders and buttons
-      // are not text fields, so they fall through and keep the keyboard up.
+      const list = secure ? secure.listField : this.listEl;
+      if ((secure || !this.keyboardLocked()) && list?.contains(t)) return;
       const field = t?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable='false'])");
-      if (field && !(field instanceof HTMLInputElement && ["checkbox", "radio", "range", "button", "submit", "reset", "color", "file", "image"].includes(field.type))) return;
+      if (field && isTextField(field)) return;
       e.preventDefault();
-    }, true);
+    }, { capture: true });
     this.viewRoot.addEventListener("focusin", () => setActiveView(this));
     this.viewRoot.addEventListener("click", () => setActiveView(this));
     // Mouse side-buttons: button 3 = back, button 4 = forward.
@@ -2471,6 +2508,7 @@ export class StashpadView extends ItemView {
     // inside it, a saved state applied again): the composer isn't touched.
     const sameFolder = !!this.viewRoot && target === this.noteFolder && !this.renameFollow;
     const loadingFrom = this.viewRoot && target !== this.noteFolder && target !== this.renameFollow?.to ? this.beginFolderLoad() : null;
+    const loadToken = this.folderLoadToken; // a later folder change moves it on
     try {
       if (s) {
         if ("folderOverride" in s) this.folderOverride = s.folderOverride ?? null;
@@ -2554,7 +2592,9 @@ export class StashpadView extends ItemView {
         // CRITICAL: reset stale composerDraft/cache and reload drafts for the new folder.
         // Otherwise a draft from the OLD folder (set by onOpen running before setState)
         // gets blur-saved into the NEW folder's drafts entry, corrupting it.
-        if (!sameFolder) {
+        // 0.719.0: not when a later folder change took over while this one was
+        // loading: the box is that one's, bound to its own draft.
+        if (!sameFolder && loadToken === this.folderLoadToken) {
           this.draftsLoadedFor = null;
           this.composerDraft = "";
         }
@@ -3607,6 +3647,17 @@ export class StashpadView extends ItemView {
     const kept = this.draftKeptThroughRename;
     this.draftKeptThroughRename = null;
     id = kept && all[kept]?.folder === this.noteFolder ? kept : null;
+    // 0.719.0: and except the one this tab left unsent here when it moved to
+    // another folder. Only while moving between folders: after a send or a
+    // cancelled edit (rebindToNextDraft) the box stays empty.
+    if (!id && this.folderLoadingFrom !== null) {
+      const left = draftLeftIn(all, this.leftDrafts, this.noteFolder), d = left ? all[left] : null;
+      // Not one open in an edit window (that window's), nor text already sent.
+      if (d && !isOpenWindowsDraft(d.id) && !this.leftDraftWasSent(d)) id = d.id;
+    }
+    // 0.719.1: or the text it left here that has no draft.
+    const leftText = !id && !this.renameFollow ? this.leftTextFor(this.noteFolder) : null;
+    this.leftTextShown = leftText?.text ?? null;
     this.activeDraftId = id;
     this.boundDraftText = id ? all[id].text : this.boundDraftText;
     this.setDraftPointer(id);
@@ -3617,11 +3668,11 @@ export class StashpadView extends ItemView {
     const follow = this.renameFollow;
     this.renameFollow = null;
     // A followed rename: what's in the box (typed since, too) stays in it.
-    this.composerDraft = follow && follow.to === this.noteFolder ? (this.composerInputEl?.value ?? follow.text) : d?.text ?? "";
+    this.composerDraft = follow && follow.to === this.noteFolder ? (this.composerInputEl?.value ?? follow.text) : d?.text ?? leftText?.text ?? "";
     // The reply target rides along with the draft (it used to be lost on reload).
     // A followed rename with no draft (the text matched a recent note): the
     // box keeps its text, so it keeps its reply target too.
-    this.replyTarget = follow && follow.to === this.noteFolder && !d ? this.replyTarget : this.resolveDraftReply(d);
+    this.replyTarget = follow && follow.to === this.noteFolder && !d ? this.replyTarget : this.resolveDraftReply(d ?? leftText);
     this.refreshReplyChip();
     this.refreshDraftsChip();
     // 0.223.0: restore the bound append target alongside the draft. Resolved
@@ -3644,7 +3695,7 @@ export class StashpadView extends ItemView {
   }
 
   /** A draft's saved reply target, only if the note still exists. */
-  private resolveDraftReply(d: ComposerDraft | null | undefined): { id: StashpadId; title: string; path: string } | null {
+  private resolveDraftReply(d: Pick<ComposerDraft, "replyTo"> | null | undefined): { id: StashpadId; title: string; path: string } | null {
     const r = d?.replyTo;
     if (!r) return null;
     if (!r.path) return r.id ? this.replyTargetNow({ ...r, id: r.id as StashpadId }) : null;
@@ -3701,6 +3752,9 @@ export class StashpadView extends ItemView {
       }
       const cur = this.activeDraftId ? all[this.activeDraftId] : undefined;
       const existing = cur?.text ?? "";
+      // 0.719.1: text put back that had no draft gets none for being shown: the
+      // notes it matches are still being read (buildFolderNoteBlurbs).
+      if (!cur && !opts.keep && text === this.leftTextShown && this.folderNoteBlurbs?.folder !== folder) return;
       // No-op when the slot already matches the desired state. Without
       // this, blur events from torn-down textareas during render would
       // fire saveDraft("") even though the slot was already empty,
@@ -3914,7 +3968,7 @@ export class StashpadView extends ItemView {
     }
     if (others.length > 0) {
       const b = host.createEl("button", { cls: "stashpad-draft-count", text: `${others.length} draft${others.length === 1 ? "" : "s"}` });
-      b.title = "Review this folder's drafts";
+      b.title = "Review drafts (this folder's first)";
       b.onmousedown = (e) => e.preventDefault();
       b.onclick = (e) => { e.preventDefault(); this.plugin.openComposerDrafts(this.noteFolder); };
     }
@@ -4439,13 +4493,93 @@ export class StashpadView extends ItemView {
     this.folderLoad = at;
     this.keepBoxTextNow();
     // Read after the save: it can show newer text of the bound draft (synced in).
-    if (!nested) at.text = this.composerInputEl?.value ?? this.composerDraft;
+    if (!nested) {
+      at.text = this.composerInputEl?.value ?? this.composerDraft;
+      this.rememberLeftDraft(at.folder, at.text);
+    }
     this.activeDraftId = null;
     this.boundDraftText = null;
+    this.leftTextShown = null;
     this.composerDraft = "";
     this.draftsLoadedFor = null;
     this.folderLoadingFrom = at.folder;
     return at;
+  }
+
+  /** 0.719.0: `folder` is being left with this draft in the box, or with `text`
+   *  that has none (0.719.1), or empty: then coming back finds it empty. */
+  private rememberLeftDraft(folder: string, text: string): void {
+    // Text held back on the last visit (drafts locked, a load that failed) was
+    // never in the box, so what the box holds now says nothing about it.
+    const held = this.unsentLeftTexts(folder).filter((l) => !l.shown && l.text.trim() !== text.trim());
+    this.forgetLeftDraft(folder);
+    const id = this.activeDraftId;
+    if (id) { if (this.holdDraftSaves?.id !== id) this.leftDrafts.add(id); }
+    // Not a secure folder's (its text stays with it).
+    else if (draftHasContent(text) && !this.draftsRefusedHere()) {
+      const r = this.replyTarget;
+      held.push({ text, replyTo: r ? { id: r.id, title: r.title, path: r.path } : null, at: Date.now(), shown: false });
+    }
+    this.setLeftTexts(folder, held);
+  }
+
+  private setLeftTexts(folder: string, texts: LeftText[]): void {
+    if (texts.length) this.leftTexts.set(folder, texts); else this.leftTexts.delete(folder);
+  }
+  /** What this tab left in `folder` without a draft and wasn't sent since. */
+  private unsentLeftTexts(folder: string): LeftText[] {
+    return (this.leftTexts.get(folder) ?? []).filter((l) => !this.sentSince(folder, l.text, l.at));
+  }
+
+  /** Those texts for the box, while the tab moves back there; none while the
+   *  folder's drafts are locked (then they're held for the next visit). */
+  private leftTextFor(folder: string): Pick<LeftText, "text" | "replyTo"> | null {
+    if (this.folderLoadingFrom === null) return null;
+    const texts = this.unsentLeftTexts(folder);
+    if (!texts.length) { this.leftTexts.delete(folder); return null; }
+    const shown = !this.plugin.draftsLockedIn(folder);
+    this.setLeftTexts(folder, texts.map((l) => ({ ...l, shown })));
+    if (!shown) return null;
+    return { text: texts.map((l) => l.text).join("\n\n"), replyTo: texts.map((l) => l.replyTo).filter((r) => r).pop() ?? null };
+  }
+
+  /** A folder or note was renamed: what was left there, and the note it
+   *  replies to, go along (as remapDrafts does for saved drafts). */
+  remapLeftTexts(remap: (path: string) => string | null): void {
+    const was = [...this.leftTexts];
+    this.leftTexts.clear();
+    for (const [folder, texts] of was) {
+      const to = remap(folder) ?? folder;
+      this.leftTexts.set(to, [...(this.leftTexts.get(to) ?? []), ...texts.map((l) => {
+        const r = l.replyTo, path = r?.path ? remap(r.path) : null;
+        return path && r ? { ...l, replyTo: { ...r, path } } : l;
+      })]);
+    }
+  }
+
+  /** What the box held when the tab left `folder` isn't left there any more. */
+  private forgetLeftDraft(folder: string, text?: string): void {
+    this.setLeftTexts(folder, text === undefined ? [] : (this.leftTexts.get(folder) ?? []).filter((l) => l.text !== text));
+    const all = this.plugin.settings.composerDrafts ?? {};
+    for (const id of this.leftDrafts) if (!all[id] || all[id].folder === folder) this.leftDrafts.delete(id);
+  }
+
+  /** The draft's text was sent since it was last edited (from another tab, say),
+   *  or it's a leftover of an earlier send, which the clean-up would drop. */
+  private leftDraftWasSent(d: ComposerDraft): boolean {
+    if (d.kind === "edit") return false;
+    if (this.sentSince(d.folder, d.text, d.modified)) return true;
+    return !d.kept && this.draftMatchesRecent(d.folder, d.text, d.created ?? 0);
+  }
+
+  /** This very text (both ways round: nothing in one that isn't in the other)
+   *  was sent in `folder` at or after `since`. */
+  private sentSince(folder: string, text: string, since: number): boolean {
+    const t = matchText(text);
+    return this.recentSubmittedFor(folder).some((x) => {
+      const sent = matchText(x.text);
+      return x.at >= since && isLeftoverOf(t, sent) && isLeftoverOf(sent, t);
+    });
   }
 
   /** After the new folder's drafts loaded: what was typed while it loaded.
@@ -4462,22 +4596,48 @@ export class StashpadView extends ItemView {
     // save armed by typing during the load is dropped: else it (or the blur
     // when the box is rebuilt) would save the old text into this folder.
     this.debouncedSaveDraft?.cancel();
+    // 0.719.0: back in the folder it left before the other one had loaded: the
+    // box never held anything else, so it stays as it is: typed on, edited, or
+    // emptied by a send.
+    // What the box was given: a draft that came back here, or text without one.
+    const given = this.activeDraftId ? this.boundDraftText : this.leftTextShown;
+    const holds = !!this.activeDraftId || given !== null;
+    if (ta && holds && at.folder === this.noteFolder && at.text === this.composerDraft && (ta === at.el || live.startsWith(at.text))) {
+      this.composerDraft = live;
+      void this.saveDraft(live);
+      return;
+    }
     const lead = "What you typed while the folder was opening";
+    // An earlier change finished while this one was loading, and rebuilt the box
+    // with this folder's own draft: that wasn't typed (it was kept as a second
+    // draft). Typed in the old box before that: kept with the old folder.
+    if (ta && ta !== at.el && given && live.startsWith(given)) {
+      if (at.el && at.el.value !== at.text) {
+        this.forgetLeftDraft(at.folder, at.text);
+        void this.keepAsDraft(at.folder, at.el.value, lead);
+      }
+      this.composerDraft = live;
+      void this.saveDraft(live);
+      return;
+    }
     // Added to the old text (in the old box, or a box rebuilt from it): only
     // the addition. Typed fresh into a box rebuilt for this folder: all of it.
     // The old text edited (in the old box, which a rebuilt box copied): a
     // draft of the old folder.
     const added = live.startsWith(at.text);
     const oldEdited = at.el ? at.el.value !== at.text && !at.el.value.startsWith(at.text) : false;
+    // 0.719.0: sent, emptied or rewritten while the folder loaded: no longer
+    // what was left there, so coming back doesn't show it.
+    if (oldEdited) this.forgetLeftDraft(at.folder, at.text);
     let typed = "";
     if (added) typed = leftAfterSend(at.text, live);
     else if (oldEdited || ta === at.el) void this.keepAsDraft(at.folder, live, lead);
     else typed = live;
     // A draft came back here (kept through a rename): what was typed is kept
     // beside it. Otherwise the box shows it (secure folders: in memory only).
-    const show = typed.trim() && !this.activeDraftId ? typed : "";
-    if (typed.trim() && this.activeDraftId) void this.keepAsDraft(this.noteFolder, typed, lead);
-    const next = show || (this.activeDraftId ? this.composerDraft : "");
+    const show = typed.trim() && !holds ? typed : "";
+    if (typed.trim() && holds) void this.keepAsDraft(this.noteFolder, typed, lead);
+    const next = show || (holds ? this.composerDraft : "");
     this.composerDraft = next;
     if (ta) ta.value = next;
     if (show) void this.saveDraft(show);
@@ -7023,11 +7183,7 @@ export class StashpadView extends ItemView {
     const win = doc.defaultView ?? window;
     pop.setCssStyles({
       right: `${Math.max(8, win.innerWidth - r.right)}px`,
-      left: "auto",
       top: `${r.bottom + 4}px`,
-      maxWidth: "min(360px, calc(100vw - 16px))",
-      width: "max-content",
-      minWidth: "260px",
     });
 
     const scope = new Scope((this.app as any).scope);
@@ -7338,7 +7494,7 @@ export class StashpadView extends ItemView {
   private renderZapLeaf(menu: any, id: string, node: TreeNode | null, depth: number): void {
     if (!this.zapLeafVisible(id)) return;
     if (id === "sep") { menu.addSeparator(); return; }
-    const A = (title: string, icon: string, onClick: (e?: MouseEvent | KeyboardEvent) => void, disabled = false): void =>
+    const A = (title: string, icon: string, onClick: (e?: MouseEvent | KeyboardEvent) => void | Promise<void>, disabled = false): void =>
       menu.addItem((it: any) => it.setTitle(title).setIcon(icon).setDisabled(disabled).onClick(onClick));
     const icon = (x: string): string => this.actionIcon(x);
     const exec = (cid: string): void => { (this.app as any).commands?.executeCommandById?.(cid); };
@@ -7495,8 +7651,6 @@ export class StashpadView extends ItemView {
       left: `${Math.max(8, r.left)}px`,
       top: `${r.bottom + 4}px`,
       minWidth: `${Math.max(r.width, 200)}px`,
-      maxWidth: "min(320px, calc(100vw - 16px))",
-      width: "max-content",
     });
 
     const scope = new Scope((this.app as any).scope);
@@ -7516,7 +7670,7 @@ export class StashpadView extends ItemView {
     const input = searchRow.createEl("input", { type: "text", cls: "stashpad-tag-filter-input", attr: { placeholder: "Filter tags…" } });
     const clearX = searchRow.createSpan({ cls: "stashpad-tag-filter-clear", attr: { "aria-label": "Clear" } });
     setIconSafe(clearX, "x", "×");
-    clearX.setCssStyles({ display: "none" });
+    clearX.hide();
 
     const list = pop.createDiv({ cls: "stashpad-tag-filter-list" });
     const allTags = this.collectFolderTags();
@@ -7542,7 +7696,7 @@ export class StashpadView extends ItemView {
     };
     const renderList = (): void => {
       const q = input.value;
-      clearX.setCssStyles({ display: q ? "" : "none" });
+      clearX.toggle(!!q);
       list.empty();
       rows = [];
       const activeRaw = this.tagFilter?.toLowerCase();
@@ -7647,8 +7801,6 @@ export class StashpadView extends ItemView {
       left: `${Math.max(8, r.left)}px`,
       top: `${r.bottom + 4}px`,
       minWidth: `${r.width}px`,
-      maxWidth: "min(280px, calc(100vw - 16px))",
-      width: "max-content",
     });
 
     // 0.69.13: `close` was being referenced before its `const close =`
@@ -7746,8 +7898,6 @@ export class StashpadView extends ItemView {
       left: `${Math.max(8, r.left)}px`,
       top: `${r.bottom + 4}px`,
       minWidth: `${r.width}px`,
-      maxWidth: "min(280px, calc(100vw - 16px))",
-      width: "max-content",
     });
 
     const close = (): void => {
@@ -7815,7 +7965,7 @@ export class StashpadView extends ItemView {
     const doc = anchor.ownerDocument ?? document;
     doc.querySelectorAll(".stashpad-mobile-filters-popover").forEach((el) => el.remove());
 
-    const pop = doc.body.createDiv({ cls: "stashpad-mobile-filters-popover" });
+    const pop = doc.body.createDiv({ cls: "stashpad-mobile-filters-popover is-short" });
     const r = anchor.getBoundingClientRect();
     const win = doc.defaultView ?? window;
     // The mobile filters button is anchored to the right edge of the
@@ -7830,17 +7980,9 @@ export class StashpadView extends ItemView {
     const openUp = r.bottom + 280 > win.innerHeight;
     pop.setCssStyles({
       right: `${Math.max(8, win.innerWidth - r.right)}px`,
-      left: "auto",
       ...(openUp
-        ? { bottom: `${Math.max(8, win.innerHeight - r.top + 4)}px`, top: "auto" }
-        : { top: `${r.bottom + 4}px`, bottom: "auto" }),
-      // Wider than the per-button popovers so accordion section headers +
-      // option rows have room to breathe. Capped to viewport width.
-      maxWidth: "min(360px, calc(100vw - 16px))",
-      maxHeight: "min(60vh, 420px)",
-      overflowY: "auto",
-      width: "max-content",
-      minWidth: "260px",
+        ? { bottom: `${Math.max(8, win.innerHeight - r.top + 4)}px` }
+        : { top: `${r.bottom + 4}px` }),
     });
 
     const close = (): void => {
@@ -7984,8 +8126,6 @@ export class StashpadView extends ItemView {
       left: `${Math.max(8, r.left)}px`,
       top: `${r.bottom + 4}px`,
       minWidth: `${r.width}px`,
-      maxWidth: "min(320px, calc(100vw - 16px))",
-      width: "max-content",
     });
 
     const close = (): void => {
@@ -10132,11 +10272,19 @@ export class StashpadView extends ItemView {
     if (!Platform.isMobile || !s.composerKeyboardLock || !s.showComposerToolbar) return false;
     return !resolveToolbarButtons(s.toolbarButtons).some((r) => r.def.id === "keyboardLock" && r.hidden);
   }
-  /** 0.601.0: the list's usual "take focus" after a row tap or navigation —
-   *  skipped while the keyboard lock holds the composer, so the keyboard stays
-   *  up. */
-  private focusListUnlessKeyboardLocked(): void {
+  /** 0.601.0: the list's usual "take focus" after a row tap — skipped while the
+   *  keyboard lock holds the composer, so the keyboard stays up. */
+  private focusListAfterRowTap(): void {
     if (this.keyboardLocked() && document.activeElement === this.composerInputEl) return;
+    this.viewRoot.focus({ preventScroll: true });
+  }
+  /** 0.717.0: the same after moving to another note (a breadcrumb, Back and
+   *  Forward, opening a row). On mobile a composer that still has focus keeps it,
+   *  lock or not: those taps aren't on the list, and a tap that was on the list
+   *  has already taken focus by now (the mousedown rule in onOpen). */
+  private focusListAfterNavigation(): void {
+    const ae = document.activeElement;
+    if (Platform.isMobile && ae && (ae === this.composerInputEl || ae === this.secureView?.composerField)) return;
     this.viewRoot.focus({ preventScroll: true });
   }
   /** 0.601.0: does a send keep the composer focused (keyboard up)? The
@@ -12217,17 +12365,59 @@ export class StashpadView extends ItemView {
     if (ta && ta.ownerDocument.activeElement === ta) ta.blur();
   }
 
+  /** 0.717.0: leave the composer for the list ON PURPOSE (Escape, ↑ at the start,
+   *  the "focus the list" command). The one blur the keyboard lock doesn't undo. */
+  private leaveComposerForList(): void {
+    this.leavingComposer = true;
+    try { this.composerInputEl?.blur(); } finally { this.leavingComposer = false; }
+    this.composerFocusLost = false;
+    this.viewRoot?.focus({ preventScroll: true });
+  }
+
+  /** 0.717.0: the composer lost focus while the keyboard lock is on — whatever
+   *  took it (Obsidian opening a sidebar, a pop-up, the keyboard's own hide key),
+   *  remember it and take focus back. Deferred a tick so the new focus target and
+   *  any overlay are in place before retakeComposerFocus looks at them. */
+  private noteComposerBlur(): void {
+    if (this.leavingComposer || !this.keyboardLocked()) return;
+    this.composerFocusLost = true;
+    window.setTimeout(() => this.retakeComposerFocus(), 0);
+  }
+
+  /** 0.717.0: give the composer its focus (and the keyboard) back after a blur the
+   *  lock should have prevented. Waits while a sidebar, modal or menu covers the
+   *  composer; the caret guard's observers call this again when that goes away.
+   *  Gives up when the user has moved on: another tab, or another text field. */
+  private retakeComposerFocus(): void {
+    if (!this.composerFocusLost) return;
+    if (this.keyboardLocked() && this.composerObscured()) return;
+    this.composerFocusLost = false;
+    const ta = this.composerInputEl;
+    if (!ta || !this.keyboardLocked() || !ta.isShown()) return;
+    if (this.app.workspace.getActiveViewOfType(StashpadView) !== this) return;
+    const ae = ta.ownerDocument.activeElement;
+    if (ae === ta || (ae && isTextField(ae))) return;
+    ta.focus({ preventScroll: true });
+  }
+
+  /** 0.717.0 (mobile): a sidebar is open OVER the view. A pinned one (tablets, a
+   *  foldable's inner screen) sits beside it and covers nothing. */
+  private sidebarOverComposer(): boolean {
+    type Drawer = { collapsed?: boolean; isPinned?: boolean };
+    const ws = this.app.workspace as unknown as { leftSplit?: Drawer; rightSplit?: Drawer };
+    return [ws.leftSplit, ws.rightSplit].some((d) => d?.collapsed === false && !d.isPinned);
+  }
+
   /** 0.470.2 (mobile): true while something is drawn over the composer that a
-   *  native caret would bleed through — an open sidebar drawer, a modal, or a
-   *  menu. Focus-restoring paths consult this so they never re-summon the caret
+   *  native caret would bleed through — an open sidebar drawer, a modal, a
+   *  menu, or Obsidian's tab switcher. Focus-restoring paths consult this so they never re-summon the caret
    *  (and the keyboard) under an overlay. Desktop: always false — the drawers are
    *  docked panes there, not overlays, and the caret is not a native layer. */
   private composerObscured(): boolean {
     if (!Platform.isMobile) return false;
-    const ws = this.app.workspace as unknown as { leftSplit?: { collapsed?: boolean }; rightSplit?: { collapsed?: boolean } };
-    if (ws.leftSplit?.collapsed === false || ws.rightSplit?.collapsed === false) return true;
+    if (this.sidebarOverComposer()) return true;
     const doc = this.containerEl?.ownerDocument ?? document;
-    return !!doc.body.querySelector(".modal-container, .menu");
+    return !!doc.body.querySelector(".modal-container, .menu, .mobile-tab-switcher");
   }
 
   /** 0.278.2 (mobile): set up the two triggers that make the composer's native
@@ -12237,48 +12427,47 @@ export class StashpadView extends ItemView {
     // (1) Modals + menus: they mount as `.modal-container` / `.menu` appended to
     //     <body>. Our custom modals (edit, conflict, …) often don't move focus to
     //     an input, so the composer stays focused and its caret bleeds through.
+    //     0.717.0: a menu is a one-tap thing, so the keyboard lock keeps the
+    //     keyboard up through it; a modal still blurs, and closing it retakes.
     const body = this.containerEl?.ownerDocument?.body ?? document.body;
     this.caretGuardObserver?.disconnect();
     this.caretGuardObserver = new MutationObserver((records) => {
+      const covers = `.modal-container, .mobile-tab-switcher${this.keyboardLocked() ? "" : ", .menu"}`;
       for (const rec of records) {
         for (const node of Array.from(rec.addedNodes)) {
           if (!(node.instanceOf(HTMLElement))) continue;
-          if (node.matches(".modal-container, .menu") || node.querySelector?.(".modal-container, .menu")) {
+          if (node.matches(covers) || node.querySelector?.(covers)) {
             this.blurComposerCaret();
             return;
           }
         }
       }
+      this.retakeComposerFocus();
     });
     this.caretGuardObserver.observe(body, { childList: true });
-    // (2) Sidebar drawer swipe: the drawer slides in from a screen edge while the
-    //     composer is still focused, so the caret flashes over it DURING the drag.
-    //     A drawer swipe begins in the edge gutter — blur pre-emptively when a
-    //     touch starts there, before the drawer moves. Edge-scoped so ordinary
-    //     in-content taps (which the toolbar already handles) aren't affected.
-    const EDGE = 28;
-    this.registerDomEvent(document, "touchstart", (e: TouchEvent) => {
-      if (!this.composerInputEl || document.activeElement !== this.composerInputEl) return;
-      const t = e.touches[0];
-      if (!t) return;
-      const w = window.innerWidth;
-      if (t.clientX <= EDGE || t.clientX >= w - EDGE) this.blurComposerCaret();
-    }, { capture: true, passive: true });
-    // (3) 0.317.4: ANY drawer motion. The edge heuristic in (2) missed the cases
-    //     the user still hits — iOS Obsidian opens a drawer from a swipe that
-    //     starts well inside the content, and from the navbar buttons — so the
-    //     caret still showed above the left drawer. Both drawers animate via an
-    //     inline `style` (transform/transition, also during a live swipe), so a
-    //     style-attribute observer on their containers fires on the first frame
-    //     of any open, whatever started it. Blur is a no-op when the composer
-    //     isn't focused, so the close-side mutations cost nothing.
+    // Obsidian mounts its tab switcher in here instead of on <body>.
+    const appRoot = body.querySelector(".app-container");
+    if (appRoot) this.caretGuardObserver.observe(appRoot, { childList: true });
+    // (2) 0.317.4: ANY drawer opening, whatever started it (a swipe from anywhere,
+    //     the navbar buttons). Obsidian marks the drawer open and then animates it
+    //     via an inline `style`, also during a live swipe, so a style observer on
+    //     the containers fires on the first frame.
+    //     0.717.0: only while a sidebar is really open over the view. The closing
+    //     side is where the keyboard lock takes focus back. This also replaced a
+    //     pre-emptive blur on any touch within 28px of a screen edge: it fired for
+    //     plain taps beside the composer and on Send, lock or no lock, and
+    //     Obsidian blurs the focused field itself when a swipe opens a drawer.
     for (const mo of this.drawerCaretObservers) mo.disconnect();
     this.drawerCaretObservers = [];
     const ws = this.app.workspace as unknown as { leftSplit?: { containerEl?: HTMLElement }; rightSplit?: { containerEl?: HTMLElement } };
     for (const el of [ws.leftSplit?.containerEl, ws.rightSplit?.containerEl]) {
       if (!(el instanceof HTMLElement)) continue;
-      const mo = new MutationObserver(() => this.blurComposerCaret());
-      mo.observe(el, { attributes: true, attributeFilter: ["style"] });
+      const mo = new MutationObserver(() => {
+        if (this.sidebarOverComposer()) this.blurComposerCaret();
+        else this.retakeComposerFocus();
+      });
+      // `class` too: pinning an open sidebar only toggles a class.
+      mo.observe(el, { attributes: true, attributeFilter: ["style", "class"] });
       this.drawerCaretObservers.push(mo);
     }
   }
@@ -12956,8 +13145,7 @@ export class StashpadView extends ItemView {
             else { this.replyTarget = null; this.refreshReplyChip(); void this.persistDraftMeta(); }
             // Exit fully to the list, matching the single-Escape "get out" feel.
             this.composerExitAt = Date.now();
-            ta.blur();
-            this.viewRoot?.focus({ preventScroll: true });
+            this.leaveComposerForList();
             return false;
           }
           this.composerEscapeArmedAt = Date.now();
@@ -12969,8 +13157,7 @@ export class StashpadView extends ItemView {
         // follow-up Escape doesn't collapse the multi-selection (see the
         // composerExitAt guard in the list-level Escape handlers).
         this.composerExitAt = Date.now();
-        ta.blur();
-        this.viewRoot?.focus({ preventScroll: true });
+        this.leaveComposerForList();
         return false;
       });
       // 0.69.39: Mod+Z / Mod+Shift+Z must reach the textarea's native
@@ -13007,6 +13194,7 @@ export class StashpadView extends ItemView {
       ta.addEventListener("blur", () => {
         document.body.classList.remove("stashpad-keyboard-open");
         keyboardTransition();
+        this.noteComposerBlur();
         // Guard row taps until the keyboard-dismiss reflow settles (rows slide
         // ~336px under the finger over ~120ms; 300ms covers slower devices).
         this.tapSettleUntil = Date.now() + 300;
@@ -13376,7 +13564,7 @@ export class StashpadView extends ItemView {
         const input = doc.createElement("input");
         input.type = "file";
         input.multiple = true;
-        input.setCssStyles({ display: "none" });
+        input.hide();
         input.onchange = () => {
           const picked = Array.from(input.files ?? []);
           input.remove();
@@ -13871,11 +14059,13 @@ export class StashpadView extends ItemView {
         // 0.493.1: two mobile after-send behaviours, chosen by the
         // "focus composer after send" setting (autofocusComposerAfterSend):
         //
-        //  B (default, setting OFF): do nothing here. The tap has already
-        //    blurred the textarea, so the keyboard settles closed and STAYS
+        //  B (default, setting OFF): blur, so the keyboard closes and STAYS
         //    closed — no dismiss-then-reopen bounce, no list reflow flicker.
         //    (The submit() path also skips its post-render refocus when the
-        //    setting is off, so nothing pulls the keyboard back up.)
+        //    setting is off, so nothing pulls the keyboard back up.) 0.717.0:
+        //    explicit, not left to the tap: the touchstart preventDefault stops
+        //    a native blur, and the caret guard's screen-edge blur (which hit
+        //    Send's right side) is gone. An empty composer sends nothing: leave it.
         //
         //  C (setting ON + the composer actually had focus): keep the keyboard
         //    up across the send. iOS only shows the keyboard from a focus()
@@ -13886,6 +14076,8 @@ export class StashpadView extends ItemView {
         //    the emptied composer and the keyboard never drops.
         if (composerFocusedAtTouch && this.refocusComposerAfterSend()) {
           this.composerInputEl?.focus({ preventScroll: true });
+        } else if (document.activeElement === ta && ta.value.trim()) {
+          ta.blur();
         }
         fireSubmit(); // released before the hold fired → normal send
       });
@@ -13908,8 +14100,7 @@ export class StashpadView extends ItemView {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        ta.blur();
-        this.viewRoot.focus({ preventScroll: true });
+        this.leaveComposerForList();
         return;
       }
       // ↑ at the very start of the textarea → jump out into the list.
@@ -13919,8 +14110,7 @@ export class StashpadView extends ItemView {
       // note when there's no remembered cursor.
       if (e.key === "ArrowUp" && ta.selectionStart === 0 && ta.selectionEnd === 0) {
         e.preventDefault();
-        ta.blur();
-        this.viewRoot.focus({ preventScroll: true });
+        this.leaveComposerForList();
         if (this.currentChildren.length > 0) {
           const lastId = this.lastCursorByFocus.get(this.focusId) ?? this.lastSelected;
           const idx = lastId ? this.currentChildren.findIndex((n) => n.id === lastId) : -1;
@@ -14811,7 +15001,7 @@ export class StashpadView extends ItemView {
       if (e.metaKey || e.ctrlKey || this.mobileSelectMode) this.pick.toggle(node.id);
       else this.pick.only([node.id]);
     }
-    this.focusListUnlessKeyboardLocked();
+    this.focusListAfterRowTap();
     // 0.73.4 perf: row clicks only mutate selection state — same
     // cheap-repaint path as arrow-key nav. Skips the full
     // this.render() that previously rebuilt every row's DOM (markdown
@@ -17486,8 +17676,7 @@ export class StashpadView extends ItemView {
    *  the last note selected at this level, matching the ArrowUp-out-of-composer
    *  behaviour rather than inventing a second landing rule. */
   cmdFocusList(): void {
-    this.composerInputEl?.blur();
-    this.viewRoot?.focus({ preventScroll: true });
+    this.leaveComposerForList();
     if (!this.currentChildren.length) return;
     const lastId = this.lastCursorByFocus.get(this.focusId) ?? this.lastSelected;
     const idx = lastId ? this.currentChildren.findIndex((n) => n.id === lastId) : -1;
@@ -20676,7 +20865,7 @@ export class StashpadView extends ItemView {
     }
     this.render(navPolicy);
     this.refreshHeaderTitle();
-    this.focusListUnlessKeyboardLocked();
+    this.focusListAfterNavigation();
     // 0.74.6: drilling into a different note is a genuine selection
     // change — the detail panel should follow. (render() above only
     // fires content-changed, which keeps the panel pinned.)
@@ -20744,7 +20933,7 @@ export class StashpadView extends ItemView {
     }
     this.render(policy);
     this.refreshHeaderTitle();
-    this.focusListUnlessKeyboardLocked();
+    this.focusListAfterNavigation();
     // 0.122.7 (F2): back/forward changed the cursor — notify so the detail panel
     // re-resolves to the new selection instead of staying pinned to the old one.
     this.plugin.notifyStashpadSelectionChanged(this);
@@ -20991,6 +21180,7 @@ export class StashpadView extends ItemView {
       homePath: (f) => (this.tree.isSecure ? this.tree.getRoot().file?.path : undefined) ?? `${f}/${buildHomeFilename(f)}`,
       mintId: () => this.plugin.mintNoteId(),
       focusRoot: () => this.viewRoot.focus({ preventScroll: true }),
+      focusAfterSend: () => getSettings().autofocusComposerAfterSend,
       markUsed: (f) => this.plugin.markSecureUsed(f),
       // 0.627.0: the colour picker's saved colours (hex values only; same
       // settings and save as the plain list's cmdSetColor, minus its log line:
@@ -28120,7 +28310,7 @@ export class StashpadView extends ItemView {
     if (!opts?.ignoreHidden && id !== "sep" && (getSettings().contextMenuHidden ?? []).includes(id)) return;
     // 0.621.0: an action that can't run on this kind of device isn't offered.
     if (!this.actionRunsOnThisDevice(id)) return;
-    const A = (title: string, icon: string, onClick: (e?: MouseEvent | KeyboardEvent) => void): void =>
+    const A = (title: string, icon: string, onClick: (e?: MouseEvent | KeyboardEvent) => void | Promise<void>): void =>
       menu.addItem((it: any) => it.setTitle(title).setIcon(icon).onClick(onClick));
     // 0.321.2: an arbitrary Obsidian command leaf (used inside custom submenus).
     if (id.startsWith("cmd:")) {

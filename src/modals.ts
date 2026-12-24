@@ -494,7 +494,7 @@ export class ConfirmDeleteModal extends Modal {
      *  confirmation while honoring the "Offer to delete attachments"
      *  setting being OFF. */
     private offerAttachmentDelete: boolean,
-    private onChoose: (deleteAttachments: boolean) => void,
+    private onChoose: (deleteAttachments: boolean) => void | Promise<void>,
   ) { super(app); }
 
   onOpen(): void {
@@ -522,7 +522,7 @@ export class ConfirmDeleteModal extends Modal {
     const cancel = row.createEl("button", { text: "Cancel" });
     cancel.onclick = () => this.close();
     const del = row.createEl("button", { cls: "mod-warning", text: "Delete" });
-    del.onclick = () => { this.close(); this.onChoose(deleteAtts); };
+    del.onclick = () => { this.close(); void this.onChoose(deleteAtts); };
   }
   onClose(): void { this.contentEl.empty(); }
 }
@@ -1351,7 +1351,7 @@ export class NoteWorkbench {
       const input = doc.createElement("input");
       input.type = "file";
       input.multiple = true;
-      input.setCssStyles({ display: "none" });
+      input.hide();
       input.onchange = () => {
         const picked = Array.from(input.files ?? []);
         input.remove();
@@ -1602,8 +1602,8 @@ export class NoteWorkbench {
       // 0.168.4: hidden on PHONE (cramped, no keyboard); shown on tablet/iPad +
       // desktop (someone may pair a keyboard). Esc + Tab hints dropped (Esc has the
       // false-button by the ×; Tab now just cycles focus). Nest phrased by result.
-      if (Platform.isPhone) { help.setCssStyles({ display: "none" }); return; }
-      help.setCssStyles({ display: "" });
+      if (Platform.isPhone) { help.hide(); return; }
+      help.show();
       // 0.509.0: nest now DECOMPOSES each part — its first line becomes the note,
       // its other lines become that note's children (never pulling in the next
       // part). Same phrasing for a single cut or many.
@@ -1866,8 +1866,8 @@ export class NoteWorkbench {
     };
     const syncEdited = (): void => {
       const edited = ta.value !== this.body;
-      orig.section.setCssStyles({ display: edited ? "" : "none" });
-      changes.section.setCssStyles({ display: edited ? "" : "none" });
+      orig.section.toggle(edited);
+      changes.section.toggle(edited);
       if (edited) {
         renderDiff();
         // 0.302.0: panes just became visible / the diff changed — re-measure so the
@@ -1884,12 +1884,12 @@ export class NoteWorkbench {
     const maxLines = this.surface === "edit" ? (Platform.isMobile ? 10 : 40) : (Platform.isMobile ? 3 : 12);
     const minLines = 2;
     const fit = (): void => {
-      ta.setCssStyles({ height: "auto" });
+      ta.setCssStyles({ height: "" }); // back to its content height, to measure
       // 0.184.0: also cap at ~half the window height so hitting Enter can't grow
       // the editor until it pushes the action bar off-screen; it scrolls past that.
       const cap = Math.min(lineHeight * maxLines + 16, Math.round(window.innerHeight * 0.5));
       const needed = Math.min(ta.scrollHeight, cap);
-      ta.setCssStyles({ height: `${Math.max(needed, lineHeight * minLines + 16)}px`, overflowY: "auto" });
+      ta.setCssStyles({ height: `${Math.max(needed, lineHeight * minLines + 16)}px` });
     };
     // Set the initial edited-state synchronously (doesn't need layout) so the
     // panels are correctly hidden on a fresh/unedited cursor render — the rAF-only
@@ -1976,8 +1976,6 @@ export class NoteWorkbench {
     // internally — no explicit line cap. With the modal at a fixed height it can't
     // grow past the keyboard anyway, so filling looks better than a hard cap that
     // leaves an empty gap under a short note.
-    ta.setCssStyles({ overflowY: "auto" });
-
     syncEdited();
     showTab("edit");
     window.requestAnimationFrame(() => {
@@ -2371,7 +2369,7 @@ export class ExportStashModal extends Modal {
     let rerender: () => void = () => {}; // set to refresh() once it exists (avoids TDZ)
     const contentHost = this.contentEl.createDiv();
     buildExportContentPicker(contentHost, (m) => { content = m; rerender(); });
-    if (locked) contentHost.setCssStyles({ display: "none" });
+    if (locked) contentHost.hide();
 
     // 0.167.0: format — the output kind. Only meaningful for full-content,
     // non-locked exports (filtered exports force "zip"; locked forces "stash").
@@ -2409,12 +2407,12 @@ export class ExportStashModal extends Modal {
     const okfTar = mkOkf(".tar.gz — OKF bundle (tarball)", false);
     const okfHint = okfSub.createDiv({ cls: "stashpad-export-pw-hint is-error" });
     okfHint.setText("Pick at least one OKF format.");
-    okfHint.setCssStyles({ display: "none" });
-    if (locked) fmtWrap.setCssStyles({ display: "none" });
+    okfHint.hide();
+    if (locked) fmtWrap.hide();
 
     const zipWarn = this.contentEl.createDiv({ cls: "stashpad-export-zipwarn" });
     zipWarn.setText("Frontmatter-only / body-only exports save as a plain .zip of the selected markdown (with referenced attachments) — not a re-importable .stash.");
-    zipWarn.setCssStyles({ display: "none" });
+    zipWarn.hide();
 
     // --- 0.84.3: optional password encryption (opt-in, default off) ---
     const encWrap = this.contentEl.createDiv({ cls: "stashpad-export-encrypt" });
@@ -2425,7 +2423,7 @@ export class ExportStashModal extends Modal {
     cbLabel.htmlFor = cb.id;
 
     const pwArea = encWrap.createDiv({ cls: "stashpad-export-pw-area" });
-    pwArea.setCssStyles({ display: "none" });
+    pwArea.hide();
     // 0.85.7: each field gets an inline button on its right; the passphrase
     // stays hidden by default (Show reveals it). 0.85.8: the button is
     // **Paste** while the field is empty (one-click drop-in from a password
@@ -2522,11 +2520,11 @@ export class ExportStashModal extends Modal {
     rememberNote.setText(
       "Saved only in this device's keychain — it doesn't sync to your other devices and isn't shared with anyone you send this file to. Keep the passphrase somewhere safe if you'll open this export elsewhere.",
     );
-    rememberNote.setCssStyles({ display: rememberCb.checked ? "" : "none" });
+    rememberNote.toggle(rememberCb.checked);
     rememberCb.onchange = () => {
-      rememberNote.setCssStyles({ display: rememberCb.checked ? "" : "none" });
+      rememberNote.toggle(rememberCb.checked);
     };
-    if (!secretStorage) rememberRow.setCssStyles({ display: "none" });
+    if (!secretStorage) rememberRow.hide();
 
     // 0.84.13: encrypted exports get an "-encrypted" tag in the filename so
     // secure bundles are identifiable at a glance. The preview reflects it live
@@ -2570,14 +2568,14 @@ export class ExportStashModal extends Modal {
       // block to match, and gate Export on the active sub-choices.
       const filtered = !locked && content !== "full";
       const f = effFormat();
-      fmtWrap.setCssStyles({ display: (!locked && !filtered) ? "" : "none" });
-      okfSub.setCssStyles({ display: (!locked && !filtered && format === "okf") ? "" : "none" });
-      zipWarn.setCssStyles({ display: filtered ? "" : "none" });
+      fmtWrap.toggle(!locked && !filtered);
+      okfSub.toggle(!locked && !filtered && format === "okf");
+      zipWarn.toggle(filtered);
 
       const encAllowed = f === "stash"; // covers locked (effFormat → stash) too
-      encWrap.setCssStyles({ display: encAllowed ? "" : "none" });
+      encWrap.toggle(encAllowed);
       const enc = encAllowed && cb.checked;
-      pwArea.setCssStyles({ display: enc ? "" : "none" });
+      pwArea.toggle(enc);
 
       let ok = true;
       if (enc) {
@@ -2587,7 +2585,7 @@ export class ExportStashModal extends Modal {
       }
       // OKF needs at least one sub-format.
       const okfEmpty = !locked && !filtered && format === "okf" && !okfZip.checked && !okfTar.checked;
-      okfHint.setCssStyles({ display: okfEmpty ? "" : "none" });
+      okfHint.toggle(okfEmpty);
       if (okfEmpty) ok = false;
 
       renderStrength();
@@ -2916,7 +2914,7 @@ export class EncryptionPasswordModal extends Modal {
         input.value = "";
         input.dispatchEvent(new Event("input"));
         altBtn.setText(alt ? altSpec.backText : altSpec.text);
-        errRef.el?.setCssStyles({ display: "none" });
+        errRef.el?.hide();
         input.focus();
       };
     }
@@ -3026,8 +3024,8 @@ export class EncryptionPasswordModal extends Modal {
       const pick = (): "replace" | "keep" | "forget" => (radios.find((r) => r.checked)?.value ?? "replace") as "replace" | "keep" | "forget";
       const sync = (): void => {
         const p = pick();
-        keychainNote.setCssStyles({ display: p === "replace" ? "" : "none" });
-        forgetNote.setCssStyles({ display: p === "forget" || choice.forgetBlocked ? "" : "none" });
+        keychainNote.toggle(p === "replace");
+        forgetNote.toggle(p === "forget" || !!choice.forgetBlocked);
       };
       for (const r of radios) r.onchange = sync;
       sync();
@@ -3044,16 +3042,16 @@ export class EncryptionPasswordModal extends Modal {
       // ONLY copy of their password. Say so here, at the moment of the decision.
       note.setText(KEYCHAIN_NOTE);
       note.addClass("stashpad-keychain-note");
-      note.setCssStyles({ display: rememberCb.checked ? "" : "none" });
-      rememberCb.onchange = () => { note.setCssStyles({ display: rememberCb!.checked ? "" : "none" }); };
+      note.toggle(rememberCb.checked);
+      rememberCb.onchange = () => { note.toggle(rememberCb!.checked); };
     }
 
     const errEl = this.contentEl.createEl("div", { cls: "stashpad-export-error" });
-    errEl.setCssStyles({ display: "none" });
+    errEl.hide();
     errRef.el = errEl;
     // Confirming review 8: a key write's raw system error ("…: EACCES: …,
     // open '/Users/…/F/.stashkey.tmp'") showed its path here; cut to its code.
-    const showErr = (m: string) => { errEl.setText(stripFsDetail(m)); errEl.setCssStyles({ display: "" }); };
+    const showErr = (m: string) => { errEl.setText(stripFsDetail(m)); errEl.show(); };
 
     const footer = this.contentEl.createDiv({ cls: "stashpad-export-footer" });
     footer.createEl("button", { text: "Cancel" }).onclick = () => this.close();
@@ -3075,7 +3073,7 @@ export class EncryptionPasswordModal extends Modal {
         if (next !== confirmEl?.value) { showErr("Passwords don't match."); return; }
         if (this.opts.requireGeneratedSeen && usesUnseenGenerated(next)) { showErr(this.opts.requireGeneratedSeen); return; }
       }
-      busy = true; go.disabled = true; errEl.setCssStyles({ display: "none" });
+      busy = true; go.disabled = true; errEl.hide();
       const prevLabel = go.textContent;
       go.setText("Working…");
       try {
@@ -3145,7 +3143,7 @@ export class TypeToConfirmModal extends Modal {
     input.placeholder = this.opts.phrase;
 
     const errEl = this.contentEl.createEl("div", { cls: "stashpad-export-error" });
-    errEl.setCssStyles({ display: "none" });
+    errEl.hide();
 
     const footer = this.contentEl.createDiv({ cls: "stashpad-export-footer" });
     footer.createEl("button", { text: "Cancel" }).onclick = () => this.close();
@@ -3163,9 +3161,9 @@ export class TypeToConfirmModal extends Modal {
     const run = async () => {
       if (busy || !phraseOk()) return;
       if (this.opts.requirePassword) {
-        busy = true; go.disabled = true; errEl.setCssStyles({ display: "none" });
+        busy = true; go.disabled = true; errEl.hide();
         const ok = await this.opts.requirePassword(pwInput!.value);
-        if (!ok) { errEl.setText("Wrong password."); errEl.setCssStyles({ display: "" }); busy = false; sync(); return; }
+        if (!ok) { errEl.setText("Wrong password."); errEl.show(); busy = false; sync(); return; }
       }
       this.close();
       await this.opts.onConfirm();
@@ -3420,7 +3418,7 @@ export class ColorPickerModal extends Modal {
     app: App,
     private currentColor: string | null,
     private customPalette: string[],
-    private onPick: (color: string | null, opts: { addToPalette?: boolean }) => void,
+    private onPick: (color: string | null, opts: { addToPalette?: boolean }) => void | Promise<void>,
     /** Optional: invoked when the user clicks the ✕ on a saved tile.
      *  The host should remove the color from settings.customPalette and log
      *  the deletion. Returning a fresh palette array updates this modal in
@@ -3534,12 +3532,12 @@ export class ColorPickerModal extends Modal {
       // don't stack two on top of each other; the submenu fires onPick.
       this.close();
       new CustomColorModal(this.app, this.currentColor, (color, opts) => {
-        this.onPick(color, opts);
+        void this.onPick(color, opts);
       }).open();
       return;
     }
     this.close();
-    this.onPick(it.color, { addToPalette: false });
+    void this.onPick(it.color, { addToPalette: false });
   }
 
   /** Approximate column count from the rendered grid (for vertical arrows). */
@@ -3768,6 +3766,8 @@ function parseCreatedMs(v: unknown): number | null {
 }
 
 export class ComposerDraftsModal extends Modal {
+  /** `folder`: the composer it was opened from. Its drafts come first; every
+   *  other folder's follow (0.716.0). */
   constructor(app: App, private plugin: StashpadPlugin, private folder?: string) { super(app); }
 
   /** 0.507.0: per-folder note-title index, built lazily + cached for the modal's
@@ -4042,14 +4042,14 @@ export class ComposerDraftsModal extends Modal {
     });
   }
   onOpen(): void {
-    this.titleEl.setText(this.folder ? `Drafts — ${this.folder.split("/").pop() ?? this.folder}` : "Composer drafts");
+    this.titleEl.setText("Composer drafts");
     this.modalEl.addClass("stashpad-drafts-modal");
     this.render();
   }
   onClose(): void { this.closed = true; this.contentEl.empty(); }
   /** 0.685.1: a row per password-protected folder whose drafts are locked. */
-  private renderLocked(c: HTMLElement): void {
-    for (const [folder, list] of lockedDrafts(this.plugin.settings.composerDrafts, this.folder)) {
+  private renderLocked(c: HTMLElement, locked: Map<string, ComposerDraft[]>): void {
+    for (const [folder, list] of locked) {
       const name = folder.split("/").pop() || folder, n = `${list.length} draft${list.length === 1 ? "" : "s"}`;
       // 0.685.4: the folder may have moved out of the one whose password it is.
       const owners = [...new Set(list.map((d) => this.plugin.draftKeyFolder(d)))];
@@ -4084,16 +4084,37 @@ export class ComposerDraftsModal extends Modal {
     // drafts + collapse whitespace/content duplicates), so the modal list and the
     // chip count can't diverge (was: chip "2", modal ~10 empty `[[]]` entries).
     const all = visibleDrafts(this.plugin.settings.composerDrafts, this.folder);
-    this.renderLocked(c);
-    if (!all.length) { if (!c.childElementCount) c.createDiv({ cls: "stashpad-drafts-empty", text: "No drafts." }); return; }
+    // 0.716.0: opened from a composer, its folder's locked drafts lead and the
+    // other folders' come last; opened for all folders, every one leads.
+    const locked = lockedDrafts(this.plugin.settings.composerDrafts);
+    const lockedFirst = this.folder ? lockedDrafts(this.plugin.settings.composerDrafts, this.folder) : locked;
+    const lockedLast = new Map([...locked].filter(([f]) => !lockedFirst.has(f)));
+    if (!all.length && !locked.size) { c.createDiv({ cls: "stashpad-drafts-empty", text: "No drafts." }); return; }
+    this.renderLocked(c, lockedFirst);
+    // Two folders can share a name: those show their whole path.
+    const folders = new Set([...all.map((d) => d.folder), ...(this.folder ? [this.folder] : [])]);
+    const nameOf = (f: string): string => f.split("/").pop() || f;
+    const heading = (f: string): void => {
+      const shared = [...folders].some((o) => o !== f && nameOf(o) === nameOf(f));
+      c.createDiv({ cls: "stashpad-drafts-folder", text: shared ? f : nameOf(f) });
+    };
+    // Its folder has none: say so, so the others' aren't taken for its own.
+    if (this.folder && !lockedFirst.size && all[0]?.folder !== this.folder) {
+      heading(this.folder);
+      c.createDiv({ cls: "stashpad-drafts-help", text: "No drafts in this folder. Drafts in other folders are below." });
+    }
+    if (all.length) this.renderReadable(c, all, heading);
+    this.renderLocked(c, lockedLast);
+  }
+  private renderReadable(c: HTMLElement, all: ComposerDraft[], heading: (folder: string) => void): void {
     c.createDiv({ cls: "stashpad-drafts-help", text: "Load puts a draft in that folder's composer (whatever is there now is kept as its own draft). Discard is immediate. Click a match badge to compare a draft with the notes it matches." });
     // 0.573.2: filled in once every draft's matches are known.
-    this.renderBulkDiscard(c.createDiv({ cls: "stashpad-drafts-bulk" }), all);
+    this.renderBulkDiscard(c.createDiv({ cls: "stashpad-drafts-bulk" }), this.folder ? all.filter((d) => d.folder === this.folder) : all); // from a composer: only its own folder's
     const me = this.plugin.deviceId();
     let lastFolder: string | null = null;
     for (const d of all) {
-      if (!this.folder && d.folder !== lastFolder) {
-        c.createDiv({ cls: "stashpad-drafts-folder", text: d.folder.split("/").pop() ?? d.folder });
+      if (d.folder !== lastFolder) {
+        heading(d.folder);
         lastFolder = d.folder;
       }
       const row = c.createDiv({ cls: "stashpad-drafts-row" + (d.kind === "edit" ? " is-edit" : "") });
@@ -4133,7 +4154,7 @@ export class SnippetEditModal extends Modal {
   private draft: import("./snippets").Snippet;
   /** 0.346.0: the full current snippet list (incl. this one), for the
    *  duplicate-trigger check on save. */
-  constructor(app: App, initial: import("./snippets").Snippet, private onSave: (s: import("./snippets").Snippet) => void, private all: import("./snippets").Snippet[] = []) {
+  constructor(app: App, initial: import("./snippets").Snippet, private onSave: (s: import("./snippets").Snippet) => void | Promise<void>, private all: import("./snippets").Snippet[] = []) {
     super(app);
     this.draft = { ...initial };
   }
@@ -4198,7 +4219,7 @@ export class SnippetEditModal extends Modal {
       // (respecting case-sensitivity) — a shadowed trigger would never expand.
       const clash = findTriggerCollision(this.draft, this.all);
       if (clash) { notify(`Trigger “${this.draft.trigger}” already used by “${clash.name || "another snippet"}”. Change it or clear one.`); return; }
-      this.onSave(this.draft);
+      void this.onSave(this.draft);
       this.close();
     }));
   }
@@ -4212,7 +4233,7 @@ export class SnippetImportModal extends Modal {
   private mode: "replace" | "keep-both" = "keep-both";
   private summaryEl: HTMLElement | null = null;
   private importBtn: HTMLButtonElement | null = null;
-  constructor(app: App, private existing: import("./snippets").Snippet[], private onImport: (merged: import("./snippets").Snippet[], stats: { added: number; skipped: number; conflicts: number }) => void) { super(app); }
+  constructor(app: App, private existing: import("./snippets").Snippet[], private onImport: (merged: import("./snippets").Snippet[], stats: { added: number; skipped: number; conflicts: number }) => void | Promise<void>) { super(app); }
 
   onOpen(): void {
     const { contentEl } = this;
@@ -4264,7 +4285,7 @@ export class SnippetImportModal extends Modal {
     const cands = this.candidates();
     if (!cands.length) { notify("Nothing to import."); return; }
     const { result, added, skipped, conflicts } = mergeSnippets(this.existing, cands, this.mode);
-    this.onImport(result, { added, skipped, conflicts });
+    void this.onImport(result, { added, skipped, conflicts });
     this.close();
   }
   onClose(): void { this.contentEl.empty(); }
@@ -4684,6 +4705,11 @@ export class FormatInspectorModal extends Modal {
   onClose(): void { this.contentEl.empty(); }
 }
 
+/** 0.715.0: a ConfirmModal line that is one file name, coloured by what happens
+ *  to that file. The name is set as text, never parsed for markup, so a name
+ *  with backticks or asterisks in it shows as it is. */
+export interface ConfirmFileLine { file: string; fate: "keep" | "discard" }
+
 export class ConfirmModal extends Modal {
   /** Tracks whether the user made an explicit choice via the button
    *  row. If the modal closes any other way (Escape, click on the
@@ -4693,9 +4719,11 @@ export class ConfirmModal extends Modal {
   constructor(
     app: App,
     private titleText: string,
-    private message: string,
+    /** Text with one line per "\n", or the lines themselves when some of them are
+     *  file names to colour (ConfirmFileLine). */
+    private message: string | (string | ConfirmFileLine)[],
     private confirmText: string,
-    private onChoose: (confirmed: boolean) => void,
+    private onChoose: (confirmed: boolean) => void | Promise<void>,
     private cancelText: string = "Cancel",
     /** When true (destructive confirms like "Clear log"), focus Cancel instead
      *  of Confirm so a stray Enter doesn't fire the irreversible action. */
@@ -4735,8 +4763,11 @@ export class ConfirmModal extends Modal {
     // 0.212.0: render **bold** / `code` per line, via the same safe tokenizer the
     // toasts use (textContent only, never innerHTML). The cross-vault confirms
     // bold the note and vault NAMES rather than quoting them.
-    for (const line of this.message.split("\n")) {
-      renderInlineMarkup(block.createDiv({ cls: "stashpad-confirm-line" }), line);
+    const lines = typeof this.message === "string" ? this.message.split("\n") : this.message;
+    for (const line of lines) {
+      const row = block.createDiv({ cls: "stashpad-confirm-line" });
+      if (typeof line === "string") renderInlineMarkup(row, line);
+      else row.createEl("code", { cls: line.fate === "keep" ? "is-keep" : "is-discard", text: line.file });
     }
     if (this.fileList.length) {
       const list = this.contentEl.createDiv({ cls: "stashpad-confirm-files" });
@@ -4755,9 +4786,9 @@ export class ConfirmModal extends Modal {
     }
     const row = this.contentEl.createDiv({ cls: "stashpad-modal-btns" });
     const cancel = row.createEl("button", { text: this.cancelText });
-    cancel.onclick = () => { this.didChoose = true; this.close(); this.onChoose(false); };
+    cancel.onclick = () => { this.didChoose = true; this.close(); void this.onChoose(false); };
     const ok = row.createEl("button", { cls: "mod-cta", text: this.confirmText });
-    ok.onclick = () => { this.didChoose = true; this.close(); this.onChoose(true); };
+    ok.onclick = () => { this.didChoose = true; this.close(); void this.onChoose(true); };
     // Focus the confirm button so Enter accepts — but for destructive confirms
     // focus Cancel instead, so a stray Enter cancels rather than fires. (0.140.6)
     window.requestAnimationFrame(() => (this.dangerous ? cancel : ok).focus());
@@ -4769,7 +4800,7 @@ export class ConfirmModal extends Modal {
     // as Cancel so callers don't hang.
     if (!this.didChoose) {
       this.didChoose = true;
-      this.onChoose(false);
+      void this.onChoose(false);
     }
   }
 }
@@ -4873,7 +4904,7 @@ export function buildAssigneePicker(
     attr: { placeholder: "Add a person — type a name…" },
   });
   const sugg = inputWrap.createDiv({ cls: "stashpad-assign-suggest" });
-  sugg.setCssStyles({ display: "none" });
+  sugg.hide();
 
   const commit = () => opts.onChange([...assignees], [...some]);
   const renderChips = (): void => {
@@ -4892,7 +4923,7 @@ export function buildAssigneePicker(
     if (!a.name.trim()) return;
     if (!assignees.some((p) => p.id === a.id)) assignees.push(a);
     some = some.filter((p) => !samePerson(p, a));
-    input.value = ""; sugg.setCssStyles({ display: "none" }); commit(); renderChips(); input.focus();
+    input.value = ""; sugg.hide(); commit(); renderChips(); input.focus();
   };
   const refresh = (): void => {
     const q = input.value.trim();
@@ -4905,8 +4936,8 @@ export function buildAssigneePicker(
     if (q && !known.some((a) => a.name.toLowerCase() === q.toLowerCase())) {
       rows.push({ label: `Create “${q}”`, onPick: () => addAssignee({ id: newId(6), name: q }) });
     }
-    if (rows.length === 0) { sugg.setCssStyles({ display: "none" }); return; }
-    sugg.setCssStyles({ display: "" });
+    if (rows.length === 0) { sugg.hide(); return; }
+    sugg.show();
     for (const r of rows) {
       const item = sugg.createDiv({ cls: "stashpad-assign-suggest-item", text: r.label });
       item.onmousedown = (e) => { e.preventDefault(); r.onPick(); };
@@ -4920,10 +4951,10 @@ export function buildAssigneePicker(
       const first = sugg.querySelector(".stashpad-assign-suggest-item");
       if (first) first.dispatchEvent(new MouseEvent("mousedown"));
     } else if (e.key === "Escape" && sugg.style.display !== "none") {
-      e.stopPropagation(); sugg.setCssStyles({ display: "none" });
+      e.stopPropagation(); sugg.hide();
     }
   });
-  input.addEventListener("blur", () => { window.setTimeout(() => { sugg.setCssStyles({ display: "none" }); }, 120); });
+  input.addEventListener("blur", () => { window.setTimeout(() => { sugg.hide(); }, 120); });
   renderChips();
 }
 
@@ -5785,8 +5816,6 @@ export class DueDatePickerModal extends Modal {
     // viewport. Falls back to doc.body if modalEl is somehow unavailable.
     const host = (this.modalEl as HTMLElement | undefined) ?? doc.body;
     const pop = host.createDiv({ cls: "stashpad-when-popover stashpad-due-time-pop" });
-    // Above the modal (Obsidian modals sit ~var(--layer-modal)).
-    pop.setCssStyles({ position: "fixed", zIndex: "9999" });
 
     let onEnter: (() => void) | null = null;
     const close = (): void => {
@@ -5880,7 +5909,7 @@ export class NotificationHistoryPanel {
     private app: App,
     private host: HTMLElement,
     private service: NotificationService,
-    private openLog?: (folder: string | undefined) => void,
+    private openLog?: (folder: string | undefined) => void | Promise<void>,
     /** Local user's authorId. Used by the "Me" filter; if null, the
      *  "Me" option is hidden. */
     private currentAuthorId: string | null = null,
@@ -5919,7 +5948,7 @@ export class NotificationHistoryPanel {
       logBtn.title = "Open the per-folder Stashpad log for the most recent notification's folder.";
       logBtn.onclick = () => {
         const mostRecentWithFolder = this.records.find((r) => !!r.folder);
-        this.openLog?.(mostRecentWithFolder?.folder);
+        void this.openLog?.(mostRecentWithFolder?.folder);
       };
     }
 
@@ -6161,7 +6190,7 @@ export class NotificationHistoryModal extends Modal {
   constructor(
     app: App,
     private service: NotificationService,
-    private openLog?: (folder: string | undefined) => void,
+    private openLog?: (folder: string | undefined) => void | Promise<void>,
     private currentAuthorId: string | null = null,
     private getNoteAuthorIds?: (id: string) => string[],
   ) { super(app); }
@@ -6549,7 +6578,7 @@ export class DropzoneModal extends Modal {
       const input = doc.createElement("input");
       input.type = "file";
       input.multiple = true;
-      input.setCssStyles({ display: "none" });
+      input.hide();
       input.onchange = () => {
         const picked = Array.from(input.files ?? []);
         input.remove();
@@ -7052,11 +7081,10 @@ export class DuplicateIdsModal extends Modal {
       if (fmValueText(A[k]) !== fmValueText(B[k])) structuralDelta++;
     }
 
-    // 0.369.0: filenames are monospace (backtick → <code> in ConfirmModal's
-    // markup renderer) and get their OWN lines under bold action labels, so a
-    // long name wraps in its own row instead of shoving the prose around. The
-    // description prose stays normal font, with names inline-coded.
-    const code = (n: string): string => "`" + n + "`";
+    // 0.369.0: filenames are monospace and get their OWN lines under bold action
+    // labels, so a long name wraps in its own row instead of shoving the prose
+    // around. 0.715.0: the kept name is green, the discarded one red; the labels
+    // above them still say which is which without the colour.
     // What the merge actually MOVES from the discarded copy into the kept one.
     // The names are shown in full up top, so the explanation below refers to them
     // as "the kept copy" / "the discarded copy" rather than repeating the names.
@@ -7064,9 +7092,9 @@ export class DuplicateIdsModal extends Modal {
     if (v && !v.bodySame) moves.push("its body text, appended under a labelled separator");
     if (v && v.fieldDiffs > 0) moves.push("values for any fields the kept copy left blank (nothing already set is overwritten)");
 
-    const lines: string[] = [];
-    lines.push("**Keep** this copy:", code(tgtName), "");
-    lines.push("**Discard** this copy — it moves to the trash:", code(srcName), "");
+    const lines: (string | ConfirmFileLine)[] = [];
+    lines.push("**Keep** this copy:", { file: tgtName, fate: "keep" }, "");
+    lines.push("**Discard** this copy — it moves to the trash:", { file: srcName, fate: "discard" }, "");
     if (moves.length) {
       lines.push(`First, the discarded copy folds into the kept copy: ${moves.join("; and ")}.`);
     } else if (structuralDelta > 0) {
@@ -7077,7 +7105,7 @@ export class DuplicateIdsModal extends Modal {
     lines.push("", "Undo restores both.");
 
     const ok = await new Promise<boolean>((resolve) => {
-      new ConfirmModal(this.app, "Merge this copy?", lines.join("\n"),
+      new ConfirmModal(this.app, "Merge this copy?", lines,
         "Merge", (c) => resolve(c), "Cancel", true).open();
     });
     if (!ok) return;

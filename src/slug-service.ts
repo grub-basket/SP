@@ -1,4 +1,5 @@
 /** Default stop-words trimmed out of slugs. Editable in settings. */
+import { charBefore, replaceUnless } from "./regex-guard";
 export const DEFAULT_STOPWORDS = [
   "a","an","the","and","or","but","if","then","else","of","in","on","at","to",
   "for","with","by","from","as","is","are","was","were","be","been","being",
@@ -55,8 +56,8 @@ export function stripInlineMarkdown(input: string): string {
   out = out.replace(/(\*\*|__)(\S(?:[\s\S]*?\S)?)\1/g, "$2");
   // Single-delimiter emphasis: require a non-word char outside and no space
   // just inside, which is what keeps `snake_case` and `a * b` untouched.
-  out = out.replace(/(?<![\w*])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![\w*])/g, "$1");
-  out = out.replace(/(?<![\w_])_(?!\s)([^_\n]+?)(?<!\s)_(?![\w_])/g, "$1");
+  out = replaceUnless(out, /\*(?!\s)([^*\n]*?[^*\s])\*(?![\w*])/g, (m) => /[\w*]/.test(charBefore(m)), (m) => m[1]);
+  out = replaceUnless(out, /_(?!\s)([^_\n]*?[^_\s])_(?![\w_])/g, (m) => /\w/.test(charBefore(m)), (m) => m[1]);
   out = out.replace(/~~([^~]+)~~/g, "$1");
   out = out.replace(/==([^=]+)==/g, "$1");
   // Restore what the author escaped, as the bare character.

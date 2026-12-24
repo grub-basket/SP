@@ -21,12 +21,12 @@ export class PlainFilesModal extends Modal {
       li.createSpan({ cls: "stashpad-secure-plain-name", text: name === null ? "A covered note" : f.path.slice(this.at.length + 1) });
       const btn = li.createEl("button", { text: "Show in file list" });
       btn.setAttr("aria-label", `Show ${name ?? "the covered note"} in the file list`);
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => void (async () => {
         const there = this.app.vault.getAbstractFileByPath(f.path);
         if (!(there instanceof TFile)) { li.remove(); notify("That file isn't there any more."); return; }
         if (await revealInFileExplorer(this.app, there)) this.close();
         else notify("Obsidian's file list is turned off. Turn on “Files” under Settings → Core plugins.");
-      });
+      })());
     }
   }
   onClose(): void { this.contentEl.empty(); }

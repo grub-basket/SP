@@ -22,6 +22,7 @@
  *  A month-day WITHOUT a year is always THIS year (user: no "clever" next-year
  *  bump for months already past — say "next year" when you mean it). */
 
+import { charBefore, matchesUnless } from "./regex-guard";
 export interface NaturalDate {
   /** Epoch ms — start of the resolved day, plus the time of day when one was given. */
   ms: number;
@@ -110,8 +111,8 @@ function extractTime(text: string): { rest: string; minutes: number | null } {
   // am/pm makes a bare number a time; without them only after "at".
   // 0.664.4 (review lows L287): with a dot only after "at" or with am/pm, and not as
   // the start of a longer number: "9.12" and "12.09.2026" are dates.
-  const re = /(?:\b(at)\s+)?(?<![\d.])(\d{1,2})(?:([:.])(\d{2})(?!\.?\d))?(?!\.\d)\s*(am|pm|a\.m\.|p\.m\.)?(?!\w)/gi;
-  for (let m = re.exec(t); m; m = re.exec(t)) {
+  const re = /(?:\b(at)\s+)?(\d{1,2})(?:([:.])(\d{2})(?!\.?\d))?(?!\.\d)\s*(am|pm|a\.m\.|p\.m\.)?(?!\w)/gi;
+  for (const m of matchesUnless(t, re, (c) => !c[1] && /[\d.]/.test(charBefore(c)))) {
     const hasAt = !!m[1], hasMin = m[4] != null, ap = m[5]?.replace(/\./g, "").toLowerCase();
     if (!hasAt && !ap && m[3] !== ":") continue;
     let h = parseInt(m[2], 10); const min = hasMin ? parseInt(m[4]!, 10) : 0;
@@ -137,7 +138,7 @@ export function parseNaturalDate(input: string, opts: NaturalDateOptions = {}): 
   // 0.664.6: "tomorrow 9.30": it doesn't read as a date, so a number with a dot,
   // the last one first, may be the time of a day that does (or of today). Not
   // one after "on" or "the": in "9.30 on 9.12" that's the date.
-  for (const m of [...text.matchAll(/(?<![\d.]|\b(?:on|the)\s)(\d{1,2})\.(\d{2})(?![\d.])/g)].reverse()) {
+  for (const m of matchesUnless(text, /(\d{1,2})\.(\d{2})(?![\d.])/g, (c) => /(?:[\d.]|\b(?:on|the)\s)$/.test(text.slice(0, c.index))).reverse()) {
     const h = +m[1], min = +m[2], day = without(text, m);
     const at = h <= 24 && min < 60 ? readDay(day, (h % 24) * 60 + min, prefer, now) : null;
     if (at) return at;

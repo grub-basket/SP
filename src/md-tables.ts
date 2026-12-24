@@ -73,7 +73,7 @@ export function splitRow(line: string): string[] {
   // A leading pipe makes parts[0] empty; a trailing pipe makes the last empty.
   if (parts.length && parts[0].trim() === "" && trimmed.startsWith("|")) parts.shift();
   if (parts.length && parts[parts.length - 1].trim() === "" && trimmed.endsWith("|")) parts.pop();
-  return parts.map((p) => p.trim().replace(LINK_RE, (link) => link.replace(/(?<!\\)\|/g, "\\|")));
+  return parts.map((p) => p.trim().replace(LINK_RE, (link) => link.replace(/\\?\|/g, "\\|")));
 }
 
 function alignOf(cell: string): TableAlign {

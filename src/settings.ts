@@ -2999,10 +2999,10 @@ export class StashpadSettingTab extends PluginSettingTab {
       };
       add.addText((t) => {
         t.setPlaceholder("emoji, name or :code: (e.g. 🎯, rocket, :tada:)").onChange((v) => { query = v; renderResults(); });
-        t.inputEl.addEventListener("keydown", async (e) => {
+        t.inputEl.addEventListener("keydown", (e) => {
           if (e.key !== "Enter") return;
           e.preventDefault();
-          await tryAdd(firstEmojiForQuery(query), () => t.setValue(""));
+          void tryAdd(firstEmojiForQuery(query), () => t.setValue(""));
         });
       });
       add.addButton((b) => b.setButtonText("Add").setCta().onClick(async () => {
@@ -5952,7 +5952,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         t.setValue(now().join("\n"));
         textarea = (t as any).inputEl as HTMLTextAreaElement;
         textarea.rows = 6;
-        textarea.setCssStyles({ fontFamily: "var(--font-monospace)" });
+        textarea.addClass("stashpad-slug-stopwords");
         saveListOnLeave(textarea, { parse: parseWordLines, show: (words) => words.join("\n"), now, save: (v) => { this.plugin.settings.slugStopWords = v; return set(); } });
       }).addExtraButton((b) =>
         b.setIcon("rotate-ccw").setTooltip("Reset to defaults").onClick(async () => {
@@ -7481,7 +7481,7 @@ export class StashpadSettingTab extends PluginSettingTab {
       // auto-managed frontmatter so the user can fix the template before
       // it produces surprising notes.
       const warn = row.createDiv({ cls: "stashpad-note-template-warn" });
-      warn.setCssStyles({ display: "none" });
+      warn.hide();
 
       const allMd = (): string[] =>
         this.app.vault.getMarkdownFiles()
@@ -7508,14 +7508,14 @@ export class StashpadSettingTab extends PluginSettingTab {
       // probably be surprised when those values vanish from new notes.
       const validateTemplate = (): void => {
         warn.empty();
-        warn.setCssStyles({ display: "none" });
+        warn.hide();
         const path = input.value.trim();
         if (!path) return;
         // Wrap in a microtask to give the metadataCache a beat to catch
         // up if the user just typed in a path.
         const tplFile = this.app.vault.getAbstractFileByPath(path);
         if (!tplFile || (tplFile as any).extension !== "md") {
-          warn.setCssStyles({ display: "" });
+          warn.show();
           warn.setText(`⚠ "${path}" is not a markdown file in this vault.`);
           return;
         }
@@ -7529,7 +7529,7 @@ export class StashpadSettingTab extends PluginSettingTab {
           return true;
         });
         if (conflicts.length === 0) return;
-        warn.setCssStyles({ display: "" });
+        warn.show();
         warn.setText(
           `⚠ Template defines ${conflicts.join(", ")} — Stashpad always sets ${conflicts.length === 1 ? "this" : "these"} on new notes, so the template value${conflicts.length === 1 ? "" : "s"} will be ignored.`,
         );
@@ -7679,13 +7679,13 @@ export class StashpadSettingTab extends PluginSettingTab {
       text: "×",
       attr: { title: "Delete alias" },
     });
-    if (!input.value) del.setCssStyles({ visibility: "hidden" });
+    if (!input.value) del.toggleVisibility(false);
     del.onclick = async () => {
       await this.plugin.setColorAlias(folder, hex, "");
       // If the row was unused AND we just removed its alias, the row
       // has no reason to exist anymore — refresh to drop it.
       if (count === 0) refresh();
-      else { input.value = ""; del.setCssStyles({ visibility: "hidden" }); }
+      else { input.value = ""; del.toggleVisibility(false); }
     };
   }
 
