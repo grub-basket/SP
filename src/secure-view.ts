@@ -1953,6 +1953,7 @@ export class SecureListView {
     // box redrawn in place keeps ITS OWN text (captureComposer): two tabs on
     // one folder each keep theirs (blind review: one send wiped the other).
     ta.addEventListener("input", () => { session.draft = ta.value; });
+    ta.addEventListener("blur", () => session.leftBox());
     // 0.631.0: files pasted or dropped wait in the box for the next note; into
     // an EMPTY box they are sent at once, as a note named after the file.
     this.takeFilesIn(ta, () => ({ session, after: sendIfEmpty }));

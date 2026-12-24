@@ -2000,6 +2000,7 @@ async function scrubPlainRecordsNow(plugin: StashpadPlugin, f: string): Promise<
   const a = plugin.app.vault.adapter;
   try { await plugin.importLog.forgetFolder(f); } catch { /* done later */ }
   try { plugin.importService.leftAlone.forgetFolder(f); } catch { /* best effort */ }
+  try { await plugin.draftHistory.forgetReadable(f); } catch { /* logged; encrypted when the folder opens */ }
   // 0.696.5: when its file can't be read or saved, it remembers that itself (both logs do).
   try { await plugin.linkLog.forgetFolder(f); } catch { /* done later */ }
   const dir = plugin.pluginPrivatePath();

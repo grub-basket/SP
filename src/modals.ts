@@ -4089,7 +4089,11 @@ export class ComposerDraftsModal extends Modal {
     const locked = lockedDrafts(this.plugin.settings.composerDrafts);
     const lockedFirst = this.folder ? lockedDrafts(this.plugin.settings.composerDrafts, this.folder) : locked;
     const lockedLast = new Map([...locked].filter(([f]) => !lockedFirst.has(f)));
-    if (!all.length && !locked.size) { c.createDiv({ cls: "stashpad-drafts-empty", text: "No drafts." }); return; }
+    const history = (): void => {
+      const b = c.createDiv({ cls: "stashpad-drafts-actions" }).createEl("button", { text: "Draft history…" });
+      b.onclick = () => { this.close(); this.plugin.openDraftHistory(); };
+    };
+    if (!all.length && !locked.size) { c.createDiv({ cls: "stashpad-drafts-empty", text: "No drafts." }); history(); return; }
     this.renderLocked(c, lockedFirst);
     // Two folders can share a name: those show their whole path.
     const folders = new Set([...all.map((d) => d.folder), ...(this.folder ? [this.folder] : [])]);
@@ -4105,6 +4109,7 @@ export class ComposerDraftsModal extends Modal {
     }
     if (all.length) this.renderReadable(c, all, heading);
     this.renderLocked(c, lockedLast);
+    history();
   }
   private renderReadable(c: HTMLElement, all: ComposerDraft[], heading: (folder: string) => void): void {
     c.createDiv({ cls: "stashpad-drafts-help", text: "Load puts a draft in that folder's composer (whatever is there now is kept as its own draft). Discard is immediate. Click a match badge to compare a draft with the notes it matches." });

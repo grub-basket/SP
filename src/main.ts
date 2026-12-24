@@ -45,6 +45,9 @@ import { doubtedKeyWords, lostChangeWords } from "./key-file-seal";
 import { KeyBackups } from "./key-backups";
 import { askBackupFailed, settleMissingKey } from "./key-backup-modals";
 import { SecureDrafts } from "./secure-drafts";
+import type { DraftHistory } from "./draft-history";
+import { createDraftHistory } from "./draft-history-setup";
+import { DraftHistoryModal } from "./draft-history-modal";
 import { UNUSED_BY_SECURE, isAbout, joinKept, keptRank, openKept, putBack, sealKept, takeWords, type Kept, type KeptWaiting, type WordyKey } from "./kept-settings";
 import { DraftSealer, lockedDrafts, type DraftKey, type DraftMap } from "./sealed-drafts";
 import { lockSubtree, unlockBundle, readLockedMeta, STASHENC_EXT, type LockResult, deleteEncryptSubtree, restoreDeleted, listDeletedBlobs, readDeletedMeta, deletedRestoreDest, restoreRawTrash, purgeDeletedBlob, OBSIDIAN_TRASH_DIR, type DeletedMeta, collectSubtree, readFolderSubtreeNodes, type SubtreeNode, trashSubfolderOf, perFolderTrashDirOf, lockRawFolder, unlockRawFolder, rawFolderBlobIn, listRawFolderBlobs, deletePlaintextSubtree, restorePlaintextDeleted, listPlaintextTrashBundles, STASHPACK_EXT, lockLooseFile, FolderReader, NotesInSubfoldersError, stoppedBySubfolders } from "./encryption-ops";
@@ -1563,6 +1566,7 @@ export default class StashpadPlugin extends Plugin {
 
   private async closeDown(): Promise<void> {
     saveTyped();
+    this.draftHistoryInst?.flushAll();
     stopStamps();
     this.stillReadable.stop();
     this.replies.stop();
@@ -2789,6 +2793,22 @@ export default class StashpadPlugin extends Plugin {
   private get secureNoteStore(): SecureNoteStore {
     return this.secureNoteStoreInst ??= new SecureNoteStore(this.app);
   }
+  private draftHistoryInst: DraftHistory | null = null;
+  /** 0.721.0: what was typed and not sent, shown only when asked for. */
+  get draftHistory(): DraftHistory { return this.draftHistoryInst ??= createDraftHistory(this); }
+  openDraftHistory(): void { new DraftHistoryModal(this.app, this).open(); }
+  /** A history entry as a draft in its folder's composer (what's there now is kept
+   *  as its own draft). */
+  async putHistoryBack(folder: string, text: string): Promise<void> {
+    let d = Object.values(this.settings.composerDrafts ?? {}).find((x) => x.folder === folder && x.kind !== "edit" && x.text === text);
+    if (!d) {
+      const copy: KeptCopy = { quiet: true };
+      await this.keepAsDraft(folder, text, "", copy);
+      d = copy.id ? this.settings.composerDrafts?.[copy.id] : undefined;
+    }
+    if (!d) throw new Error("it couldn't be saved as a draft.");
+    await this.loadComposerDraft(d.id);
+  }
   private secureDrafts = new SecureDrafts(this.app.vault.adapter, () => this.manifest.dir ? `${this.manifest.dir}/secure-drafts` : "", () => this.deviceId(),
     async (folder) => !!this.encryption?.hasOwnFolderKey(folder) || await this.app.vault.adapter.exists(folder));
   private secureSessionDeps(): SecureSessionDeps {
@@ -2816,6 +2836,9 @@ export default class StashpadPlugin extends Plugin {
       // 0.685.0 (L249): unsent text, encrypted, in the plugin's folder.
       saveDraft: (folder, k, text) => this.secureDrafts.save(this.secureRenamedTarget(folder), k, text, folder),
       loadDraft: async (folder, k) => await this.secureDrafts.load(folder, k),
+      typed: (who, folder, text) => this.draftHistory.typed(who, this.secureRenamedTarget(folder), text),
+      sent: (folder, text) => void this.draftHistory.sent(this.secureRenamedTarget(folder), text),
+      leftBox: (who) => this.draftHistory.flush(who),
       // 0.623.0: the edit autosave's timer (window's, not a pop-out's: a
       // pop-out's timers stop when it closes, and the save must still run).
       setTimer: (fn, ms) => window.setTimeout(fn, ms),
@@ -3264,6 +3287,7 @@ export default class StashpadPlugin extends Plugin {
       // files aren't encrypted again until it does (Continue checks).
       // Review round 2: and the folder stays closed meanwhile: notes saved
       // with the new key would reach devices that can't get it.
+      void this.draftHistory.protect().catch(() => { /* logged; at the next unlock */ });
       return { recoveryKey: r.recoveryKey, copyCurrent: r.copyCurrent, wasForgotten: r.wasForgotten || carried };
     } catch (e) {
       await this.releaseSecureReplaceHold(f);
@@ -3629,7 +3653,7 @@ export default class StashpadPlugin extends Plugin {
     // including one another path starts meanwhile (Obsidian closes pop-outs
     // on quit, and with "lock in the background" that locks a folder by
     // itself, which this loop would otherwise never wait for).
-    this.registerDomEvent(document, "visibilitychange", () => { if (document.visibilityState !== "hidden") return; saveTyped(); void this.backupSchedule.flush(true); });
+    this.registerDomEvent(document, "visibilitychange", () => { if (document.visibilityState !== "hidden") return; saveTyped(); this.draftHistory.flushAll(); void this.backupSchedule.flush(true); });
     if (Platform.isDesktopApp) this.registerDomEvent(window, "beforeunload", (e) => this.saveTypedBeforeReload(e));
     this.registerEvent(this.app.workspace.on("quit", (tasks) => {
       this.quitting = true;
@@ -3639,7 +3663,8 @@ export default class StashpadPlugin extends Plugin {
       // 0.653.62 (review (m) r24 M1): and each tab's composer, whose typing
       // save waits for a pause in typing.
       const composers = this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE).map((l) => l.view instanceof StashpadView ? l.view.keepForQuit().catch(() => undefined) : undefined);
-      const texts = Promise.allSettled([keepOpenTexts(), ...composers]).then(() => { saveTyped(); return this.settleSettings(); }); // again: typed while waiting
+      this.draftHistory.flushAll();
+      const texts = Promise.allSettled([keepOpenTexts(), ...composers]).then(() => { saveTyped(); return Promise.allSettled([this.settleSettings(), this.draftHistory.settled()]); }); // again: typed while waiting
       tasks.add(() => Promise.race([texts, new Promise<void>((r) => window.setTimeout(r, StashpadPlugin.SECURE_QUIT_WAIT_MS))]));
       if (!this.secureSessions.size && !this.sessionlessSecureKeys().length && !this.secureLocksRunning.size) return;
       for (const f of this.sessionlessSecureKeys()) this.lockOwnFolderKey(f);
@@ -4205,7 +4230,7 @@ export default class StashpadPlugin extends Plugin {
 
   /** 0.685.1 (L249): the key of `folder`'s drafts. A secure folder keeps none of
    *  its own (its box: secure-drafts.ts); one left from before is only opened. */
-  private draftKey(folder: string): DraftKey {
+  draftKey(folder: string): DraftKey {
     const e = this.encryption;
     if (!e) return { state: "closed" };
     const entry = e.folderKeyEntry(folder);
@@ -4477,6 +4502,7 @@ export default class StashpadPlugin extends Plugin {
       if (v) v.beforeFolderRename(remap(v.noteFolder)!);
     }
     this.remapDraftFolders(remap);
+    this.draftHistory.remap(remap);
     for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
       const vs = leaf.getViewState();
       const st = (vs.state ?? {}) as { folderOverride?: string | null };
@@ -6412,7 +6438,8 @@ export default class StashpadPlugin extends Plugin {
     const keyBackups = new KeyBackups(this.app.vault.adapter, () => this.manifest.dir ? `${this.manifest.dir}/key-backups` : "");
     this.encryption.keyBackups = keyBackups;
     this.store.sealDrafts = (d) => this.draftSealer.seal(d as DraftMap | undefined); // 0.685.1
-    this.encryption.onFolderKeyOpened = () => { void this.openLockedDrafts().catch((e: unknown) => console.warn("[Stashpad] couldn't update locked drafts", e)); void this.settleKeptSettings(); };
+    this.encryption.onFolderKeyOpened = () => { void this.openLockedDrafts().catch((e: unknown) => console.warn("[Stashpad] couldn't update locked drafts", e)); void this.settleKeptSettings(); void this.draftHistory.protect().catch(() => { /* logged; the next time */ }); };
+    this.encryption.onBeforeLock = (owner) => { this.draftHistory.beforeLock(owner); DraftHistoryModal.keysClosing(); };
     this.encryption.backUpKeys = () => this.settings.keyBackups !== false;
     this.encryption.onBackupFailed = (folder, why) => askBackupFailed(this.app, folder, why);
     this.encryption.onKeyFileDoubted = (folder, what) => notify(doubtedKeyWords(folder.split("/").pop() || folder, what), 0);
@@ -6915,6 +6942,7 @@ export default class StashpadPlugin extends Plugin {
       // 0.635.0: a Replace key here that isn't finished, or whose old copy
       // was kept ("Later"). Waits for the key index itself.
       window.setTimeout(() => void this.remindSecureReplaceKey(), 9500);
+      window.setTimeout(() => void this.draftHistory.tidy(), 20_000);   // 0.721.0: entries past their days
       // 0.99.19: fire reminders for tasks that came due while Obsidian was
       // closed (delay so the metadata cache is populated), then re-check on an
       // interval so tasks coming due while it's open also surface.
@@ -8370,6 +8398,7 @@ export default class StashpadPlugin extends Plugin {
     // 0.319.0: drafts machinery (+ the edit-in-composer provision, deliberately
     // command-only until the UX is decided — see .claude/TODO.md "editing model").
     this.addCommand({ id: "stashpad-composer-drafts", name: "Show composer drafts", callback: () => this.openComposerDrafts() });
+    this.addCommand({ id: "stashpad-draft-history", name: "Show draft history", callback: () => this.openDraftHistory() });
     this.addCommand({ id: "stashpad-restore-settings-backup", name: "Restore settings from a backup…", callback: () => new SettingsBackupModal(this.app, this).open() });
     this.addCommand({ id: "stashpad-edit-in-composer", name: "Edit note in the composer", callback: () => call("beginComposerEdit") });
     this.addCommand({ id: "stashpad-focus-list", name: "Focus the list (leave the composer)", callback: () => call("cmdFocusList") });

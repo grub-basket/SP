@@ -99,6 +99,7 @@ const ENTRIES = [
   "scripts/tests/secure-session.test.ts",
   "scripts/tests/secure-drafts.test.ts",
   "scripts/tests/sealed-drafts.test.ts",
+  "scripts/tests/draft-history.test.ts",
   "scripts/tests/kept-settings.test.ts",
   "scripts/tests/secure-lock-save.test.ts",
   "scripts/tests/secure-load-order.test.ts",

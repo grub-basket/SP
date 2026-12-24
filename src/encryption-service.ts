@@ -147,6 +147,8 @@ export class EncryptionService {
   onKeyRejected: ((folder: string) => void) | null = null;
   /** 0.685.1: told when a folder's key was opened or made. */
   onFolderKeyOpened: ((folder: string) => void) | null = null;
+  /** 0.721.0: called with the key still there, right before it's dropped (null: every key). */
+  onBeforeLock: ((owner: string | null) => void) | null = null;
   /** 0.635.0: told when the index moves a folder to a DIFFERENT key (a
    *  Replace key here or from another device): the plugin locks an open
    *  secure session still holding the old key. */
@@ -1977,7 +1979,7 @@ export class EncryptionService {
   /** The nearest ancestor folder (including the folder itself) that has its OWN
    *  key, or null. Implements the "subfolders inherit the parent's key" decision:
    *  a note in `Projects/Sub` is owned by `Projects` if only `Projects` has a key. */
-  private owningFolder(folder: string): string | null {
+  owningFolder(folder: string): string | null {
     const fks = this.kf?.folderKeys;
     let p = this.cleanFolder(folder);
     while (p) {
@@ -4173,6 +4175,7 @@ export class EncryptionService {
   // ---- lifecycle ----
   /** Zero + drop every unlocked per-folder DEK (the explicit Lock command / unload). */
   lock(): void {
+    this.onBeforeLock?.(null);
     for (const k of this.folderSessionKeys.values()) k.fill(0);
     this.folderSessionKeys.clear();
     this.folderSessionKeyIds.clear();                  // 0.615.0
@@ -4184,6 +4187,7 @@ export class EncryptionService {
    *  shared key. */
   lockFolder(folder: string): void {
     const owner = this.owningFolder(folder) ?? this.cleanFolder(folder);
+    this.onBeforeLock?.(owner);
     const k = this.folderSessionKeys.get(owner);
     if (k) { k.fill(0); this.folderSessionKeys.delete(owner); }
     this.folderSessionKeyIds.delete(owner);            // 0.615.0

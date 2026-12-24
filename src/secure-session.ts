@@ -153,6 +153,10 @@ export interface SecureSessionDeps {
    *  Without them it's in memory only. */
   saveDraft?(folder: string, key: SecureKey, text: string): Promise<void>;
   loadDraft?(folder: string, key: SecureKey): Promise<{ text: string; current: boolean } | null>;
+  /** 0.721.0: the Draft history (draft-history.ts encrypts it with the folder's key). */
+  typed?(who: object, folder: string, text: string): void;
+  sent?(folder: string, text: string): void;
+  leftBox?(who: object): void;
 }
 
 /** 0.623.0: one note a delete moved, for its undo. */
@@ -293,9 +297,12 @@ export class SecureSession {
   /** The composer's unsent text. 0.685.0: kept encrypted a moment after the last
    *  keystroke and on lock, and back when the folder opens again. */
   get draft(): string { return this.draftText; }
+  /** The new-note box lost focus: the Draft history takes the last characters. */
+  leftBox(): void { this.deps.leftBox?.(this); }
   set draft(text: string) {
     if (text === this.draftText) return;
     this.draftText = text;
+    if (!this.isLocking) this.deps.typed?.(this, this.folder, text);
     this.stageDraft();
   }
   private draftText = "";
@@ -345,7 +352,7 @@ export class SecureSession {
   async sendNote(note: SecureNoteInput, text: string): Promise<void> {
     this.sendingText = text;
     const run = (async () => {
-      try { await this.saveNote(note); this.sendingText = ""; }
+      try { await this.saveNote(note); this.sendingText = ""; this.deps.sent?.(this.folder, text); }
       catch (e) { if (!this.isLocking) this.sendingText = ""; throw e; }
     })();
     this.sendRun = run;

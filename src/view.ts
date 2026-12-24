@@ -2413,6 +2413,7 @@ export class StashpadView extends ItemView {
     // Persist any in-flight draft text before tear-down. Await so Obsidian
     // doesn't unload the view before saveData() resolves.
     try { await this.flushDrafts(); } catch { /* ignore */ }
+    this.plugin.draftHistory?.release(this);
     // Same idea for the order + sort stores, which debounce their writes
     // by 150ms. A close mid-window would otherwise drop the latest
     // reorder/sort-mode change. Both flushes are idempotent + safe to
@@ -4099,6 +4100,7 @@ export class StashpadView extends ItemView {
     const savedAtStart = draftText();
     const ok = await this.writeEditedBody(node, edit.openMd, text);
     if (!ok) return false;
+    void this.plugin.draftHistory?.sent(folder(), before);   // 0.721.0
     // 0.472.0: mirror the normal-send guard (0.298.0). A dup-search debounce
     // armed by the last keystroke while editing would otherwise fire ~350ms
     // AFTER save — landing after rebindToNextDraft cleared the panel — and
@@ -4445,6 +4447,7 @@ export class StashpadView extends ItemView {
   /** Saves the composer's unsent text now (the typing save waits for a pause).
    *  public: the plugin's quit hook waits for it (0.653.62, review (m) r24 M1). */
   async flushDrafts(): Promise<void> {
+    this.plugin.draftHistory?.flush(this);   // 0.721.0
     if (this.composerInputEl) await this.saveDraft(this.composerInputEl.value);
     else await this.saveDraft(this.composerDraft);
   }
@@ -13101,6 +13104,9 @@ export class StashpadView extends ItemView {
     }
     ta.addEventListener("input", () => {
       this.composerDraft = ta.value;
+      // 0.721.0: not while the tab changes folder (whose text it is isn't settled),
+      // nor in a secure folder (its own composer does it).
+      if (this.folderLoadingFrom === null && !this.draftsRefusedHere()) this.plugin.draftHistory.typed(this, this.renameFollow?.to ?? this.noteFolder, ta.value);
       this.debouncedSaveDraft!(ta.value);
       this.debouncedDupSearch!(ta.value); // 0.282.0 (teams): live similar-notes
 
@@ -13113,7 +13119,7 @@ export class StashpadView extends ItemView {
         this.openAppendPicker();
       }
     });
-    ta.addEventListener("blur", () => { void this.saveDraft(ta.value); });
+    ta.addEventListener("blur", () => { void this.saveDraft(ta.value); this.plugin.draftHistory.flush(this); });
 
     // Push a keymap Scope while the composer is focused that consumes
     // Escape — without this, hitting Escape on an empty composer fires
@@ -13961,7 +13967,7 @@ export class StashpadView extends ItemView {
           // lows L76, L92): also when a clean-up changed the text it sent.
           this.restoreSendDestination(home(), going);
           await this.putBackUnsent(home(), text, relinkMoved(unsent, moves), unsentMessage);
-        }
+        } else void this.plugin.draftHistory?.sent(home(), raw);   // 0.721.0
       }
     };
     // 0.267.10: on mobile, act on touchend rather than waiting for the click.
@@ -24785,6 +24791,7 @@ export class StashpadView extends ItemView {
       if (failed.length === clean.length) { this.render(); return false; }
       if (failed.length) await this.keepAsDraft(seedFolder, failed.join("\n\n"), `${failed.length} of ${clean.length} parts weren't saved; their text`);
       await clearComposer();
+      if (!failed.length) void this.plugin.draftHistory?.sent(seedFolder, seed);   // 0.721.0
       this.render();
       return true;
     };

@@ -11343,6 +11343,9 @@ body.theme-dark .stashpad-note-text mark[data-highlight="purple"] { background: 
 .stashpad-drafts-dup-badge.is-similar:focus-visible { box-shadow: 0 0 0 2px var(--interactive-accent); outline: none; }
 /* 0.573.2: comparison review under a draft (opened from its badge). */
 .stashpad-drafts-bulk:empty { display: none; }
+.stashpad-drafts-history { display: flex; flex-direction: column; gap: 10px; }
+.stashpad-drafts-preview.is-full { white-space: pre-wrap; user-select: text; }
+.stashpad-drafts-search { width: 100%; }
 .stashpad-drafts-review { display: none; }
 .stashpad-drafts-review.is-open { display: flex; flex-direction: column; gap: 8px; }
 .stashpad-drafts-review-legend,

@@ -1,6 +1,7 @@
 import { READABLE_ABOUT, READABLE_TITLE, renderReadableSection } from "./readable/section";
 import { App, Menu, Modal, Notice, Platform, PluginSettingTab, Setting, SettingPage, setIcon, type SettingDefinitionItem } from "obsidian";
 import { notify } from "./notify";
+import { confirmClearHistory } from "./draft-history-modal";
 
 /** Platform-correct OS file-manager name for button/notice labels. */
 function osFileManagerName(): string {
@@ -532,6 +533,9 @@ export interface StashpadSettings {
   /** 0.395.0: on launch, if unsent drafts exist, show a short notice with a button
    *  to open the Drafts manager. Default on; turn off to silence it. */
   draftsLaunchReminder: boolean;
+  /** 0.721.0: the per-device Draft history (draft-history.ts), and the days it keeps. */
+  draftHistory: boolean;
+  draftHistoryDays: number;
   /** 0.374.0: show the per-row "Preview" button that opens the note in the file
    *  preview modal (the note itself as slide 0, its attachments after). */
   showNotePreviewButton: boolean;
@@ -1611,6 +1615,8 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   forceDeviceActions: [],
   draftsSurfacedFolders: [],
   draftsLaunchReminder: true,
+  draftHistory: true,
+  draftHistoryDays: 30,
   showNotePreviewButton: true,
   showExpandToggle: true,
   tableAssists: true,
@@ -5770,6 +5776,19 @@ export class StashpadSettingTab extends PluginSettingTab {
     cats.composerCopy.push(this.renderDef("Composer drafts", "Review every unsent composer draft — this device's, other devices' (synced), stashed text and edits in progress — load one into the composer or delete it. 0.319.0.", (s) => {
       s.addButton((b) => b.setButtonText("Open drafts").onClick(() => this.plugin.openComposerDrafts()));
     }, ["draft", "drafts", "composer", "unsent", "restore"]));
+    cats.composerCopy.push(toggle("Draft history",
+      "On by default. Quietly keeps text you type in a composer and don't send, on this device only, so you can find it again. It never comes back by itself: open it here, from the Drafts window or with the “Show draft history” command. An entry is removed once its text is sent. Entries of folders with a password are encrypted with that folder's key. Turning this off stops new entries and keeps the ones there.",
+      () => this.plugin.settings.draftHistory !== false, (v) => { this.plugin.settings.draftHistory = v; },
+      ["draft", "drafts", "history", "recover", "lost", "text", "composer"]));
+    cats.composerCopy.push(this.renderDef("Keep draft history for", "Older entries are deleted. At most the newest 200 are kept.", (s) => {
+      s.addDropdown((d) => {
+        const days = [7, 14, 30, 90], now = this.plugin.settings.draftHistoryDays;
+        for (const n of days.includes(now) ? days : [...days, now]) d.addOption(String(n), `${n} days`);
+        d.setValue(String(now)).onChange(async (v) => { this.plugin.settings.draftHistoryDays = Number(v); await set(); void this.plugin.draftHistory.tidy(); });
+      });
+      s.addButton((b) => b.setButtonText("Open history").onClick(() => this.plugin.openDraftHistory()));
+      s.addButton((b) => b.setButtonText("Clear history…").onClick(() => confirmClearHistory(this.app, this.plugin)));
+    }, ["draft", "history", "days", "retention", "clear", "delete"]));
     cats.composerCopy.push(toggle("Sheet versions (alternate drafts)", "Treat notes that share a 'sheet-group' frontmatter id as alternate versions of one item: only the active version shows as a row, and its siblings collapse into a tab bar at the bottom of that row. Use \"Fork as version\" on a note to start. Off by default — when off, no note is ever hidden by this feature and the commands do nothing.",
       () => this.plugin.settings.enableSheetVersions, (v) => { this.plugin.settings.enableSheetVersions = v; }, ["sheet", "version", "draft", "alternate", "fork"]));
     cats.listDisplay.push(toggle("Auto-open the detail panel", "Open the right-sidebar Stashpad detail panel automatically whenever a Stashpad view becomes active. The panel shows the cursored note's body, metadata, and children. Off = open manually via ribbon or command palette.",
@@ -6476,18 +6495,22 @@ export class StashpadSettingTab extends PluginSettingTab {
                 // (asked out here, a walk finishing in clear() published a
                 // secure folder's key after the check and it was erased).
                 const draftKeys = this.plugin.folderKeyIds();
+                const history = await this.plugin.draftHistory.takeOut();   // 0.721.0: readable again below
                 await this.plugin.settleKeptSettings();   // 0.685.5: what can be put back is, while the keys are there
                 const cleared = await enc.clear(() => {
                   const s = secureKeyFolders();
                   // 0.685.1: unsent text only these keys can open.
                   const d = this.plugin.lockedDraftCount();
                   if (d) return `Removal cancelled before the key was erased: ${d} unsent draft${d === 1 ? " is" : "s are"} still locked. Unlock or discard ${d === 1 ? "it" : "them"} in the Drafts window first.`;
+                  const h = this.plugin.draftHistory.lockedNow();
+                  if (h) return `Removal cancelled before the key was erased: ${h} draft history ${h === 1 ? "entry is" : "entries are"} still locked. Unlock or delete ${h === 1 ? "it" : "them"} with the “Show draft history” command first.`;
                   if (s.length) return `Removal cancelled before the key was erased: ${secureWords(s)}.`;
                   // 0.685.6: more of those settings than the person was told about.
                   return [...this.plugin.keptWaiting().keys()].some((k) => !waiting.has(k))
                     ? "Removal cancelled before the key was erased: another folder's colour names, templates or saved views turned out to need it. Start the removal again to see which." : null;
                 });
                 if ("refused" in cleared) { new Notice(cleared.refused, 12000); this.update?.(); return; }
+                await this.plugin.draftHistory.putBack(history).catch(() => { /* logged */ });
                 await this.plugin.draftsReadable(draftKeys);   // 0.685.1: in the file they're still encrypted with those keys
                 // Confirming review of round 2: a key that replaced the checked
                 // one meanwhile is kept, and said.
