@@ -1452,9 +1452,20 @@ body.is-phone .modal.stashpad-compact-modal.stashpad-breadcrumb-modal {
    sits, which is the point of the heading being a row at all; and a left bar
    drew ON TOP of the timestamp on mobile, where the heading has no left
    padding to clear it. A ring sits on the row's edge, over nothing. */
-.stashpad-focused.is-heading-row.is-cursor {
+/* 0.727.0: rounded like the note rows (8px), but drawn on an overlay instead of
+   rounding the row: the pinned heading must stay a square, opaque block, or the
+   notes scrolling beneath it would show through its corners. */
+.stashpad-focused.is-heading-row.is-cursor::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 8px;
   box-shadow: 0 0 0 2px var(--interactive-accent) inset;
+  pointer-events: none;
 }
+/* The straight divider right under the ring would square its corners off again.
+   A coloured note keeps its coloured line. */
+.stashpad-focused.is-heading-row.is-cursor:not(.has-color) { border-bottom-color: transparent; }
 /* Compact the heading once it is stuck rather than merely sitting at the top,
    so a long note doesn't eat the list while you scroll. Driven by the same
    IntersectionObserver sentinel the mini header used. */
@@ -1564,7 +1575,9 @@ body.is-phone .modal.stashpad-compact-modal.stashpad-breadcrumb-modal {
 }
 /* 0.476.2: inherited-branch stripe on the heading (no own colour), matching the
    row's left-edge stripe — marks "this note belongs to a coloured branch". */
-.stashpad-focused.has-inherited-color {
+/* 0.727.1: not on the heading ROW. It is already positioned (sticky), and a
+   `relative` here won over that, so the heading scrolled away with the notes. */
+.stashpad-focused.has-inherited-color:not(.is-heading-row) {
   position: relative;
 }
 .stashpad-focused.has-inherited-color::before {
@@ -3158,6 +3171,9 @@ body.is-phone .modal.stashpad-compact-modal.stashpad-breadcrumb-modal {
      mobile, ~12 on desktop). Let the JS sizing govern. */
   padding: 10px 12px;
   border: 0;
+  /* 0.727.0: same corners as .stashpad-composer-input. Unset, this took
+     Obsidian's own textarea radius (24px on mobile). */
+  border-radius: 6px;
   outline: none;
   resize: none;
   font-family: var(--font-monospace);
@@ -3641,6 +3657,8 @@ body.is-phone .modal.stashpad-compact-modal.stashpad-breadcrumb-modal {
   border: 1px solid var(--background-modifier-border);
 }
 .stashpad-split-tab-copy svg { width: 1.15em; height: 1.15em; }
+/* 0.727.0: on phones the composer's frame is its 8px wrap, so match that. */
+body.is-phone .stashpad-split-cursor-ta { border-radius: 8px; }
 /* Slimmer mobile modal buttons — the toggle / tabs / mode / action buttons were
    too chunky. Tight vertical padding + line-height, no min-height. */
 .is-mobile .stashpad-split-surface-btn,
