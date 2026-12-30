@@ -11,6 +11,13 @@ const copy = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 __eq(mergeSetting([sn("a")], [sn("a"), sn("b")], [sn("a"), sn("c")]), mergeSetting([sn("a")], [sn("a"), sn("c")], [sn("a"), sn("b")]), "both sides get the same list, in the same order");
 __eq((mergeSetting([sn("a"), sn("x"), sn("y")], [sn("a"), sn("y"), sn("b")], [sn("a"), sn("x")]) as Bag[]).map((s) => s.id), ["a", "b"], "deletions on either side count, additions stay");
 __eq(mergeSetting([sn("a")], [sn("a", "new")], []), [sn("a", "new")], "edited here, deleted there: kept");
+{
+  // 0.726.0: a phone bar edited on two devices.
+  const bar = (name: string, ...buttons: string[]) => ({ id: "main", name, icon: "star", buttons });
+  __eq(mergeSetting([bar("Main", "a", "b")], [bar("Main", "a", "b", "search")], [bar("Work", "a", "attach")]), [bar("Work", "a", "search", "attach")].map((b) => ({ ...b, buttons: (mergeSetting(["a", "b"], ["a", "b", "search"], ["a", "attach"]) as string[]) })), "its name and its buttons are merged on their own");
+  const m = (mergeSetting([bar("Main", "a", "b")], [bar("Main", "a", "b", "search")], [bar("Main", "a", "attach")]) as { buttons: string[] }[])[0].buttons;
+  __eq([...m].sort(), ["a", "attach", "search"], "both additions stay, the removal counts");
+}
 __eq(mergeSetting(["a", "b", "c"], ["c", "a", "b"], ["a", "b", "c", "d"]), ["c", "a", "b", "d"], "the side that re-ordered decides the order");
 __eq(mergeSetting(["a"], ["a", "---", "---"], ["a"]), ["a", "---", "---"], "repeats aren't lost");
 __eq(mergeSetting({ W: { "#f": "red" } }, { W: { "#f": "red", "#0": "ink" } }, { W: { "#f": "rose" } }), { W: { "#f": "rose", "#0": "ink" } }, "color names merge per color");

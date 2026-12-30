@@ -54,6 +54,8 @@ export const CONFIG_FILES: Record<string, readonly string[]> = {
     // check is the fallback then.
     "rowOnlyButtonsSeededV1",
     "commandIcons", "toolbarButtons",
+    // 0.725.0: the text box's buttons on phones, and the bars above it (0.726.0).
+    "phoneBarButtons", "phoneBars",
     // 0.529.0: the ⚡ actions menu (new keys — nothing to migrate).
     "zapMenuOrder", "zapSubmenus",
     // 0.621.0: per-item device choices for the ⚡ / ⭐ menus, and the device-

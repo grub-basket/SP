@@ -72,6 +72,7 @@ const ENTRIES = [
   "scripts/tests/excel-paste.test.ts",
   "scripts/tests/clipboard-kind.test.ts",
   "scripts/tests/formatting-toolbar.test.ts",
+  "scripts/tests/phone-bar.test.ts",
   "scripts/tests/deep-link-markdown.test.ts",
   "scripts/tests/showcase-shapes.test.ts",
   "scripts/tests/safe-filename.test.ts",

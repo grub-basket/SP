@@ -304,6 +304,20 @@ export class MarkdownInput {
    *  Enter inserts a newline — a submit/commit Enter is left alone. */
   private handleEnter(e: KeyboardEvent, start: number, end: number): void {
     if (!this.opts.insertsNewline?.(e)) return;       // Enter submits → not ours
+    this.continueLine(e, start, end);
+  }
+
+  /** 0.726.0: what an Enter that makes a new line does, without the key: for a
+   *  "New line" button. */
+  newLine(): void {
+    const { selectionStart: start, selectionEnd: end } = this.ta;
+    let done = false;
+    this.continueLine({ preventDefault: () => { done = true; } }, start, end);
+    if (!done) this.splice(start, end, "\n", start + 1);
+    this.ta.focus();
+  }
+
+  private continueLine(e: Pick<KeyboardEvent, "preventDefault">, start: number, end: number): void {
     // 0.375.0: inside a table, Enter adds a new row (or exits from an empty last
     // row). Independent of the autopair/list toggles, but still only when Enter
     // inserts a newline (above) and the selection stays on one line.
@@ -437,7 +451,7 @@ export class MarkdownInput {
   /** 0.375.0: Enter inside a table. On a filled body/header row it adds a new
    *  empty row below (caret in its first cell); on an already-empty body row it
    *  EXITS the table (drops that row, caret on a fresh line beneath). */
-  private tableEnter(e: KeyboardEvent, caret: number): boolean {
+  private tableEnter(e: Pick<KeyboardEvent, "preventDefault">, caret: number): boolean {
     const ctx = detectTable(this.ta.value, caret);
     if (!ctx) return false;
     const { delimIdx, colCount } = ctx;

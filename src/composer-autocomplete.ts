@@ -264,6 +264,9 @@ export class ComposerAutocomplete {
     return !!this.state && this.items.length > 0;
   }
 
+  /** Start a new line, going on with a list or table as Enter would. */
+  newLine(): void { this.input?.newLine(); }
+
   /** 0.403.0: public dismiss — close the suggestion popover WITHOUT tearing down
    *  the autocomplete (unlike detach). Called on send so a lingering popover
    *  (e.g. a new tag with no match) doesn't stay open over the emptied composer. */

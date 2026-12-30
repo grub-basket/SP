@@ -18,7 +18,7 @@ export interface NoteActionDef {
    *  that a tooltip can't explain). All actions can go in menus. */
   button?: boolean;
   /** Grouping label for settings (icon registry, add menu). */
-  group: "Open & navigate" | "Compose" | "Copy" | "Organize" | "Actions menu (⚡)";
+  group: "Open & navigate" | "Compose" | "Copy" | "Organize" | "Actions menu (⚡)" | "Text box (phones)";
 }
 
 export const NOTE_ACTION_CATALOG: readonly NoteActionDef[] = [
@@ -104,6 +104,30 @@ export const ROW_ONLY_BUTTONS: readonly NoteActionDef[] = [
  *  ⋮ menu); the user can turn the others on in settings. 0.581.2: + Star menu and
  *  Preview, in the order the mobile row always showed them. */
 export const DEFAULT_MOBILE_ROW_BUTTONS: readonly string[] = ["react", "quick", "preview"];
+
+/** 0.725.0: the buttons in the text box's bar on phones (ids: phone-bar.ts). Here
+ *  because the settings need it while they load, and this file imports nothing. */
+export const PHONE_BAR_DEFAULT: readonly string[] = ["phone:where", "phone:attach", "phone:fullEditor", "phone:bars", "phone:send"];
+
+/** 0.726.0: a bar of buttons for the place above the text box on phones. */
+export interface PhoneBarDef { id: string; name: string; icon: string; buttons: string[] }
+/** The bars it starts with: the one row of 0.724.0, and the four rows that row
+ *  replaced. */
+export const PHONE_BARS_DEFAULT: readonly Readonly<PhoneBarDef>[] = [
+  { id: "main", name: "Main", icon: "star", buttons: ["phone:back", "phone:forward", "phone:select", "phone:actions", "phone:levels", "phone:command"] },
+  { id: "format", name: "Formatting", icon: "type", buttons: [
+    "format:tag", "format:internalLink", "format:webLink", "format:heading", "format:bold", "format:italic", "format:highlight",
+    "format:codeBlock", "format:code", "format:checkbox", "format:quote", "format:spoiler", "format:snippets",
+    "format:drafts", "format:checkDup", "format:multiInsert", "format:aiContributor", "format:keyboardLock",
+  ] },
+  { id: "path", name: "Breadcrumbs", icon: "chevrons-right", buttons: ["phone:back", "phone:path"] },
+  { id: "list", name: "List and filters", icon: "sliders-horizontal", buttons: [
+    "phone:back", "phone:forward", "phone:select", "phone:actions", "phone:launchView", "phone:openLink", "phone:filters", "phone:compact",
+  ] },
+  { id: "compose", name: "Composer tools", icon: "pencil-line", buttons: [
+    "phone:folder", "phone:search", "phone:searchScope", "phone:attach", "phone:destination", "phone:split", "phone:enterSends", "phone:similar",
+  ] },
+];
 
 /** 0.579.0: the mobile list an install gets before it has ever saved one: React,
  *  the user's own custom buttons from the desktop list, then the Star menu and

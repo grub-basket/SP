@@ -1,4 +1,6 @@
 import { READABLE_ABOUT, READABLE_TITLE, renderReadableSection } from "./readable/section";
+import { PHONE_BAR_DEFAULT, PHONE_BARS_DEFAULT, type PhoneBarDef } from "./note-actions";
+import { defaultPhoneBars, phoneBarBlocked, phoneBarIcon, phoneBarItem, phoneBarItems, type PhoneBarPlace } from "./phone-bar";
 import { App, Menu, Modal, Notice, Platform, PluginSettingTab, Setting, SettingPage, setIcon, type SettingDefinitionItem } from "obsidian";
 import { notify } from "./notify";
 import { confirmClearHistory } from "./draft-history-modal";
@@ -1261,9 +1263,16 @@ export interface StashpadSettings {
    *  (it eats vertical space on a phone); a toggle beneath the composer expand
    *  button shows/hides it. Desktop always shows the toolbar. */
   composerToolbarCollapsedMobile: boolean;
-  /** 0.724.0: on phones, the one row of buttons above the text box is hidden
-   *  (the button in the text box's corner flips it). */
+  /** 0.724.0: on phones, the bar of buttons above the text box is hidden. Only
+   *  counts while the text box has the bars button, which brings it back. */
   phoneRowHidden: boolean;
+  /** 0.725.0: the buttons in the text box's bar on phones, in order: ids from
+   *  phone-bar.ts or `cmd:<obsidian id>`. Empty = none. */
+  phoneBarButtons: string[];
+  /** 0.726.0: the bars that can go above the text box on phones, and the id of the
+   *  one that is there. Never empty (cleanPhoneBars). */
+  phoneBars: PhoneBarDef[];
+  phoneBarShown: string;
   /** 0.207.0: line-number gutter beside the edit/split editor (desktop). */
   showEditorLineNumbers: boolean;
   /** 0.73.14: when on, the row under the keyboard cursor temporarily
@@ -1575,6 +1584,8 @@ export const MAINTENANCE_SWEEPS: MaintenanceSweepMeta[] = [
   },
 ];
 
+const PHONE_BARS_TITLE = "📱 Phone bars";
+
 export const DEFAULT_SETTINGS: StashpadSettings = {
   folder: "Stashpad",
   onboardingAnswered: false,
@@ -1820,6 +1831,9 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   showComposerToolbar: true,
   composerToolbarCollapsedMobile: true,
   phoneRowHidden: false,
+  phoneBarButtons: [...PHONE_BAR_DEFAULT],
+  phoneBars: PHONE_BARS_DEFAULT.map((b) => ({ ...b, buttons: [...b.buttons] })),
+  phoneBarShown: "main",
   showEditorLineNumbers: true,
   autoNavOnMoveOut: false,
   pinnedFilterMode: "all",
@@ -3053,7 +3067,7 @@ export class StashpadSettingTab extends PluginSettingTab {
   private composerActionButtonBody(host: HTMLElement): void {
     // A Setting heading, not a manual h4 (store lint: no-manual-html-headings).
     new Setting(host).setName("Composer command button").setHeading();
-    host.createDiv({ cls: "setting-item-description", text: "The button to the right of the deep-link button (below the composer) runs an Obsidian command. Default: the command palette. To use a third-party palette, enter its command id (e.g. from a plugin's command). Leave empty to hide the button." });
+    host.createDiv({ cls: "setting-item-description", text: "The button to the right of the deep-link button (on a phone: “Command button” on its bars) runs an Obsidian command. Default: the command palette. To use a third-party palette, enter its command id (e.g. from a plugin's command). Leave empty to hide the button." });
     new Setting(host)
       .setName("Command id")
       .setDesc("The Obsidian command this button runs.")
@@ -3063,6 +3077,7 @@ export class StashpadSettingTab extends PluginSettingTab {
           .onChange(async (v) => {
             this.plugin.settings.composerActionCommand = v.trim();
             await this.plugin.saveSettings();
+            this.plugin.refreshAllStashpadViews();
           });
         new CommandSuggest(this.app, t.inputEl);
       });
@@ -3071,7 +3086,7 @@ export class StashpadSettingTab extends PluginSettingTab {
   /** 0.338.0: Snippets & formatting-toolbar customization. Each snippet can be a
    *  toolbar button and/or a typed auto-expansion, with template variables. */
   private snippetsItems(): SettingDefinitionItem[] {
-    return [this.sectionDef("Snippets and Formatting Toolbar", "snippet toolbar formatting template expand trigger button espanso variable date reorder hide icon heading bold highlight code block", (host) => {
+    return [this.sectionDef("Snippets and Formatting Toolbar", "snippet toolbar formatting template expand trigger button espanso variable date reorder hide icon heading bold highlight code block phone text box composer attach full editor overflow", (host) => {
       const box = host.createDiv();
       const rebuild = (): void => { box.empty(); build(box); };
       const build = (h: HTMLElement): void => {
@@ -3079,6 +3094,7 @@ export class StashpadSettingTab extends PluginSettingTab {
         // toolbar customization, then the snippets list beneath it.
         this.sectionHeader(h, "Snippets and Formatting Toolbar", "Customize the formatting toolbar that sits above the composer and the note editor — reorder its buttons, hide the ones you don't use, change their icons — and manage your reusable text snippets.");
         this.toolbarButtonsBody(h, rebuild);
+        this.phoneBarsBody(h);
         this.sectionHeader(h, "✂️ Snippets", "Reusable text for the composer / edit toolbar. A snippet can show as a toolbar button, and/or auto-expand when you type its trigger followed by a space. Values support template variables: {{date}}, {{time}}, {{date:FORMAT}}, {{title}} (date/time use your core Templates plugin format). Snippets without a button live in the toolbar's Snippets menu.");
         const list = this.plugin.settings.snippets ?? [];
         if (list.length === 0) h.createEl("p", { cls: "setting-item-description", text: "No snippets yet — add one below." });
@@ -3210,6 +3226,153 @@ export class StashpadSettingTab extends PluginSettingTab {
       }));
     };
     build();
+  }
+
+  /** The phone bar the settings below are showing. */
+  private phoneBarEdited = "main";
+
+  /** What the button lists of the phone bars have in common. */
+  private phoneButtonList(host: HTMLElement, place: PhoneBarPlace, get: () => string[], set: (ids: string[]) => void, empty: string, resetTo?: readonly string[]): void {
+    this.actionListBuilder(host, get,
+      (ids) => {
+        set(ids);
+        window.setTimeout(() => this.plugin.refreshAllStashpadViews(), 0);
+      },
+      empty,
+      {
+        defs: phoneBarItems(place),
+        resetTo,
+        // Null = a command, which the builder names itself.
+        labelFor: (id) => {
+          const def = phoneBarItem(id);
+          if (!def) return null;
+          const why = phoneBarBlocked(id, this.plugin.settings);
+          return { icon: phoneBarIcon(id, this.plugin.settings), name: def.label + (why ? ` (${why})` : "") };
+        },
+      });
+  }
+
+  /** 0.725.0 / 0.726.0: the bars of buttons on phones (src/phone-bar.ts): the one
+   *  in the text box, and the ones to swap between above it. */
+  private phoneBarsBody(host: HTMLElement): void {
+    this.sectionHeader(host, PHONE_BARS_TITLE, "Phones have two bars of buttons: one inside the text box and one above it. You choose the buttons on both, including any Obsidian command. As you add more they get smaller and closer together; what still doesn't fit goes in the bar's ⋯ menu. Tablets and desktop keep their usual rows.");
+
+    new Setting(host).setName("Inside the text box").setHeading()
+      .setDesc("The folder button turns into the destination picker once something is written, and it always shows while a destination is picked. The bars menu (the swap arrows) swaps, hides and shows the bar above; without its button, that bar always shows and the menu is under its ⋯ button.");
+    const box = host.createDiv();
+    const paintBox = (): void => {
+      box.empty();
+      this.phoneButtonList(box, "text",
+        () => this.plugin.settings.phoneBarButtons,
+        (ids) => { this.plugin.settings.phoneBarButtons = ids; paintSend(); paint(); },
+        "No buttons here: the text box has the whole space.",
+        PHONE_BAR_DEFAULT);
+    };
+    const send = host.createDiv();
+    const paintSend = (): void => {
+      send.empty();
+      const ids = this.plugin.settings.phoneBarButtons;
+      if (ids.includes("phone:send")) return;
+      const row = new Setting(send).setName("Return sends the note")
+        .setDesc("Send is off the bar, so the Return key sends on phones, whatever “Enter sends the note” says. A “New line” button starts a new line.");
+      if ([...ids, ...this.plugin.settings.phoneBars.flatMap((b) => b.buttons)].includes("phone:newLine")) return;
+      row.addButton((b) => b.setButtonText("Add a New line button").setCta().onClick(async () => {
+        this.plugin.settings.phoneBarButtons = [...this.plugin.settings.phoneBarButtons, "phone:newLine"];
+        await this.plugin.saveSettings();
+        this.plugin.refreshAllStashpadViews();
+        paintBox();
+        paintSend();
+      }));
+    };
+    paintBox();
+    paintSend();
+
+    const above = host.createDiv();
+    const save = async (change: Partial<Pick<StashpadSettings, "phoneBars" | "phoneBarShown" | "phoneRowHidden">>, redraw = true): Promise<void> => {
+      Object.assign(this.plugin.settings, change);
+      // Before the save: what is drawn never lags behind the settings.
+      if (redraw) paint();
+      await this.plugin.saveSettings();
+      this.plugin.refreshAllStashpadViews();
+    };
+    const paint = (): void => {
+      above.empty();
+      const s = this.plugin.settings;
+      // Two devices that each removed what the other kept.
+      if (!s.phoneBars.length) s.phoneBars = defaultPhoneBars();
+      const bars = s.phoneBars;
+      const at = Math.max(0, bars.findIndex((b) => b.id === this.phoneBarEdited)), bar = bars[at];
+      this.phoneBarEdited = bar.id; // the one it was on may be gone
+      const now = (): PhoneBarDef[] => this.plugin.settings.phoneBars;
+      const change = (c: Partial<PhoneBarDef>): PhoneBarDef[] => now().map((b) => b.id === bar.id ? { ...b, ...c } : b);
+      const names = Object.fromEntries(bars.map((b) => [b.id, b.name]));
+      // A text field is left for the next one, which a redraw would take away.
+      const text = (c: Partial<PhoneBarDef>): Promise<void> => {
+        if (c.name) for (const o of Array.from(above.querySelectorAll("option"))) if (o.value === bar.id) o.text = c.name;
+        return save({ phoneBars: change(c) }, false);
+      };
+
+      new Setting(above).setName("Above the text box").setHeading()
+        .setDesc("One of your bars shows here. Swap it from the bars menu, the swap arrows in the text box.");
+      new Setting(above).setName("Show a bar above the text box")
+        .setDesc(s.phoneBarButtons.includes("phone:bars") ? "" : "Always on while the bars menu isn't in the text box.")
+        .addToggle((t) => t.setValue(!s.phoneRowHidden).onChange((v) => save({ phoneRowHidden: !v })));
+      new Setting(above).setName("Bar to show")
+        .addDropdown((d) => d.addOptions(names).setValue(bars.some((b) => b.id === s.phoneBarShown) ? s.phoneBarShown : bars[0].id)
+          .onChange((v) => save({ phoneBarShown: v })));
+
+      new Setting(above).setName("Your bars").setHeading()
+        .addButton((b) => b.setButtonText("Add bar").onClick(() => {
+          const id = `bar-${Date.now().toString(36)}`;
+          this.phoneBarEdited = id;
+          return save({ phoneBars: [...now(), { id, name: "New bar", icon: "panel-bottom", buttons: [] }] });
+        }))
+        .addExtraButton((b) => b.setIcon("rotate-ccw").setTooltip("Restore the bars it came with (keeps any you added)").onClick(() => {
+          new ConfirmModal(this.app, "Restore the original bars?", "The bars Stashpad came with go back to how they were, and any you removed come back. Bars you added stay.", "Restore", (yes) => {
+            if (!yes) return;
+            const first = defaultPhoneBars();
+            void save({ phoneBars: [...first, ...now().filter((b) => !first.some((d) => d.id === b.id))] });
+          }).open();
+        }));
+      const pickRow = new Setting(above).setName("Bar to edit")
+        .addDropdown((d) => d.addOptions(names).setValue(bar.id).onChange((v) => { this.phoneBarEdited = v; paint(); }));
+      const move = (by: number): Promise<void> => {
+        const list = [...now()], i = list.findIndex((b) => b.id === bar.id), to = i + by;
+        if (i >= 0 && to >= 0 && to < list.length) list.splice(to, 0, ...list.splice(i, 1));
+        return save({ phoneBars: list });
+      };
+      pickRow.addExtraButton((b) => b.setIcon("arrow-up").setTooltip("Move up in the bars menu").setDisabled(at === 0).onClick(() => move(-1)));
+      pickRow.addExtraButton((b) => b.setIcon("arrow-down").setTooltip("Move down in the bars menu").setDisabled(at === bars.length - 1).onClick(() => move(1)));
+      pickRow.addExtraButton((b) => b.setIcon("trash-2").setTooltip(bars.length > 1 ? "Remove this bar" : "The last bar can't be removed").setDisabled(bars.length < 2).onClick(() => {
+        new ConfirmModal(this.app, `Remove “${now().find((b) => b.id === bar.id)?.name ?? bar.name}”?`, "The bar and its list of buttons are removed.", "Remove", (yes) => {
+          const rest = now().filter((b) => b.id !== bar.id);
+          if (yes && rest.length) void save({ phoneBars: rest });
+        }, "Cancel", true).open();
+      }));
+      new Setting(above).setName("Name").addText((t) => {
+        t.setValue(bar.name);
+        saveOnLeave(t.inputEl, () => {
+          const name = t.getValue().trim() || (now().find((b) => b.id === bar.id) ?? bar).name;
+          t.setValue(name);
+          return text({ name });
+        });
+      });
+      new Setting(above).setName("Icon").setDesc("Beside its name in the bars menu.").addText((t) => {
+        new IconSuggest(this.app, t.inputEl);
+        t.setValue(bar.icon);
+        saveOnLeave(t.inputEl, () => {
+          const icon = t.getValue().trim().replace(/^lucide-/, "") || "panel-bottom";
+          t.setValue(icon);
+          return text({ icon });
+        });
+      });
+      this.phoneButtonList(above, "row",
+        () => now().find((b) => b.id === bar.id)?.buttons ?? [],
+        (ids) => { this.plugin.settings.phoneBars = change({ buttons: ids }); paintSend(); },
+        "No buttons on this bar yet: only ⋯ shows.",
+        PHONE_BARS_DEFAULT.find((b) => b.id === bar.id)?.buttons);
+    };
+    paint();
   }
 
   /** 0.341.0: device-local settings backups — a toggle + a per-device list of
@@ -3571,6 +3734,7 @@ export class StashpadSettingTab extends PluginSettingTab {
               this.plugin.settings.commandIcons = map;
               await this.plugin.saveSettings();
               setIcon(preview, v || def.icon);
+              this.plugin.refreshAllStashpadViews();
               rebuild();   // re-walk so the icon updates in the builders above
             };
             saveOnLeave(t.inputEl, commit);
@@ -3591,7 +3755,7 @@ export class StashpadSettingTab extends PluginSettingTab {
   private usedCustomCmdIds(): string[] {
     const s = this.plugin.settings;
     const all = [...(s.quickMenuActions ?? []), ...(s.itemButtons ?? []), ...rowButtonsFor(s, true), ...(s.contextMenuOrder ?? []),
-      ...(s.zapMenuOrder ?? []), ...Object.values(s.zapSubmenus ?? {}).flatMap((m) => m.items)];
+      ...(s.phoneBarButtons ?? []), ...(s.phoneBars ?? []).flatMap((b) => b.buttons), ...(s.zapMenuOrder ?? []), ...Object.values(s.zapSubmenus ?? {}).flatMap((m) => m.items)];
     return [...new Set(all.filter((id) => id.startsWith("cmd:")).map((id) => id.slice(4)))];
   }
 
@@ -3616,7 +3780,7 @@ export class StashpadSettingTab extends PluginSettingTab {
     // Icon changes re-walk the whole page (so the builders update too); add/remove
     // only need the local list rebuild.
     const rebuild = () => this.refreshCustomCmdIcons?.();
-    const iconChanged = () => (pageRebuild ?? rebuild)();
+    const iconChanged = () => { this.plugin.refreshAllStashpadViews(); (pageRebuild ?? rebuild)(); };
     const registry: Record<string, { name?: string }> = (this.app as any).commands?.commands ?? {};
     const registered = new Set(this.plugin.settings.customCommandIds ?? []);
     const ids = [...new Set([...this.usedCustomCmdIds(), ...registered])].sort((a, b) => (registry[a]?.name || a).localeCompare(registry[b]?.name || b));
@@ -7269,7 +7433,14 @@ export class StashpadSettingTab extends PluginSettingTab {
   /** Best-effort jump to another Stashpad settings sub-page by its visible name.
    *  Obsidian exposes no public sub-page nav, so we reset to the Stashpad page
    *  list (openTabById) then click the matching entry; falls back to a hint. */
-  openSettingsPage(pageName: string): void {
+  /** 0.726.0: the phone bars' settings, at one bar: "Customize bars…" on a phone. */
+  openPhoneBars(barId?: string): void {
+    this.phoneBarEdited = barId ?? this.phoneBarEdited;
+    this.openSettingsPage(SETTINGS_TABS.find((t) => t.id === "noteActions")?.label ?? "Note Actions & Menus", PHONE_BARS_TITLE);
+  }
+
+  /** `heading`: also scroll to that heading on the page. */
+  openSettingsPage(pageName: string, heading?: string): void {
     // Obsidian has no public API to open a plugin's own settings SUB-PAGE (see
     // docs/obsidian-limitations.md). Best-effort: reset to the Stashpad page list,
     // then click the matching entry — but ONLY inside the active tab's CONTENT
@@ -7287,6 +7458,11 @@ export class StashpadSettingTab extends PluginSettingTab {
       // modal, land on the Stashpad page list, then POLL for the row.
       setting.open?.();
       setting.openTabById("stashpad");
+      const toHeading = (until = Date.now() + 1500): void => {
+        const at = Array.from(setting.modalEl?.querySelectorAll<HTMLElement>(".setting-item-heading .setting-item-name") ?? []).find((e) => e.textContent?.trim() === heading);
+        if (at) at.scrollIntoView({ block: "start" });
+        else if (Date.now() < until) window.setTimeout(() => toHeading(until), 50);
+      };
       const deadline = Date.now() + 1500;
       const tryClick = (): void => {
         const content = setting.modalEl?.querySelector<HTMLElement>(".vertical-tab-content");
@@ -7295,7 +7471,7 @@ export class StashpadSettingTab extends PluginSettingTab {
               .find((e) => e.childElementCount === 0 && e.textContent?.trim() === pageName && !e.closest(".vertical-tab-header"))
           : undefined;
         const link = hit?.closest<HTMLElement>("[class*='nav'], .setting-item, button, a");
-        if (link && !link.closest(".vertical-tab-header")) { link.click(); return; }
+        if (link && !link.closest(".vertical-tab-header")) { link.click(); if (heading) toHeading(); return; }
         if (Date.now() < deadline) { window.setTimeout(tryClick, 50); return; }
         hint();
       };

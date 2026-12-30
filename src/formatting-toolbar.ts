@@ -368,7 +368,7 @@ export function renderFormattingToolbar(
   };
   /** Default: click the button. Its own action gives the text box focus back
    *  when it should, and a picker or panel it opens must keep the focus. */
-  const fold = (b: HTMLElement, icon: string, extra: { onTap?: (e: MouseEvent) => void; label?: () => string; checked?: () => boolean; keepWhenOn?: boolean } = {}): void => {
+  const fold = (b: HTMLElement, icon: string, extra: { onTap?: (e: MouseEvent) => void; label?: () => string; checked?: () => boolean; keepWhenOn?: boolean; id?: string } = {}): void => {
     if (!opts.foldOnPhone) return;
     const { onTap, label, ...rest } = extra;
     foldOnPhone(b, { group: "format", label: label ?? (() => b.title), icon: () => icon, run: ({ e }) => { if (onTap) onTap(e); else b.click(); }, ...rest });
@@ -379,7 +379,7 @@ export function renderFormattingToolbar(
     b.title = sn.name;
     b.addEventListener("mousedown", (e) => e.preventDefault());
     b.onclick = (e) => { e.preventDefault(); const ta = getTa(); if (ta) insertSnippet(ta, sn); };
-    fold(b, sn.icon || "type");
+    fold(b, sn.icon || "type", { id: `snippet:${sn.id}` });
   };
 
   // 0.351.0: "start"-placed snippet buttons render before the built-ins.
@@ -411,6 +411,7 @@ export function renderFormattingToolbar(
       b.onclick = (e) => { e.preventDefault(); d.toggle(); paint(); };
       b.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); d.open(); };
       fold(b, icon, {
+        id: `format:${def.id}`,
         label: () => "Drafts…",
         checked: d.active,
         // The long-press (Drafts manager) can't be reached while folded.
@@ -427,18 +428,18 @@ export function renderFormattingToolbar(
       const k = opts.keyboardLock;
       paintKeyboardLockButton(b, k.active());
       b.onclick = (e) => { e.preventDefault(); k.toggle(); paintKeyboardLockButton(b, k.active()); };
-      fold(b, icon, { label: () => def.title, checked: k.active });
+      fold(b, icon, { id: `format:${def.id}`, label: () => def.title, checked: k.active });
       continue;
     }
     if (def.gate === "aiContributor" && opts.aiContributor) {
       opts.aiContributor(b); // the view sets the click handler + active state
-      fold(b, icon, { checked: () => b.hasClass("is-active"), keepWhenOn: true });
+      fold(b, icon, { id: `format:${def.id}`, checked: () => b.hasClass("is-active"), keepWhenOn: true });
       continue;
     }
     if (def.gate === "checkDup" && opts.checkDup) {
       const run = opts.checkDup;
       b.onclick = (e) => { e.preventDefault(); run(); };
-      fold(b, icon);
+      fold(b, icon, { id: `format:${def.id}` });
       continue;
     }
     if (def.gate === "multiInsert" && opts.multiInsert) {
@@ -450,7 +451,7 @@ export function renderFormattingToolbar(
         // 0.544.0: dock the mark panel on top of THIS bar (not floating).
         MultiInsert.toggle(ta, (active) => b.toggleClass("is-active", active), bar);
       };
-      fold(b, icon);
+      fold(b, icon, { id: `format:${def.id}` });
       continue;
     }
     b.onclick = (e) => {

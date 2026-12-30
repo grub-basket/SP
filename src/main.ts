@@ -58,6 +58,8 @@ import { DEFAULT_TIME_PRESETS, HistoryModal, RecentLinksModal, ComposerDraftsMod
 import { COVERED_TITLE, setCoverCheck } from "./cover";
 import { keepOpenTexts, type KeptCopy } from "./kept-text";
 import { setBindingsSource } from "./view-keys";
+import { PHONE_BAR_DEFAULT } from "./note-actions";
+import { cleanPhoneBars } from "./phone-bar";
 import { WelcomeModal, shouldShowWelcome, DEFAULT_STASHPAD_FOLDER, type OnboardingChoice } from "./onboarding";
 import { seedDemoContent } from "./demo-content";
 import { preferredStashpadLeaf, preferredStashpadLeafOnFolder, anyStashpadLeafOnFolder } from "./leaf-lookup";
@@ -11420,6 +11422,13 @@ export default class StashpadPlugin extends Plugin {
     }
   }
 
+  /** 0.726.0: phones: another bar was picked, or the bar was hidden or shown. */
+  syncPhoneBars(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
+      if (leaf.view instanceof StashpadView) leaf.view.syncPhoneBars();
+    }
+  }
+
   /** 0.469.0: push the note-text scale onto every open Stashpad view's root as a
    *  CSS var — WITHOUT a full re-render, so dragging the settings slider updates
    *  live and cheaply. The render() path sets the same var for fresh views. */
@@ -20645,6 +20654,11 @@ export default class StashpadPlugin extends Plugin {
       itemButtonsMobile: Array.isArray(data?.itemButtonsMobile)
         ? data.itemButtonsMobile.filter((x: unknown): x is string => typeof x === "string")
         : undefined,
+      // Missing = the defaults; an empty list means "no buttons".
+      phoneBarButtons: Array.isArray(data?.phoneBarButtons)
+        ? data.phoneBarButtons.filter((x: unknown): x is string => typeof x === "string")
+        : [...PHONE_BAR_DEFAULT],
+      phoneBars: cleanPhoneBars(data?.phoneBars),
       contextMenuOrder: Array.isArray(data?.contextMenuOrder) ? data.contextMenuOrder.filter((x: unknown): x is string => typeof x === "string") : [],
       customCommandIds: Array.isArray(data?.customCommandIds) ? data.customCommandIds.filter((x: unknown): x is string => typeof x === "string") : [],
       savedSearches: Array.isArray(data?.savedSearches) ? data.savedSearches.filter((x: any) => x && typeof x.query === "string").map((x: any) => ({ name: typeof x.name === "string" && x.name ? x.name : x.query, query: x.query })) : [],

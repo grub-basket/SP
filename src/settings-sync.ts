@@ -30,7 +30,7 @@ export const LIST_KEYS: ReadonlySet<string> = new Set([
   "folderPanelPinned", "folderPanelPinnedAt", "folderPanelDownranked", "folderPanelHidden", "pinnedNotes", "lockedSubtrees",
   "viewModes", "hideCompletedNotes", "hideChildlessNotes", "attachmentsOnlyNotes", "includeAttachmentsInEverything", "encryptionFilter",
   "obscureFolders", "searchIncludedFolders", "searchExcludedFolders", "watchedFolders", "mutedFolders", "mutedAuthors",
-  "contextSubmenus", "contextMenuOrder", "contextMenuHidden", "itemButtons", "itemButtonsMobile", "toolbarButtons",
+  "contextSubmenus", "contextMenuOrder", "contextMenuHidden", "itemButtons", "itemButtonsMobile", "toolbarButtons", "phoneBarButtons", "phoneBars",
   "quickMenuActions", "quickMenuCustom", "zapMenuOrder", "zapSubmenus", "favoriteReactions", "taskTagChips", "slugStopWords", "attachmentAlwaysShared",
   // 0.653.60 (review (q) r3 M1): where merged folders went, which notes and folders wait to be encrypted again, and smaller lists.
   "foldedFolders", "encryptionPendingFolders", "reEncryptWatch", "keptFolderSettings",
@@ -49,6 +49,14 @@ const same = (a: unknown, b: unknown): boolean => a === b || canon(a) === canon(
 type Tie = "ours" | "fixed";
 const pick = (ours: unknown, theirs: unknown, tie: Tie): unknown => (tie === "ours" || canon(ours) > canon(theirs) ? ours : theirs);
 
+/** A phone bar (0.726.0): a list of its own, so its fields and buttons are merged
+ *  rather than one device's bar taken whole. */
+const isBar = (v: unknown): v is Bag => isBag(v) && Array.isArray(v.buttons);
+function mergeBars(base: unknown, ours: Bag, theirs: Bag, tie: Tie): Bag {
+  const was = isBar(base) ? base : {};
+  return Object.fromEntries([...new Set([...Object.keys(theirs), ...Object.keys(ours)])].map((k) => [k, mergeSetting(was[k], ours[k], theirs[k], tie)]));
+}
+
 function mergeMaps(base: Bag, ours: Bag, theirs: Bag, tie: Tie, deep: boolean): Bag {
   const out: Bag = {};
   for (const k of new Set([...Object.keys(theirs), ...Object.keys(ours)])) {
@@ -58,7 +66,7 @@ function mergeMaps(base: Bag, ours: Bag, theirs: Bag, tie: Tie, deep: boolean): 
       else if (deep && isBag(o) && isBag(t)) out[k] = mergeMaps(isBag(b) ? b : {}, o, t, tie, false);
       else if (inB && same(o, b)) out[k] = t;
       else if (inB && same(t, b)) out[k] = o;
-      else out[k] = pick(o, t, tie);
+      else out[k] = isBar(o) && isBar(t) ? mergeBars(b, o, t, tie) : pick(o, t, tie);
     } else if (own(ours, k)) {
       if (!inB || !same(o, b)) out[k] = o; // else they deleted it
     } else if (!inB || !same(t, b)) out[k] = t; // else we did
