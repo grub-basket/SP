@@ -136,7 +136,7 @@ import { absorbDuplicate, dedupeDrafts, draftHasContent, draftDedupKey, draftLef
 import { matchText, isLeftoverOf, readSent, withSend, withoutSend, type MatchText, type SentText } from "./draft-match";
 import { fixDuplicatedEmphasisOpeners, straightenCurlyQuotes } from "./markdown-input";
 import { paintKeyboardLockButton, renderFormattingToolbar, resolveToolbarButtons, showsOnThisDevice, wrapSelection } from "./formatting-toolbar";
-import { buildPhoneBar, type PhoneBar, type PhoneBarOpts, type PhoneBarWidget } from "./phone-bar";
+import { buildPhoneBar, phoneBarIcon, type PhoneBar, type PhoneBarOpts, type PhoneBarWidget } from "./phone-bar";
 import { foldOnPhone } from "./phone-fold";
 import { clipboardToMarkdownTable, tableForCaret } from "./excel-paste";
 import { pastedFiles, plainForCode } from "./clipboard-kind";
@@ -10379,29 +10379,38 @@ export class StashpadView extends ItemView {
       // Toolbar buttons settings can hide / reorder / re-icon it.
       aiContributor: (b) => this.wireComposerBotButton(b),
       // 0.601.0: mobile-only "keep the keyboard open" lock (see keyboardLocked).
-      keyboardLock: Platform.isMobile ? {
-        active: () => getSettings().composerKeyboardLock,
-        toggle: () => {
-          const on = !this.plugin.settings.composerKeyboardLock;
-          this.plugin.settings.composerKeyboardLock = on;
-          void this.plugin.saveSettings();
-          // The composer is reused across renders, so other tabs' buttons
-          // would keep their old highlight; repaint them all.
-          for (const leaf of stashpadLeaves(this.app)) {
-            const root = (leaf.view as unknown as { viewRoot?: HTMLElement }).viewRoot;
-            root?.querySelectorAll<HTMLElement>(".stashpad-toolbar-kblock").forEach((b) => paintKeyboardLockButton(b, on));
-          }
-        },
-      } : undefined,
+      keyboardLock: Platform.isMobile ? this.keyboardLockSwitch : undefined,
     });
   }
 
-  /** 0.601.0: the composer's keyboard lock is on (mobile only). Only while its
-   *  button is actually on the toolbar: hiding the button (or the whole
-   *  toolbar) must not leave an invisible lock with no way to turn it off. */
+  /** The keyboard lock's switch, for the formatting toolbar and (0.732.0) the
+   *  phone bars and their menu. */
+  private readonly keyboardLockSwitch = {
+    active: (): boolean => getSettings().composerKeyboardLock,
+    toggle: (): void => {
+      const on = !this.plugin.settings.composerKeyboardLock;
+      this.plugin.settings.composerKeyboardLock = on;
+      void this.plugin.saveSettings();
+      // The composer is reused across renders, so other tabs' buttons
+      // would keep their old highlight; repaint them all.
+      for (const leaf of stashpadLeaves(this.app)) {
+        const view = leaf.view as unknown as { viewRoot?: HTMLElement; phoneRow?: PhoneBar | null; phoneBarBtns?: PhoneBar | null };
+        view.viewRoot?.querySelectorAll<HTMLElement>(".stashpad-toolbar-kblock").forEach((b) => paintKeyboardLockButton(b, on));
+        view.phoneRow?.refresh();
+        view.phoneBarBtns?.refresh();
+      }
+    },
+  };
+
+  /** 0.601.0: the composer's keyboard lock is on (mobile only). On tablets only
+   *  while its button is actually on the toolbar: hiding the button (or the whole
+   *  toolbar) must not leave an invisible lock with no way to turn it off. Phones
+   *  always have it in the bars menu (0.732.0). */
   private keyboardLocked(): boolean {
     const s = getSettings();
-    if (!Platform.isMobile || !s.composerKeyboardLock || !s.showComposerToolbar) return false;
+    if (!Platform.isMobile || !s.composerKeyboardLock) return false;
+    if (this.onPhoneLayout()) return true;
+    if (!s.showComposerToolbar) return false;
     return !resolveToolbarButtons(s.toolbarButtons).some((r) => r.def.id === "keyboardLock" && r.hidden);
   }
   /** 0.601.0: the list's usual "take focus" after a row tap — skipped while the
@@ -12691,6 +12700,8 @@ export class StashpadView extends ItemView {
     // deferred to the CLICK, never done per render. revealReplySource shows a
     // Notice if the source can't be found.
     const box = host.createDiv({ cls: "stashpad-reply-quote is-clickable" });
+    // 0.733.0: a compact row shows this box as just its arrow, so say what it is.
+    if (this.compactMode && host.hasClass("stashpad-note-body")) box.setAttr("aria-label", `Reply to: ${preview.slice(0, 120)}`);
     // 0.288.0: two lines \u2014 the "Reply to" label on its own row, the quoted
     // preview beneath it.
     const label = box.createDiv({ cls: "stashpad-reply-quote-label" });
@@ -17004,11 +17015,14 @@ export class StashpadView extends ItemView {
    *  active state/title, the enter button's icon/title, the textarea placeholder,
    *  and the helper text. A render() here caused the list scroll to jump and the
    *  expanded button group to re-collapse. */
+  /** The phone layout, with its bars. Asked each time: a foldable switches. */
+  private onPhoneLayout(): boolean {
+    return Platform.isMobile && !this.tinyMode && !!this.viewRoot?.ownerDocument.body.hasClass("is-phone");
+  }
   /** 0.726.0: Send was taken off the bar in the text box (phone layout only:
    *  everywhere else it is always there). */
   private phoneSendRemoved(): boolean {
-    return Platform.isMobile && !this.tinyMode && !!this.viewRoot?.ownerDocument.body.hasClass("is-phone")
-      && !getSettings().phoneBarButtons.includes("phone:send");
+    return this.onPhoneLayout() && !getSettings().phoneBarButtons.includes("phone:send");
   }
   /** Whether Enter sends. With no Send button it has to, whatever the setting. */
   private enterSends(): boolean { return this.modeEnterSubmits || this.phoneSendRemoved(); }
@@ -17119,6 +17133,7 @@ export class StashpadView extends ItemView {
       runCommand: (id) => { commands?.executeCommandById(id); },
       snippetIds: () => (getSettings().snippets ?? []).map((sn) => `snippet:${sn.id}`),
       newLine: () => this.composerAutocomplete?.newLine(),
+      keyboardLock: this.keyboardLockSwitch,
       bars: { fill: (menu) => this.fillPhoneBarsMenu(menu) },
     };
   }
@@ -17178,6 +17193,10 @@ export class StashpadView extends ItemView {
       menu.addItem((it) => it.setTitle(hidden ? "Show the bar" : "Hide the bar").setIcon(hidden ? "eye" : "eye-off")
         .onClick(() => set({ phoneRowHidden: !hidden })));
     }
+    // Said with a tick, so it is never on unnoticed: no bar needs to show it.
+    const lock = this.keyboardLockSwitch;
+    menu.addItem((it) => it.setTitle("Keep the keyboard open").setIcon(phoneBarIcon("format:keyboardLock", s)).setChecked(lock.active())
+      .onClick(() => lock.toggle()));
     menu.addItem((it) => it.setTitle("Customize bars…").setIcon("settings").onClick(() => this.plugin.settingTab?.openPhoneBars(shown?.id)));
   }
 

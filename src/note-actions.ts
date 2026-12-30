@@ -118,7 +118,7 @@ export const PHONE_BARS_DEFAULT: readonly Readonly<PhoneBarDef>[] = [
   { id: "format", name: "Formatting", icon: "type", buttons: [
     "format:tag", "format:internalLink", "format:webLink", "format:heading", "format:bold", "format:italic", "format:highlight",
     "format:codeBlock", "format:code", "format:checkbox", "format:quote", "format:spoiler", "format:snippets",
-    "format:drafts", "format:checkDup", "format:multiInsert", "format:aiContributor", "format:keyboardLock",
+    "format:drafts", "format:checkDup", "format:multiInsert", "format:aiContributor",
   ] },
   { id: "path", name: "Breadcrumbs", icon: "chevrons-right", buttons: ["phone:back", "phone:path"] },
   { id: "list", name: "List and filters", icon: "sliders-horizontal", buttons: [

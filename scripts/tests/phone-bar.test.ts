@@ -38,6 +38,8 @@ __eq([blocked("format:bold", { showComposerToolbar: false }), blocked("format:dr
 __eq([blocked("format:spoiler", { spoilerMarkup: false }), blocked("phone:similar", { duplicateHints: false }), blocked("cmd:x")], [true, true, false], "spoilers and hints follow their settings");
 __eq([phoneBarIcon("format:bold", { ...on, toolbarButtons: [{ id: "bold", icon: "star" }] }), phoneBarIcon("format:bold", on), phoneBarIcon("phone:attach", on)],
   ["star", "bold", "paperclip"], "a custom toolbar icon is used on the bar too");
+__eq(blocked("format:keyboardLock", { showComposerToolbar: false, toolbarButtons: [{ id: "keyboardLock", hidden: true }] }), false, "the keyboard lock doesn't need the formatting toolbar");
+__eq(PHONE_BARS_DEFAULT.some((b) => b.buttons.includes("format:keyboardLock")), false, "it starts in the bars menu, on no bar");
 __eq(blocked("phone:command", { composerActionCommand: "" }), true, "the command button needs a command");
 
 __eq(PHONE_BARS_DEFAULT.every((b) => b.buttons.every((id) => phoneBarItems("row").some((d) => d.id === id)) && new Set(b.buttons).size === b.buttons.length), true, "the bars it comes with hold only things that can go there, once");

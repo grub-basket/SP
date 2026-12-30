@@ -4273,6 +4273,8 @@ body.stashpad-has-navbar .stashpad-view.is-mobile .stashpad-composer {
    tablets keep the full rows and a foldable switches as it opens. Tiny mode has no
    such bars, so it is left out. */
 .stashpad-phone-bar { display: none; }
+/* The keyboard lock: in the bars menu instead (view.ts fillPhoneBarsMenu). */
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-toolbar-kblock { display: none; }
 body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-phone-folded:not(.stashpad-phone-keep.is-active),
 body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-time-filter-bar,
 body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-breadcrumb { display: none; }
@@ -6128,7 +6130,8 @@ body.is-hidden-frameless .stashpad-tiny-header .stashpad-folder-btn {
 .stashpad-view-mode-btn svg { width: 14px; height: 14px; }
 
 /* Compact mode: every row is ONE line of text on a fixed-height row: tick box
-   (with its progress badge), hidden badge, pin, children count, then the text.
+   (with its progress badge), hidden badge, pin, children count, reply badge,
+   then the text.
 
    0.731.0: written as "only these parts show", not "hide these parts". The old
    list of things to hide was never extended as rows gained reactions, reply
@@ -6158,7 +6161,9 @@ body.is-hidden-frameless .stashpad-tiny-header .stashpad-folder-btn {
 .stashpad-view.is-compact .stashpad-note-authorship,
 .stashpad-view.is-compact .stashpad-note > .stashpad-context-folder-chip,
 .stashpad-view.is-compact .stashpad-secure-row > .stashpad-secure-files,
-.stashpad-view.is-compact .stashpad-note-body > :not(.stashpad-note-body-content),
+.stashpad-view.is-compact .stashpad-note-body > :not(.stashpad-note-body-content, .stashpad-reply-quote),
+.stashpad-view.is-compact .stashpad-note.is-obscured:not(.is-text-revealed) .stashpad-reply-quote,
+.stashpad-view.is-compact .stashpad-note :is(.stashpad-reply-quote-labeltext, .stashpad-reply-quote-expand, .stashpad-reply-quote-text),
 .stashpad-view.is-compact .stashpad-note-body-content > :not(.stashpad-note-text) {
   display: none !important;
 }
@@ -6214,6 +6219,33 @@ body.is-hidden-frameless .stashpad-tiny-header .stashpad-folder-btn {
   min-width: 0;
 }
 .stashpad-view.is-compact .stashpad-note.is-missed .stashpad-note-body::after { flex: 0 0 auto; }
+/* 0.733.0: a reply's quote box shrinks to a small arrow badge in front of the
+   text. Same box, so a click still goes to the note it replies to. A hidden
+   note shows it only once it's revealed (see the list above): the quote is
+   covered there too. */
+.stashpad-view.is-compact .stashpad-note .stashpad-reply-quote {
+  position: relative;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  max-width: none; /* the full box is capped to its content */
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-s);
+  background: var(--background-modifier-hover);
+  color: var(--text-accent);
+}
+.stashpad-view.is-compact .stashpad-note .stashpad-reply-quote:hover { background: var(--background-modifier-border); }
+.stashpad-view.is-compact .stashpad-note .stashpad-reply-quote-icon { display: inline-flex; }
+.stashpad-view.is-compact .stashpad-note .stashpad-reply-quote-icon .svg-icon {
+  width: 14px; height: 14px; min-width: 14px; flex: 0 0 auto;
+  filter: none; /* pictures in a hidden note stay blurred after the first tap; this isn't one */
+}
+/* Touch: more area to tap than what's drawn. */
+.is-mobile .stashpad-view.is-compact .stashpad-note .stashpad-reply-quote::before { content: ""; position: absolute; inset: -6px; }
 /* One line, always ending in "…" when there is more (a longer line or more
    lines). break-all fills the row to its edge instead of stopping at the last
    whole word. */

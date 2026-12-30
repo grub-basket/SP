@@ -6,7 +6,7 @@
  *  A button here owns no behaviour. `phone:` ids and the stateful `format:` ones
  *  tap the matching folded button (src/phone-fold.ts), the simple `format:` ones
  *  run the formatting toolbar's own action (so they work with that toolbar off),
- *  and `cmd:` ids run an Obsidian command. A few items are more than a button
+ *  the keyboard lock is the view's, and `cmd:` ids run an Obsidian command. A few items are more than a button
  *  (the folder / destination button, the breadcrumb, Send): the view hands those
  *  in as widgets.
  *
@@ -54,6 +54,8 @@ export type PhoneBarPlace = "text" | "row";
 const ONLY_IN: Record<string, PhoneBarPlace> = { "phone:where": "text", "phone:send": "text", "phone:path": "row" };
 /** Stands for every snippet that has a toolbar button. */
 const SNIPPETS = "format:snippets";
+/** Its own switch on phones (0.732.0), whatever the formatting toolbar has. */
+const KEYBOARD_LOCK = "format:keyboardLock";
 
 let byId: Map<string, NoteActionDef> | null = null;
 /** Made on first use: the formatting toolbar and the settings import each other's
@@ -107,7 +109,7 @@ export function phoneBarBlocked(id: string, s: PhoneBarSettings): string | null 
   if (id === "phone:command" && !s.composerActionCommand) return "only shows while the command button has a command";
   if (id === "format:spoiler" && !s.spoilerMarkup) return "only shows while spoilers are on";
   if (id === SNIPPETS) return s.showComposerToolbar ? null : "only shows while the formatting toolbar is on";
-  if (!id.startsWith("format:") || !phoneBarItem(id) || simpleFormat(id)) return null;
+  if (!id.startsWith("format:") || id === KEYBOARD_LOCK || !phoneBarItem(id) || simpleFormat(id)) return null;
   const r = onToolbar(id, s);
   return !s.showComposerToolbar || !r || r.hidden || r.platform === "desktop" ? "only shows while it's on the formatting toolbar" : null;
 }
@@ -163,6 +165,7 @@ export interface PhoneBarOpts {
   runCommand: (commandId: string) => void;
   snippetIds: () => string[];
   newLine: () => void;
+  keyboardLock: { active: () => boolean; toggle: () => void };
   /** Fills the bars menu. */
   bars: { fill: (menu: Menu) => void };
   /** Always have the ⋯ button, with every folded button in its menu.
@@ -190,11 +193,16 @@ export function buildPhoneBar(bar: HTMLElement, opts: PhoneBarOpts): PhoneBar {
     const d = phoneBarItem(id);
     if (d && phoneBarBlocked(id, opts.settings())) return null;
     if (d && (id === "phone:newLine" || id === "phone:bars" || simpleFormat(id))) return { label: d.label, icon: phoneBarIcon(id, opts.settings()) };
+    if (d && id === KEYBOARD_LOCK) {
+      const on = opts.keyboardLock.active();
+      return { label: d.label, icon: phoneBarIcon(id, opts.settings()), pressed: on, active: on };
+    }
     return foldedState(opts.root, id);
   };
   const tap = (id: string, ctx: TapContext): void => {
     if (id.startsWith("cmd:")) { opts.runCommand(id.slice(4)); return; }
     if (id === "phone:newLine") { opts.newLine(); return; }
+    if (id === KEYBOARD_LOCK) { opts.keyboardLock.toggle(); return; }
     if (id === "phone:bars") {
       const menu = new Menu();
       opts.bars.fill(menu);
@@ -229,7 +237,10 @@ export function buildPhoneBar(bar: HTMLElement, opts: PhoneBarOpts): PhoneBar {
     for (const id of overflow) {
       const l = look(id);
       if (!l || addFoldedItem(menu, opts.root, id, ctx)) continue;
-      menu.addItem((it) => it.setTitle(l.label).setIcon(l.icon).onClick(() => tap(id, ctx)));
+      menu.addItem((it) => {
+        it.setTitle(l.label).setIcon(l.icon).onClick(() => tap(id, ctx));
+        if (l.active) it.setChecked(true);
+      });
     }
     if (opts.everything) {
       if (overflow.length) menu.addSeparator();

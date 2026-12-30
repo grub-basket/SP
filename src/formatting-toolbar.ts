@@ -428,7 +428,7 @@ export function renderFormattingToolbar(
       const k = opts.keyboardLock;
       paintKeyboardLockButton(b, k.active());
       b.onclick = (e) => { e.preventDefault(); k.toggle(); paintKeyboardLockButton(b, k.active()); };
-      fold(b, icon, { id: `format:${def.id}`, label: () => def.title, checked: k.active });
+      // Not folded: on phones it is in the bars menu (phone-bar.ts).
       continue;
     }
     if (def.gate === "aiContributor" && opts.aiContributor) {
