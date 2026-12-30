@@ -6406,7 +6406,6 @@ export class StashpadView extends ItemView {
     // focused-header. Render a slim strip with the folder name +
     // sticky toggle + expand button instead.
     root.toggleClass("is-tiny", this.tinyMode);
-    root.toggleClass("is-compact", this.compactMode);
     // 0.611.0: short-screen layers (a settings change lands here too). Deferred
     // to the next frame and coalesced: measuring reads layout, and render runs
     // often. The sp-sq* classes on the root survive the rebuild, so nothing
@@ -6429,8 +6428,8 @@ export class StashpadView extends ItemView {
     const leafEl = this.containerEl.closest(".workspace-leaf");
     if (leafEl) {
       leafEl.classList.toggle("stashpad-is-tiny", this.tinyMode);
-      leafEl.classList.toggle("stashpad-is-compact", this.compactMode);
     }
+    this.applyCompactClasses(this.compactMode);
     const tabsEl = this.containerEl.closest(".workspace-tabs");
     if (tabsEl) {
       tabsEl.classList.toggle("stashpad-has-tiny", this.tinyMode);
@@ -7386,6 +7385,16 @@ export class StashpadView extends ItemView {
         } else ws.moveLeafToPopout?.(this.leaf);
       } catch (err) { notify(`Stashpad: open-in-new-window failed (${(err as Error).message})`); }
     });
+  }
+
+  /** Mark the view as compact or not, and hide the tab's header with it. 0.731.0:
+   *  its own step, so a secure folder's screen follows the tab's setting too (it
+   *  kept whatever the last plain folder in this tab had left behind). A secure
+   *  folder keeps the tab's header: its Locked and Deleted notes screens have no
+   *  way out of compact mode. */
+  private applyCompactClasses(hideTabHeader: boolean): void {
+    this.viewRoot.toggleClass("is-compact", this.compactMode);
+    this.containerEl.closest(".workspace-leaf")?.classList.toggle("stashpad-is-compact", hideTabHeader);
   }
 
   /** Toggle compact mode + persist + re-render. 0.61.2. */
@@ -10281,7 +10290,7 @@ export class StashpadView extends ItemView {
 
     // Now the actions cluster exists, render the body and route the
     // Show More toggle into that cluster (anchored before the first button).
-    this.renderNoteBody(bodyContent, node, { clamp: true, toggleHost: actions, toggleAnchor });
+    this.renderNoteBody(bodyContent, node, { clamp: this.rowsCollapse(), toggleHost: actions, toggleAnchor });
 
     // Sheet version tabs (only when this row is part of a multi-version group).
     this.renderVersionTabs(body, node);
@@ -10540,6 +10549,7 @@ export class StashpadView extends ItemView {
     const w = list.clientWidth;
     if (!w || w === this.lastListWidth) return;
     this.lastListWidth = w;
+    if (this.compactMode) return; // one line per row, whatever the width
     for (const row of Array.from(list.querySelectorAll<HTMLElement>(".stashpad-note[data-id]"))) {
       const node = this.tree.get(row.dataset.id as StashpadId);
       if (!node?.file) continue;
@@ -10802,7 +10812,11 @@ export class StashpadView extends ItemView {
     // compact/tiny re-uses it instantly.
     if (this.compactMode || this.tinyMode) {
       textEl.addClass("is-plain");
-      setRawText(textEl, entry.text, !!getSettings().spoilerMarkup);
+      // 0.731.0: a compact row shows nothing but this line, so a note that is
+      // empty or only links and embeds gets its title, not a blank or raw [[…]].
+      const onlyLinks = this.compactMode && !entry.text.replace(/!?\[\[[^\]]+\]\]/g, "").trim() && !!textEl.closest(".stashpad-note");
+      const text = onlyLinks ? this.titleForNode(node) : entry.text;
+      setRawText(textEl, text, !!getSettings().spoilerMarkup);
       return;
     }
     // Re-hydrate the cached markdown HTML. The string was produced by
@@ -21567,6 +21581,8 @@ export class StashpadView extends ItemView {
       getFocus: () => this.focusId,
       setFocus: (id) => { this.focusId = id; this.render(); },
       requestRender: () => this.render(),
+      isCompact: () => this.compactMode,
+      toggleCompact: () => this.toggleCompactMode(),
       sessionFor: (f) => this.plugin.secureSessionFor(f),
       open: (f, prompt, onProgress) => this.plugin.openSecureSession(f, { prompt, onProgress }),
       lock: (f) => this.plugin.lockSecureFolder(f),
@@ -21601,6 +21617,7 @@ export class StashpadView extends ItemView {
         return list;
       },
     });
+    this.applyCompactClasses(false);
     this.secureView.render(at);
   }
 
@@ -27748,6 +27765,11 @@ export class StashpadView extends ItemView {
     if (full) this.debouncedRender();
   }
 
+  /** Do list rows use the collapsed preview with Show more / Show less? 0.731.0:
+   *  not in compact mode, where every row is one line. Measuring there also
+   *  stored a plain-text answer that the normal list then reused. */
+  private rowsCollapse(): boolean { return !this.compactMode; }
+
   private repaintRowBody(file: TFile): boolean {
     const id = readId(this.app.metadataCache.getFileCache(file)?.frontmatter?.id);
     if (!id) return false;
@@ -27766,7 +27788,7 @@ export class StashpadView extends ItemView {
     const toggleAnchor = this.rowToggleAnchor(actions);
     // immediate: true → renderNoteBodyNow, which reads fresh content (the cache
     // was evicted just above in onFileModify) and only swaps the DOM once ready.
-    this.renderNoteBody(bodyContent, node, { clamp: true, toggleHost: actions, toggleAnchor, immediate: true });
+    this.renderNoteBody(bodyContent, node, { clamp: this.rowsCollapse(), toggleHost: actions, toggleAnchor, immediate: true });
     return true;
   }
 

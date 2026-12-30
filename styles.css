@@ -6127,34 +6127,104 @@ body.is-hidden-frameless .stashpad-tiny-header .stashpad-folder-btn {
 }
 .stashpad-view-mode-btn svg { width: 14px; height: 14px; }
 
-/* 0.61.3: compact mode (in-tab) — strip the row down to body text +
-   children-count arrow only. Hide timestamp, authorship, action buttons. */
+/* Compact mode: every row is ONE line of text on a fixed-height row: tick box
+   (with its progress badge), hidden badge, pin, children count, then the text.
+
+   0.731.0: written as "only these parts show", not "hide these parts". The old
+   list of things to hide was never extended as rows gained reactions, reply
+   quotes, link chips, reply counts, version tabs and the missed marker, so they
+   stacked up inside the row, pushed the text off centre and left slivers at its
+   edges. Now anything new inside a row's body stays out of compact until it is
+   let in here. Also covers tiny mode with compact on (both classes are set). */
+.stashpad-view.is-compact .stashpad-note:not(.stashpad-secure-trash-row) {
+  /* Flex, not the plain row's grid: a row has a different number of parts
+     depending on the note, and the text must always be the one that stretches.
+     The fixed height keeps the list still while the cursor moves through it;
+     it only grows for a large "Note text size". */
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: max(32px, calc(var(--font-text-size, 16px) * 1.5 * var(--stashpad-note-font-scale, 1)));
+  flex-shrink: 0; /* the list is a flex column: a full one squeezed rows to min-height */
+  min-height: 32px;
+  padding-top: 0;
+  padding-bottom: 0;
+  overflow: hidden;
+}
 .stashpad-view.is-compact .stashpad-note-meta-top .stashpad-note-time,
 .stashpad-view.is-compact .stashpad-note-meta-top .stashpad-note-grip,
+.stashpad-view.is-compact .stashpad-note-meta .stashpad-reaction-cluster,
+.stashpad-view.is-compact .stashpad-note-actions,
 .stashpad-view.is-compact .stashpad-note-authorship,
-.stashpad-view.is-compact .stashpad-note-actions {
+.stashpad-view.is-compact .stashpad-note > .stashpad-context-folder-chip,
+.stashpad-view.is-compact .stashpad-secure-row > .stashpad-secure-files,
+.stashpad-view.is-compact .stashpad-note-body > :not(.stashpad-note-body-content),
+.stashpad-view.is-compact .stashpad-note-body-content > :not(.stashpad-note-text) {
   display: none !important;
 }
-.stashpad-view.is-compact .stashpad-note-meta {
-  /* The meta column normally holds time + grip + child-count link. Once
-     the first two are hidden the column collapses. Keep the arrow
-     visible by NOT hiding .stashpad-note-enter. */
-  min-width: 0;
+/* The meta column's two lines side by side. `display: contents` lets each part
+   sit in the row itself, so a note with nothing to show there leaves no gap. */
+.stashpad-view.is-compact .stashpad-note-meta,
+.stashpad-view.is-compact .stashpad-note-meta-top,
+.stashpad-view.is-compact .stashpad-note-meta-bottom {
+  display: contents;
 }
+.stashpad-view.is-compact .stashpad-note :is(.stashpad-note-task-checkbox, .stashpad-obscure-badge, .stashpad-note-listpin, .stashpad-note-enter, .stashpad-secure-children) {
+  flex: 0 0 auto;
+  margin-top: 0;
+  margin-bottom: 0;
+}
+.stashpad-view.is-compact .stashpad-note-enter {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--font-ui-smaller);
+}
+.stashpad-view.is-compact .stashpad-note-enter .stashpad-btn-icon { display: inline-flex; }
+.stashpad-view.is-compact .stashpad-obscure-badge { margin-left: 0; }
+.stashpad-view.is-compact .stashpad-secure-row > .stashpad-note-listpin { padding-top: 0; }
+.stashpad-view.is-compact .stashpad-secure-row > .stashpad-secure-children { padding: 0; }
+/* The progress badge takes up its real width here (it floats over the box in
+   the normal list): a long count like 20/123 ran off the row's left edge and
+   over the children count. Box and badge share one grid cell, so hovering
+   still uncovers the box. */
+.stashpad-view.is-compact .stashpad-note .stashpad-note-task-checkbox.has-progress {
+  display: inline-grid;
+  place-items: center;
+}
+.stashpad-view.is-compact .stashpad-note .stashpad-note-task-checkbox.has-progress > *,
+.stashpad-view.is-compact .stashpad-note .stashpad-note-task-checkbox.has-progress::after {
+  grid-area: 1 / 1;
+}
+.stashpad-view.is-compact .stashpad-note .stashpad-note-task-checkbox.has-progress::after {
+  position: static;
+  transform: none;
+  margin: -2px;
+}
+.stashpad-view.is-compact .stashpad-note-main { flex: 1 1 0; }
 .stashpad-view.is-compact .stashpad-note-body {
-  /* One-line clamp — body text gets ellipsised at the right edge. */
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .stashpad-view.is-compact .stashpad-note-body-content {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-height: 1.4em;
+  flex: 1 1 auto;
+  min-width: 0;
 }
-.stashpad-view.is-compact .stashpad-note-body-content > * {
-  display: inline;
+.stashpad-view.is-compact .stashpad-note.is-missed .stashpad-note-body::after { flex: 0 0 auto; }
+/* One line, always ending in "…" when there is more (a longer line or more
+   lines). break-all fills the row to its edge instead of stopping at the last
+   whole word. */
+.stashpad-view.is-compact .stashpad-note:not(.stashpad-secure-trash-row) .stashpad-note-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  max-height: 1lh;
+  margin: 0;
+  overflow: hidden;
+  word-break: break-all;
 }
 
 /* Exit-compact button (rendered in the breadcrumb in 0.61.3 since the
@@ -6205,46 +6275,13 @@ body.is-hidden-frameless .stashpad-tiny-header .stashpad-folder-btn {
   display: inline-flex;
 }
 
-/* 0.61.5: apply the compact row rules to tiny mode too, plus drop the
-   > direct-child constraint on .view-header so Obsidian's wrapper
+/* 0.61.5: no > direct-child constraint on .view-header, so Obsidian's
    .workspace-leaf-content layers don't defeat the selector. */
-.stashpad-view.is-tiny.is-compact .stashpad-note-meta-top .stashpad-note-time,
-.stashpad-view.is-tiny.is-compact .stashpad-note-meta-top .stashpad-note-grip,
-.stashpad-view.is-tiny.is-compact .stashpad-note-authorship,
-.stashpad-view.is-tiny.is-compact .stashpad-note-actions {
-  display: none !important;
-}
-.stashpad-view.is-tiny.is-compact .stashpad-note-meta { min-width: 0; }
-.stashpad-view.is-tiny.is-compact .stashpad-note-body {
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.stashpad-view.is-tiny.is-compact .stashpad-note-body-content {
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-height: 1.4em;
-}
-.stashpad-view.is-tiny.is-compact .stashpad-note-body-content > * { display: inline; }
-
 .workspace-leaf.stashpad-is-compact .view-header,
 .workspace-leaf.stashpad-is-tiny .view-header {
   display: none !important;
 }
 
-/* 0.61.8: compact + tiny — give every row a fixed height so cursor
-   navigation doesn't shift the list around. The body's natural height
-   varies with markdown content; clamping prevents the up/down jitter
-   reported when arrowing through a compact list. */
-.stashpad-view.is-compact .stashpad-note,
-.stashpad-view.is-tiny.is-compact .stashpad-note {
-  height: 32px;
-  min-height: 32px;
-  align-items: center;
-  overflow: hidden;
-  /* 0.119.7: the base row keeps 8px top/bottom padding, which left only
-     ~16px of content area inside the 32px row — too short for the ~22px
-     text line, so it clipped and sat low ("top gap + sunk text"). Drop the
-     vertical padding so the single clamped line centers cleanly in 32px. */
-  padding-top: 0;
-  padding-bottom: 0;
-}
 /* Make sure the tiny-header buttons never get shrunk out of view. */
 .stashpad-tiny-header .stashpad-tiny-expand,
 .stashpad-tiny-header .stashpad-tiny-sticky {

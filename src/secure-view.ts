@@ -96,6 +96,9 @@ export interface SecureViewHost {
   getFocus(): StashpadId;
   setFocus(id: StashpadId): void;
   requestRender(): void;
+  /** 0.731.0: the tab's compact mode (one line per row), and its switch. */
+  isCompact(): boolean;
+  toggleCompact(): void;
   /** Plugin calls. */
   sessionFor(folder: string): SecureSession | null;
   open(folder: string, prompt: boolean, onProgress: () => void): Promise<SecureSession | null>;
@@ -851,6 +854,8 @@ export class SecureListView {
     if (session.trashHasFiles()) histBtn("trash-2", "Deleted notes", () => { void this.showDeletedNotes(); });
     // 0.628.0: Find in this list (on a phone, the way to it).
     histBtn("search", "Find in this list", () => { this.toggleFind(); });
+    // 0.731.0: only while it's on, as in a plain folder's breadcrumb row.
+    if (h.isCompact()) histBtn("panel-top", "Exit compact mode", () => { h.toggleCompact(); });
     this.lockButton(tools, folder, name);
 
     const problems = session.problems();
@@ -967,6 +972,9 @@ export class SecureListView {
         if (id && strip) loadSecurePreviews(strip, session.header(id)?.files ?? [], this.stripOpts(session));
       }
     }, { root: null, rootMargin: "200px 0px" });
+    // 0.731.0: a compact row is one line, so it keeps the title set below; the
+    // rendered note and its file previews have no room there.
+    const compact = h.isCompact();
     kids.forEach((node, i) => {
       const hd = session.header(node.id);
       const row = list.createDiv({ cls: "stashpad-note stashpad-secure-row" });
@@ -1015,6 +1023,7 @@ export class SecureListView {
       // The first screenful decrypts at once; the rest as they scroll into
       // view. (The observer's first report waits for a paint, which Obsidian
       // holds back while its window is in the background.)
+      if (compact) return;
       if (i < SecureListView.EAGER_ROWS) {
         this.fillBody(text, folder, session, node, comp);
         if (strip) loadSecurePreviews(strip, rowFiles, this.stripOpts(session));
