@@ -10597,15 +10597,21 @@ export class StashpadView extends ItemView {
     for (const b of tempClamped) { b.textEl.addClass("is-clamped", "is-classic"); b.textEl.setCssProps({ "--sp-preview-lines": lines }); }
     for (const b of tempUnexpanded) b.container.removeClass("is-body-expanded");
     // Reads: one layout for the whole batch.
-    const sizes = live.map((b) => ({ sh: b.textEl.scrollHeight, ch: b.textEl.clientHeight }));
+    // 0.733.1: a body with a code block / table / callout is cut at a fixed
+    // height, not after a line. When what's left is less than a line it is only
+    // the block's own edge, so show it all.
+    const sizes = live.map((b) => ({
+      sh: b.textEl.scrollHeight, ch: b.textEl.clientHeight,
+      slack: b.textEl.hasClass("has-block-content") ? Math.max(4, (parseFloat(getComputedStyle(b.textEl).lineHeight) || 0) - 1) : 4,
+    }));
     // Writes: restore, then apply each row's decision.
     for (const b of tempClamped) b.textEl.removeClass("is-clamped");
     for (const b of tempUnexpanded) b.container.addClass("is-body-expanded");
     for (const r of cursorRows) r.addClass("is-cursor-expanded");
     live.forEach((b, i) => {
-      const { sh, ch } = sizes[i];
+      const { sh, ch, slack } = sizes[i];
       const laidOut = ch > 0;
-      const overflowing = (laidOut && sh > ch + 4) || isLongBody(b.entry.text);
+      const overflowing = (laidOut && sh > ch + slack) || isLongBody(b.entry.text);
       if (laidOut) {
         b.entry.ovW = b.memoW;
         b.entry.ovV = overflowing;
@@ -10845,6 +10851,7 @@ export class StashpadView extends ItemView {
     if ((entry.ovN ?? 0) !== hidden) { entry.ovN = hidden; entry.ovV = undefined; }
     if (getSettings().spoilerMarkup) applySpoilers(textEl);
     this.applyCalloutFold(textEl, node.id);
+    this.fillCalloutIcons(textEl);
     // 0.473.2: a `-webkit-line-clamp` container mangles block children — a
     // code block collapses to ~0 height and Obsidian's copy button ends up
     // clipped by the clamp's overflow AND overlapped by the row footer, so a
@@ -14600,6 +14607,8 @@ export class StashpadView extends ItemView {
    *  fight Obsidian's own rules or hardcode the wrong display type. */
   private setCalloutCollapsed(callout: HTMLElement, collapsed: boolean): void {
     callout.toggleClass("is-collapsed", collapsed);
+    // Obsidian turns the arrow by this class, on the arrow itself.
+    callout.querySelector(":scope > .callout-title > .callout-fold")?.toggleClass("is-collapsed", collapsed);
     const content = callout.querySelector(":scope > .callout-content") as HTMLElement | null;
     if (!content) return;
     // Collapsing needs no inline style — `is-collapsed` plus this plugin's own
@@ -14612,6 +14621,28 @@ export class StashpadView extends ItemView {
     // is no class that can beat an inline style, so this is the minimum
     // intervention that still works.
     if (!collapsed) content.style.removeProperty("display");
+  }
+
+  /** 0.733.1: Obsidian fills a callout's icon only once the callout is on the
+   *  page (its CSS names the icon), after the cached HTML was taken, so that
+   *  HTML has an empty svg. Fill it the same way, when the row is attached. */
+  private fillCalloutIcons(root: HTMLElement): void {
+    root.querySelectorAll<HTMLElement>(".callout").forEach((callout) => {
+      const icon = callout.querySelector<HTMLElement>(":scope > .callout-title > .callout-icon");
+      if (!icon || icon.querySelector("svg > *")) return;
+      callout.onNodeInserted(() => {
+        // Themes may quote the name, or give a drawing of their own.
+        const css = getComputedStyle(callout).getPropertyValue("--callout-icon").trim();
+        const value = /^(["']).*\1$/s.test(css) ? css.slice(1, -1).replace(/\\(["'\\])/g, "$1").trim() : css;
+        if (!value) return;
+        if (!value.startsWith("<svg")) { setIcon(icon, value); return; }
+        icon.empty();
+        icon.append(sanitizeHTMLToDom(value));
+        const svg = icon.querySelector("svg");
+        svg?.setAttribute("width", "16");
+        svg?.setAttribute("height", "16");
+      }, true);
+    });
   }
 
   /** Re-apply remembered fold state after a body is (re-)hydrated. Runs beside

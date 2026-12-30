@@ -10237,18 +10237,9 @@ body.is-mobile .stashpad-due-recur .stashpad-weekday-chips button { width: 26px;
 .stashpad-detail-body .callout.is-collapsed > .callout-content {
   display: none;
 }
-/* The chevron's rotation is scoped the same way, so it needs the same
-   treatment or a folded callout points the wrong direction. */
-.stashpad-note-text .callout.is-collapsible .callout-fold,
-.stashpad-focused-body .callout.is-collapsible .callout-fold,
-.stashpad-detail-body .callout.is-collapsible .callout-fold {
-  transition: transform 100ms ease;
-}
-.stashpad-note-text .callout.is-collapsed .callout-fold,
-.stashpad-focused-body .callout.is-collapsed .callout-fold,
-.stashpad-detail-body .callout.is-collapsed .callout-fold {
-  transform: rotate(-90deg);
-}
+/* The arrow needs no rule of its own: Obsidian turns it by the .is-collapsed on
+   .callout-fold (kept in step by setCalloutCollapsed). Turning it here too made a
+   folded callout's arrow point up. */
 /* 0.265.2: the CHEVRON is the fold affordance, not the whole title — the title
    has to stay available for the row's double-click-to-enter gesture. Padded
    out to a real tap target since the glyph itself is tiny on a phone; the

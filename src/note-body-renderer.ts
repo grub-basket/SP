@@ -65,8 +65,9 @@ function isFreshEntry(e: RenderEntry | undefined, mtime: number): e is RenderEnt
  *  3 (0.544.4): the 0.544.1 measure of EXPANDED rows read block-content bodies
  *  (code / table / callout) as "fits" on desktop; drop those verdicts.
  *  4 (0.545.0): collapse is decided by whole LINES (N from settings) and the
- *  cut height is memoized alongside (ovH/ovL/ovS). */
-export const OV_MEMO_VERSION = 4;
+ *  cut height is memoized alongside (ovH/ovL/ovS).
+ *  5 (0.733.1): block-content bodies that are over by less than a line fit. */
+export const OV_MEMO_VERSION = 5;
 
 /** The view members the body renderer calls back into. */
 export interface NoteBodyHost {
