@@ -136,6 +136,7 @@ import { absorbDuplicate, dedupeDrafts, draftHasContent, draftDedupKey, draftLef
 import { matchText, isLeftoverOf, readSent, withSend, withoutSend, type MatchText, type SentText } from "./draft-match";
 import { fixDuplicatedEmphasisOpeners, straightenCurlyQuotes } from "./markdown-input";
 import { paintKeyboardLockButton, renderFormattingToolbar, resolveToolbarButtons, showsOnThisDevice, wrapSelection } from "./formatting-toolbar";
+import { addPhoneMoreButton, foldOnPhone } from "./phone-fold";
 import { clipboardToMarkdownTable, tableForCaret } from "./excel-paste";
 import { pastedFiles, plainForCode } from "./clipboard-kind";
 import { richClipboardToMarkdown, tellLeftPictures } from "./rich-paste";
@@ -749,7 +750,17 @@ export class StashpadView extends ItemView {
   private composerRootEl: HTMLElement | null = null;
   private mobileNavEl: HTMLElement | null = null;
   private composerSignature = "";
+  /** 0.724.0: bring the text box's show/hide buttons (and what they hide) in
+   *  step with the settings. Run when a render reuses the composer, as another
+   *  tab may have flipped one. */
+  private barToggleSyncs: Array<() => void> = [];
   private composerDestBtn: HTMLElement | null = null;
+  /** 0.724.0: the bar at the bottom of the text box on phones. */
+  private phoneBarEl: HTMLElement | null = null;
+  /** 0.724.0: folder → the destination picked there when the tab left it. */
+  private leftDestinations = new Map<string, { id: StashpadId; folder: string | null; label: string | null; forText: boolean }>();
+  /** The folder whose box `nextDestination` is on. */
+  private destinationOf: string | null = null;
   private composerDraft = "";
   private draftsLoadedFor: string | null = null;
   private autoSelectNewest = false;
@@ -3625,6 +3636,7 @@ export class StashpadView extends ItemView {
   private newDraftId(): string { return this.plugin.newDraftId(); }
 
   private async loadDraftsForFolder(): Promise<void> {
+    this.setDestinationAside();
     // 0.620.1: a secure folder's unsent text lives in memory only (Q7-A); no
     // synced draft is bound to it. Checked before the memo, so a folder that
     // leaves the hold binds its drafts on the next load.
@@ -3689,6 +3701,7 @@ export class StashpadView extends ItemView {
       ? { id: saved!.id as StashpadId, label: saved!.label ?? savedFile.basename, path: saved!.path, folder: saved!.folder, mode: saved!.mode === "prepend" ? "prepend" : "append", file: savedFile }
       : null;
     this.refreshAppendButton();
+    this.bringBackDestination();
     console.debug("[Stashpad] loadDrafts", { folder: this.noteFolder, bound: id, drafts: this.folderDrafts().length });
     // 0.400.0: build the capped note-body cache for the draft-vs-existing-note
     // dedup — off the hot path (don't block folder load on file reads).
@@ -3928,6 +3941,7 @@ export class StashpadView extends ItemView {
   }
 
   private refreshDraftsChip(): void {
+    this.refreshPhoneWhere(); // the box may have started or stopped editing a note
     const host = this.draftsChipHost;
     if (!host) return;
     host.empty();
@@ -4526,6 +4540,45 @@ export class StashpadView extends ItemView {
     this.setLeftTexts(folder, held);
   }
 
+  /** 0.724.1: a destination belongs to the box of the folder it was picked in. It
+   *  used to stay when the tab changed folder, so the next note, in the next
+   *  folder, went there too. Now it is set aside, and comes back with the text it
+   *  was picked for (bringBackDestination).
+   *
+   *  Run when the box changes over, not when the folder change starts: until
+   *  then the box still shows the old folder's text, and a send of it has to go
+   *  where it says. Does nothing when the box is this folder's already. */
+  private setDestinationAside(): void {
+    const from = this.destinationOf, to = this.noteFolder;
+    this.destinationOf = to;
+    // A followed rename keeps the box, so its destination too.
+    if (!this.nextDestination || from === null || from === to || this.renameFollow?.to === to) return;
+    this.leftDestinations.set(from, {
+      id: this.nextDestination, folder: this.nextDestinationFolder, label: this.nextDestinationLabel,
+      forText: draftHasContent(this.folderLoad?.text ?? ""),
+    });
+    this.nextDestination = null;
+    this.nextDestinationFolder = null;
+    this.nextDestinationLabel = null;
+    this.refreshDestButton();
+  }
+  /** After this folder's text is back in the box. */
+  private bringBackDestination(): void {
+    const left = this.leftDestinations.get(this.noteFolder);
+    if (!left) return;
+    // Its text was sent or deleted meanwhile: it isn't for the next note. (Text
+    // held back while the drafts are locked is still to come.)
+    if (left.forText && !draftHasContent(this.composerDraft)) {
+      if (!this.leftTexts.has(this.noteFolder)) this.leftDestinations.delete(this.noteFolder);
+      return;
+    }
+    this.leftDestinations.delete(this.noteFolder);
+    this.nextDestination = left.id;
+    this.nextDestinationFolder = left.folder;
+    this.nextDestinationLabel = left.label;
+    this.refreshDestButton();
+  }
+
   private setLeftTexts(folder: string, texts: LeftText[]): void {
     if (texts.length) this.leftTexts.set(folder, texts); else this.leftTexts.delete(folder);
   }
@@ -4557,6 +4610,24 @@ export class StashpadView extends ItemView {
         const r = l.replyTo, path = r?.path ? remap(r.path) : null;
         return path && r ? { ...l, replyTo: { ...r, path } } : l;
       })]);
+    }
+    const dests = [...this.leftDestinations];
+    this.leftDestinations.clear();
+    // A destination in a renamed folder follows it, and says its new name.
+    const moved = (folder: string | null, label: string | null): { folder: string | null; label: string | null } => {
+      const to = folder ? remap(folder) : null;
+      if (!folder || !to) return { folder, label };
+      const leaf = (f: string): string => f.split("/").pop() || f;
+      const was = leaf(folder);
+      return { folder: to, label: label === was || label?.startsWith(`${was} ▸ `) ? leaf(to) + label.slice(was.length) : label };
+    };
+    for (const [folder, d] of dests) this.leftDestinations.set(remap(folder) ?? folder, { ...d, ...moved(d.folder, d.label) });
+    if (this.destinationOf) this.destinationOf = remap(this.destinationOf) ?? this.destinationOf;
+    if (this.nextDestinationFolder && remap(this.nextDestinationFolder)) {
+      const now = moved(this.nextDestinationFolder, this.nextDestinationLabel);
+      this.nextDestinationFolder = now.folder;
+      this.nextDestinationLabel = now.label;
+      this.refreshDestButton();
     }
   }
 
@@ -6298,6 +6369,7 @@ export class StashpadView extends ItemView {
       && this.composerSignature === composerSigNow;
     if (reuseComposer) {
       this.chromeEl!.empty();
+      for (const sync of this.barToggleSyncs) sync();
       // The mobile nav sits AFTER the composer and carries no focus, so it is
       // cheap to rebuild; re-appending below lands it back in the right slot.
       this.mobileNavEl?.remove();
@@ -6985,7 +7057,11 @@ export class StashpadView extends ItemView {
       : "Compact mode — hide the filter row + focused header; keep breadcrumb + list + composer.";
     if (this.compactMode) compactBtn.addClass("is-active");
     compactBtn.onclick = (e) => { e.preventDefault(); this.toggleCompactMode(); };
-    if (Platform.isMobile) return; // skip the popout button on mobile
+    if (Platform.isMobile) {
+      foldOnPhone(compactBtn, { group: "list", label: () => "Compact mode", icon: () => "rows-2", checked: () => this.compactMode });
+      addPhoneMoreButton(bar, this.viewRoot, { cls: "stashpad-mobile-action-btn", label: "More", input: () => this.composerInputEl });
+      return; // skip the popout button on mobile
+    }
     const popoutBtn = modeBtns.createEl("button", { cls: "stashpad-view-mode-btn" });
     setIcon(popoutBtn, "external-link");
     popoutBtn.title = getSettings().popoutDuplicates
@@ -7414,6 +7490,7 @@ export class StashpadView extends ItemView {
       e.preventDefault();
       (this.app as unknown as { commands?: { executeCommandById?: (id: string) => void } }).commands?.executeCommandById?.("stashpad:stashpad-open-view-launcher");
     };
+    foldOnPhone(openViewBtn, { group: "list", run: () => openViewBtn.click(), label: () => "Launch view…", icon: () => "layout-grid" });
 
     // Paste-and-open a Stashpad deep link. Sits next to ⚡; on narrow widths it's
     // hidden by CSS (`@container`) and folds into the ⚡ actions menu instead
@@ -7422,6 +7499,7 @@ export class StashpadView extends ItemView {
     setIconSafe(openLinkBtn, "link", "🔗");
     openLinkBtn.title = "Open a Stashpad link (paste a deep link / URL)";
     openLinkBtn.onclick = (e) => { e.preventDefault(); this.plugin.openDeepLinkModal(); };
+    foldOnPhone(openLinkBtn, { group: "list", run: () => openLinkBtn.click(), label: () => "Open a Stashpad link…", icon: () => "link" });
     // 0.363.1: composer-debug button, to the RIGHT of the deep-link button — opens
     // the copyable debug modal (placeholder value + autocomplete reveal decision).
     // 0.363.2: action-bar button that runs a configurable Obsidian command —
@@ -7954,6 +8032,13 @@ export class StashpadView extends ItemView {
       || this.currentIncludeAttachments();
     if (tagOn || colorOn || timeOn || sortOn || viewOn) btn.addClass("is-active");
 
+    foldOnPhone(btn, {
+      group: "list",
+      label: () => "Filters & view options…",
+      icon: () => "sliders-horizontal",
+      keepWhenOn: true,
+      run: ({ more }) => this.openMobileFiltersMenu(more),
+    });
     const open = (e: Event) => { e.preventDefault(); this.openMobileFiltersMenu(btn); };
     btn.onclick = open;
     btn.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") open(e); };
@@ -7981,8 +8066,12 @@ export class StashpadView extends ItemView {
     // of the screen (toolbar moved above the composer), so opening downward
     // would run off-screen. Open UPWARD when there isn't room below.
     const openUp = r.bottom + 280 > win.innerHeight;
+    // 0.724.0: the anchor isn't always at the right edge on a phone (an active
+    // filter's button sits left of ⋯), so also stop at the LEFT screen edge. 360
+    // is the panel's CSS max-width: it widens as sections open.
+    const maxRight = win.innerWidth - 8 - Math.min(360, win.innerWidth - 16);
     pop.setCssStyles({
-      right: `${Math.max(8, win.innerWidth - r.right)}px`,
+      right: `${Math.max(8, Math.min(win.innerWidth - r.right, maxRight))}px`,
       ...(openUp
         ? { bottom: `${Math.max(8, win.innerHeight - r.top + 4)}px` }
         : { top: `${r.bottom + 4}px` }),
@@ -10238,6 +10327,7 @@ export class StashpadView extends ItemView {
       snippets: getSettings().snippets,
       toolbarButtons: getSettings().toolbarButtons,
       multiInsert: true, // 0.510.0: insert text at multiple points
+      foldOnPhone: true, // 0.724.0: these buttons are in the one row's ⋯ menu
       // 0.397.0: composer-only Drafts button (edit modal passes no `drafts`).
       drafts: {
         active: () => getSettings().draftsSurfacedFolders?.includes(this.noteFolder) ?? false,
@@ -11645,6 +11735,7 @@ export class StashpadView extends ItemView {
       setState();
       this.refreshDupPanel(this.composerInputEl?.value ?? this.composerDraft ?? "");
     };
+    foldOnPhone(dupToggle, { group: "send", label: () => "Similar-note hints", icon: () => "radar", checked: () => this.dupHintsMobileOn });
   }
 
   private renderComposerNavCluster(rail: HTMLElement): void {
@@ -11676,11 +11767,18 @@ export class StashpadView extends ItemView {
     // 0.301.0: quick menu (recent/pinned + "search all") — mobile-relevant
     // composer button; the full picker opens from the menu's "Search all…".
     folderBtn.onclick = (e) => { e.preventDefault(); this.openQuickFolderMenu(e); };
+    foldOnPhone(folderBtn, {
+      group: "find",
+      label: () => `Folder: ${fname}`,
+      icon: () => this.plugin.getFolderIcon(this.noteFolder) ?? "folder",
+      run: ({ e }) => this.openQuickFolderMenu(e),
+    });
     // Search — runs the current scope (all / in-list / in-parent).
     const searchBtn = nav.createEl("button", { cls: "stashpad-composer-btn" });
     setIconSafe(searchBtn, "search", "🔍");
     searchBtn.onmousedown = (e) => e.preventDefault();
     searchBtn.onclick = (e) => { e.preventDefault(); this.cmdSearchScoped(); };
+    foldOnPhone(searchBtn, { group: "find", label: () => this.searchScopeLabel(), icon: () => "search", run: () => this.cmdSearchScoped() });
     // 0.405.0: scope-cycle button — changes WHICH search the button (and Mod+F)
     // runs: all → in-list → in-parent. State persists across sessions.
     const scopeBtn = nav.createEl("button", { cls: "stashpad-composer-btn stashpad-search-scope" });
@@ -11694,6 +11792,24 @@ export class StashpadView extends ItemView {
     };
     paintScope();
     scopeBtn.onclick = (e) => { e.preventDefault(); void this.cmdCycleSearchScope().then(paintScope); };
+    foldOnPhone(scopeBtn, {
+      group: "find",
+      label: () => "Search scope",
+      icon: () => "globe",
+      choices: () => ([
+        { mode: "all", label: "Everywhere", icon: "globe" },
+        { mode: "list", label: "In this list", icon: "list-filter" },
+        { mode: "parent", label: "Under a parent note", icon: "folder-search" },
+      ] as const).map(({ mode, label, icon }) => ({
+        label, icon,
+        checked: getSettings().searchScopeMode === mode,
+        run: () => {
+          this.plugin.settings.searchScopeMode = mode;
+          void this.plugin.saveSettings();
+          paintScope();
+        },
+      })),
+    });
     // 0.119.6: route (jump-to-level) moved to the actions cluster (after the
     // forward button) — see renderActionsCluster. The composer nav is now just
     // folder + search.
@@ -11853,6 +11969,9 @@ export class StashpadView extends ItemView {
       }
     }
     const auto = setting === "off" ? 0 : setting === "always" ? max : (Platform.isMobile ? this.squeezeHeightLevel : 0);
+    // 0.724.0: phones have no button for it, so one set in the tablet layout
+    // of a foldable must not outlive the switch.
+    if (document.body.hasClass("is-phone")) this.squeezeOverride = null;
     const ov = this.squeezeOverride;
     if (ov && (setting === "off" || ov.atSetting !== setting || ov.atHeight !== this.squeezeHeightLevel)) this.squeezeOverride = null;
     const level = this.squeezeOverride ? (this.squeezeOverride.mode === "full" ? 0 : max) : auto;
@@ -13052,30 +13171,43 @@ export class StashpadView extends ItemView {
     fsBtn.onmousedown = (e) => e.preventDefault();
     fsBtn.onclick = (e) => { e.preventDefault(); this.cmdComposerFullscreen(); };
 
-    // 0.419.0: mobile-only toggle for the formatting toolbar (it eats vertical
-    // space on a phone). 0.426.0: sits ABOVE the expand button (they swap
-    // positions via .has-toolbar-toggle), and its chevron points toward the
-    // toolbar's state — up when hidden (reveal it, above the input), down when
-    // shown (collapse it). CSS hides the whole thing on desktop.
-    if (Platform.isMobile && getSettings().showComposerToolbar) {
-      taWrap.addClass("has-toolbar-toggle");
-      const tbToggle = taWrap.createEl("button", { cls: "stashpad-composer-toolbar-toggle" });
-      const syncToggle = () => {
-        const collapsed = getSettings().composerToolbarCollapsedMobile;
-        setIcon(tbToggle, collapsed ? "chevron-up" : "chevron-down");
-        tbToggle.title = collapsed ? "Show formatting toolbar" : "Hide formatting toolbar";
-        tbToggle.toggleClass("is-active", !collapsed);
+    // 0.419.0: mobile-only show/hide button in the text box (top right corner; on
+    // phones in the bar at its bottom, 0.724.0),
+    // because bars eat vertical space there. 0.426.0: it sits ABOVE the expand
+    // button, and its chevron points up when the bar (above the input) is
+    // hidden, down when it's shown. On tablets it is for the formatting toolbar.
+    // 0.724.0: on phones, for the one row of buttons. Both are built; CSS shows
+    // the one for the layout in use.
+    this.barToggleSyncs = [];
+    if (Platform.isMobile) {
+      const barToggle = (parent: HTMLElement, cls: string, what: string, key: "composerToolbarCollapsedMobile" | "phoneRowHidden", apply: (hidden: boolean) => void): void => {
+        const btn = parent.createEl("button", { cls: `stashpad-composer-toolbar-toggle ${cls}` });
+        const sync = (): void => {
+          const hidden = getSettings()[key];
+          apply(hidden);
+          setIcon(btn, hidden ? "chevron-up" : "chevron-down");
+          btn.title = `${hidden ? "Show" : "Hide"} ${what}`;
+          btn.setAttr("aria-label", btn.title);
+          btn.toggleClass("is-active", !hidden);
+        };
+        sync();
+        this.barToggleSyncs.push(sync);
+        btn.onmousedown = (e) => e.preventDefault();
+        btn.onclick = (e) => {
+          e.preventDefault();
+          this.plugin.settings[key] = !getSettings()[key];
+          void this.plugin.saveSettings();
+          sync();
+        };
       };
-      syncToggle();
-      tbToggle.onmousedown = (e) => e.preventDefault();
-      tbToggle.onclick = (e) => {
-        e.preventDefault();
-        const next = !getSettings().composerToolbarCollapsedMobile;
-        this.plugin.settings.composerToolbarCollapsedMobile = next;
-        void this.plugin.saveSettings();
-        this.composerRootEl?.toggleClass("is-toolbar-collapsed", next);
-        syncToggle();
-      };
+      foldOnPhone(fsBtn, { group: "add", label: () => "Open in the full editor", icon: () => "maximize", run: () => fsBtn.click() });
+      const phoneBar = taWrap.createDiv({ cls: "stashpad-composer-phone-bar" });
+      this.buildPhoneWhereButtons(phoneBar, ta);
+      barToggle(phoneBar, "is-for-phone-row", "the buttons", "phoneRowHidden", (hidden) => this.viewRoot.toggleClass("is-phone-row-hidden", hidden));
+      if (getSettings().showComposerToolbar) {
+        taWrap.addClass("has-toolbar-toggle");
+        barToggle(taWrap, "is-for-toolbar", "formatting toolbar", "composerToolbarCollapsedMobile", (hidden) => this.composerRootEl?.toggleClass("is-toolbar-collapsed", hidden));
+      }
     }
 
     // Debounce non-empty saves so fast typing doesn't queue a disk write
@@ -13625,6 +13757,45 @@ export class StashpadView extends ItemView {
     // button (it was created before destBtn; the append() above moved dest past it).
     const dupToggleEl = expandedGroup.querySelector(".stashpad-composer-dup-toggle");
     if (dupToggleEl) expandedGroup.insertBefore(dupToggleEl, destBtn);
+    // 0.724.0: on phones this whole rail folds into the ⋯ menu of the one row
+    // above the text box (src/phone-fold.ts). Only an append target,
+    // split or a 🤖 tag that is ON still shows, above the text box. A destination
+    // shows in the bar inside it (buildPhoneWhereButtons).
+    if (Platform.isMobile) {
+      foldOnPhone(clipBtn, { group: "add", label: () => "Attach files…", icon: () => "paperclip", run: () => clipBtn.click() });
+      foldOnPhone(destBtn, {
+        group: "send",
+        label: () => this.nextDestination ? `Destination: ${this.destinationLabel()}` : "Set destination…",
+        icon: () => "map-pin",
+        checked: () => !!this.nextDestination,
+        run: ({ e, typing }) => this.openQuickDestinationMenu(e, typing),
+      });
+      foldOnPhone(enterBtn, { group: "send", label: () => "Enter sends the note", icon: () => "corner-down-left", checked: () => this.modeEnterSubmits });
+      foldOnPhone(splitBtn, {
+        group: "send",
+        keepWhenOn: true,
+        label: () => "Split into notes",
+        icon: () => "list-end",
+        // The button's long-press menu (how to split) can't be reached while
+        // it's hidden, so the types are listed here, with Off.
+        choices: () => {
+          const on = this.modeSplit ?? getSettings().splitOnLines;
+          const cur = getSettings().splitMode;
+          return [
+            { label: "Off", icon: "x", checked: !on, run: () => { this.modeSplit = false; this.syncComposerModeUI(); } },
+            ...(["lines", "paragraphs", "headings"] as SplitMode[]).map((m) => ({
+              label: SPLIT_MODE_LABELS[m], icon: "list-end", checked: on && m === cur,
+              run: () => {
+                this.modeSplit = true;
+                this.plugin.settings.splitMode = m;
+                void this.plugin.saveSettings();
+                this.syncComposerModeUI();
+              },
+            })),
+          ];
+        },
+      });
+    }
 
     // 0.61.4: render the expand-toggle on BOTH mobile and desktop. CSS
     // controls when it's actually visible — by default desktop hides it
@@ -16776,7 +16947,55 @@ export class StashpadView extends ItemView {
       if (this.nextDestination) btn.createSpan({ text: ` ${this.destinationLabel()}`, cls: "stashpad-btn-text" });
       btn.toggleClass("is-active", !!this.nextDestination);
     }
+    this.refreshPhoneWhere();
     this.syncComposerModeUI(); // the helper text embeds the destination label
+  }
+
+  /** 0.724.0: phones: the button at the bottom left of the text box. Nothing
+   *  written: the folder switcher. Something written: where the note will go
+   *  (tap = the destination menu), for a draft started in the wrong folder. The
+   *  draft itself never moves; a destination only says where Send puts it.
+   *
+   *  Two buttons, and CSS shows one: whether the box is empty is
+   *  `:placeholder-shown`, so no code path that sets the text has to say so. */
+  private buildPhoneWhereButtons(bar: HTMLElement, ta: HTMLTextAreaElement): void {
+    const make = (cls: string, onTap: (e: MouseEvent) => void): HTMLElement => {
+      const btn = bar.createEl("button", { cls: `stashpad-composer-where ${cls}` });
+      btn.setAttr("data-ignore-swipe", "true"); // as the rail's folder button (0.609.0)
+      btn.onmousedown = (e) => e.preventDefault();
+      btn.onclick = (e) => { e.preventDefault(); onTap(e); };
+      return btn;
+    };
+    const folder = make("is-folder", (e) => this.openQuickFolderMenu(e));
+    setIconSafe(folder, this.plugin.getFolderIcon(this.noteFolder) ?? "folder", "📁");
+    folder.createSpan({ text: this.folderLeafName() });
+    folder.title = "Switch folder";
+    folder.setAttr("aria-label", `Folder: ${this.folderLeafName()}. Switch folder`);
+    make("is-dest", (e) => this.openQuickDestinationMenu(e, ta.ownerDocument.activeElement === ta));
+    this.phoneBarEl = bar;
+    this.refreshPhoneWhere();
+  }
+
+  private folderLeafName(): string {
+    return (this.noteFolder.split("/").pop() || this.noteFolder) || "Stashpad";
+  }
+
+  /** Repaint that button's destination half. Run when the destination, the
+   *  append target or the bound draft changes. */
+  private refreshPhoneWhere(): void {
+    const bar = this.phoneBarEl, btn = bar?.querySelector<HTMLElement>(".is-dest");
+    if (!bar || !btn) return;
+    const picked = !!this.nextDestination;
+    bar.toggleClass("has-dest", picked);
+    // An append target or the note being edited is where the text goes.
+    bar.toggleClass("no-dest", !!this.appendTarget || this.activeDraft()?.kind === "edit");
+    const name = picked ? this.destinationLabel() : this.folderLeafName();
+    btn.empty();
+    setIconSafe(btn, "map-pin", "📍");
+    btn.createSpan({ text: name });
+    btn.toggleClass("is-active", picked);
+    btn.title = "Choose where this note goes";
+    btn.setAttr("aria-label", `Goes to ${name}. Choose where this note goes`);
   }
 
   toggleSplit(): void {
@@ -16826,6 +17045,7 @@ export class StashpadView extends ItemView {
   }
 
   private refreshAppendButton(): void {
+    this.refreshPhoneWhere();
     const btn = this.composerAppendBtn;
     if (!btn) return;
     btn.empty();
@@ -25460,6 +25680,7 @@ export class StashpadView extends ItemView {
     setIcon(btn, "bot");
     btn.addEventListener("mousedown", (e) => e.preventDefault()); // don't blur the textarea
     this.wireComposerBotButton(btn);
+    foldOnPhone(btn, { group: "send", keepWhenOn: true, label: () => btn.title, icon: () => "bot", checked: () => btn.hasClass("is-active"), run: () => btn.click() });
   }
   /** 0.581.0: the 🤖 button's behaviour, for both the toolbar entry and the
    *  rail fallback: click picks a bot (sticky for the next sends), click again

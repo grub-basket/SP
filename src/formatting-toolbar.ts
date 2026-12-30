@@ -1,5 +1,6 @@
 import { App, Menu, Platform } from "obsidian";
 import { setIconSafe } from "./view-helpers";
+import { foldOnPhone } from "./phone-fold";
 import { editText } from "./edit-text";
 import { blankCode, lineStart } from "./md-text";
 import { type Snippet, expandSnippet } from "./snippets";
@@ -309,6 +310,9 @@ export interface FormattingToolbarOpts {
    *  Set on the composer + edit-modal toolbars. The button drives a MultiInsert
    *  session on the current textarea. */
   multiInsert?: boolean;
+  /** 0.724.0: on phones, list these buttons in the view's ⋯ menu instead of
+   *  showing the bar. Only the Stashpad list's composer has that menu. */
+  foldOnPhone?: boolean;
   /** 0.581.0: enables the composer-only "tag as AI-assisted" (🤖) button (gated
    *  builtin). Called with the created button so the view can wire its sticky
    *  on/off state. Absent in the edit modal and quick capture. */
@@ -362,12 +366,20 @@ export function renderFormattingToolbar(
     editText(ta, s, e, text, s + text.length);
     ta.focus();
   };
+  /** Default: click the button. Its own action gives the text box focus back
+   *  when it should, and a picker or panel it opens must keep the focus. */
+  const fold = (b: HTMLElement, icon: string, extra: { onTap?: (e: MouseEvent) => void; label?: () => string; checked?: () => boolean; keepWhenOn?: boolean } = {}): void => {
+    if (!opts.foldOnPhone) return;
+    const { onTap, label, ...rest } = extra;
+    foldOnPhone(b, { group: "format", label: label ?? (() => b.title), icon: () => icon, run: ({ e }) => { if (onTap) onTap(e); else b.click(); }, ...rest });
+  };
   const snippetBtn = (sn: Snippet): void => {
     const b = bar.createEl("button", { cls: "stashpad-composer-toolbar-btn", attr: { "aria-label": sn.name, tabindex: "-1" } });
     setIconSafe(b, sn.icon || "type", (sn.name[0] || "S").toUpperCase());
     b.title = sn.name;
     b.addEventListener("mousedown", (e) => e.preventDefault());
     b.onclick = (e) => { e.preventDefault(); const ta = getTa(); if (ta) insertSnippet(ta, sn); };
+    fold(b, sn.icon || "type");
   };
 
   // 0.351.0: "start"-placed snippet buttons render before the built-ins.
@@ -398,21 +410,35 @@ export function renderFormattingToolbar(
       paint();
       b.onclick = (e) => { e.preventDefault(); d.toggle(); paint(); };
       b.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); d.open(); };
+      fold(b, icon, {
+        label: () => "Drafts…",
+        checked: d.active,
+        // The long-press (Drafts manager) can't be reached while folded.
+        onTap: (e) => {
+          const menu = new Menu();
+          menu.addItem((it) => it.setTitle("Show the drafts chip in this folder").setIcon(icon).setChecked(d.active()).onClick(() => { d.toggle(); paint(); }));
+          menu.addItem((it) => it.setTitle("Open the drafts manager…").setIcon("list").onClick(() => d.open()));
+          menu.showAtMouseEvent(e);
+        },
+      });
       continue;
     }
     if (def.gate === "keyboardLock" && opts.keyboardLock) {
       const k = opts.keyboardLock;
       paintKeyboardLockButton(b, k.active());
       b.onclick = (e) => { e.preventDefault(); k.toggle(); paintKeyboardLockButton(b, k.active()); };
+      fold(b, icon, { label: () => def.title, checked: k.active });
       continue;
     }
     if (def.gate === "aiContributor" && opts.aiContributor) {
       opts.aiContributor(b); // the view sets the click handler + active state
+      fold(b, icon, { checked: () => b.hasClass("is-active"), keepWhenOn: true });
       continue;
     }
     if (def.gate === "checkDup" && opts.checkDup) {
       const run = opts.checkDup;
       b.onclick = (e) => { e.preventDefault(); run(); };
+      fold(b, icon);
       continue;
     }
     if (def.gate === "multiInsert" && opts.multiInsert) {
@@ -424,6 +450,7 @@ export function renderFormattingToolbar(
         // 0.544.0: dock the mark panel on top of THIS bar (not floating).
         MultiInsert.toggle(ta, (active) => b.toggleClass("is-active", active), bar);
       };
+      fold(b, icon);
       continue;
     }
     b.onclick = (e) => {
@@ -432,6 +459,8 @@ export function renderFormattingToolbar(
       const ta = getTa();
       if (ta && def.run) def.run(ta);
     };
+    const { menu } = def;
+    fold(b, icon, menu ? { onTap: (e) => menu(e, getTa) } : {});
   }
 
   // 0.338.0: "end"-placed snippet buttons (the default) render after the
@@ -444,14 +473,16 @@ export function renderFormattingToolbar(
       setIconSafe(b, "notebook-text", "⌘");
       b.title = "Snippets";
       b.addEventListener("mousedown", (e) => e.preventDefault());
-      b.onclick = (e) => {
+      const openMenu = (e: MouseEvent): void => {
         e.preventDefault();
         const menu = new Menu();
         for (const sn of menuless) {
           menu.addItem((it) => it.setTitle(sn.name).setIcon(sn.icon || "type").onClick(() => { const ta = getTa(); if (ta) insertSnippet(ta, sn); }));
         }
-        menu.showAtMouseEvent(e as MouseEvent);
+        menu.showAtMouseEvent(e);
       };
+      b.onclick = openMenu;
+      fold(b, "notebook-text", { onTap: openMenu });
     }
   }
 

@@ -12,7 +12,7 @@ function view(extra: Record<string, unknown> = {}): any {
   Object.defineProperty(v, "noteFolder", { value: "S", writable: true });
   Object.assign(v, {
     composerInputEl: { value: "", focus() { /* none */ } }, composerDraft: "", activeDraftId: null, viewClosed: false,
-    debouncedSaveDraft: { cancel() { /* none */ } }, debouncedDupSearch: null, replyTarget: null, folderLoadToken: 0, folderLoadingFrom: null, savingEdits: new Set(), leftDrafts: new Set(), leftTexts: new Map(), leftTextShown: null,
+    debouncedSaveDraft: { cancel() { /* none */ } }, debouncedDupSearch: null, replyTarget: null, folderLoadToken: 0, folderLoadingFrom: null, savingEdits: new Set(), leftDestinations: new Map(), destinationOf: null, leftDrafts: new Set(), leftTexts: new Map(), leftTextShown: null,
     focusId: "__root__", tree: { get: () => null },
     setDraftPointer() { /* none */ }, resolveDraftReply: () => null, refreshReplyChip() { /* none */ },
     refreshDraftsChip() { /* none */ }, refreshDupPanel() { /* none */ }, navigateTo() { /* none */ },

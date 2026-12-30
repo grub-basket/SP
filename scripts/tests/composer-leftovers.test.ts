@@ -23,7 +23,7 @@ function view(extra: Record<string, unknown> = {}, drafts: Record<string, any> =
   };
   Object.assign(v, {
     plugin, composerInputEl: { value: "", focus() { /* none */ }, setSelectionRange() { /* none */ } }, composerDraft: "", boundDraftId: null, boundDraftText: null, viewClosed: false,
-    debouncedSaveDraft: { cancel() { /* none */ } }, debouncedDupSearch: null, replyTarget: null, appendTarget: null, folderLoadToken: 0, leftTexts: new Map(), leftTextShown: null, leftDrafts: new Set(), folderLoadingFrom: null, folderLoad: null,
+    debouncedSaveDraft: { cancel() { /* none */ } }, debouncedDupSearch: null, replyTarget: null, appendTarget: null, folderLoadToken: 0, leftTexts: new Map(), leftDestinations: new Map(), destinationOf: "S", nextDestination: null, nextDestinationFolder: null, nextDestinationLabel: null, leftTextShown: null, leftDrafts: new Set(), folderLoadingFrom: null, folderLoad: null,
     holdDraftSaves: null, heldDraftText: null, quitCopy: null, renameFollow: null, draftKeptThroughRename: null, savingEdits: new Set(), draftsLoadedFor: "S",
     focusId: "__root__", tree: { get: () => null, rebuild() { /* none */ } }, viewRoot: {}, folderOverride: null,
     app: { workspace: { getLeavesOfType: () => [], requestSaveLayout() { v.saves = (v.saves ?? 0) + 1; } }, vault: { getAbstractFileByPath: () => null } },
@@ -74,6 +74,38 @@ async function run(): Promise<void> {
     go(); await first;
     p.setState = was;
     __eq([v.boundDraftId, v.composerInputEl.value], ["d1", "mine"], `the slow load finishing late: the box keeps its draft (rename: ${rename})`);
+  }
+  // 0.724.1: a picked destination stays with the folder it was picked in.
+  {
+    const v = view({ composerDestBtn: null, phoneBarEl: null, syncComposerModeUI() { /* none */ } });
+    const go = async (to: string): Promise<void> => { const at = v.beginFolderLoad(); v.noteFolder = to; await v.loadDraftsForFolder(); v.endFolderLoad(at); };
+    const dest = (): unknown[] => [v.nextDestination, v.nextDestinationFolder, v.nextDestinationLabel];
+    const pick = (f: string): void => { v.nextDestination = "__root__"; v.nextDestinationFolder = f; v.nextDestinationLabel = f; };
+    pick("X");
+    await go("T"); __eq(dest(), [null, null, null], "another folder: no destination there");
+    await go("S"); __eq(dest(), ["__root__", "X", "X"], "back: the destination is too");
+    v.nextDestination = v.nextDestinationFolder = v.nextDestinationLabel = null; // sent
+    await go("T"); await go("S"); __eq(dest(), [null, null, null], "used up by a send: it doesn't come back");
+    pick("X/sub"); await go("T");
+    v.remapLeftTexts((f: string) => f === "S" ? "S2" : f.startsWith("X/") ? `Y${f.slice(1)}` : null);
+    await go("S2"); __eq(dest().slice(0, 2), ["__root__", "Y/sub"], "both folders renamed meanwhile: it follows");
+    // While the next folder opens, the box still shows this one's text.
+    pick("X"); const at = v.beginFolderLoad(); v.noteFolder = "T";
+    __eq(dest().slice(0, 2), ["__root__", "X"], "a send while the next folder opens still goes where the box says");
+    await v.loadDraftsForFolder(); await v.loadDraftsForFolder(); v.endFolderLoad(at);
+    __eq(v.nextDestination, null, "then it's set aside");
+    v.beginFolderLoad(); v.noteFolder = "U"; await go("S2");
+    __eq(dest().slice(0, 2), ["__root__", "X"], "and back, through a folder that never finished opening");
+    v.remapLeftTexts((f: string) => f === "X" ? "W" : null);
+    __eq(dest(), ["__root__", "W", "W"], "its folder renamed while it's on the box");
+  }
+  // Picked for a text that is gone when the tab is back: not for the next note.
+  for (const sent of [false, true]) {
+    const v = view({ composerDestBtn: null, phoneBarEl: null, syncComposerModeUI() { /* none */ }, leftDraftWasSent: () => sent }, { d1: { id: "d1", folder: "S", text: "mine", modified: 1 } });
+    v.boundDraftId = v.activeDraftId = "d1"; v.boundDraftText = v.composerInputEl.value = v.composerDraft = "mine";
+    v.nextDestination = "__root__"; v.nextDestinationFolder = v.nextDestinationLabel = "X";
+    for (const to of ["T", "S"]) { const at = v.beginFolderLoad(); v.noteFolder = to; await v.loadDraftsForFolder(); v.endFolderLoad(at); }
+    __eq([v.composerDraft, v.nextDestinationFolder], sent ? ["", null] : ["mine", "X"], `its text ${sent ? "sent meanwhile" : "still there"}`);
   }
   // setState on the folder the tab shows.
   for (const folderOverride of [null, "S", "T"]) {

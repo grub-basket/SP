@@ -1261,6 +1261,9 @@ export interface StashpadSettings {
    *  (it eats vertical space on a phone); a toggle beneath the composer expand
    *  button shows/hides it. Desktop always shows the toolbar. */
   composerToolbarCollapsedMobile: boolean;
+  /** 0.724.0: on phones, the one row of buttons above the text box is hidden
+   *  (the button in the text box's corner flips it). */
+  phoneRowHidden: boolean;
   /** 0.207.0: line-number gutter beside the edit/split editor (desktop). */
   showEditorLineNumbers: boolean;
   /** 0.73.14: when on, the row under the keyboard cursor temporarily
@@ -1816,6 +1819,7 @@ export const DEFAULT_SETTINGS: StashpadSettings = {
   lastCaptureFolder: "",
   showComposerToolbar: true,
   composerToolbarCollapsedMobile: true,
+  phoneRowHidden: false,
   showEditorLineNumbers: true,
   autoNavOnMoveOut: false,
   pinnedFilterMode: "all",
@@ -5129,7 +5133,7 @@ export class StashpadSettingTab extends PluginSettingTab {
     }, ["icon", "folder", "tab", "lucide", "emoji", "switcher"]));
 
     // 0.611.0: short-screen layout (see StashpadView.applySqueeze).
-    cats.listDisplay.push(this.renderDef("Short-screen layout", "When the visible part of the view gets short (a small phone, a foldable's outer screen), hide the bars in layers so the notes and the composer keep the room: first the breadcrumb, then the bottom toolbar, draft tabs and note timestamps (the jump-to-level button moves to the title bar), then tighter spacing. The formatting toolbar always stays. Everything comes back when there is room again. Auto does this on phones and tablets only; Always keeps everything hidden on every device; Off never hides anything. On phones and tablets, a button in the view's title bar shows or hides the bars until the height changes again.", (row) => {
+    cats.listDisplay.push(this.renderDef("Short-screen layout", "When the visible part of the view gets short (a small phone, a foldable's outer screen), hide the bars in layers so the notes and the composer keep the room: first the breadcrumb, then the bottom toolbar, draft tabs and note timestamps (the jump-to-level button moves to the title bar), then tighter spacing. The formatting toolbar always stays. Everything comes back when there is room again. Auto does this on phones and tablets only; Always keeps everything hidden on every device; Off never hides anything. On tablets, a button in the view's title bar shows or hides the bars until the height changes again. Phones have just one row of buttons, which stays; the arrow in the text box hides it.", (row) => {
       row.addDropdown((dd) => {
         dd.addOption("auto", "Auto");
         dd.addOption("always", "Always");

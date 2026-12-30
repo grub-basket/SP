@@ -4247,6 +4247,144 @@ body.stashpad-has-navbar .stashpad-view.is-mobile .stashpad-composer {
   .stashpad-view.is-mobile .stashpad-mobile-actions .stashpad-mobile-action-btn { width: 25px; }
 }
 
+/* ── 0.724.0: Phone: one row of buttons ────────────────────────────────────
+   On phones the breadcrumb, the list toolbar, the formatting toolbar and the
+   composer's button rail are ONE row above the text box: back, forward, select,
+   ⚡, levels, command, ⋯. Everything else is in the ⋯ menu (src/phone-fold.ts).
+   Keyed on Obsidian's body.is-phone, so tablets keep the full rows and a
+   foldable switches as it opens. Tiny mode has no such row, so it is left out. */
+.stashpad-phone-more { display: none; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-phone-more { display: inline-flex; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-phone-folded:not(.stashpad-phone-keep.is-active) { display: none; }
+/* The levels button in the row does the breadcrumb's job. */
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-breadcrumb { display: none; }
+/* The row's buttons sit together on the left, ⋯ at the right edge. One size for
+   every button here and in the text box (44 × 34); a narrow phone shrinks them. */
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-time-filter-bar .stashpad-mobile-actions,
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-time-filter-bar .stashpad-view-mode-btns { display: contents; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-time-filter-bar { justify-content: flex-start; gap: 6px; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-time-filter-bar .stashpad-mobile-actions .stashpad-mobile-action-btn,
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-time-filter-bar .stashpad-phone-more,
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-time-filter-bar .stashpad-mobile-filters-btn {
+  flex: 0 1 44px;
+  width: 44px;
+  min-width: 0;
+  height: 34px;
+  margin-left: 0;
+  border-radius: 6px;
+}
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-time-filter-bar .stashpad-phone-more { margin-left: auto; }
+/* …and it is the only one, so a short screen keeps it (the short-screen layout
+   hides it elsewhere), and the view header needs neither its stand-in levels
+   button nor the "Hide bars" button: there are no more bars to hide. */
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny).sp-sq2 .stashpad-time-filter-bar { display: flex; }
+/* The drafts chip only shows when asked for, so a short phone keeps it too. */
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny).sp-sq2 .stashpad-drafts-chip-host.is-active { display: block; }
+body.is-phone .view-action.stashpad-squeeze-btn,
+body.is-phone .view-action.stashpad-squeeze-route-btn { display: none; }
+/* What is left of the formatting toolbar and the rail: only things that are
+   switched on, in a strip above the text box. Both take no room when empty (the
+   negative margin cancels the gap after it; a shown button brings its own). */
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer { --sp-composer-gap: 6px; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny).sp-sq3 .stashpad-composer { --sp-composer-gap: 2px; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-toolbar {
+  display: flex;
+  padding: 0;
+  margin-bottom: calc(-1 * var(--sp-composer-gap));
+}
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-btn-rail {
+  order: -1;
+  margin: 0 0 -6px;
+  padding: 0;
+  justify-content: flex-start;
+}
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-toolbar > *,
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-btn-rail button { margin-bottom: 6px; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-btn-rail::after { display: none; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-btn-rail .stashpad-composer-btn-group { display: contents; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-rail-toggle { display: none; }
+/* An append target has room to say its name here. */
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-append.is-active { width: auto; min-width: 0; padding: 0 6px; gap: 4px; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-btn-rail .stashpad-btn-text {
+  display: inline-block;
+  max-width: 14em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--font-ui-smaller);
+}
+/* The bar at the bottom of the text box: where the note goes on the left, the
+   button that hides the row and Send on the right. The wrap is drawn as the box
+   (border, focus), so text never runs under the buttons. Send stays a child of
+   the composer (see the note on its position above) and lies over the end of
+   the bar, which keeps its place free. */
+.stashpad-composer-phone-bar { display: none; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny).is-phone-row-hidden .stashpad-time-filter-bar { display: none; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer-toolbar-toggle.is-for-toolbar { display: none; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-input-wrap {
+  flex-direction: column;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+}
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-input-wrap:focus-within { border-color: var(--background-modifier-border-focus); }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-input,
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-input:focus {
+  flex: 0 0 auto;
+  min-height: 48px;
+  padding: 6px 10px 0;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+}
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-placeholder { top: 6px; left: 10px; right: 10px; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-phone-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  /* Send's place: its width and one gap. */
+  padding-right: calc(54px + var(--sp-safe-right));
+}
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-phone-bar button,
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-send {
+  position: static;
+  flex: 0 0 auto;
+  width: 44px;
+  min-width: 0;
+  height: 34px;
+  margin: 0;
+  padding: 0;
+  border-radius: 6px;
+}
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-send {
+  position: absolute;
+  right: calc(5px + var(--sp-safe-right));
+  bottom: 7px;
+}
+/* Its larger tap area stops at the button beside it and the text above it. */
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-send::before { inset: -4px -5px -7px -3px; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-toolbar-toggle.is-for-phone-row { display: inline-flex; margin-left: auto; }
+/* Empty box: the folder switcher. Something written, or a destination picked:
+   where the note will go. (`no-dest`: it can't have one.) */
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-phone-bar .stashpad-composer-where {
+  flex: 0 1 auto;
+  width: auto;
+  padding: 0 10px;
+  gap: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  color: var(--text-muted);
+  box-shadow: none;
+}
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-where .svg-icon { width: 16px; height: 16px; min-width: 16px; flex: 0 0 auto; }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-where span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-ui-small); }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-where.is-dest.is-active { color: var(--text-accent); border-color: var(--interactive-accent); }
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-input:placeholder-shown ~ .stashpad-composer-phone-bar:not(.has-dest) .is-dest,
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-input:not(:placeholder-shown) ~ .stashpad-composer-phone-bar:not(.no-dest) .is-folder,
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-phone-bar.has-dest:not(.no-dest) .is-folder,
+body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-phone-bar.no-dest .is-dest { display: none; }
+
 /* Bottom Home/Back/Bookmarks toolbar is redundant now that the
    breadcrumb has a house-icon Home button + Alt+Left for back. Hide
    it on mobile until we re-add bookmarks elsewhere. */
