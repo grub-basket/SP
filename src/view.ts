@@ -721,9 +721,11 @@ export class StashpadView extends ItemView {
   private caretGuardObserver: MutationObserver | null = null;
   /** 0.317.4: style observers on the two mobile drawers (see setupComposerCaretGuard #3). */
   private drawerCaretObservers: MutationObserver[] = [];
-  /** 0.717.0: the composer lost focus while the keyboard lock was on, and is owed
-   *  it back (see retakeComposerFocus). */
+  /** 0.717.0: the composer lost focus while the keyboard lock was on, or (0.729.0)
+   *  to a menu or window over it, and is owed it back (see retakeComposerFocus). */
   private composerFocusLost = false;
+  /** 0.729.0: the list the composer was on when it lost focus. */
+  private composerFocusLostAt = "";
   /** 0.717.0: true only during a deliberate exit (see leaveComposerForList). */
   private leavingComposer = false;
   // Composer controls whose appearance depends on split/enter mode. Held so a
@@ -889,6 +891,11 @@ export class StashpadView extends ItemView {
     ".stashpad-note-authorship",
     "input", "textarea", "select", "[contenteditable]",
   ];
+  /** 0.729.0 (mobile): what does something of its own in a row, so a tap on it
+   *  leaves the keyboard up. A tap on the note itself puts it away, and so does
+   *  what opens another note (its arrow, links). */
+  private static readonly KEEPS_KEYBOARD_SELECTOR =
+    ".stashpad-att, .stashpad-note-task-checkbox, .task-list-item-checkbox, .callout-fold, .stashpad-reaction-cluster, button";
   static readonly DRAG_RESERVED_SELECTOR = [
     ".stashpad-note-text",
     ...StashpadView.DRAG_RESERVED_CONTROLS,
@@ -1270,7 +1277,8 @@ export class StashpadView extends ItemView {
     // presses the button, etc. Capture phase so it runs before any handler
     // below that stops propagation.
     // 0.717.0 (user): also without the lock, except on the list. Tapping the
-    // list is how you put the keyboard away; a tap beside the composer isn't.
+    // list is how you put the keyboard away; a tap beside the composer isn't,
+    // nor (0.729.0) one on a button or an attachment in the list.
     // On the whole tab, not viewRoot, so the padding and the header bar count
     // as "beside" too.
     this.registerDomEvent(this.containerEl, "mousedown", (e) => {
@@ -1282,7 +1290,8 @@ export class StashpadView extends ItemView {
       if (!ta || ta.ownerDocument.activeElement !== ta) return;
       const t = e.target as HTMLElement | null;
       const list = secure ? secure.listField : this.listEl;
-      if ((secure || !this.keyboardLocked()) && list?.contains(t)) return;
+      if ((secure || !this.keyboardLocked()) && list?.contains(t)
+        && !t?.closest?.(StashpadView.KEEPS_KEYBOARD_SELECTOR)) return;
       const field = t?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable='false'])");
       if (field && isTextField(field)) return;
       e.preventDefault();
@@ -12514,35 +12523,54 @@ export class StashpadView extends ItemView {
     if (ta && ta.ownerDocument.activeElement === ta) ta.blur();
   }
 
-  /** 0.717.0: leave the composer for the list ON PURPOSE (Escape, ↑ at the start,
-   *  the "focus the list" command). The one blur the keyboard lock doesn't undo. */
-  private leaveComposerForList(): void {
+  /** 0.729.0: a blur that nothing gives back, also not once a closing menu or
+   *  window is gone. */
+  private blurComposerForGood(): void {
     this.leavingComposer = true;
     try { this.composerInputEl?.blur(); } finally { this.leavingComposer = false; }
     this.composerFocusLost = false;
+  }
+
+  /** 0.717.0: leave the composer for the list ON PURPOSE (Escape, ↑ at the start,
+   *  the "focus the list" command). The one blur the keyboard lock doesn't undo. */
+  private leaveComposerForList(): void {
+    this.blurComposerForGood();
     this.viewRoot?.focus({ preventScroll: true });
   }
 
   /** 0.717.0: the composer lost focus while the keyboard lock is on — whatever
    *  took it (Obsidian opening a sidebar, a pop-up, the keyboard's own hide key),
    *  remember it and take focus back. Deferred a tick so the new focus target and
-   *  any overlay are in place before retakeComposerFocus looks at them. */
+   *  any overlay are in place before retakeComposerFocus looks at them.
+   *  0.729.0: without the lock, only what a menu or window took is owed back. */
   private noteComposerBlur(): void {
-    if (this.leavingComposer || !this.keyboardLocked()) return;
-    this.composerFocusLost = true;
-    window.setTimeout(() => this.retakeComposerFocus(), 0);
+    this.composerFocusLost = false;
+    if (this.leavingComposer) return;
+    const at = this.listPlace();
+    window.setTimeout(() => {
+      if (!this.keyboardLocked() && (!this.composerObscured() || this.sidebarOverComposer())) return;
+      this.composerFocusLost = true;
+      this.composerFocusLostAt = at;
+      this.retakeComposerFocus();
+    }, 0);
   }
 
+  private listPlace(): string { return `${this.noteFolder}\n${this.focusId}`; }
+
   /** 0.717.0: give the composer its focus (and the keyboard) back after a blur the
-   *  lock should have prevented. Waits while a sidebar, modal or menu covers the
-   *  composer; the caret guard's observers call this again when that goes away.
-   *  Gives up when the user has moved on: another tab, or another text field. */
+   *  lock should have prevented, or (0.729.0) once the menu or window that took it
+   *  is gone. Waits while a sidebar, modal or menu covers the composer; the caret
+   *  guard's observers call this again when that goes away.
+   *  Gives up when the user has moved on: another tab, another text field, or
+   *  without the lock a sidebar or another list. */
   private retakeComposerFocus(): void {
     if (!this.composerFocusLost) return;
-    if (this.keyboardLocked() && this.composerObscured()) return;
+    const locked = this.keyboardLocked();
+    if (this.composerObscured() && (locked || !this.sidebarOverComposer())) return;
     this.composerFocusLost = false;
     const ta = this.composerInputEl;
-    if (!ta || !this.keyboardLocked() || !ta.isShown()) return;
+    if (!ta || !ta.isShown()) return;
+    if (!locked && (this.sidebarOverComposer() || this.listPlace() !== this.composerFocusLostAt)) return;
     if (this.app.workspace.getActiveViewOfType(StashpadView) !== this) return;
     const ae = ta.ownerDocument.activeElement;
     if (ae === ta || (ae && isTextField(ae))) return;
@@ -12591,7 +12619,9 @@ export class StashpadView extends ItemView {
           }
         }
       }
-      this.retakeComposerFocus();
+      // A tick later: what was picked in a window runs right after it closes, and
+      // may have opened another list.
+      if (this.composerFocusLost) window.setTimeout(() => this.retakeComposerFocus(), 0);
     });
     this.caretGuardObserver.observe(body, { childList: true });
     // Obsidian mounts its tab switcher in here instead of on <body>.
@@ -13238,6 +13268,7 @@ export class StashpadView extends ItemView {
       composer.toggleClass("is-send-removed", !getSettings().phoneBarButtons.includes("phone:send"));
       this.phoneBarBtns = buildPhoneBar(phoneBar, {
         ...this.phoneBarOpts(getSettings().phoneBarButtons, [composer]),
+        maxGap: 6, // the box is narrower than the row above
         widgets: {
           // Not chosen, it still shows while a destination is picked: that says
           // where the next note goes.
@@ -14260,7 +14291,7 @@ export class StashpadView extends ItemView {
           // already refocused the composer (SuggestModal closes before it
           // reports the pick), which would leave the keyboard up.
           if (wasFocused && this.refocusComposerAfterSend()) this.composerInputEl?.focus({ preventScroll: true });
-          else if (document.activeElement === ta) ta.blur();
+          else this.blurComposerForGood();
           lastSubmitAt = Date.now();
           void submit();
         };
@@ -17054,7 +17085,6 @@ export class StashpadView extends ItemView {
     btn.empty();
     setIconSafe(btn, "map-pin", "📍");
     btn.createSpan({ text: name });
-    btn.toggleClass("is-active", picked);
     btn.title = "Choose where this note goes";
     btn.setAttr("aria-label", `Goes to ${name}. Choose where this note goes`);
     this.phoneBarBtns?.refresh();
@@ -25160,14 +25190,21 @@ export class StashpadView extends ItemView {
       this.render();
       return true;
     };
+    // 0.729.0: a save from here is a send, so on mobile the closing window gives
+    // the keyboard back only when a send would keep it.
+    const save = async (parts: string[], nest = false): Promise<boolean> => {
+      const done = await createParts(parts, nest);
+      if (done && Platform.isMobile && !this.refocusComposerAfterSend()) this.blurComposerForGood();
+      return done;
+    };
     const splitCore = {
       onSplitAtLine: async (idx: number, nest: boolean): Promise<boolean> => {
         const lines = seed.replace(/\r\n/g, "\n").split("\n");
-        return createParts([lines.slice(0, idx).join("\n"), lines.slice(idx).join("\n")], nest);
+        return save([lines.slice(0, idx).join("\n"), lines.slice(idx).join("\n")], nest);
       },
-      onSplitAtChar: async (text: string, ch: number, nest: boolean): Promise<boolean> => createParts(cutAt(text, ch), nest),
-      onSplitMany: async (chunks: string[], nest: boolean): Promise<boolean> => createParts(chunks, nest),
-      onSave: async (body: string): Promise<boolean> => createParts([body]),
+      onSplitAtChar: async (text: string, ch: number, nest: boolean): Promise<boolean> => save(cutAt(text, ch), nest),
+      onSplitMany: async (chunks: string[], nest: boolean): Promise<boolean> => save(chunks, nest),
+      onSave: async (body: string): Promise<boolean> => save([body]),
       // 0.653.23 (review (m) r5 M5): a native close of the tab keeps the text.
       keepOnClose: (text: string, copy?: KeptCopy) => this.keepAsDraft(seedFolderNow(), text, "The closed window's text", copy),
       keepTypedDuring: (text: string) => this.keepAsDraft(seedFolderNow(), text, "What you typed while the note was saving or splitting"),

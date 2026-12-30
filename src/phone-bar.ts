@@ -127,13 +127,14 @@ const STEPS: readonly PhoneBarStep[] = [
 ];
 /** The loosest step at which `count` buttons fit in `width` beside the `fixed`
  *  items (their widths at a step). If none does: the tightest, with a ⋯ button in
- *  place of what doesn't fit. `menu`: the ⋯ button is there anyway. */
-export function fitPhoneBar(width: number, count: number, fixed: (s: PhoneBarStep) => number[], menu = false): PhoneBarFit {
+ *  place of what doesn't fit. `menu`: the ⋯ button is there anyway. `maxGap`:
+ *  the most px between buttons. */
+export function fitPhoneBar(width: number, count: number, fixed: (s: PhoneBarStep) => number[], menu = false, maxGap = Infinity): PhoneBarFit {
   const need = (s: PhoneBarStep, n: number, more: boolean): number => {
     const all = [...fixed(s), ...Array<number>(n + (more ? 1 : 0)).fill(s.btn)];
     return all.reduce((a, b) => a + b, 0) + s.gap * Math.max(0, all.length - 1);
   };
-  for (const s of STEPS) if (need(s, count, menu) <= width) return { ...s, shown: count };
+  for (const s of STEPS) if (s.gap <= maxGap && need(s, count, menu) <= width) return { ...s, shown: count };
   const last = STEPS[STEPS.length - 1];
   let shown = Math.max(0, count - 1);
   while (shown > 0 && need(last, shown, true) > width) shown--;
@@ -168,6 +169,8 @@ export interface PhoneBarOpts {
    *  `barsToo`: the bars menu is in there, as no button opens it. */
   everything?: { barsToo: () => boolean };
   onFit?: (fit: PhoneBarFit) => void;
+  /** The most px between buttons. */
+  maxGap?: number;
 }
 export interface PhoneBar {
   /** Repaint before the next frame. */
@@ -270,7 +273,7 @@ export function buildPhoneBar(bar: HTMLElement, opts: PhoneBarOpts): PhoneBar {
       b.el.toggleClass("is-active", !!l.active);
       b.el.toggleClass("is-disabled", !!l.disabled);
     }
-    const fit = fitPhoneBar(width, usable.length, (s) => fixed.map((w) => w(s)), !!opts.everything);
+    const fit = fitPhoneBar(width, usable.length, (s) => fixed.map((w) => w(s)), !!opts.everything, opts.maxGap);
     onBar = usable.slice(0, fit.shown);
     overflow = usable.slice(fit.shown);
     for (const b of btns) if (overflow.includes(b.id)) b.el.addClass("is-out");

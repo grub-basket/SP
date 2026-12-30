@@ -3288,7 +3288,7 @@ export class StashpadSettingTab extends PluginSettingTab {
     paintSend();
 
     const above = host.createDiv();
-    const save = async (change: Partial<Pick<StashpadSettings, "phoneBars" | "phoneBarShown" | "phoneRowHidden">>, redraw = true): Promise<void> => {
+    const save = async (change: Partial<Pick<StashpadSettings, "phoneBarButtons" | "phoneBars" | "phoneBarShown" | "phoneRowHidden">>, redraw = true): Promise<void> => {
       Object.assign(this.plugin.settings, change);
       // Before the save: what is drawn never lags behind the settings.
       if (redraw) paint();
@@ -3373,6 +3373,23 @@ export class StashpadSettingTab extends PluginSettingTab {
         PHONE_BARS_DEFAULT.find((b) => b.id === bar.id)?.buttons);
     };
     paint();
+
+    new Setting(host).setName("Start over")
+      .setDesc("Puts both bars back to Stashpad's defaults.")
+      .addButton((b) => b.setButtonText("Reset phone bars").setWarning().onClick(() => {
+        new ConfirmModal(this.app, "Reset the phone bars?", "The buttons in the text box and the bars above it go back to the defaults, and the bar above shows again. Bars and buttons you added are removed.", "Reset", (yes) => {
+          if (!yes) return;
+          this.phoneBarEdited = "";
+          void save({
+            phoneBarButtons: [...PHONE_BAR_DEFAULT],
+            phoneBars: defaultPhoneBars(),
+            phoneBarShown: DEFAULT_SETTINGS.phoneBarShown,
+            phoneRowHidden: DEFAULT_SETTINGS.phoneRowHidden,
+          });
+          paintBox();
+          paintSend();
+        }, "Cancel", true).open();
+      }));
   }
 
   /** 0.341.0: device-local settings backups — a toggle + a per-device list of

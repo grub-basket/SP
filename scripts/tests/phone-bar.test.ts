@@ -25,6 +25,7 @@ for (const [name, fixed] of Object.entries(FIXED)) for (const menu of [false, tr
     was = f;
   }
 }
+__eq(fitPhoneBar(290, 2, FIXED.all, false, 6), { btn: 32, gap: 6, name: true, shown: 2 }, "a bar with a tighter limit starts there");
 __eq(fitPhoneBar(60, 5, FIXED.all).shown, 0, "no room at all: everything in the menu");
 
 __eq(new Set(phoneBarItems().map((d) => d.id)).size, phoneBarItems().length, "ids are unique");

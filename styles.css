@@ -4420,6 +4420,9 @@ body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpa
 /* Empty box: the folder switcher. Something written, or a destination picked:
    where the note will go. (`no-dest`: it can't have one.) */
 body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-phone-bar .stashpad-composer-where {
+  color: var(--text-accent);
+  border-color: var(--interactive-accent);
+  box-shadow: inset 0 0 0 1px var(--interactive-accent);
   flex: 0 1 auto;
   width: auto;
   padding: 0 10px;
@@ -4428,7 +4431,6 @@ body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpa
 }
 body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-where .svg-icon { width: 16px; height: 16px; min-width: 16px; flex: 0 0 auto; }
 body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-where span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-ui-small); }
-body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-where.is-dest.is-active { color: var(--text-accent); border-color: var(--interactive-accent); }
 body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-input:placeholder-shown ~ .stashpad-composer-phone-bar:not(.has-dest) .is-dest,
 body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-input:not(:placeholder-shown) ~ .stashpad-composer-phone-bar:not(.no-dest) .is-folder,
 body.is-phone .stashpad-view.is-mobile:not(.is-tiny) .stashpad-composer .stashpad-composer-phone-bar.has-dest:not(.no-dest) .is-folder,
