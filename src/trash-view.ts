@@ -231,7 +231,6 @@ export class StashpadTrashView extends ItemView {
       setIcon(badge, u.kind === "enc" && !isPlain ? "lock" : "trash");
       if (u.kind === "enc" && u.enc) {
         const it = u.enc;
-        const hidden = !it.meta?.title && !isPlain;
         main.createSpan({ cls: "stashpad-trash-title", text: it.meta?.title || (isPlain ? "Deleted note" : "Locked note") });
         const when = it.meta?.deletedAt ? `deleted ${momentFn(it.meta.deletedAt).fromNow()}` : "deleted";
         main.createSpan({ cls: "stashpad-trash-sub", text: `${when} · ${isPlain ? "unencrypted" : "encrypted"}` });
@@ -333,12 +332,12 @@ export class StashpadTrashView extends ItemView {
 export async function openTrashView(plugin: StashpadPlugin): Promise<void> {
   const { workspace } = plugin.app;
   const existing = workspace.getLeavesOfType(STASHPAD_TRASH_VIEW_TYPE);
-  if (existing.length > 0) { workspace.revealLeaf(existing[0]); return; }
+  if (existing.length > 0) { void workspace.revealLeaf(existing[0]); return; }
   // 0.133.0: closing the trash view returns to the tab it was opened from.
   const originLeaf = workspace.getMostRecentLeaf();
   const leaf = workspace.getLeaf("tab");
   await leaf.setViewState({ type: STASHPAD_TRASH_VIEW_TYPE, active: true });
-  workspace.revealLeaf(leaf);
+  void workspace.revealLeaf(leaf);
   settleNewTab(workspace, originLeaf); // 0.199.0 background-tabs behavior
   returnToOriginOnClose(workspace, leaf, originLeaf, (ref) => plugin.registerEvent(ref));
 }

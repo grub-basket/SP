@@ -2211,7 +2211,7 @@ export class EncryptionService {
         } catch (e) { unsure = e; }
       }
     }
-    if (unsure) throw unsure;
+    if (unsure) throw unsure as Error;
     return null;
   }
 
@@ -3000,7 +3000,7 @@ export class EncryptionService {
     const next = built.sk;
     const fail = (msg: string): never => {
       for (const k of ring) k.dek.fill(0);
-      built!.dek.fill(0);
+      built.dek.fill(0);
       throw new Error(msg);
     };
     // 6. Moved, or changed (another device) during the slow steps: refuse.

@@ -59,17 +59,17 @@ export function fmTagList(raw: unknown): string[] {
   if (typeof raw === "string") return raw.split(/[,\s]+/).filter(Boolean);
   return [];
 }
-export function fmHasTag(fm: any, tag: string): boolean {
+export function fmHasTag(fm: Record<string, unknown> | null | undefined, tag: string): boolean {
   const want = tag.replace(/^#/, "");
   return fmTagList(fm?.tags).some((t) => t.replace(/^#/, "") === want);
 }
-export function fmAddTag(fm: any, tag: string): void {
+export function fmAddTag(fm: Record<string, unknown>, tag: string): void {
   const want = tag.replace(/^#/, "");
   const list = fmTagList(fm.tags);
   if (!list.some((t) => t.replace(/^#/, "") === want)) list.push(want);
   fm.tags = list;
 }
-export function fmRemoveTag(fm: any, tag: string): void {
+export function fmRemoveTag(fm: Record<string, unknown>, tag: string): void {
   const want = tag.replace(/^#/, "");
   const list = fmTagList(fm.tags).filter((t) => t.replace(/^#/, "") !== want);
   if (list.length) fm.tags = list;
@@ -443,7 +443,7 @@ export function parseAuthorRef(raw: unknown): { id: string; name: string } | nul
 
 /** Read an assignee list (`assignedTo`) from frontmatter into
  *  {id,name}[]. Accepts an array of wikilinks or a single wikilink. */
-export function parseAssignees(fm: any): Array<{ id: string; name: string }> {
+export function parseAssignees(fm: Record<string, unknown> | null | undefined): Array<{ id: string; name: string }> {
   const raw = fm?.assignedTo;
   const arr = Array.isArray(raw) ? raw : (raw != null ? [raw] : []);
   const out: Array<{ id: string; name: string }> = [];

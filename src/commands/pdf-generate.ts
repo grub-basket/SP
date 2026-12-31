@@ -10,16 +10,29 @@ function req(mod: string): unknown {
   catch { return null; }
 }
 
+/** The parts of an Electron BrowserWindow the export uses. */
+type HiddenWindow = {
+  loadFile(p: string): Promise<void>;
+  destroy(): void;
+  setContentSize(width: number, height: number): void;
+  webContents: {
+    printToPDF(opts: object): Promise<Buffer>;
+    executeJavaScript(code: string): Promise<unknown>;
+    capturePage(): Promise<{ toPNG(): Buffer }>;
+  };
+};
+type BrowserWindowCtor = new (opts: object) => HiddenWindow;
+
 interface HiddenWinDeps {
-  BrowserWindow: any;
+  BrowserWindow: BrowserWindowCtor;
   fs: { promises: { writeFile(p: string, d: string): Promise<void>; unlink(p: string): Promise<void> } };
   os: { tmpdir(): string };
   path: { join(...p: string[]): string };
 }
 
 function deps(): HiddenWinDeps | null {
-  const electron = req("electron") as { remote?: any } | null;
-  const remote = electron?.remote ?? (req("@electron/remote") as { BrowserWindow?: any } | null);
+  const electron = req("electron") as { remote?: { BrowserWindow?: BrowserWindowCtor } } | null;
+  const remote = electron?.remote ?? (req("@electron/remote") as { BrowserWindow?: BrowserWindowCtor } | null);
   const BrowserWindow = remote?.BrowserWindow;
   const fs = req("fs") as HiddenWinDeps["fs"] | null;
   const os = req("os") as HiddenWinDeps["os"] | null;
@@ -34,11 +47,11 @@ function deps(): HiddenWinDeps | null {
 /** Write `html` to a temp file, load it into a hidden window, run `fn(win)`, then
  *  always destroy the window + delete the temp file. `js` enables page JS (needed
  *  to measure height for PNG; PDF leaves it off). */
-async function withHiddenWindow<T>(html: string, js: boolean, fn: (win: any) => Promise<T>): Promise<T | null> {
+async function withHiddenWindow<T>(html: string, js: boolean, fn: (win: HiddenWindow) => Promise<T>): Promise<T | null> {
   const d = deps();
   if (!d) return null;
   const tmp = d.path.join(d.os.tmpdir(), `stashpad-export-${Date.now()}.html`);
-  let win: any = null;
+  let win: HiddenWindow | null = null;
   try {
     await d.fs.promises.writeFile(tmp, html);
     win = new d.BrowserWindow({ show: false, webPreferences: { offscreen: false, sandbox: true, javascript: js } });

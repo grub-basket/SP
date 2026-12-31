@@ -18,7 +18,7 @@ export interface ChildRule {
   reopen: boolean;
 }
 export function parseChildRule(v: unknown): ChildRule {
-  const on = new Set((Array.isArray(v) ? v.map(String) : String(v ?? "").split(",")).map((s) => s.trim().toLowerCase()));
+  const on = new Set((Array.isArray(v) ? v.map(String) : String((v ?? "") as string).split(",")).map((s) => s.trim().toLowerCase()));
   return { open: on.has("open"), done: on.has("done"), notes: on.has("notes"), reopen: on.has("reopen") };
 }
 export function formatChildRule(r: ChildRule): string {
@@ -62,13 +62,13 @@ interface Carried {
    *  ticked again it goes along as it is, not opened again. Which finish that was: done again since, it's a task like any other. */ back?: string;
 }
 const marksOf = (fm: Record<string, unknown> | null | undefined): Carried[] =>
-  (Array.isArray(fm?.[CARRIED_KEY]) ? fm![CARRIED_KEY] as Carried[] : []).filter((c) => c && typeof c === "object" && c.from != null);
+  (Array.isArray(fm?.[CARRIED_KEY]) ? fm[CARRIED_KEY] as Carried[] : []).filter((c) => c && typeof c === "object" && c.from != null);
 /** Was this the last thing done to the note here? */
 export function carriedBy(fm: Record<string, unknown> | null | undefined, from: string, step: string): boolean {
   const c = marksOf(fm).pop();
   return !!c && c.back == null && isStep(c, from, step);
 }
-const finishOf = (fm: Record<string, unknown>): string => String(fm.completedAt ?? "");
+const finishOf = (fm: Record<string, unknown>): string => String((fm as { completedAt?: string }).completedAt ?? "");
 const isStep = (c: Carried, from: string, step: string): boolean => String(c.from) === from && String(c.step ?? "") === step;
 /** Finished for that next time already (Carried.back). */
 export function finishedAhead(fm: Record<string, unknown>, from: string, step: string): boolean {
@@ -104,7 +104,7 @@ export function applyCarryFm(fm: Record<string, unknown>, s: CarryStep): void {
     delete fm[REOPENED_KEY]; // a new time: the sweep looks after it again
     const due = shiftDue(fm.due, s.dueBefore, s.dueNext);
     if (due) fm.due = due;
-    if (fm.due != null) mark.due = String(fm.due);
+    if (fm.due != null) mark.due = String((fm as { due?: string }).due);
   }
   if (fm.completed === true && !ahead) mark.done = true;
   fm[CARRIED_KEY] = [...marks, mark].slice(-CARRIED_MAX);
@@ -117,7 +117,7 @@ export function revertCarryFm(fm: Record<string, unknown>, from: string, step: s
   if (fm.completed === true && !c.done) marks.unshift({ from, step, back: finishOf(fm) }); // in front: the last one is the move to take back next
   if (marks.length) fm[CARRIED_KEY] = marks; else delete fm[CARRIED_KEY];
   if (c.moved && readId(fm.parent) === step) fm.parent = from;
-  if (!c.was || fm.completed === true || String(fm.due ?? "") !== String(c.due ?? "")) return;
+  if (!c.was || fm.completed === true || String((fm as { due?: string }).due ?? "") !== String(c.due ?? "")) return;
   for (const k of CHILD_KEYS) if (c.was[k] === undefined) delete fm[k]; else fm[k] = c.was[k];
   if (c.was.outcome === "failed") fmAddTag(fm, "failed");
 }

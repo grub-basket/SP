@@ -122,6 +122,9 @@ export interface WebPictureDeps {
   passRedraws(): void;
 }
 
+/** A list with `.at`, which the ES2020 lib doesn't declare. */
+type WithAt<T> = T[] & { at(index: number): T | undefined };
+
 export class SecureWebPictures {
   /** Being downloaded now, and what went wrong last time: by note and address. */
   private loading = new Set<string>();
@@ -131,7 +134,7 @@ export class SecureWebPictures {
   constructor(private d: WebPictureDeps) {}
 
   private get open(): boolean { return this.d.session.isOpen && !this.d.session.isLocking; }
-  private copies(note: string, url: string): SecureFileRef[] { return copiesOf(this.d.session.header(note)?.files, url); }
+  private copies(note: string, url: string): WithAt<SecureFileRef> { return copiesOf(this.d.session.header(note)?.files, url) as WithAt<SecureFileRef>; }
 
   /** The element for picture `p` of note `note`. It draws itself again when a download
    *  starts or fails. (One that worked changes the note, so the tab draws it again.) */
@@ -266,7 +269,7 @@ export class SecureWebPictures {
 /** The earlier copies of one picture: look at one, or show it in the note again. */
 class CopiesModal extends Modal {
   private unsub: () => void;
-  constructor(private d: WebPictureDeps, private copies: readonly SecureFileRef[], private use: (f: SecureFileRef) => void) {
+  constructor(private d: WebPictureDeps, private copies: WithAt<SecureFileRef>, private use: (f: SecureFileRef) => void) {
     super(d.app);
     this.unsub = d.session.onChange(() => { if (!d.session.isOpen || d.session.isLocking) this.close(); });
   }

@@ -198,12 +198,20 @@ export const LAUNCHER_ENTRIES: LauncherEntry[] = [
   },
 ];
 
+/** The parts of the plugin the picker uses. */
+type SavedViewRow = { name: string; state: Record<string, unknown> };
+type LauncherPlugin = {
+  settings: { savedViews?: SavedViewRow[] };
+  deleteSavedView: (name: string) => Promise<unknown>;
+  openSavedView: (state: Record<string, unknown>) => unknown;
+};
+
 /** 0.301.0: fuzzy launcher to jump to any Stashpad view. Mirrors
  *  `StashpadCommandPalette` (SuggestModal + Sift); the base handles
  *  close-on-pick and Escape, and it works on mobile like every other
  *  SuggestModal-based Stashpad picker. */
 export class ViewLauncherModal extends SuggestModal<LauncherEntry> {
-  constructor(app: App, private plugin?: any) {
+  constructor(app: App, private plugin?: LauncherPlugin) {
     super(app);
     this.setPlaceholder("Jump to a Stashpad view…");
   }
@@ -216,7 +224,7 @@ export class ViewLauncherModal extends SuggestModal<LauncherEntry> {
       hint: "Saved view",
       icon: "bookmark",
       command: `__saved_view__:${v.name}`,
-    }));
+    })) as LauncherEntry[];
     return [...LAUNCHER_ENTRIES, ...saved];
   }
 
@@ -254,7 +262,7 @@ export class ViewLauncherModal extends SuggestModal<LauncherEntry> {
     if (entry.command.startsWith("__saved_view__:") && this.plugin) {
       const del = el.createEl("button", { cls: "stashpad-launcher-del", text: "\u2715" });
       del.setAttr("aria-label", "Delete saved view");
-      del.onclick = (e) => { e.preventDefault(); e.stopPropagation(); void this.plugin.deleteSavedView(entry.command.slice("__saved_view__:".length)).then(() => { const ie = (this as any).inputEl as HTMLInputElement | undefined; if (ie) ie.dispatchEvent(new Event("input")); }); };
+      del.onclick = (e) => { e.preventDefault(); e.stopPropagation(); void this.plugin!.deleteSavedView(entry.command.slice("__saved_view__:".length)).then(() => { const ie = this.inputEl as HTMLInputElement | undefined; if (ie) ie.dispatchEvent(new Event("input")); }); };
     }
   }
 
@@ -265,6 +273,6 @@ export class ViewLauncherModal extends SuggestModal<LauncherEntry> {
       if (view) void this.plugin.openSavedView(view.state);
       return;
     }
-    (this.app as any).commands?.executeCommandById?.(entry.command);
+    this.app.commands?.executeCommandById?.(entry.command);
   }
 }

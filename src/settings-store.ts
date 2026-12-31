@@ -685,7 +685,7 @@ export class SettingsStore {
     }
 
     this.snapshotKeys(merged, Object.keys(merged));
-    this.revs.set("data.json", typeof merged.settingsRev === "number" ? (merged.settingsRev as number) : 0);
+    this.revs.set("data.json", typeof merged.settingsRev === "number" ? (merged.settingsRev) : 0);
     return merged;
   }
 

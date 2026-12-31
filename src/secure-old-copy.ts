@@ -205,7 +205,7 @@ export interface OldCopyReport extends OldCopyCounts {
  *  caller throws the whole copy away. */
 export async function copyOldFiles(
   targets: readonly OldCopyTarget[], key: SecureKey,
-  deps: { read(path: string): Promise<Uint8Array | null>; write(rel: string, bytes: Uint8Array): Promise<void> },
+  deps: { read: (path: string) => Promise<Uint8Array | null>; write(rel: string, bytes: Uint8Array): Promise<void> },
   opts: { shouldStop?: () => boolean; onProgress?: (r: OldCopyReport) => void } = {},
 ): Promise<OldCopyReport> {
   const r: OldCopyReport = {

@@ -312,7 +312,7 @@ export class FrontmatterSyncQueue {
     const currentFm = this.app.metadataCache.getFileCache(node.file)?.frontmatter;
     const currentParent = (currentFm && typeof currentFm[PARENT_LINK_FIELD] === "string")
       ? currentFm[PARENT_LINK_FIELD] : null;
-    const currentChildrenRaw = currentFm?.[CHILDREN_FIELD];
+    const currentChildrenRaw = currentFm?.[CHILDREN_FIELD] as unknown;
     const currentChildren = Array.isArray(currentChildrenRaw)
       ? currentChildrenRaw.filter((x: unknown): x is string => typeof x === "string")
       : [];
@@ -515,7 +515,7 @@ export async function rebootstrapFolderFrontmatter(
     const fm = app.metadataCache.getFileCache(entry.file)?.frontmatter;
     const currentParent = (fm && typeof fm[PARENT_LINK_FIELD] === "string")
       ? fm[PARENT_LINK_FIELD] : null;
-    const currentChildrenRaw = fm?.[CHILDREN_FIELD];
+    const currentChildrenRaw = fm?.[CHILDREN_FIELD] as unknown;
     const currentChildren = Array.isArray(currentChildrenRaw)
       ? currentChildrenRaw.filter((x: unknown): x is string => typeof x === "string")
       : [];
@@ -532,10 +532,10 @@ export async function rebootstrapFolderFrontmatter(
     if (opts?.writeAliases) {
       const title = await deriveCleanTitle(app, entry.file);
       if (title) {
-        const cur = fm?.aliases;
+        const cur = fm?.aliases as unknown;
         const list: string[] = Array.isArray(cur)
           ? cur.filter((x: unknown): x is string => typeof x === "string")
-          : (typeof cur === "string" && (cur as string).trim() ? [cur as string] : []);
+          : (typeof cur === "string" && (cur).trim() ? [cur] : []);
         const listable = cur === undefined || Array.isArray(cur) || typeof cur === "string";
         if (listable && !list.some((a) => a === title)) aliasToAdd = title;
       }

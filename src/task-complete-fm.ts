@@ -50,18 +50,18 @@ export function applyCompleteFm(
   /** 0.665.0: when it was done, if not now (the timeline's "Completed on"). */
   doneAt?: number,
 ): CompletionPlan {
-  const dueBefore = fm.due != null ? String(fm.due) : null;
+  const dueBefore = fm.due != null ? String((fm as { due?: string }).due) : null;
   const plan: CompletionPlan = { dueBefore, rolledTo: null, spawnNextIso: null, archive: false, nextWhen: null };
   // Already done → nothing to do. Without this, re-completing a finished
   // "keep each occurrence" task (bulk Complete over a selection, the timeline's
   // set-completion-date) spawned ANOTHER next occurrence every time.
   if (fm.completed === true) return plan;
   delete fm[AUTO_DONE_KEY];
-  const oldDue = fm.due != null ? parseDueString(String(fm.due)) : NaN;
+  const oldDue = fm.due != null ? parseDueString(String((fm as { due?: string }).due)) : NaN;
   const { rec, anchorDay } = recurrenceFor(fm.repeat as string | undefined, fm, Number.isFinite(oldDue) ? oldDue : null);
   if (!rec) { writeCompletedFm(fm, true); return plan; }
   const mode = parseRepeatMode(fm.repeatMode);
-  if (fm.repeatChildren) plan.children = String(fm.repeatChildren);
+  if (fm.repeatChildren) plan.children = String((fm as { repeatChildren?: string }).repeatChildren);
   // 0.653.17 (review (o) r4 M1): an interval task's next occurrence is the
   // one running now, not the first after now — re-ticking a missed Monday on
   // Tuesday morning spawned Wednesday, losing Tuesday's.
@@ -154,7 +154,7 @@ export function applyUncompleteFm(fm: Record<string, unknown>, now: number = Dat
  *  not a "new one every interval" task with a due. */
 export function intervalWindowEnd(fm: Record<string, unknown>): number | null {
   const due = dueMsOf(fm.due);
-  if (due == null || parseRepeatMode(fm.repeatMode as string | undefined) !== "interval") return null;
+  if (due == null || parseRepeatMode(fm.repeatMode) !== "interval") return null;
   const { rec } = recurrenceFor(fm.repeat as string | undefined, fm, due);
   return rec ? rec.next(due) : null;
 }
@@ -213,7 +213,7 @@ const MISS_KEYS = ["due", "completed", "completedAt", "missed", "missedAt", REPE
 /** Take a miss back (its copy couldn't be written), so the next sweep retries.
  *  Not once the task has changed again. */
 export function revertMissFm(fm: Record<string, unknown>, plan: CompletionPlan, before: Record<string, unknown>): void {
-  if (plan.rolledTo != null ? String(fm.due ?? "") !== plan.rolledTo : fm.missed !== true) return;
+  if (plan.rolledTo != null ? String((fm as { due?: string }).due ?? "") !== plan.rolledTo : fm.missed !== true) return;
   for (const k of MISS_KEYS) if (before[k] === undefined) delete fm[k]; else fm[k] = before[k];
 }
 

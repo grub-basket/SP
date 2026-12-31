@@ -90,7 +90,7 @@ export function parseJsonLd(html: string): Record<string, unknown> | null {
           : [parsed];
       for (const item of list) {
         if (item && typeof item === "object" && ("headline" in item || "name" in item || "description" in item)) {
-          return item as Record<string, unknown>;
+          return item;
         }
       }
     } catch { /* malformed block — try the next one */ }
@@ -100,7 +100,7 @@ export function parseJsonLd(html: string): Record<string, unknown> | null {
 
 function str(v: unknown): string | undefined {
   if (typeof v === "string") return v;
-  if (v && typeof v === "object" && "name" in v && typeof (v as { name: unknown }).name === "string") {
+  if (v && typeof v === "object" && "name" in v && typeof (v).name === "string") {
     return (v as { name: string }).name;
   }
   if (Array.isArray(v) && v.length) return str(v[0]);

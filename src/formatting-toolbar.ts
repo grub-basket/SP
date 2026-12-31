@@ -456,7 +456,7 @@ export function renderFormattingToolbar(
     }
     b.onclick = (e) => {
       e.preventDefault();
-      if (def.menu) { def.menu(e as MouseEvent, getTa); return; }
+      if (def.menu) { def.menu(e, getTa); return; }
       const ta = getTa();
       if (ta && def.run) def.run(ta);
     };

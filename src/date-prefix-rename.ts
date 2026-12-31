@@ -172,7 +172,7 @@ export async function planDatePrefixRenames(plugin: StashpadPlugin, mode: DatePr
   let linkedFromStashpad: Set<string> | null = null;
   if (shared) {
     linkedFromStashpad = new Set();
-    const resolved = app.metadataCache.resolvedLinks as Record<string, Record<string, number>>;
+    const resolved = app.metadataCache.resolvedLinks;
     for (const [src, targets] of Object.entries(resolved)) {
       const dir = src.slice(0, Math.max(0, src.lastIndexOf("/")));
       if (!folderSet.has(dir)) continue;
@@ -198,8 +198,8 @@ export async function planDatePrefixRenames(plugin: StashpadPlugin, mode: DatePr
       const sp = splitDatePrefix(c.name);
       const has = !!sp && !!sp.rest && sp.rest !== `.${c.extension}`;
       const bareStem = (has ? splitDatePrefix(stem)?.rest : null) || stem;
-      const ms = attachmentStampMs(bareStem) ?? (has ? sp!.ms : (c.stat?.ctime || null));
-      consider(c, "attachment", ms, "", { has, bare: has ? sp!.rest : c.name });
+      const ms = attachmentStampMs(bareStem) ?? (has ? sp.ms : (c.stat?.ctime || null));
+      consider(c, "attachment", ms, "", { has, bare: has ? sp.rest : c.name });
     }
   }
   return plan;
@@ -233,7 +233,7 @@ export async function executeDatePrefixRenames(
   // rewrite those notes' links; they are marked quiet for a few seconds so the
   // rewrite isn't recorded as the user's edit (AuthorshipTracker checks it).
   const linkers = new Map<string, TFile[]>();
-  const resolved = app.metadataCache.resolvedLinks as Record<string, Record<string, number>>;
+  const resolved = app.metadataCache.resolvedLinks;
   for (const [src, targets] of Object.entries(resolved)) {
     const sf = app.vault.getAbstractFileByPath(src);
     if (!(sf instanceof TFile)) continue;
@@ -327,7 +327,7 @@ async function fixAttachmentLists(
       const same = byName.get(e.split("/").pop() ?? e);
       return same ? renamedEntry(e, same, dir, (x) => !!app.metadataCache.getFirstLinkpathDest(x, file.path)) : e;
     };
-    const list = app.metadataCache.getFileCache(file)?.frontmatter?.attachments;
+    const list = app.metadataCache.getFileCache(file)?.frontmatter?.attachments as unknown;
     if (!Array.isArray(list) || !list.some((e) => mapEntry(e) !== e)) continue;
     try {
       await writeOwnProps(app, file, (fm: Record<string, unknown>) => {

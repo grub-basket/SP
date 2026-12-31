@@ -107,7 +107,7 @@ export class ListPick {
   }
   /** Escape: several selected go back to the one it started from. */
   collapse(): void {
-    const to = this.firstId ?? this.picked.values().next().value;
+    const to = this.firstId ?? this.picked.values().next().value as string | undefined;
     if (this.heading === null && to !== undefined) this.only([to]);
   }
   /** Shift+arrow onto row `idx`: everything from the first one picked to there. */

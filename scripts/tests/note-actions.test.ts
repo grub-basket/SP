@@ -3,6 +3,7 @@ import {
   DEFAULT_ROW_BUTTONS, DEFAULT_MOBILE_ROW_BUTTONS, deriveMobileRowButtons, rowButtonsFor, seedRowOnlyButtons,
   reachableMenuIds, insertMissingDefaults, missingContextBuiltins, reconcileZapDefaults, zapDefaultSignatures,
   ZAP_DEFAULT_ORDER, DEFAULT_ZAP_SUBMENUS, actionRunsHere, menuItemShowsHere, cleanMenuPlatforms,
+  doubleClickActionFor, DOUBLE_CLICK_ACTIONS,
 } from "../../src/note-actions";
 
 declare const __assert: (c: boolean, m: string) => void;
@@ -35,6 +36,15 @@ __eq(seedRowOnlyButtons(["react", "preview"], true, true), ["react", "preview"],
 __eq(seedRowOnlyButtons(["react", "makeChild"], true, true), ["react", "makeChild"], "mobile: Make child counts too (the mobile editor offers it)");
 __eq(seedRowOnlyButtons([], false, true), ["makeChild", "preview", "quick"], "an all-hidden list still gets the slots it always showed");
 __assert(DEFAULT_MOBILE_ROW_BUTTONS.every((id) => DEFAULT_ROW_BUTTONS.includes(id)), "mobile defaults are built-ins the settings editor always lists");
+
+// --- 0.734.0: double-click / double-tap actions ------------------------------
+__eq(doubleClickActionFor({}, false), "focus", "nothing saved: go inside the note");
+const dbl = { doubleClickAction: "edit", doubleTapAction: "none" };
+__eq([doubleClickActionFor(dbl, false), doubleClickActionFor(dbl, true)], ["edit", "none"], "desktop and mobile are separate");
+__eq(doubleClickActionFor({ doubleTapAction: "cmd:app:open-settings" }, true), "cmd:app:open-settings", "an Obsidian command is kept, installed or not");
+for (const bad of ["fromANewerVersion", "makeChild", "cmd:", "", 3, null]) __eq(doubleClickActionFor({ doubleClickAction: bad }, false), "focus", `${String(bad)}: the default`);
+__assert(["edit", "focus", "preview", "quick"].every((id) => DOUBLE_CLICK_ACTIONS.some((a) => a.id === id)), "edit, focus, preview and the star menu are offered");
+__eq(new Set(DOUBLE_CLICK_ACTIONS.map((a) => a.id)).size, DOUBLE_CLICK_ACTIONS.length, "no action is offered twice");
 
 // --- 0.579.2: built-ins reaching customized menus ---------------------------
 

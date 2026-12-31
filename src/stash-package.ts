@@ -226,7 +226,7 @@ interface ParsedNote {
   originalName: string;
   /** Its entry name in the bundle, without `notes/`. */
   entry: string;
-  fm: Record<string, any>;
+  fm: Record<string, unknown>;
   body: string;
   /** 0.637.3: the entry's text as stored, so a trusted import can keep the
    *  frontmatter as written (patchFrontmatter) instead of re-serializing it. */
@@ -894,7 +894,7 @@ async function importFromFileMapImpl(
       // Never clobber: if a companion already sits there, uniquify before the ext.
       for (let n = 1; await app.vault.adapter.exists(compPath); n++) compPath = `${finalPath}-${n}${ext}`;
       stopIfHeld();
-      try { await app.vault.createBinary(compPath, data.slice().buffer as ArrayBuffer); track(compPath); }
+      try { await app.vault.createBinary(compPath, data.slice().buffer); track(compPath); }
       catch (e) { warnings.push(`Couldn't restore attachment companion for ${attName} — ${(e as Error).message}`); }
     }
   }
@@ -958,7 +958,7 @@ async function importFromFileMapImpl(
       // 0.653.26 (review (n) r6 M1): the caller's id set can be stale (one set
       // reused across several bundles dropped or swept together): a parent
       // on disk now (byId) or claimed by an import into this folder counts too.
-      const present = existingIds.has(oldParent) || byId.has(oldParent) || (opts.claimInto?.has(oldParent as StashpadId) ?? false)
+      const present = existingIds.has(oldParent) || byId.has(oldParent) || (opts.claimInto?.has(oldParent) ?? false)
         || (opts.reparentRootsTo === undefined && (await opts.parentHere?.(oldParent) ?? false));
       newParent = present && !held ? oldParent : (opts.reparentRootsTo ?? ROOT_ID);
     }
@@ -974,9 +974,9 @@ async function importFromFileMapImpl(
     // are retained; attachments are kept for the link-remap below. Trusted
     // callers (unlock/restore, internal cut-paste) omit stripReserved so their
     // own notes keep every field intact. (0.140.6 review — documented invariant.)
-    let srcFm: Record<string, any> = p.fm;
+    let srcFm: Record<string, unknown> = p.fm;
     if (opts.stripReserved) {
-      const filtered: Record<string, any> = {};
+      const filtered: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(p.fm)) {
         if (!RESERVED_FRONTMATTER.includes(k)) filtered[k] = v;
       }
@@ -989,7 +989,7 @@ async function importFromFileMapImpl(
       if (list.length || Array.isArray(p.fm.attachments)) filtered.attachments = list;
       srcFm = filtered;
     }
-    const newFm: Record<string, any> = {
+    const newFm: Record<string, unknown> = {
       ...srcFm,
       id: newIdVal,
       parent: newParent,
@@ -1071,7 +1071,7 @@ async function importFromFileMapImpl(
           compPath = `${destFolder}/${compName}`;
         }
         stopIfHeld();
-        try { await app.vault.createBinary(compPath, comp.data.slice().buffer as ArrayBuffer); track(compPath); }
+        try { await app.vault.createBinary(compPath, comp.data.slice().buffer); track(compPath); }
         catch (e) { warnings.push(`Couldn't restore companion ${compName} — ${(e as Error).message}`); }
       }
       const history = historyByStem.get(noteStem);
@@ -1468,11 +1468,11 @@ function remixFilename(originalName: string, oldId: string, newId: string): stri
  *  value (a last key `parent` detached the note from its parent after a lock
  *  and unlock, or a delete and restore; `id` orphaned its children), and the
  *  body started with a blank line. */
-export function splitFrontmatter(content: string): { fm: Record<string, any>; body: string } {
+export function splitFrontmatter(content: string): { fm: Record<string, unknown>; body: string } {
   const parts = frontmatterParts(content);
   if (!parts) return { fm: {}, body: content };
-  let fm: Record<string, any> = {};
-  try { fm = (parseYaml(parts.yamlText) as Record<string, any>) ?? {}; } catch { fm = {}; }
+  let fm: Record<string, unknown> = {};
+  try { fm = (parseYaml(parts.yamlText) as Record<string, unknown>) ?? {}; } catch { fm = {}; }
   return { fm, body: parts.body };
 }
 
@@ -1480,14 +1480,14 @@ export function splitFrontmatter(content: string): { fm: Record<string, any>; bo
  *  except that a block which isn't a set of properties stays in the body: text
  *  or a list between two `---` rules, or YAML that doesn't parse (`title: Trip:
  *  plan`). It was written as properties "0", "1", … or dropped without a word. */
-export function splitForImport(content: string): { fm: Record<string, any>; body: string } {
+export function splitForImport(content: string): { fm: Record<string, unknown>; body: string } {
   const parts = frontmatterParts(content), whole = { fm: {}, body: content.replace(/^\uFEFF/, "") };
   if (!parts) return whole;
   let fm: unknown;
   try { fm = parseYaml(parts.yamlText); } catch { return whole; }
   // 0.653.47 ((n) r15 M1): nothing but `# …` lines is text too, a heading between two rules.
   if (fm === null || fm === undefined) return parts.yamlText.trim() ? whole : { fm: {}, body: parts.body };
-  return typeof fm === "object" && !Array.isArray(fm) ? { fm: fm as Record<string, any>, body: parts.body } : whole;
+  return typeof fm === "object" && !Array.isArray(fm) ? { fm: fm as Record<string, unknown>, body: parts.body } : whole;
 }
 
 /** 0.648.1 (review round 2, fix review R2-B): frontmatter Stashpad writes ON
@@ -1562,7 +1562,7 @@ export function noteEditedSince(now: string, was: string, settle: (now: string, 
   return stableJson(settled(now0, was0)) !== stableJson(was0);
 }
 
-export function serializeNote(fm: Record<string, any>, body: string): string {
+export function serializeNote(fm: Record<string, unknown>, body: string): string {
   const yaml = stringifyYaml(fm).trimEnd();
   return `---\n${yaml}\n---\n${body}`;
 }

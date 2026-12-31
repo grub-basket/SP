@@ -316,7 +316,7 @@ export class AppImporterUI {
       let detail = "";
       if (f.name.toLowerCase().endsWith(".json")) {
         try {
-          const parsed = JSON.parse(text);
+          const parsed = JSON.parse(text) as unknown;
           if (looksLikeNotesJson(parsed)) {
             kind = "notes";
             detail = `${(parsed as unknown[]).length.toLocaleString()} notes`;

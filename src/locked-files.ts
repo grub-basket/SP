@@ -1,6 +1,6 @@
 /** What the vault's locked files say they hold, from their sidecars (0.709.0; it
  *  was inside history-sweep.ts). A sidecar is read again only when it changed. */
-import { TFile, type App } from "obsidian";
+import { type App } from "obsidian";
 import { readId } from "./id-service";
 import { inNoteTree } from "./types";
 

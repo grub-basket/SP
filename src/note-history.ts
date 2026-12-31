@@ -90,7 +90,7 @@ export function parseHistory(raw: string): NoteHistoryEntry[] {
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
     try {
-      const e = JSON.parse(line);
+      const e = JSON.parse(line) as NoteHistoryEntry | null;
       if (e && typeof e.t === "number" && typeof e.b === "string") out.push(e);
     } catch { /* skip a corrupt line */ }
   }

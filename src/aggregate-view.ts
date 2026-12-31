@@ -84,7 +84,7 @@ export class StashpadAggregateView extends ItemView {
     const text = this.getDisplayText();
     try { (this.leaf as unknown as { updateHeader?: () => void }).updateHeader?.(); } catch { /* ignore */ }
     const headerEl = (this as unknown as { headerEl?: HTMLElement }).headerEl
-      ?? this.containerEl.querySelector(".view-header") as HTMLElement | null;
+      ?? this.containerEl.querySelector(".view-header");
     const titleEl = headerEl?.querySelector(".view-header-title") as HTMLElement | null;
     if (titleEl && titleEl.textContent !== text) titleEl.setText(text);
   }
@@ -425,7 +425,7 @@ export class StashpadAggregateView extends ItemView {
     const more = row.createEl("button", { cls: "stashpad-trash-iconbtn stashpad-agg-more" });
     setIcon(more, "ellipsis-vertical");
     more.setAttr("aria-label", "More actions");
-    more.onclick = (evt) => { evt.stopPropagation(); buildMenu().showAtMouseEvent(evt as MouseEvent); };
+    more.onclick = (evt) => { evt.stopPropagation(); buildMenu().showAtMouseEvent(evt); };
   }
 
   /** One locked archived subtree — Restore (unlock, needs the password) + Export. */
@@ -495,7 +495,7 @@ export class StashpadAggregateView extends ItemView {
     const more = row.createEl("button", { cls: "stashpad-trash-iconbtn stashpad-agg-more" });
     setIcon(more, "ellipsis-vertical");
     more.setAttr("aria-label", "More actions");
-    more.onclick = (evt) => { evt.stopPropagation(); buildMenu().showAtMouseEvent(evt as MouseEvent); };
+    more.onclick = (evt) => { evt.stopPropagation(); buildMenu().showAtMouseEvent(evt); };
   }
 
   /** 0.138.0 "Previously encrypted": subtrees that WERE encrypted and are now
@@ -614,13 +614,13 @@ export async function openAggregateView(plugin: StashpadPlugin, mode: AggregateM
   // old check missed a deferred existing tab and opened a duplicate. 0.140.17
   const existing = workspace.getLeavesOfType(STASHPAD_AGGREGATE_VIEW_TYPE)
     .find((l) => ((l.getViewState()?.state as { mode?: string } | undefined)?.mode) === mode);
-  if (existing) { workspace.revealLeaf(existing); return; }
+  if (existing) { void workspace.revealLeaf(existing); return; }
   // 0.133.0: remember the tab we opened from so closing this aggregate view
   // returns there, not to the tab on the right.
   const originLeaf = workspace.getMostRecentLeaf();
   const leaf = workspace.getLeaf("tab");
   await leaf.setViewState({ type: STASHPAD_AGGREGATE_VIEW_TYPE, active: true, state: { mode } });
-  workspace.revealLeaf(leaf);
+  void workspace.revealLeaf(leaf);
   settleNewTab(workspace, originLeaf); // 0.199.0 background-tabs behavior
   returnToOriginOnClose(workspace, leaf, originLeaf, (ref) => plugin.registerEvent(ref));
 }

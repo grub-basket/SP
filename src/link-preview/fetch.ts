@@ -111,7 +111,7 @@ export function urlKey(raw: string): string {
     const u = new URL(raw);
     u.hash = "";
     u.hostname = u.hostname.toLowerCase();
-    const drop = [...u.searchParams.keys()].filter((k) =>
+    const drop = [...(u.searchParams as URLSearchParams & { keys(): IterableIterator<string> }).keys()].filter((k) =>
       /^utm_/i.test(k) || /^(fbclid|gclid|mc_cid|mc_eid|igshid|si)$/i.test(k));
     for (const k of drop) u.searchParams.delete(k);
     u.searchParams.sort();

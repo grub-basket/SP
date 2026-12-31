@@ -158,7 +158,7 @@ export async function renderDueCalendar(
   // current view to the period that contains it); in Month view it also opens
   // that day's list. Uses a hidden native date input + showPicker() so we get
   // the OS calendar without hand-building one.
-  const dateInput = nav.createEl("input", { cls: "stashpad-cal-dateinput", attr: { type: "date", "aria-hidden": "true", tabindex: "-1" } }) as HTMLInputElement;
+  const dateInput = nav.createEl("input", { cls: "stashpad-cal-dateinput", attr: { type: "date", "aria-hidden": "true", tabindex: "-1" } });
   dateInput.value = anchor.format("YYYY-MM-DD");
   const dateBtn = nav.createEl("button", { cls: "stashpad-cal-navbtn stashpad-cal-datepick", attr: { "aria-label": "Jump to date…" } });
   setIcon(dateBtn, "calendar-search");

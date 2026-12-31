@@ -467,7 +467,7 @@ export class TreeIndex {
       }, 16);
     };
 
-    const onChanged = (file: any): void => {
+    const onChanged = (file: unknown): void => {
       if (!(file instanceof TFile)) return;
       if (!pathInFolder(file.path)) return;
       if (file.extension !== "md") return;
@@ -489,34 +489,34 @@ export class TreeIndex {
       const moved = this.applyChange(file);
       scheduleUpdate(moved);
     };
-    const onCreate = (file: any): void => {
+    const onCreate = (file: unknown): void => {
       if (!(file instanceof TFile)) return;
       if (!pathInFolder(file.path)) return;
       if (file.extension !== "md") return;
       if (this.applyChange(file)) scheduleUpdate();
     };
-    const onDelete = (file: any): void => {
-      const path = file?.path;
+    const onDelete = (file: unknown): void => {
+      const path = (file as { path?: unknown } | null)?.path;
       if (typeof path !== "string") return;
       if (!pathInFolder(path)) return;
       if (this.applyDelete(path)) scheduleUpdate();
     };
-    const onRename = (file: any, oldPath: any): void => {
+    const onRename = (file: unknown, oldPath: unknown): void => {
       if (!(file instanceof TFile)) return;
       const oldP = typeof oldPath === "string" ? oldPath : null;
       if (!pathInFolder(file.path) && !pathInFolder(oldP)) return;
       if (this.applyRename(file, oldP ?? "")) scheduleUpdate();
     };
 
-    (this.app.metadataCache as any).on("changed", onChanged);
-    (this.app.vault as any).on("create", onCreate);
-    (this.app.vault as any).on("delete", onDelete);
-    (this.app.vault as any).on("rename", onRename);
+    this.app.metadataCache.on("changed", onChanged);
+    this.app.vault.on("create", onCreate);
+    this.app.vault.on("delete", onDelete);
+    this.app.vault.on("rename", onRename);
     return () => {
-      (this.app.metadataCache as any).off("changed", onChanged);
-      (this.app.vault as any).off("create", onCreate);
-      (this.app.vault as any).off("delete", onDelete);
-      (this.app.vault as any).off("rename", onRename);
+      this.app.metadataCache.off("changed", onChanged);
+      this.app.vault.off("create", onCreate);
+      this.app.vault.off("delete", onDelete);
+      this.app.vault.off("rename", onRename);
       if (this.coalesceTimer != null) { window.clearTimeout(this.coalesceTimer); this.coalesceTimer = null; }
     };
   }

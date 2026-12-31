@@ -79,7 +79,7 @@ export async function autoCompleteFile(app: App, file: TFile, now: number, mintI
   await writeOwnProps(app, file, (fm: Record<string, unknown>) => {
     if (sweepVerdict(fm, now) === "resolve") plan = applyAutoDoneFm(fm, now);
   });
-  const did = plan as CompletionPlan | null;
+  const did = plan;
   if (!did) return;
   const { spawned } = await inTurn(file, () => makeCopies(app, file, did, mintId));
   if (!did.spawnNextIso || spawned || inSecureFolder(file.path)) return;
@@ -98,7 +98,7 @@ export async function missRepeatingFile(app: App, file: TFile, now: number, mint
   await writeOwnProps(app, file, (fm: Record<string, unknown>) => {
     if (sweepVerdict(fm, now) === "miss") did = applyMissFm(fm, now);
   });
-  const miss = did as ReturnType<typeof applyMissFm> | null;
+  const miss = did;
   if (!miss) return false;
   const { plan, before } = miss;
   const made = await inTurn(file, () => makeCopies(app, file, plan, mintId, now));

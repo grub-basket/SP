@@ -1,7 +1,7 @@
 import { ItemView, Menu, SuggestModal, WorkspaceLeaf, setIcon, type App, type TFile, type ViewStateResult } from "obsidian";
 import { siftRank } from "./suggest-match";
 import type StashpadPlugin from "./main";
-import { STASHPAD_FOCUS_VIEW_TYPE, siftMatch, type StashpadId } from "./types";
+import { STASHPAD_FOCUS_VIEW_TYPE, siftMatch } from "./types";
 import { addCopyTabLinkItem } from "./tab-link-menu";
 import { returnToOriginOnClose } from "./leaf-return";
 import { settleNewTab } from "./view-helpers";
@@ -114,7 +114,7 @@ export class StashpadFocusView extends ItemView {
   /** Named openNote, NOT open: View.open(parentEl) is what attaches a view to
    *  its tab, and shadowing it leaves the tab blank. */
   private openNote(n: { folder: string; id: string }): void {
-    void this.plugin.revealNoteByRef(n.folder, n.id as StashpadId);
+    void this.plugin.revealNoteByRef(n.folder, n.id);
   }
 
   // ---- data ----
@@ -551,7 +551,7 @@ export class FocusPickerModal extends SuggestModal<PickItem> {
   }
 
   onOpen(): void {
-    super.onOpen();
+    void super.onOpen();
     this.modalEl.addClass("stashpad-focus-picker");
     const foot = this.modalEl.createDiv({ cls: "stashpad-focus-picker-foot" });
     const where = foot.createEl("label", { cls: "stashpad-focus-picker-where" });
@@ -743,7 +743,7 @@ export async function openFocusView(plugin: StashpadPlugin): Promise<void> {
   const originLeaf = workspace.getMostRecentLeaf();
   const leaf = workspace.getLeaf("tab");
   await leaf.setViewState({ type: STASHPAD_FOCUS_VIEW_TYPE, active: true, state: {} });
-  workspace.revealLeaf(leaf);
+  void workspace.revealLeaf(leaf);
   settleNewTab(workspace, originLeaf);
   returnToOriginOnClose(workspace, leaf, originLeaf, (ref) => plugin.registerEvent(ref));
 }

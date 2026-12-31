@@ -157,7 +157,7 @@ export function fillFolderMenu(plugin: StashpadPlugin, menu: Menu, folder: strin
   menu.addSeparator();
   menu.addItem((i) => {
     i.setTitle("Delete folder…").setIcon("trash").onClick(() => deleteFolderFlow(plugin, folder));
-    (i as any).setWarning?.(true);
+    (i as { setWarning?: (v: boolean) => unknown }).setWarning?.(true);
   });
 }
 
@@ -166,8 +166,8 @@ export function revealFolderInExplorer(app: App, folder: string): void {
   if (!(tf instanceof TFolder)) { notify("Couldn't find that folder."); return; }
   const leaf = app.workspace.getLeavesOfType("file-explorer")[0];
   if (!leaf) { notify("File explorer isn't available."); return; }
-  app.workspace.revealLeaf(leaf);
-  (leaf.view as any)?.revealInFolder?.(tf);
+  void app.workspace.revealLeaf(leaf);
+  (leaf.view as { revealInFolder?: (f: unknown) => void } | undefined)?.revealInFolder?.(tf);
 }
 
 export function renameFolderFlow(plugin: StashpadPlugin, folder: string): void {

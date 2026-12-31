@@ -1,4 +1,5 @@
 import { App, Component, ItemView, TFile, WorkspaceLeaf, setIcon } from "obsidian";
+import { type Fm } from "./obsidian-internals";
 import { notify } from "./notify";
 import type StashpadPlugin from "./main";
 import { renderCountBadge } from "./panels-view";
@@ -16,7 +17,9 @@ import {
   STASHPAD_VIEW_TYPE,
   fmHasTag,
   type StashpadId,
+  type TreeNode,
 } from "./types";
+import type { TreeIndex } from "./tree-index";
 
 /** A valid #RGB / #RRGGBB color. Read-path guard so untrusted frontmatter
  *  (shared/imported notes) can't slip a `url(...)` or other CSS value into an
@@ -27,14 +30,27 @@ function isHexColor(s: string): boolean {
 
 type DetailSelection = { folder: string; id: StashpadId; file: TFile };
 
+/** The parts of a Stashpad view the panel uses (some are private there). */
+type DetailHostView = {
+  getViewType?: () => string;
+  tree: TreeIndex;
+  noteFolder: string;
+  focusId: StashpadId;
+  createNoteUnder?: (body: string, parent: StashpadId | null) => Promise<StashpadId | null>;
+  reorderToTarget?: (ids: StashpadId[], target: StashpadId, place: "before" | "after") => Promise<unknown>;
+  openNoteMenu?: (e: MouseEvent, node: TreeNode) => void;
+  toggleCompletedForNode?: (node: TreeNode) => Promise<void>;
+  navigateTo?: (id: StashpadId) => void;
+};
+
 /** 0.612.0: where a detail panel gets its note from. The right-sidebar panel
  *  follows whichever Stashpad tab was used last; the split pane inside a
  *  Stashpad view follows only that view. */
 export interface DetailSource {
   /** The Stashpad view whose tree the panel reads and whose actions it calls. */
-  view(): any | null;
+  view(): unknown;
   /** That view, but only while its tab is still open (the focus fallback). */
-  liveView(): any | null;
+  liveView(): unknown;
   /** The cursored (else first selected) note of the view. */
   selection(): DetailSelection | null;
   /** True inside a Stashpad view: the panel ignores other tabs and keeps no
@@ -285,11 +301,11 @@ export class DetailPanel extends Component implements TextWindow {
    *  no lock or the locked note has vanished. */
   private resolveDisplayed(): { folder: string; id: StashpadId; file: TFile } | null {
     if (this.displayedId) {
-      const view = this.source.view();
+      const view = this.source.view() as DetailHostView | null;
       if (view?.getViewType?.() === STASHPAD_VIEW_TYPE && view.tree?.get) {
         const node = view.tree.get(this.displayedId);
         if (node?.file) {
-          return { folder: view.noteFolder as string, id: this.displayedId, file: node.file as TFile };
+          return { folder: view.noteFolder, id: this.displayedId, file: node.file };
         }
       }
       // Locked note is gone (deleted / folder switched) — unlock.
@@ -303,10 +319,10 @@ export class DetailPanel extends Component implements TextWindow {
     // immediately takes over. Home (ROOT, no file) falls through to empty.
     // Only a leaf that is STILL OPEN — a closed tab keeps its view object alive
     // with its last focus intact, which is exactly the stale panel this fixes.
-    const view = this.source.liveView();
+    const view = this.source.liveView() as DetailHostView | null;
     if (view?.getViewType?.() === STASHPAD_VIEW_TYPE && view.tree?.get && view.focusId) {
       const node = view.tree.get(view.focusId);
-      if (node?.file) return { folder: view.noteFolder as string, id: view.focusId as StashpadId, file: node.file as TFile };
+      if (node?.file) return { folder: view.noteFolder, id: view.focusId, file: node.file };
     }
     // An embedded panel's tab IS the source, so there is nothing to retain.
     if (this.source.embedded) return null;
@@ -384,7 +400,7 @@ export class DetailPanel extends Component implements TextWindow {
         text: "Last viewed — the Stashpad tab this came from is closed. Open a Stashpad list to resume live updates.",
       });
     }
-    const fm = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {}) as any;
+    const fm = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {});
 
     // 0.74.7: scrollable content area. Header / body / footer /
     // children live here and scroll; the composer is a pinned sibling
@@ -559,7 +575,7 @@ export class DetailPanel extends Component implements TextWindow {
   private async submitComposer(sel: { folder: string; id: StashpadId; file: TFile }): Promise<void> {
     const text = (this.composerInputEl?.value ?? "").trim();
     if (!text || this.submitting) return;
-    const view = this.source.view();
+    const view = this.source.view() as DetailHostView | null;
     if (!view || view.getViewType?.() !== STASHPAD_VIEW_TYPE || typeof view.createNoteUnder !== "function") {
       notify("Open a Stashpad view to add notes.");
       return;
@@ -608,9 +624,9 @@ export class DetailPanel extends Component implements TextWindow {
    *  renderPinnedSubtree. Click a label to navigate the active
    *  Stashpad view to that child. */
   private renderChildren(parent: HTMLElement, folder: string, noteId: StashpadId): void {
-    const view = this.source.view();
+    const view = this.source.view() as DetailHostView | null;
     if (!view || view.getViewType?.() !== STASHPAD_VIEW_TYPE) return;
-    const tree = (view).tree;
+    const tree = view.tree;
     if (!tree?.getChildren) return;
     const children = tree.getChildren(noteId) as Array<{ id: string; file: TFile | null }>;
     if (!children || children.length === 0) return;
@@ -630,8 +646,8 @@ export class DetailPanel extends Component implements TextWindow {
    *  Pinned panel convention. */
   private renderDetailChildRow(
     parent: HTMLElement,
-    view: any,
-    tree: any,
+    view: DetailHostView,
+    tree: TreeIndex,
     folder: string,
     node: { id: string; file: TFile | null },
     depth: number,
@@ -641,7 +657,7 @@ export class DetailPanel extends Component implements TextWindow {
     // Cycle guard: a corrupted tree whose parent chain loops would otherwise
     // recurse forever and blow the stack when the row is expanded. (0.140.6)
     if (seen.has(node.id)) return;
-    const fm = (this.app.metadataCache.getFileCache(node.file)?.frontmatter ?? {}) as any;
+    const fm = (this.app.metadataCache.getFileCache(node.file)?.frontmatter ?? {});
     const color = typeof fm.color === "string" && isHexColor(fm.color) ? fm.color : null;
     const completed = fm.completed === true;
     const grandchildren = tree.getChildren(node.id) as Array<{ id: string; file: TFile | null }>;
@@ -754,7 +770,7 @@ export class DetailPanel extends Component implements TextWindow {
 
   /** Author / contributors / last-edit / path footer. Each piece is
    *  optional — we skip the line if there's nothing to show. */
-  private renderFooterMeta(parent: HTMLElement, file: TFile, fm: any, sel: { folder: string; id: StashpadId }): void {
+  private renderFooterMeta(parent: HTMLElement, file: TFile, fm: Fm, sel: { folder: string; id: StashpadId }): void {
     const meta = parent.createDiv({ cls: "stashpad-detail-footer-meta" });
     const lines: Array<{ label: string; value: string }> = [];
     if (typeof fm.author === "string" && fm.author) lines.push({ label: "Author", value: this.stripWikiLink(fm.author) });
@@ -869,7 +885,7 @@ export class StashpadDetailView extends ItemView {
 export async function openStashpadDetailView(app: App): Promise<void> {
   const existing = app.workspace.getLeavesOfType(STASHPAD_DETAIL_VIEW_TYPE);
   if (existing.length > 0) {
-    app.workspace.revealLeaf(existing[0]);
+    void app.workspace.revealLeaf(existing[0]);
     return;
   }
   const leaf = app.workspace.getRightLeaf(false);
@@ -878,5 +894,5 @@ export async function openStashpadDetailView(app: App): Promise<void> {
     return;
   }
   await leaf.setViewState({ type: STASHPAD_DETAIL_VIEW_TYPE, active: true });
-  app.workspace.revealLeaf(leaf);
+  void app.workspace.revealLeaf(leaf);
 }

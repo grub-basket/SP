@@ -54,7 +54,7 @@ async function lockedIn(plugin: StashpadPlugin, at: string): Promise<LockedHere[
   for (const f of plugin.app.vault.getFiles()) {
     if (f.extension !== "stashenc" || byBlob.has(f.path) || clean(f.parent?.path ?? "") !== at) continue;
     const m = await readLockedMeta(plugin.app, f.path);
-    if (m) byBlob.set(f.path, { blob: f.path, parentId: readId(m.parentId) as StashpadId | null, title: m.title ?? "", prevSibling: readId(m.prevSibling) as StashpadId | null, rootId: readId(m.rootId) as StashpadId | null });
+    if (m) byBlob.set(f.path, { blob: f.path, parentId: readId(m.parentId), title: m.title ?? "", prevSibling: readId(m.prevSibling), rootId: readId(m.rootId) });
   }
   return [...byBlob.values()];
 }
@@ -90,7 +90,7 @@ export async function joinUnder(plugin: StashpadPlugin, blob: string): Promise<v
   const m = await readLockedMeta(plugin.app, blob), parent = readId(m?.parentId), dir = blob.replace(/\/?[^/]*$/, "");
   if (!m || !parent || parent === ROOT_ID) return;
   const above = (await plugin.historySweep.lockedFiles.all()).filter((l) => l.dir === dir && l.blob !== blob && !l.deleted && l.ids.includes(parent));
-  if (above.length !== 1 || (await plugin.idsInFolder(dir)).has(parent as StashpadId)) return;
+  if (above.length !== 1 || (await plugin.idsInFolder(dir)).has(parent)) return;
   const a = await readLockedMeta(plugin.app, above[0].blob), mark = markOf(m);
   if (!a || a.under?.includes(mark)) return;
   await plugin.app.vault.adapter.write(sidecarPath(above[0].blob), JSON.stringify({ ...a, under: [...(a.under ?? []), mark] }));
@@ -119,7 +119,7 @@ export async function parentFollows(plugin: StashpadPlugin, blob: string, rename
   catch (e) { console.warn("[Stashpad] a locked note couldn't follow the note above it", e); return; }
   const all = plugin.settings.lockedSubtrees ?? [];
   if (!all.some((r) => r.blob === blob)) return;
-  plugin.settings.lockedSubtrees = all.map((r) => (r.blob === blob ? { ...r, parentId: parentId as StashpadId, prevSibling: prevSibling as StashpadId | null } : r));
+  plugin.settings.lockedSubtrees = all.map((r) => (r.blob === blob ? { ...r, parentId: parentId, prevSibling: prevSibling } : r));
   await plugin.saveSettings();
 }
 
@@ -271,7 +271,7 @@ export async function anyLocked(plugin: StashpadPlugin, folder: string, ids: Ite
   const want = new Set(ids);
   let n = 0;
   for (const e of want.size ? await lockedIn(plugin, clean(folder)) : []) {
-    const holds = (e.rootId && want.has(e.rootId)) || (await readLockedMeta(plugin.app, e.blob))?.ids?.some((id) => want.has(id as StashpadId));
+    const holds = (e.rootId && want.has(e.rootId)) || (await readLockedMeta(plugin.app, e.blob))?.ids?.some((id) => want.has(id));
     if (holds && await plugin.app.vault.adapter.exists(e.blob)) n++;
   }
   return n;

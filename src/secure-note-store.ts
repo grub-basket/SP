@@ -167,7 +167,7 @@ function rememberCutAt(path: string, saveId: string): void {
   brokenOffAt.delete(path);
   brokenOffAt.set(path, saveId);
   while (brokenOffAt.size > 200) {
-    const first = brokenOffAt.keys().next().value;
+    const first = brokenOffAt.keys().next().value as string | undefined;
     if (first === undefined) break;
     brokenOffAt.delete(first);
   }
@@ -182,7 +182,7 @@ function rememberBrokenOff(saveId: string, path?: string, before?: string | null
   brokenOffSaves.delete(saveId);
   brokenOffSaves.add(saveId);
   while (brokenOffSaves.size > 200) {
-    const first = brokenOffSaves.values().next().value;
+    const first = brokenOffSaves.values().next().value as string | undefined;
     if (first === undefined) break;
     brokenOffSaves.delete(first);
   }

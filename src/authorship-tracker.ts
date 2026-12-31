@@ -1,4 +1,5 @@
 import { readId } from "./id-service";
+import { type Fm } from "./obsidian-internals";
 import { putKey, undoListEdit, undoValueEdit } from "./edit-undo";
 import { onlyLinksDiffer } from "./edit-origin";
 import { App, TFile, TFolder } from "obsidian";
@@ -215,7 +216,7 @@ export class AuthorshipTracker {
     // writing it, so without this the stamp would look the note up by its new
     // name and find no history.
     for (const map of [this.knownBodies, this.knownMods, this.seenBodies, this.editedOn, this.recentSelfWrites, this.lastExternalModify, stampedBodies, stampedHere, ourModified] as Map<string, unknown>[]) {
-      if (map.has(oldPath)) { map.set(newPath, map.get(oldPath)!); map.delete(oldPath); }
+      if (map.has(oldPath)) { map.set(newPath, map.get(oldPath)); map.delete(oldPath); }
     }
   }
 
@@ -323,7 +324,7 @@ export class AuthorshipTracker {
     // never changed too, and people credited since were dropped. Keyed by the
     // file object, which follows a rename.
     type Credit = { author: unknown; contributors: unknown };
-    const credit = (m: any): Credit => ({ author: m.author, contributors: Array.isArray(m.contributors) ? [...m.contributors] : m.contributors });
+    const credit = (m: Fm): Credit => ({ author: m.author, contributors: Array.isArray(m.contributors) ? [...m.contributors as unknown[]] : m.contributors });
     const done = new Map<TFile, { before: Credit; after: Credit }>();
     const here = (f: TFile): boolean => this.host.app.vault.getAbstractFileByPath(f.path) === f;
     let changed = 0;
@@ -335,7 +336,7 @@ export class AuthorshipTracker {
         await writeOwnProps(this.host.app, f, (m) => {
           const before = credit(m);
           const contribs: string[] = Array.isArray(m.contributors)
-            ? m.contributors.filter((c: any) => typeof c === "string") : [];
+            ? m.contributors.filter((c: unknown): c is string => typeof c === "string") : [];
           if (opts.asAuthor) {
             const cur = typeof m.author === "string" ? m.author : "";
             if (cur.includes(idTag)) return;                 // already this bot
@@ -395,7 +396,7 @@ export class AuthorshipTracker {
       const dir = f.parent?.path?.replace(/\/+$/, "") ?? "";
       if (dir !== folder && !dir.startsWith(folder + "/")) return false;
       if (f.path.includes("/_authors/")) return false;
-      const fm = this.host.app.metadataCache.getFileCache(f)?.frontmatter as any;
+      const fm = this.host.app.metadataCache.getFileCache(f)?.frontmatter;
       return !!readId(fm?.id);
     });
   }
@@ -404,7 +405,7 @@ export class AuthorshipTracker {
    *  a bulk claim/unclaim doesn't choke the filesystem. Marks each as a
    *  self-write so the multiplayer external-modify detector doesn't park
    *  the change. */
-  private async pacedFrontmatter(files: readonly TFile[], mutate: (m: any, file: TFile) => void): Promise<void> {
+  private async pacedFrontmatter(files: readonly TFile[], mutate: (m: Fm, file: TFile) => void): Promise<void> {
     const BATCH = 25, DELAY = 30;
     for (let i = 0; i < files.length; i++) {
       const f = files[i]; // the file object follows a rename
@@ -441,13 +442,13 @@ export class AuthorshipTracker {
     const toAuthor: TFile[] = [];
     const toContributor: TFile[] = [];
     for (const f of files) {
-      const fm = this.host.app.metadataCache.getFileCache(f)?.frontmatter as any;
+      const fm = this.host.app.metadataCache.getFileCache(f)?.frontmatter;
       const a = typeof fm?.author === "string" ? fm.author : "";
       if (!a.trim()) { toAuthor.push(f); continue; }
       if (a.includes(idTag)) continue;                       // already ours
       if (!opts.contributorMode) continue;                   // skip authored
       const contributors: string[] = Array.isArray(fm?.contributors)
-        ? fm.contributors.filter((c: any) => typeof c === "string") : [];
+        ? fm.contributors.filter((c: unknown): c is string => typeof c === "string") : [];
       if (!contributors.some((c) => c.includes(idTag))) toContributor.push(f);
     }
 
@@ -468,7 +469,7 @@ export class AuthorshipTracker {
     const folder = this.host.noteFolder;
     const authorLink = author.link;
     type Credit = { author: unknown; contributors: unknown };
-    const credit = (m: any): Credit => ({ author: m.author, contributors: Array.isArray(m.contributors) ? [...m.contributors] : m.contributors });
+    const credit = (m: Fm): Credit => ({ author: m.author, contributors: Array.isArray(m.contributors) ? [...m.contributors as unknown[]] : m.contributors });
     const isMe = (c: unknown): boolean => parseAuthorRef(c)?.id === author.id;
     const namesOf = (v: unknown): unknown[] => (Array.isArray(v) ? v : v == null || v === "" ? [] : [v]);
     const done = new Map<TFile, { before: Credit; after: Credit; modified: unknown }>();
@@ -476,7 +477,7 @@ export class AuthorshipTracker {
     // Forward apply, reused by redo.
     const applyClaim = async () => {
       done.clear();
-      const claim = (as: "author" | "contributor") => (m: any, f: TFile): void => {
+      const claim = (as: "author" | "contributor") => (m: Fm, f: TFile): void => {
         const before = credit(m);
         if (as === "author") {
           if (!(typeof m.author === "string" && m.author.trim())) m.author = authorLink;
@@ -654,7 +655,7 @@ export class AuthorshipTracker {
     if (known !== undefined && !onlyLinksDiffer(known, body)) { this.seenBodies.set(file.path, body); this.scheduleContribution(file); return; }
     this.seenBodies.delete(file.path);
     this.knownBodies.set(file.path, body);
-    const mod = this.host.app.metadataCache.getFileCache(file)?.frontmatter?.modified;
+    const mod = this.host.app.metadataCache.getFileCache(file)?.frontmatter?.modified as unknown;
     this.knownMods.set(file.path, typeof mod === "string" ? mod : "");
   }
 
@@ -719,14 +720,14 @@ export class AuthorshipTracker {
    *  guard the contribution stamp against racing in-flight typing. */
   private isFileActivelyEdited(file: TFile): boolean {
     try {
-      const active: any = this.host.app.workspace.activeLeaf;
+      const active = this.host.app.workspace.activeLeaf as { view?: { getViewType?: () => string; file?: { path?: string }; containerEl?: HTMLElement } } | null;
       if (!active) return false;
       const view = active.view;
       if (!view || view.getViewType?.() !== "markdown") return false;
       if (view.file?.path !== file.path) return false;
       // Editor focus check — if Obsidian's editor element contains the
       // focused element, the user is actively typing.
-      const root = (view.containerEl ?? null) as HTMLElement | null;
+      const root = view.containerEl ?? null;
       return !!root && root.contains(root.ownerDocument.activeElement); // a pop-out has its own document (0.671.0)
     } catch {
       return false;
@@ -757,7 +758,7 @@ export class AuthorshipTracker {
     const prev = this.knownBodies.get(file.path);
     this.knownBodies.set(file.path, body);
     // 0.597.2: the `modified` this device last saw on the note (see below).
-    const fmMod = this.host.app.metadataCache.getFileCache(file)?.frontmatter?.modified;
+    const fmMod = this.host.app.metadataCache.getFileCache(file)?.frontmatter?.modified as unknown;
     const curMod = typeof fmMod === "string" ? fmMod : "";
     const prevMod = this.knownMods.get(file.path);
     this.knownMods.set(file.path, curMod);

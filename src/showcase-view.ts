@@ -78,7 +78,7 @@ type TreeLike = Pick<StashpadView["tree"], "get" | "getChildren" | "pathTo">;
 /** A Showcase comment rather than a page: written by the Showcase (`feedback`)
  *  or aimed at a file / spot. */
 function isFeedbackNote(app: App, n: TreeNode): boolean {
-  const fm = n.file ? app.metadataCache.getFileCache(n.file)?.frontmatter as Record<string, unknown> | undefined : undefined;
+  const fm = n.file ? app.metadataCache.getFileCache(n.file)?.frontmatter : undefined;
   return !!fm && (fm.feedback === true || fm.feedbackOn != null || fm.feedbackPin != null);
 }
 
@@ -510,7 +510,7 @@ export class StashpadShowcaseView extends ItemView {
   async setState(state: ShowcaseState, result: ViewStateResult): Promise<void> {
     if (state) {
       const nextFolder = "folder" in state ? (state.folder ?? null) : this.folder;
-      const nextFocus = (state.focusId as StashpadId | null | undefined) ?? this.focusId;
+      const nextFocus = (state.focusId) ?? this.focusId;
       const first = this.folder === null; // the tab's first state (open / restore)
       const moved = nextFolder !== this.folder || nextFocus !== this.focusId;
       if (moved) {
@@ -885,7 +885,7 @@ export class StashpadShowcaseView extends ItemView {
         // parsed it, and its "changed" event arrives with the same mtime — keyed
         // on mtime alone, the comment stayed "Unknown" / unresolvable.
         const fm = this.fmOf(n.file);
-        const meta = fm ? [fm.completed === true, fm.task === true, "completed" in fm, String(fm.author ?? ""), String(fm.feedbackOn ?? ""), String(fm.feedbackPin ?? ""), String(fm.feedbackShape ?? ""), String(fm.created ?? "")].join("|") : "?";
+        const meta = fm ? [fm.completed === true, fm.task === true, "completed" in fm, String((fm as { author?: string }).author ?? ""), String((fm as { feedbackOn?: string }).feedbackOn ?? ""), String((fm as { feedbackPin?: string }).feedbackPin ?? ""), String((fm as { feedbackShape?: string }).feedbackShape ?? ""), String((fm as { created?: string }).created ?? "")].join("|") : "?";
         const who = parseAuthorRef(fm?.author);
         const rec = who ? this.plugin.authorRegistry.get(who.id) : null;
         parts.push(`${depth}:${n.id}:${n.file?.stat.mtime ?? 0}:${this.veiled(n) ? 1 : 0}:${meta}:${rec?.name ?? ""}:${rec?.role ?? ""}`);
@@ -928,7 +928,7 @@ export class StashpadShowcaseView extends ItemView {
   }
 
   private fmOf(file: TFile | null): Record<string, unknown> | undefined {
-    return file ? (this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined) : undefined;
+    return file ? (this.app.metadataCache.getFileCache(file)?.frontmatter) : undefined;
   }
 
   private isResolved(n: TreeNode): boolean { return this.fmOf(n.file)?.completed === true; }
@@ -2800,7 +2800,7 @@ export class StashpadShowcaseView extends ItemView {
     for (const [key, host] of c.pinHosts) {
       // Same focus-keeping rule as the reaction bars: skip if nothing changed.
       const d0 = this.drafts.get(s.node.id);
-      const sig = comments.map((n) => { const fm = this.fmOf(n.file); return `${n.id}:${String(fm?.feedbackPin ?? "")}:${String(fm?.feedbackShape ?? "")}:${String(fm?.feedbackOn ?? "")}:${fm?.completed === true}:${this.veiled(n)}`; }).join(",")
+      const sig = comments.map((n) => { const fm = this.fmOf(n.file); return `${n.id}:${String((fm as { feedbackPin?: string } | undefined)?.feedbackPin ?? "")}:${String((fm as { feedbackShape?: string } | undefined)?.feedbackShape ?? "")}:${String((fm as { feedbackOn?: string } | undefined)?.feedbackOn ?? "")}:${fm?.completed === true}:${this.veiled(n)}`; }).join(",")
         + `|${this.hideResolved}|${this.veiled(s.node)}|${d0?.target ?? ""}|${d0?.pin ?? ""}`;
       if (host.dataset.sig === sig) continue;
       host.dataset.sig = sig;
@@ -3041,7 +3041,7 @@ export class StashpadShowcaseView extends ItemView {
     if (!el) return false;
     // An arrow's SVG covers the whole picture: aim at the line itself.
     (el.querySelector(".sp-arrow-line") ?? el).scrollIntoView({ behavior: "smooth", block: "center" });
-    el.removeClass("is-flash"); void (el as HTMLElement).getBoundingClientRect(); el.addClass("is-flash");
+    el.removeClass("is-flash"); void (el).getBoundingClientRect(); el.addClass("is-flash");
     window.setTimeout(() => el.removeClass("is-flash"), 2400);
     return true;
   }
@@ -3125,7 +3125,7 @@ export function installAttachmentRenameSync(plugin: StashpadPlugin): void {
     if (!moves.size) return;
     const finalPath = (p: string): string => moves.get(p) ?? p;
     for (const f of app.vault.getMarkdownFiles()) {
-      const fm = app.metadataCache.getFileCache(f)?.frontmatter as Record<string, unknown> | undefined;
+      const fm = app.metadataCache.getFileCache(f)?.frontmatter;
       if (!fm) continue;
       const list = Array.isArray(fm.attachmentReactions) ? (fm.attachmentReactions as unknown[]) : null;
       const hitReactions = !!list?.some((e) => typeof e === "string" && moves.has(entryPath(e)));
@@ -3224,7 +3224,7 @@ export function spotCommentsHook(plugin: StashpadPlugin, folder: string | null, 
     const m = new Map<string, ReturnType<SpotComments["list"]>>();
     for (const n of tree.allNodes()) {
       if (!n.file) continue;
-      const fm = app.metadataCache.getFileCache(n.file)?.frontmatter as Record<string, unknown> | undefined;
+      const fm = app.metadataCache.getFileCache(n.file)?.frontmatter;
       if (!fm?.feedbackOn) continue;
       const target = resolveFeedbackTarget(app, fm, n.file.path);
       if (!target) continue;
@@ -3247,7 +3247,7 @@ export function spotCommentsHook(plugin: StashpadPlugin, folder: string | null, 
 /** The chip a feedback note shows in the normal list: "on <file>" — click opens
  *  the file in the preview modal (the photo the comment is about). */
 export function renderFeedbackTargetChip(app: ItemView["app"], host: HTMLElement, file: TFile, showInShowcase?: () => void): void {
-  const fm = app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+  const fm = app.metadataCache.getFileCache(file)?.frontmatter;
   const target = resolveFeedbackTarget(app, fm, file.path);
   if (!target) return;
   const pin = parseFeedbackPin(fm?.feedbackPin);

@@ -53,7 +53,7 @@ export function toConceptMarkdown(raw: string, file: Pick<TFile, "basename">): s
   const has = (key: string): boolean => fmBlock !== undefined && new RegExp(`^(["']?)${key}\\1[ \\t]*:`, "m").test(fmBlock);
   const lines: string[] = [];
   if (!has("type")) lines.push(`type: ${yamlScalar(typeof fm.okfType === "string" && fm.okfType ? fm.okfType : "concept")}`);
-  if (!has("title")) lines.push(`title: ${yamlScalar(typeof fm.okfTitle === "string" && fm.okfTitle ? fm.okfTitle : okfTitleFromFile(file as TFile))}`);
+  if (!has("title")) lines.push(`title: ${yamlScalar(typeof fm.okfTitle === "string" && fm.okfTitle ? fm.okfTitle : okfTitleFromFile(file as Parameters<typeof okfTitleFromFile>[0]))}`);
   if (!has("description") && typeof fm.okfDescription === "string" && fm.okfDescription) lines.push(`description: ${yamlScalar(fm.okfDescription)}`);
   const tags = fm.okfTags;
   if (!has("tags") && Array.isArray(tags) && tags.length) { lines.push("tags:"); for (const t of tags) lines.push(`  - ${yamlScalar(t)}`); }
@@ -83,7 +83,7 @@ export async function buildOkfBundleFiles(
   // file of that name written over it.
   const notAttached: [path: string, ref: string, note: string][] = [];
   const noteNames = bundleNamer();
-  for (const own of ["index.md", "_okf.md"]) noteNames({ path: `\0${own}`, name: own } as TFile);
+  for (const own of ["index.md", "_okf.md"]) noteNames({ path: `\0${own}`, name: own } as Parameters<typeof noteNames>[0]);
   const noteName = (f: TFile): string => noteNames(f);
   // `[^[\]]` rather than `[^\]]` — bounds each attempt at the next bracket so a run of
   // unterminated `![[` can't be rescanned quadratically (the F1 fix, applied here too).

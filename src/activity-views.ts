@@ -83,7 +83,7 @@ export async function openStashpadLogView(plugin: StashpadPlugin): Promise<void>
   const reused = existing[0];
   const leaf = reused ?? workspace.getLeaf("tab");
   await leaf.setViewState({ type: STASHPAD_LOG_VIEW_TYPE, active: true });
-  workspace.revealLeaf(leaf);
+  void workspace.revealLeaf(leaf);
   // 0.486.0: only a NEWLY spawned tab owes a return — revealing a tab that was
   // already open did not displace the user from anywhere.
   if (!reused) returnToOriginOnClose(workspace, leaf, prev, (ref) => plugin.registerEvent(ref));
@@ -97,6 +97,6 @@ export async function openStashpadNotificationsView(plugin: StashpadPlugin): Pro
   const reused = existing[0];
   const leaf = reused ?? workspace.getLeaf("tab");
   await leaf.setViewState({ type: STASHPAD_NOTIFICATIONS_VIEW_TYPE, active: true });
-  workspace.revealLeaf(leaf);
+  void workspace.revealLeaf(leaf);
   if (!reused) returnToOriginOnClose(workspace, leaf, prev, (ref) => plugin.registerEvent(ref));
 }

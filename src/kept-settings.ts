@@ -46,7 +46,7 @@ export function takeWords(s: Partial<WordySettings>, folder: string, keys: reado
       if (mine.length) { kept[key] = Object.fromEntries(mine); rest[key] = Object.fromEntries(all.filter(([k, e]) => !about(key, k, e, folder))); }
     }
   }
-  return Object.keys(rest).length ? { kept: kept as Kept, rest: rest as Partial<WordySettings> } : null;
+  return Object.keys(rest).length ? { kept: kept as Kept, rest: rest } : null;
 }
 
 const idOf = (key: WordyKey, e: unknown): string => {
@@ -55,7 +55,7 @@ const idOf = (key: WordyKey, e: unknown): string => {
 };
 /** `first` and `second` together; `first` wins where both have an entry. */
 function join(key: WordyKey, first: unknown, second: unknown): unknown {
-  if (!Array.isArray(first) && !Array.isArray(second)) return { ...((second ?? {}) as object), ...((first ?? {}) as object) };
+  if (!Array.isArray(first) && !Array.isArray(second)) return { ...((second ?? {})), ...((first ?? {})) };
   const a = (first ?? []) as unknown[], have = new Set(a.map((e) => idOf(key, e)));
   return [...a, ...((second ?? []) as unknown[]).filter((e) => !have.has(idOf(key, e)))];
 }
@@ -93,7 +93,7 @@ export function putBack(s: Partial<WordySettings>, kept: Kept, to: string, excep
     if (!k[key]) continue;
     if (except.includes(key)) left[key] = k[key]; else set[key] = join(key, s[key], k[key]);
   }
-  return { set: set as Partial<WordySettings>, left: Object.keys(left).length > 1 ? left as Kept : null };
+  return { set: set, left: Object.keys(left).length > 1 ? left as Kept : null };
 }
 
 /** Whether `folder`, which has the key, can be the one `kept` is about. `there`:

@@ -116,7 +116,7 @@ export async function spawnNextOccurrence(
       fm.created = new Date(madeAt).toISOString();
       // 0.653.36 (review (o) r11 M1): the copy's month-end day (a "31st" task
       // clamped by a short month), from the source's due and day.
-      const was = fm.due != null ? parseDueString(String(fm.due)) : NaN;
+      const was = fm.due != null ? parseDueString(String((fm as { due?: string }).due)) : NaN;
       const { anchorDay } = recurrenceFor(fm.repeat as string | undefined, fm, Number.isFinite(was) ? was : null);
       stampRepeatDay(fm, anchorDay, parseDueString(nextDueIso));
       fm.due = nextDueIso;
@@ -176,8 +176,8 @@ async function claimOccurrenceMissed(app: App, file: TFile, whenMs: number, due:
   let claimed = false;
   await writeOwnProps(app, file, (fm: Record<string, unknown>) => {
     if (fm.completed === true) return; // already closed out — don't spawn again
-    if (String(fm.due ?? "") !== String(due ?? "")) return; // 0.665.1: snoozed a moment ago
-    if (!fm.repeat || parseRepeatMode(fm.repeatMode as string | undefined) !== "interval" || fm[REOPENED_KEY] != null) return; // 0.665.4: or its repeat changed
+    if (String((fm as { due?: string }).due ?? "") !== String(due ?? "")) return; // 0.665.1: snoozed a moment ago
+    if (!fm.repeat || parseRepeatMode(fm.repeatMode) !== "interval" || fm[REOPENED_KEY] != null) return; // 0.665.4: or its repeat changed
     claimed = true;
     fm.completed = true;
     fm.missed = true;
@@ -209,7 +209,7 @@ export const retractedCreated = new Map<string, number>();
  *  snapshotId): 0 = the one that moved the due on. By due and not by id alone:
  *  older copies have an id of their own. */
 async function snapshotsOf(app: App, src: TFile, srcId: string, due: string): Promise<Array<{ o: Occ; tick: number }>> {
-  const all = (await occurrencesFrom(app, src, srcId, ARCHIVED_FROM_KEY)).filter((o) => String(o.fm.due ?? "") === due);
+  const all = (await occurrencesFrom(app, src, srcId, ARCHIVED_FROM_KEY)).filter((o) => String((o.fm.due ?? "") as string) === due);
   const again = all.length ? againIds(srcId, due) : null;
   return all.map((o) => ({ o, tick: again?.get(readId(o.fm.id) ?? "") ?? 0 }));
 }
@@ -351,7 +351,7 @@ async function carryToNew(app: App, src: TFile, next: TFile): Promise<void> {
   const srcId = readId(from?.fm.id), toId = readId(to?.fm.id), rule = from?.fm[REPEAT_CHILDREN_KEY];
   if (!rule || !srcId || !toId || from?.fm[REOPENED_KEY] === true) return;
   const due = (v: unknown): string | null => (v != null ? String(v) : null);
-  await carryChildren(app, src, srcId, { rule: String(rule), dueBefore: due(from!.fm.due), dueNext: due(to!.fm.due), to: toId });
+  await carryChildren(app, src, srcId, { rule: String(rule), dueBefore: due(from.fm.due), dueNext: due(to!.fm.due), to: toId });
 }
 
 export async function ownId(app: App, f: TFile): Promise<string | null> {
@@ -380,7 +380,7 @@ async function occurrencesFrom(app: App, src: TFile, srcId: string, key: string)
   const out: Occ[] = [];
   for (const f of dirs.flatMap((d) => (d instanceof TFolder ? d.children : []))) {
     if (!(f instanceof TFile) || f.extension !== "md" || f.path === src.path) continue;
-    const cached = app.metadataCache.getFileCache(f)?.frontmatter as Record<string, unknown> | undefined;
+    const cached = app.metadataCache.getFileCache(f)?.frontmatter;
     if (cached && readId(cached[key]) !== srcId) continue;
     const n = await readNote(app, f);
     if (n && readId(n.fm[key]) === srcId) out.push({ file: f, ...n });
@@ -515,11 +515,11 @@ export async function retractOccurrences(
         if (await uncarryChildren(app, src, srcId, readId(o.fm.id) ?? "") > 0) { res.kept++; continue; } // one is still under it
         await trashVaultFile(app, o.file);
         await movePins(app, o.fm, null, src);
-        res.removedDues.push(String(o.fm.due ?? ""));
+        res.removedDues.push(String((o.fm as { due?: string }).due ?? ""));
         // 0.653.25 (review (o) r8 M4): a re-spawn (undo of this un-complete)
         // re-makes the copy with its own created time, not a guessed one.
-        const c = Date.parse(String(o.fm.created ?? ""));
-        if (Number.isFinite(c)) retractedCreated.set(`${srcId}|${String(o.fm.due ?? "")}`, c);
+        const c = Date.parse(String((o.fm as { created?: string }).created ?? ""));
+        if (Number.isFinite(c)) retractedCreated.set(`${srcId}|${String((o.fm as { due?: string }).due ?? "")}`, c);
       }
       catch (e) { console.error("[Stashpad] couldn't remove the spawned occurrence", e); res.kept++; }
     }

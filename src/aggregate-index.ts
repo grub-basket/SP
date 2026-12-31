@@ -257,7 +257,7 @@ export async function collectIndexRows(
       obscured: plugin.isFileObscured(f),
       dueDay: dayStr(fm.due),
       dueShown: dueMsOf(fm.due),
-      dueMs: (() => { if (fm.due == null || fm.due === "") return null; const m = (moment as unknown as (x: unknown) => { isValid: () => boolean; valueOf: () => number })(typeof fm.due === "number" ? fm.due : String(fm.due)); return m.isValid() ? m.valueOf() : null; })(),
+      dueMs: (() => { if (fm.due == null || fm.due === "") return null; const m = (moment as unknown as (x: unknown) => { isValid: () => boolean; valueOf: () => number })(typeof fm.due === "number" ? fm.due : String((fm as { due?: string }).due)); return m.isValid() ? m.valueOf() : null; })(),
       // 0.653.17 (review (o) r4 M3): only a LIVE repeating task projects future
       // dates — a finished or missed occurrence keeps its `repeat`, and each one
       // projected its own series (~30 chips a day for a month-old daily task).
@@ -557,7 +557,7 @@ export async function renderMasterIndex(
     // 0.653.10 (review (o) H1): reopening takes back the occurrence the completion spawned.
     act("Reopen", "rotate-ccw", () => void applyToSelected(async (r) => {
       let reopened = false;
-      await writeOwnProps(app, r.file, (m) => { reopened = (m as Record<string, unknown>).completed === true; applyUncompleteFm(m as Record<string, unknown>); });
+      await writeOwnProps(app, r.file, (m) => { reopened = (m).completed === true; applyUncompleteFm(m); });
       if (reopened) await afterUncomplete(app, r.file, new Set(selectedRows().map((x) => x.file.path)));
     }, "Reopen"));
     act("Copy links", "copy", () => {

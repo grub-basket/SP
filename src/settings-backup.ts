@@ -155,6 +155,6 @@ export class SettingsBackupStore {
   }
 
   async read(path: string): Promise<Record<string, unknown> | null> {
-    try { return JSON.parse(await this.app.vault.adapter.read(path)); } catch { return null; }
+    try { return JSON.parse(await this.app.vault.adapter.read(path)) as Record<string, unknown> | null; } catch { return null; }
   }
 }

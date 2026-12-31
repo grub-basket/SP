@@ -99,6 +99,24 @@ export const ROW_ONLY_BUTTONS: readonly NoteActionDef[] = [
   { id: "quick",     label: "⭐ Star menu",                               icon: "star",              group: "Open & navigate" },
 ];
 
+/** 0.734.0: what double-clicking (desktop) or double-tapping (phone, tablet) a note
+ *  can run: the note actions, plus the preview and the star menu, `cmd:<id>` for
+ *  any Obsidian command, or DOUBLE_CLICK_NONE. Make child is left out: it only
+ *  exists in the flattened views. */
+export const DOUBLE_CLICK_NONE = "none";
+export const DOUBLE_CLICK_DEFAULT = "focus";
+export const DOUBLE_CLICK_ACTIONS: readonly NoteActionDef[] = [
+  ...NOTE_ACTION_CATALOG, ...ROW_ONLY_BUTTONS.filter((a) => a.id !== "makeChild"),
+];
+/** The action for this kind of device. A missing or unknown value (bad data, or an
+ *  action only a newer version has) counts as the default. */
+export function doubleClickActionFor(s: { doubleClickAction?: unknown; doubleTapAction?: unknown }, mobile: boolean): string {
+  const v = mobile ? s.doubleTapAction : s.doubleClickAction;
+  if (typeof v !== "string") return DOUBLE_CLICK_DEFAULT;
+  if (v === DOUBLE_CLICK_NONE || (v.startsWith("cmd:") && v.length > 4)) return v;
+  return DOUBLE_CLICK_ACTIONS.some((a) => a.id === v) ? v : DOUBLE_CLICK_DEFAULT;
+}
+
 /** 0.579.0: the default MOBILE row buttons (`settings.itemButtonsMobile`). A phone
  *  row is narrow, so only React is on by default (Edit / Focus / Reply live in the
  *  ⋮ menu); the user can turn the others on in settings. 0.581.2: + Star menu and

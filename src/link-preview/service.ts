@@ -3,7 +3,7 @@ import { frontmatterParts } from "../frontmatter-patch";
 import { fetchLinkMeta } from "./fetch";
 import {
   PreviewCache, PREVIEW_SCHEMA_VERSION, appendPreviews, extractUrls,
-  existingPreviewKeys, renderPreviewCallout, replacePreview, type PreviewEntry,
+  existingPreviewKeys, renderPreviewCallout, replacePreview, 
 } from "./store";
 import { urlKey } from "./fetch";
 

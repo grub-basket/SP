@@ -12,7 +12,7 @@ import type StashpadPlugin from "./main";
 import { ConfirmModal, TypeToConfirmModal } from "./modals";
 import { notify } from "./notify";
 import {
-  splitOneBundle, isGroupIndex, isParkedOneFileBundle, removeGroupDir, lockedSubtreeOpensFully,
+  splitOneBundle, isGroupIndex, 
   openGroupIndex, groupSignature, findStoredTwice, groupIdOf,
   OLD_BUNDLES_DIR, SPLIT_TMP_EXT, STASHOLD_EXT, type SplitOutcome, type SplitDeviceCtx,
 } from "./locked-group";

@@ -825,7 +825,7 @@ export class ImportService {
 
     // Build the clone's frontmatter: keep the user's non-reserved keys,
     // then stamp Stashpad's structural fields.
-    const cloneFm: Record<string, any> = {};
+    const cloneFm: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(fm)) {
       if (!RESERVED_FRONTMATTER.includes(k)) cloneFm[k] = v;
     }
@@ -848,9 +848,9 @@ export class ImportService {
     // filename is just slug+id — or the note already opens with it).
     const finalBody = readId(fm.id) ? body : this.withTitleHeading(file.basename, body);
     const slug = bodyToSlug(finalBody) || file.basename;
-    const notePath = await this.uniquePath(folder, buildFilename(slug, cloneFm.id, this.datePrefix(cloneFm.created)));
+    const notePath = await this.uniquePath(folder, buildFilename(slug, cloneFm.id as string, this.datePrefix(cloneFm.created as string)));
     await this.createNoteOr(notePath, serializeNote(cloneFm, finalBody), file, was);
-    claimLanded(this.app, this.claimRegistry(folder), folder, cloneFm.id, this.app.vault.getAbstractFileByPath(notePath));
+    claimLanded(this.app, this.claimRegistry(folder), folder, cloneFm.id as string, this.app.vault.getAbstractFileByPath(notePath));
     return { kind: "md", folder, archivePath, notePath, originalName: file.name };
   }
 
@@ -866,7 +866,7 @@ export class ImportService {
 
     const title = file.basename;
     const id = this.plugin.mintNoteId();
-    const fm: Record<string, any> = {
+    const fm: Record<string, unknown> = {
       id,
       parent: ROOT_ID,
       created: new Date().toISOString(),
@@ -886,7 +886,7 @@ export class ImportService {
    *  source frontmatter's own values; else fall back to the file's
    *  filesystem ctime/mtime (usually survives a rename, far better than
    *  "now"); else, only as a last resort, now. */
-  private preservedTimes(fm: Record<string, any>, file: TFile): { created: string; modified: string | null } {
+  private preservedTimes(fm: Record<string, unknown>, file: TFile): { created: string; modified: string | null } {
     const valid = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0 && !Number.isNaN(Date.parse(v));
     const created = valid(fm.created) ? fm.created
       : (file.stat?.ctime ? new Date(file.stat.ctime).toISOString() : new Date().toISOString());
@@ -981,7 +981,7 @@ export class ImportService {
   private async createFolderNote(root: string, title: string, parentId: string, notePaths: string[], existingIds: Set<string>): Promise<string> {
     const id = this.plugin.mintNoteId();
     existingIds.add(id);
-    const fm: Record<string, any> = {
+    const fm: Record<string, unknown> = {
       id, parent: parentId, created: new Date().toISOString(), attachments: [],
     };
     const slug = bodyToSlug(title) || title;
@@ -1027,7 +1027,7 @@ export class ImportService {
     // note whose `parent` is another note dropped with it goes under that
     // note (under its new id, if it had to be re-id'd); before, every note
     // was put straight under the folder note.
-    const mdPlan = new Map<TFile, { fm: Record<string, any>; body: string; incomingId: string | null; id: string; oldParent: string | null }>();
+    const mdPlan = new Map<TFile, { fm: Record<string, unknown>; body: string; incomingId: string | null; id: string; oldParent: string | null }>();
     const idMap = new Map<string, string>();   // incoming id → id in the destination
     for (const child of archivedFolder.children) {
       if (!(child instanceof TFile) || child.extension !== "md") continue;
@@ -1088,7 +1088,7 @@ export class ImportService {
           const pl = mdPlan.get(child);
           if (!pl) continue;
           const { fm, body, incomingId, id } = pl;
-          const cloneFm: Record<string, any> = {};
+          const cloneFm: Record<string, unknown> = {};
           for (const [k, v] of Object.entries(fm)) {
             if (!RESERVED_FRONTMATTER.includes(k)) cloneFm[k] = v;
           }
@@ -1107,7 +1107,7 @@ export class ImportService {
           const own = remapMovedLinks(body, moved, there);
           const finalBody = incomingId ? own : this.withTitleHeading(child.basename, own);
           const slug = bodyToSlug(finalBody) || child.basename;
-          const notePath = await this.uniquePath(root, buildFilename(slug, cloneFm.id, this.datePrefix(cloneFm.created)));
+          const notePath = await this.uniquePath(root, buildFilename(slug, cloneFm.id as string, this.datePrefix(cloneFm.created as string)));
           await this.createNote(notePath, serializeNote(cloneFm, finalBody));
           claimLanded(this.app, this.claimRegistry(root), root, id, this.app.vault.getAbstractFileByPath(notePath));
           notePaths.push(notePath);
@@ -1119,7 +1119,7 @@ export class ImportService {
         } else {
           // Link the archived file (no _attachments copy).
           const id = this.plugin.mintNoteId();
-          const fm: Record<string, any> = {
+          const fm: Record<string, unknown> = {
             id, parent: parentId, created: new Date().toISOString(),
             attachments: [toAttachmentLink(child.path)],
           };
@@ -1699,7 +1699,7 @@ export class ImportService {
     const ids = new Set<string>();
     for (const f of this.app.vault.getMarkdownFiles()) {
       if (!inNoteTree(root, f.path)) continue;
-      const id = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
+      const id = this.app.metadataCache.getFileCache(f)?.frontmatter?.id as unknown;
       { const r = readId(id); if (r) ids.add(r); } // (n) r3 M1
     }
     return ids;
@@ -2142,7 +2142,7 @@ export class ImportService {
   /** Best default destination: the active Stashpad view's folder, else the
    *  first discovered folder, else null. */
   defaultDestination(): string | null {
-    const active = this.plugin.lastActiveStashpadLeaf?.view as any;
+    const active = this.plugin.lastActiveStashpadLeaf?.view as { noteFolder?: unknown } | undefined;
     const f = active?.noteFolder as string | undefined;
     if (f && this.plugin.discoverStashpadFolders().includes(f)) return f;
     return this.plugin.discoverStashpadFolders()[0] ?? null;

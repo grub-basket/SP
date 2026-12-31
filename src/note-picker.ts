@@ -346,7 +346,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
    *  "meeting notes", not the literal query. Returns true if it created. */
   private createFromQuery(): boolean {
     if (!this.opts.allowCreate || !this.opts.onCreate) return false;
-    const rawTitle = ((this as any).inputEl as HTMLInputElement | undefined)?.value ?? "";
+    const rawTitle = (this.inputEl as HTMLInputElement | undefined)?.value ?? "";
     if (!rawTitle.trim()) return false;
     const cleanTitle = replaceUnless(rawTitle, /(in|before|after|on):\s*(?:\[[^\]]*\]|[^]*?(?=\s+(?:in|before|after|on):|$))/gi, midWord, () => " ").replace(/\s+/g, " ").trim();
     void this.opts.onCreate(cleanTitle || rawTitle);
@@ -434,7 +434,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
   /** Run the typed query again, now that more bodies are in. */
   private rerunQuery(): void {
     if (this.closed) return;
-    const ie = (this as any).inputEl as HTMLInputElement | undefined;
+    const ie = this.inputEl as HTMLInputElement | undefined;
     if (ie && ie.value.trim()) ie.dispatchEvent(new Event("input", { bubbles: true }));
   }
 
@@ -836,7 +836,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
       if (!n.cross || n.body || !n.cross.file) continue;
       reads.push(this.app.vault.cachedRead(n.cross.file).then((md) => { n.body = this.stripFm(md); }));
     }
-    const ie = (this as any).inputEl as HTMLInputElement | undefined;
+    const ie = this.inputEl as HTMLInputElement | undefined;
     if (ie) {
       ie.dispatchEvent(new Event("input", { bubbles: true }));
     }
@@ -912,7 +912,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
    *  today's date. Highlighting only — getSuggestions parses its own query. */
   private highlightMemo: { value: string; tokens: string[] } | null = null;
   private highlightTokens(): string[] {
-    const value: string = (this as any).inputEl?.value ?? "";
+    const value: string = this.inputEl?.value ?? "";
     if (!this.highlightMemo || this.highlightMemo.value !== value) {
       this.highlightMemo = { value, tokens: parseSearchQuery(value).text };
     }
@@ -941,7 +941,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
       if (item.kind === "saved" && item.savedName) {
         const del = row.createEl("button", { cls: "stashpad-search-special-del", text: "\u2715" });
         del.setAttr("aria-label", "Delete saved search");
-        del.onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.opts.onDeleteSaved?.(item.savedName!); const ie = (this as any).inputEl as HTMLInputElement | undefined; if (ie) ie.dispatchEvent(new Event("input")); };
+        del.onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.opts.onDeleteSaved?.(item.savedName!); const ie = this.inputEl as HTMLInputElement | undefined; if (ie) ie.dispatchEvent(new Event("input")); };
       }
       return;
     }
@@ -1189,7 +1189,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
   }
 
   onOpen(): void {
-    super.onOpen();
+    void super.onOpen();
     const line = this.resultContainerEl.ownerDocument.createElement("div");
     line.className = "stashpad-search-reading";
     this.resultContainerEl.parentElement?.insertBefore(line, this.resultContainerEl);
@@ -1203,8 +1203,8 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     // opens eat all the vertical room. Mobile gets a plain
     // SuggestModal; typed filters (`in:` / `when:` etc.) still work.
     if (this.opts.showFilterChips && !Platform.isMobile) {
-      const inputEl = (this as any).inputEl as HTMLInputElement | undefined;
-      const resultsEl = (this as any).resultContainerEl as HTMLElement | undefined;
+      const inputEl = this.inputEl as HTMLInputElement | undefined;
+      const resultsEl = this.resultContainerEl as HTMLElement | undefined;
       if (!inputEl || !resultsEl) return;
       this.mountFilterChipRow(inputEl, resultsEl);
       return;
@@ -1220,7 +1220,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     // straight to the picker input WITHOUT dismissing it. (Deferred
     // focus() via setTimeout would be outside the gesture and fail.)
     if (Platform.isMobile) {
-      const inputEl = (this as any).inputEl as HTMLInputElement | undefined;
+      const inputEl = this.inputEl as HTMLInputElement | undefined;
       if (inputEl) inputEl.focus();
     }
   }
@@ -1368,7 +1368,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
         // SuggestModal would have done.)
         if (ev.key === "Enter" && !ev.isComposing) {
           ev.preventDefault();
-          (this as any).selectActiveSuggestion?.(ev);
+          (this as { selectActiveSuggestion?: (e: KeyboardEvent) => void }).selectActiveSuggestion?.(ev);
           return false;
         }
         return true; // Space etc. — let DOM continue normally
@@ -1382,7 +1382,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
       // focus is in the modal.
       chipScope.register(["Mod"], "f", (ev: KeyboardEvent) => {
         ev.preventDefault();
-        const ie = (this as any).inputEl as HTMLInputElement | undefined;
+        const ie = this.inputEl as HTMLInputElement | undefined;
         if (ie) {
           ie.focus();
           ie.select();
@@ -1394,8 +1394,8 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
       // last tabbable element in the modal exits to Obsidian's main
       // window. Shift+Tab on the first cycles back to last.)
       chipScope.register([], "Tab", (ev: KeyboardEvent) => {
-        const modalEl = (this as any).modalEl as HTMLElement | undefined;
-        const inputEl = (this as any).inputEl as HTMLInputElement | undefined;
+        const modalEl = this.modalEl as HTMLElement | undefined;
+        const inputEl = this.inputEl as HTMLInputElement | undefined;
         if (!modalEl) return true;
         const focusable = Array.from(modalEl.querySelectorAll<HTMLElement>(
           'input, button, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'
@@ -1418,8 +1418,8 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
         }
         return true; // let Tab proceed normally between modal elements
       });
-      (this.app as any).keymap?.pushScope(chipScope);
-      this.pendingCleanups.push(() => { try { (this.app as any).keymap?.popScope(chipScope); } catch { /* ignore */ } });
+      this.app.keymap?.pushScope(chipScope);
+      this.pendingCleanups.push(() => { try { this.app.keymap?.popScope(chipScope); } catch { /* ignore */ } });
   }
 
   /** Append `key: [value]` to the input and place caret inside the
@@ -1462,7 +1462,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
   /** Toggle the inline When-builder panel. When opening, it inserts
    *  itself directly after the chip row. When closing, it's removed. */
   private toggleWhenBuilder(inputEl: HTMLInputElement, chipRow: HTMLElement): void {
-    const modalEl = (this as any).modalEl as HTMLElement | undefined;
+    const modalEl = this.modalEl as HTMLElement | undefined;
     if (this.whenBuilderEl) {
       this.whenBuilderEl.remove();
       this.whenBuilderEl = null;
@@ -1697,7 +1697,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
           closed = true;
           pop.remove();
           doc.removeEventListener("mousedown", outside, true);
-          try { (this.app as any).keymap?.popScope(popScope); } catch { /* ignore */ }
+          try { this.app.keymap?.popScope(popScope); } catch { /* ignore */ }
           if (currentPopoverClose === close) currentPopoverClose = null;
         };
         currentPopoverClose = close;
@@ -1726,7 +1726,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
           currentPopoverClose = null;
           return;
         }
-        (this.app as any).keymap?.pushScope(popScope);
+        this.app.keymap?.pushScope(popScope);
         // Belt-and-suspenders: if the modal closes with this popover
         // still open, ensure the scope is popped on close.
         this.pendingCleanups.push(close);
@@ -1889,7 +1889,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
         // Seed the hidden picker with today/now when the user hasn't
         // selected anything yet so it opens at a sensible spot.
         if (!native.value) native.value = fallbackValue;
-        const anyNative = native as any;
+        const anyNative = native as { showPicker?: () => void };
         if (typeof anyNative.showPicker === "function") {
           try { anyNative.showPicker(); return; } catch { /* fall through to focus+click */ }
         }
@@ -2001,7 +2001,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     if (!this.whenBuilderEl) return;
     this.whenBuilderEl.remove();
     this.whenBuilderEl = null;
-    const modalEl = (this as any).modalEl as HTMLElement | undefined;
+    const modalEl = this.modalEl as HTMLElement | undefined;
     modalEl?.removeClass("is-when-builder-open");
   }
 
@@ -2016,13 +2016,13 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     }
     // 0.322.0: recent/saved picks FILL the box (don't close); save-search saves.
     if (value && (value.kind === "recent" || value.kind === "saved")) {
-      const ie = (this as any).inputEl as HTMLInputElement | undefined;
+      const ie = this.inputEl as HTMLInputElement | undefined;
       if (ie) { ie.value = value.query ?? ""; ie.dispatchEvent(new Event("input")); ie.focus(); }
       return;
     }
     if (value && value.kind === "save-search") {
       this.opts.onSaveSearch?.(value.query ?? "");
-      const ie = (this as any).inputEl as HTMLInputElement | undefined;
+      const ie = this.inputEl as HTMLInputElement | undefined;
       if (ie) ie.dispatchEvent(new Event("input"));
       return;
     }
@@ -2040,7 +2040,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     this.recentRecordTimer = window.setTimeout(() => {
       this.recentRecordTimer = null;
       // Read the box live at fire time — the user may have typed on since we armed.
-      const live = ((this as any).inputEl?.value ?? "").trim();
+      const live = (this.inputEl?.value ?? "").trim();
       if (live.length < 2 || live.toLowerCase() === this.lastRecordedRecent.toLowerCase()) return;
       this.lastRecordedRecent = live;
       try { this.opts.onRunQuery?.(live); } catch { /* ignore */ }
@@ -2050,7 +2050,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
   onChooseSuggestion(item: PickerItem): void {
     // 0.322.0: record the query that led to opening a result.
     if (this.opts.mode === "search" && (item.kind === "note")) {
-      const q = ((this as any).inputEl?.value ?? "").trim();
+      const q = (this.inputEl?.value ?? "").trim();
       if (q) try { this.opts.onRunQuery?.(q); } catch { /* ignore */ }
     }
     if (item.kind === "create" && this.opts.onCreate) {
@@ -2066,7 +2066,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
     if (item.kind === "folder-open" && item.id === "__folder_picker__") {
       const folders = this.opts.folderResults?.() ?? [];
       if (!folders.length) return;
-      const savedQuery = (this as any).inputEl?.value ?? "";
+      const savedQuery = this.inputEl?.value ?? "";
       let picked = false;
       const onPicked = (folder: string): void => {
         picked = true;
@@ -2079,12 +2079,12 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
           folder,
         });
       };
-      const sub = new FolderOpenPicker((this as any).app as App, folders, onPicked);
+      const sub = new FolderOpenPicker(this.app, folders, onPicked);
       const onClose = sub.onClose.bind(sub);
       const tree = this.tree;
       const titleFn = this.titleFn;
       const opts = this.opts;
-      const appRef = (this as any).app as App;
+      const appRef = this.app;
       sub.onClose = (): void => {
         onClose();
         // Obsidian's SuggestModal calls close() BEFORE onChooseSuggestion, so on a
@@ -2100,7 +2100,7 @@ export class StashpadSuggest extends SuggestModal<PickerItem> {
           // focus stays on whatever Obsidian's modal-stack restored to
           // (often the underlying app behind the modal).
           window.setTimeout(() => {
-            const ie = (restored as any).inputEl as HTMLInputElement | undefined;
+            const ie = restored.inputEl as HTMLInputElement | undefined;
             if (!ie) return;
             if (savedQuery) {
               ie.value = savedQuery;

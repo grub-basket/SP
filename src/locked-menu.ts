@@ -156,13 +156,13 @@ export function populateLockedMenu(menu: Menu, cfg: LockedMenuConfig): void {
 
   // Shared item factories -----------------------------------------------------
   const addShareSubmenu = (): void => {
-    menu.addItem((i: any) => {
+    menu.addItem((i) => {
       i.setTitle("Share & export").setIcon("share-2");
       const sub = typeof i.setSubmenu === "function" ? i.setSubmenu() : null;
       if (sub && typeof sub.addItem === "function") {
-        sub.addItem((s: any) => { s.setTitle("Copy Stashpad link").setIcon("link"); if (d.rootId) s.onClick(() => copyLink()); else s.setDisabled(true); });
-        sub.addItem((s: any) => s.setTitle("Export to .stash…").setIcon("package").onClick(() => { void plugin.exportLockedSubtree(d.blob); }));
-        if (plugin.settings.okfEnabled) sub.addItem((s: any) => s.setTitle("Export as OKF…").setIcon("book-marked").onClick(() => unlockFirst("export it as OKF")));
+        sub.addItem((s) => { s.setTitle("Copy Stashpad link").setIcon("link"); if (d.rootId) s.onClick(() => copyLink()); else s.setDisabled(true); });
+        sub.addItem((s) => s.setTitle("Export to .stash…").setIcon("package").onClick(() => { void plugin.exportLockedSubtree(d.blob); }));
+        if (plugin.settings.okfEnabled) sub.addItem((s) => s.setTitle("Export as OKF…").setIcon("book-marked").onClick(() => unlockFirst("export it as OKF")));
       } else if (d.rootId) {
         i.onClick(() => copyLink()); // degraded (no setSubmenu — never on the 1.13 floor)
       } else {
@@ -170,11 +170,11 @@ export function populateLockedMenu(menu: Menu, cfg: LockedMenuConfig): void {
       }
     });
   };
-  const addUnlock = (): void => { menu.addItem((i: any) => i.setTitle(cfg.unlockLabel).setIcon("unlock").onClick(() => void cfg.onUnlock())); };
+  const addUnlock = (): void => { menu.addItem((i) => i.setTitle(cfg.unlockLabel).setIcon("unlock").onClick(() => void cfg.onUnlock())); };
   const addShowInFinder = (): void => {
     if (Platform.isMobile) return;
     const osManager = Platform.isMacOS ? "Finder" : Platform.isWin ? "File Explorer" : "file manager";
-    menu.addItem((i: any) => i.setTitle(`Show in ${osManager}`).setIcon("folder-search").onClick(() => {
+    menu.addItem((i) => i.setTitle(`Show in ${osManager}`).setIcon("folder-search").onClick(() => {
       try {
         const shell = (window as unknown as { require?: (m: string) => { shell?: { showItemInFolder?: (p: string) => void } } }).require?.("electron")?.shell;
         const fullPath = (app.vault.adapter as unknown as { getFullPath?: (x: string) => string })?.getFullPath?.(d.blob);
@@ -183,12 +183,12 @@ export function populateLockedMenu(menu: Menu, cfg: LockedMenuConfig): void {
     }));
   };
   const addCopyPath = (): void => {
-    menu.addItem((i: any) => i.setTitle("Copy encrypted file path").setIcon("copy").onClick(() => {
+    menu.addItem((i) => i.setTitle("Copy encrypted file path").setIcon("copy").onClick(() => {
       void copyText(fullPathOf(d.blob)).then((ok) => { if (ok) notify("Path copied."); });
     }));
   };
   const addDelete = (): void => {
-    menu.addItem((i: any) => {
+    menu.addItem((i) => {
       i.setTitle(d.count > 1 ? "Delete encrypted notes…" : "Delete encrypted note…").setIcon("trash-2");
       i.setWarning?.(true);
       i.onClick(() => {
@@ -211,25 +211,25 @@ export function populateLockedMenu(menu: Menu, cfg: LockedMenuConfig): void {
   if (cfg.fullParity) {
     // Folder-view locked row: full openNoteMenu parity. Actions that need the
     // decrypted note show an "unlock first" notice; the rest act on ciphertext.
-    menu.addItem((i: any) => i.setTitle("Open in new Stashpad tab").setIcon("layout-grid").onClick(() => unlockFirst("open it in a tab")));
-    menu.addItem((i: any) => i.setTitle("Open in Obsidian editor").setIcon("file-text").onClick(() => unlockFirst("open it in the editor")));
-    menu.addItem((i: any) => i.setTitle("Focus in Stashpad").setIcon("arrow-right").onClick(() => unlockFirst("focus it")));
+    menu.addItem((i) => i.setTitle("Open in new Stashpad tab").setIcon("layout-grid").onClick(() => unlockFirst("open it in a tab")));
+    menu.addItem((i) => i.setTitle("Open in Obsidian editor").setIcon("file-text").onClick(() => unlockFirst("open it in the editor")));
+    menu.addItem((i) => i.setTitle("Focus in Stashpad").setIcon("arrow-right").onClick(() => unlockFirst("focus it")));
     menu.addSeparator();
-    menu.addItem((i: any) => i.setTitle("Split note…").setIcon("split").onClick(() => unlockFirst("split it")));
-    menu.addItem((i: any) => i.setTitle("Copy text").setIcon("copy").onClick(() => unlockFirst("copy its text")));
-    menu.addItem((i: any) => i.setTitle("Clone (duplicate / copy)").setIcon("files").onClick(() => unlockFirst("clone it")));
-    menu.addItem((i: any) => i.setTitle("Fork into a separate note…").setIcon("git-branch").onClick(() => unlockFirst("fork it")));
+    menu.addItem((i) => i.setTitle("Split note…").setIcon("split").onClick(() => unlockFirst("split it")));
+    menu.addItem((i) => i.setTitle("Copy text").setIcon("copy").onClick(() => unlockFirst("copy its text")));
+    menu.addItem((i) => i.setTitle("Clone (duplicate / copy)").setIcon("files").onClick(() => unlockFirst("clone it")));
+    menu.addItem((i) => i.setTitle("Fork into a separate note…").setIcon("git-branch").onClick(() => unlockFirst("fork it")));
     addShareSubmenu();
     addUnlock();
     addShowInFinder();
     addCopyPath();
     menu.addSeparator();
-    menu.addItem((i: any) => i.setTitle("Move to…").setIcon("move").onClick(() => unlockFirst("move it")));
-    menu.addItem((i: any) => i.setTitle("Move to Home").setIcon("home").onClick(() => unlockFirst("move it")));
-    menu.addItem((i: any) => i.setTitle("Pin to sidebar").setIcon("pin").onClick(() => unlockFirst("pin it")));
-    menu.addItem((i: any) => i.setTitle("Pin to top of list").setIcon("arrow-up-to-line").onClick(() => unlockFirst("pin it")));
-    menu.addItem((i: any) => i.setTitle("Set color…").setIcon("palette").onClick(() => unlockFirst("set its color")));
-    menu.addItem((i: any) => i.setTitle("Task").setIcon("check-circle-2").onClick(() => unlockFirst("change its task state")));
+    menu.addItem((i) => i.setTitle("Move to…").setIcon("move").onClick(() => unlockFirst("move it")));
+    menu.addItem((i) => i.setTitle("Move to Home").setIcon("home").onClick(() => unlockFirst("move it")));
+    menu.addItem((i) => i.setTitle("Pin to sidebar").setIcon("pin").onClick(() => unlockFirst("pin it")));
+    menu.addItem((i) => i.setTitle("Pin to top of list").setIcon("arrow-up-to-line").onClick(() => unlockFirst("pin it")));
+    menu.addItem((i) => i.setTitle("Set color…").setIcon("palette").onClick(() => unlockFirst("set its color")));
+    menu.addItem((i) => i.setTitle("Task").setIcon("check-circle-2").onClick(() => unlockFirst("change its task state")));
     menu.addSeparator();
     addDelete();
   } else {

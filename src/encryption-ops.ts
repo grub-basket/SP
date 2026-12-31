@@ -280,7 +280,7 @@ function nodeOf(f: TFile, fm: Record<string, unknown>): SubtreeNode | null {
     // 0.306.0: capture pin/task state so lockSubtree can surface it (P1).
     pinned: fm.pinned === true || undefined,
     pinnedAt: typeof fm.pinnedAt === "number" ? fm.pinnedAt : undefined,
-    listPinned: (typeof fm.listPinned === "string" || fm.listPinned === true) ? (fm.listPinned as string | boolean) : undefined,
+    listPinned: (typeof fm.listPinned === "string" || fm.listPinned === true) ? (fm.listPinned) : undefined,
     task: fm.task === true || undefined,
     due: typeof fm.due === "string" ? fm.due : (typeof fm.due === "number" ? new Date(fm.due).toISOString() : undefined),
     completed: fm.completed === true || undefined,
@@ -1250,7 +1250,7 @@ async function writeRemainder(app: App, blobPath: string, index: GroupIndex, hel
   const name = `${id}-unread.${STASHOLD_EXT}`;
   const writeChecked = async (path: string): Promise<void> => {
     if (await a.exists(path)) throw new Error("already parked");
-    await a.writeBinary(path, remainder.slice().buffer as ArrayBuffer);
+    await a.writeBinary(path, remainder.slice().buffer);
     const back = new Uint8Array(await a.readBinary(path));
     if (!sameBytes(back, remainder)) { try { await a.remove(path); } catch { /* */ } throw new Error("the parked copy didn't read back"); }
   };
@@ -1960,7 +1960,7 @@ async function writeRawFilesAllOrNothing(app: App, zip: Record<string, Uint8Arra
       for (const seg of dir.split("/")) { cur = cur ? `${cur}/${seg}` : seg; if (cur && !(await app.vault.adapter.exists(cur))) await app.vault.adapter.mkdir(cur); }
       let dest = `${root}/${rel}`;
       for (let n = 1; await app.vault.adapter.exists(dest); n++) dest = `${root}/${rel.replace(/(\.[^./]*)?$/, ` (${n})$1`)}`;
-      await app.vault.adapter.writeBinary(dest, data.slice().buffer as ArrayBuffer);
+      await app.vault.adapter.writeBinary(dest, data.slice().buffer);
       created.push(dest);
     }
   } catch (e) {

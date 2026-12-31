@@ -59,11 +59,11 @@ interface FileIndexEntry {
 }
 
 function frontmatterAliases(app: App, file: TFile): string[] {
-  const fm = app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+  const fm = app.metadataCache.getFileCache(file)?.frontmatter;
   if (!fm) return [];
   const out: string[] = [];
   for (const key of ["aliases", "alias"]) {
-    const raw = fm[key];
+    const raw = fm[key] as unknown;
     if (typeof raw === "string") out.push(raw);
     else if (Array.isArray(raw)) for (const v of raw) if (typeof v === "string") out.push(v);
   }
@@ -246,7 +246,7 @@ export class ComposerAutocomplete {
     // Refresh index on vault structure changes. Coalesce by just
     // invalidating; next openFor call rebuilds lazily.
     const invalidate = () => { this.indexBuilt = false; };
-    const v = this.app.vault as any;
+    const v = this.app.vault as { on: (name: string, cb: () => void) => unknown; off: (name: string, cb: () => void) => void };
     v.on("create", invalidate);
     v.on("delete", invalidate);
     v.on("rename", invalidate);
@@ -303,7 +303,7 @@ export class ComposerAutocomplete {
     // files" list so exclusions are managed in one place.
     const inherit = getSettings().inheritObsidianExclusions;
     const ignoreFilters = inherit
-      ? ((this.app.vault as any).getConfig?.("userIgnoreFilters") as string[] | undefined)
+      ? (this.app.vault.getConfig?.("userIgnoreFilters") as string[] | undefined)
       : undefined;
     const cfgSettings = getSettings(); // 0.378.0/0.379.0: never index the config folder(s) — primary + mirrors
     const configPaths = [cfgSettings.configFolder || null, ...(Array.isArray(cfgSettings.configMirrors) ? cfgSettings.configMirrors : [])];
@@ -335,7 +335,7 @@ export class ComposerAutocomplete {
   }
 
   private buildTagIndex(): void {
-    const tagsRecord = (this.app.metadataCache as any).getTags?.() ?? {};
+    const tagsRecord = this.app.metadataCache.getTags?.() ?? {};
     this.tagIndex = Object.keys(tagsRecord).sort((a, b) =>
       (tagsRecord[b] || 0) - (tagsRecord[a] || 0)
     );
@@ -1088,19 +1088,19 @@ export class ComposerAutocomplete {
    *  through its keymap before bubble-phase listeners run. */
   private pushScope(): void {
     if (this.scope) return;
-    const scope = new Scope((this.app as any).scope);
+    const scope = new Scope(this.app.scope);
     scope.register([], "Escape", (e) => {
       e.preventDefault();
       this.close();
       return false; // mark handled, stop further keymap dispatch
     });
     this.scope = scope;
-    (this.app as any).keymap?.pushScope(scope);
+    this.app.keymap?.pushScope(scope);
   }
 
   private popScope(): void {
     if (!this.scope) return;
-    try { (this.app as any).keymap?.popScope(this.scope); } catch { /* ignore */ }
+    try { this.app.keymap?.popScope(this.scope); } catch { /* ignore */ }
     this.scope = null;
   }
 

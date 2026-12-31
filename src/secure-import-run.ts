@@ -275,7 +275,7 @@ export async function moveOutOfSecure(app: App, session: SecureSession, noteIds:
       const put = async (name: string, data: Uint8Array): Promise<string> => {
         if (holdsNoPlain(dir || dest)) throw new Error("the folder is secure now");
         if (dir && !(await app.vault.adapter.exists(dir))) await app.vault.createFolder(dir);
-        const f = await app.vault.createBinary(await free(dir, clean(name)), data.slice().buffer as ArrayBuffer);
+        const f = await app.vault.createBinary(await free(dir, clean(name)), data.slice().buffer);
         written.push(f);
         if (!sameBytes(new Uint8Array(await app.vault.readBinary(f)), data)) throw new Error("not written intact");
         return f.name;

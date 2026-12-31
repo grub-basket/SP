@@ -60,7 +60,7 @@ export const APP_COLOR_BY_CODE: ReadonlyArray<{ appName: string; hex: string | n
 /** Roots the extraction assigns. `HOME` is ordinary content; the rest are the
  *  app's structural containers, and TRASH is deleted material. */
 export const APP_ROOTS = ["HOME", "TODOS", "SHARE_ROOT", "SHARED_STASHES", "ORPHAN", "TRASH", "SIDEBAR", "NOTES_FOOTER"] as const;
-export type AppRoot = (typeof APP_ROOTS)[number] | string;
+export type AppRoot = (typeof APP_ROOTS)[number] | (string & {});
 
 /** Everything, by default. Earlier this omitted TRASH/SIDEBAR/NOTES_FOOTER on
  *  the grounds that Trash was deleted material - but a rescue from a dead app
@@ -698,14 +698,24 @@ export interface HelperNote { title: string; body: string }
 const fmtBytes = (n: number): string =>
   n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 
+/** One row of a helper JSON file, with the keys the note tables read. */
+type HelperRow = {
+  colorCode?: string; name?: string; dark?: string; light?: string; type: string; size?: number; noteText?: string;
+  order?: number; text?: string; createdAt?: string; visitedAt?: string; read?: boolean; modifiedAt?: string;
+};
+/** A parsed helper file: a list of rows, or an object with some of these keys. */
+type HelperJson = HelperRow[] & {
+  colors?: HelperRow[]; openTabs?: HelperRow[]; counts?: Record<string, unknown>; source?: string; exportedAt?: string;
+};
+
 /** Render a helper file as a readable note rather than dumping raw JSON.
  *  Recognises the three the extraction produces; anything else is preserved
  *  verbatim in a fenced block so nothing is lost. */
 export function helperToNote(file: HelperFile): HelperNote {
   const name = file.name.toLowerCase();
-  let parsed: any = null;
+  let parsed: HelperJson | null = null;
   if (name.endsWith(".json")) {
-    try { parsed = JSON.parse(file.text); } catch { /* fall through to verbatim */ }
+    try { parsed = JSON.parse(file.text) as HelperJson; } catch { /* fall through to verbatim */ }
   }
 
   if (name.endsWith(".md")) {
@@ -713,7 +723,7 @@ export function helperToNote(file: HelperFile): HelperNote {
   }
 
   if (parsed && name.includes("palette") && Array.isArray(parsed.colors)) {
-    const rows = parsed.colors.map((c: any) =>
+    const rows = parsed.colors.map((c) =>
       `| ${c.colorCode} | ${c.name} | ${c.dark ?? "—"} | ${c.light ?? "—"} |`).join("\n");
     return {
       title: "Stashpad app colour palette",
@@ -725,10 +735,10 @@ export function helperToNote(file: HelperFile): HelperNote {
   }
 
   if (parsed && name.includes("attachment") && Array.isArray(parsed)) {
-    const total = parsed.reduce((s: number, a: any) => s + (a.size ?? 0), 0);
+    const total = parsed.reduce((s: number, a) => s + (a.size ?? 0), 0);
     const byType: Record<string, number> = {};
     for (const a of parsed) byType[a.type] = (byType[a.type] ?? 0) + 1;
-    const rows = parsed.slice(0, 400).map((a: any) =>
+    const rows = parsed.slice(0, 400).map((a) =>
       `| ${a.name} | ${a.type} | ${fmtBytes(a.size ?? 0)} | ${(a.noteText ?? "").replace(/\|/g, "\\|").slice(0, 60)} |`).join("\n");
     return {
       title: "Attachment catalogue (images are gone)",
@@ -743,7 +753,7 @@ export function helperToNote(file: HelperFile): HelperNote {
   }
 
   if (parsed && name.includes("pinned") && Array.isArray(parsed)) {
-    const rows = parsed.map((x: any) => `| ${x.order} | ${(x.text ?? "").replace(/\|/g, "\\|").split("\n")[0]} |`).join("\n");
+    const rows = parsed.map((x) => `| ${x.order} | ${(x.text ?? "").replace(/\|/g, "\\|").split("\n")[0]} |`).join("\n");
     return {
       title: "Pinned notes in the Stashpad app",
       body: `${parsed.length} notes were pinned to the app's sidebar, in this order. `
@@ -754,7 +764,7 @@ export function helperToNote(file: HelperFile): HelperNote {
   }
 
   if (parsed && name.includes("task") && Array.isArray(parsed)) {
-    const rows = parsed.slice(0, 500).map((x: any) =>
+    const rows = parsed.slice(0, 500).map((x) =>
       `| ${(x.text ?? "").replace(/\|/g, "\\|").split("\n")[0].slice(0, 90)} | ${(x.createdAt ?? "").slice(0, 10)} |`).join("\n");
     return {
       title: "Completed notes in the Stashpad app",
@@ -767,7 +777,7 @@ export function helperToNote(file: HelperFile): HelperNote {
   }
 
   if (parsed && name.includes("recent") && Array.isArray(parsed)) {
-    const rows = parsed.map((x: any) =>
+    const rows = parsed.map((x) =>
       `| ${(x.visitedAt ?? "").slice(0, 10)} | ${(x.text ?? "").replace(/\|/g, "\\|").split("\n")[0].slice(0, 80)} |`).join("\n");
     return {
       title: "Recently visited in the Stashpad app",
@@ -778,11 +788,11 @@ export function helperToNote(file: HelperFile): HelperNote {
 
   if (parsed && name.includes("preference")) {
     const skip = new Set(["openTabs", "modifiedAt"]);
-    const rows = Object.entries(parsed)
+    const rows = Object.entries<unknown>(parsed)
       .filter(([k]) => !skip.has(k))
-      .map(([k, v]) => `| ${k} | ${typeof v === "object" ? JSON.stringify(v) : String(v)} |`).join("\n");
+      .map(([k, v]) => `| ${k} | ${typeof v === "object" ? JSON.stringify(v) : String(v as string)} |`).join("\n");
     const tabs = Array.isArray(parsed.openTabs)
-      ? "\n\n## Tabs that were open\n\n" + parsed.openTabs.map((t: any) => `- ${(t.text ?? "").split("\n")[0]}`).join("\n")
+      ? "\n\n## Tabs that were open\n\n" + parsed.openTabs.map((t) => `- ${(t.text ?? "").split("\n")[0]}`).join("\n")
       : "";
     return {
       title: "Stashpad app settings",
@@ -793,7 +803,7 @@ export function helperToNote(file: HelperFile): HelperNote {
   }
 
   if (parsed && name.includes("notification") && Array.isArray(parsed)) {
-    const rows = parsed.map((x: any) => `| ${x.type} | ${x.read ? "read" : "unread"} | ${(x.modifiedAt ?? "").slice(0, 10)} |`).join("\n");
+    const rows = parsed.map((x) => `| ${x.type} | ${x.read ? "read" : "unread"} | ${(x.modifiedAt ?? "").slice(0, 10)} |`).join("\n");
     return {
       title: "Stashpad app notifications",
       body: `${parsed.length} notifications were outstanding in the app.\n\n`
@@ -805,7 +815,7 @@ export function helperToNote(file: HelperFile): HelperNote {
     const counts = parsed.counts ?? {};
     const rows = Object.entries(counts)
       .filter(([, v]) => typeof v === "number")
-      .map(([k, v]) => `| ${k} | ${v} |`).join("\n");
+      .map(([k, v]) => `| ${k} | ${v as number} |`).join("\n");
     return {
       title: "Export manifest",
       body: `Source: ${parsed.source ?? "unknown"}\n\nExported: ${parsed.exportedAt ?? "unknown"}\n\n`

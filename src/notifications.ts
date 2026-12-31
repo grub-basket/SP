@@ -708,8 +708,8 @@ export function buildFileActions(
       keepOpen: true,
       onClick: () => {
         try {
-          const shell = (window as any).require?.("electron")?.shell;
-          const adapter = app.vault.adapter as any;
+          const shell = (window as Window & typeof globalThis & { require?: (m: string) => { shell?: { showItemInFolder?: (p: string) => void } } | undefined }).require?.("electron")?.shell;
+          const adapter = app.vault.adapter as { getFullPath?: (p: string) => string } | undefined;
           const fullPath = adapter?.getFullPath?.(path);
           if (fullPath && shell?.showItemInFolder) shell.showItemInFolder(fullPath);
         } catch (e) {

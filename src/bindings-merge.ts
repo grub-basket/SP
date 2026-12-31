@@ -6,7 +6,7 @@ type BindingMeta = Pick<CommandMeta, "id" | "defaultPrimary" | "defaultSecondary
 /** 0.170.2: "E" went from "Open in Obsidian editor" to the in-app editor (edit);
  *  a saved E for the old one moved off it. 0.653.55: only for keys saved before
  *  `edit` existed. It ran at every start, so choosing E for it never lasted. */
-export function moveStaleOpenEditor(data: any): void {
+export function moveStaleOpenEditor(data: { bindings?: { edit?: unknown; openEditor?: { primary?: string } }; shortcuts?: { openEditor?: string } } | null | undefined): void {
   if (data?.bindings?.edit !== undefined) return;
   if (data?.shortcuts && data.shortcuts.openEditor === "E") data.shortcuts.openEditor = "Mod+Shift+E";
   if (data?.bindings?.openEditor && data.bindings.openEditor.primary === "E") data.bindings.openEditor.primary = "Mod+Shift+E";
@@ -18,9 +18,9 @@ export function moveStaleOpenEditor(data: any): void {
 export function mergeBindings(
   meta: readonly BindingMeta[],
   out: CommandBindingMap,
-  raw: any,
-  legacyShortcuts?: any,
-  legacyMod?: any,
+  raw: unknown,
+  legacyShortcuts?: Record<string, unknown>,
+  legacyMod?: Record<string, unknown>,
 ): CommandBindingMap {
   // Migrate from legacy first; explicit `bindings` from disk wins below.
   // CRITICAL: only overwrite the default with a NON-EMPTY legacy value.
@@ -28,8 +28,8 @@ export function mergeBindings(
   // otherwise blank out our new defaults on every plugin load.
   for (const m of meta) {
     const legacy = legacyShortcuts && typeof legacyShortcuts[m.id] === "string"
-      ? legacyShortcuts[m.id]
-      : (legacyMod && typeof legacyMod[m.id] === "string" ? legacyMod[m.id] : null);
+      ? legacyShortcuts[m.id] as string
+      : (legacyMod && typeof legacyMod[m.id] === "string" ? legacyMod[m.id] as string : null);
     if (legacy != null && legacy !== "") out[m.id].primary = legacy;
   }
   if (raw && typeof raw === "object") {
@@ -38,7 +38,7 @@ export function mergeBindings(
     const all = out as Record<string, unknown>;
     for (const [id, v] of Object.entries(raw as Record<string, unknown>)) if (!(id in all) && v && typeof v === "object") all[id] = v;
     for (const m of meta) {
-      let r = raw[m.id];
+      let r = (raw as Record<string, string | { primary?: unknown; secondary?: unknown; preferRight?: unknown; useBoth?: unknown } | null | undefined>)[m.id];
       // 0.266.1: coerce a BARE STRING binding into the object shape.
       //
       // Found in a real data.json: `move: "Q"` while every other entry was
@@ -72,7 +72,7 @@ export function mergeBindings(
   // looks the same. Keys saved by a build that knows `previewHome` (0.394) have
   // had this upgrade, so it's only for older ones. A default second key added
   // LATER needs its own marker.
-  if (raw && typeof raw === "object" && raw.previewHome !== undefined) return out;
+  if (raw && typeof raw === "object" && (raw as { previewHome?: unknown }).previewHome !== undefined) return out;
   for (const m of meta) {
     if (!m.defaultSecondary && !m.defaultUseBoth) continue;
     const b = out[m.id];

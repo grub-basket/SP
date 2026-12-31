@@ -1,4 +1,5 @@
 import { App, ItemView, Menu, Platform, TFile, WorkspaceLeaf, setIcon, type EventRef } from "obsidian";
+import { type Fm } from "./obsidian-internals";
 import { notify } from "./notify";
 import { returnToOriginOnClose } from "./leaf-return";
 import type StashpadPlugin from "./main";
@@ -7,8 +8,6 @@ import {
   STASHPAD_PANELS_VIEW_TYPE,
   STASHPAD_VIEW_TYPE,
   fmHasTag,
-  parseAssignees,
-  parseAuthorRef,
   type PinnedNoteRef,
   type StashpadId,
 } from "./types";
@@ -28,6 +27,9 @@ import { writeOwnProps } from "./own-props-write";
  *  caps at "99+" so triple-digit subtrees stay compact. Shared by
  *  StashpadPanelsView + StashpadDetailView so the two outline UIs
  *  stay visually identical. */
+/** The part of a Stashpad view the panel calls (private there). */
+type PanelTarget = { navigateTo?: (id: string) => void };
+
 export function renderCountBadge(host: HTMLElement, count: number, expanded: boolean): void {
   const badge = host.createSpan({ cls: "stashpad-count-badge" });
   if (expanded) badge.addClass("is-expanded");
@@ -271,7 +273,7 @@ export class StashpadPanelsView extends ItemView {
     setIcon(launcherBtn.createSpan({ cls: "stashpad-panels-global-btn-icon" }), "layout-grid");
     launcherBtn.createSpan({ cls: "stashpad-panels-global-btn-text", text: "Launch View" });
     launcherBtn.onclick = () => {
-      (this.app as any).commands?.executeCommandById?.("stashpad:stashpad-open-view-launcher");
+      this.app.commands?.executeCommandById?.("stashpad:stashpad-open-view-launcher");
     };
 
     // 0.71.31: Log + Notifications share a row underneath Search —
@@ -315,11 +317,11 @@ export class StashpadPanelsView extends ItemView {
   private openPinnedOptionsMenu(e: MouseEvent): void {
     const cur = this.plugin.settings.folderPanelPinnedGrouping ?? "pin-order";
     const menu = new Menu();
-    menu.addItem((i: any) => i.setTitle("Sort by pin order").setChecked(cur === "pin-order")
+    menu.addItem((i) => i.setTitle("Sort by pin order").setChecked(cur === "pin-order")
       .onClick(() => void this.setPinnedGrouping("pin-order")));
-    menu.addItem((i: any) => i.setTitle("Group by folder").setChecked(cur === "folder")
+    menu.addItem((i) => i.setTitle("Group by folder").setChecked(cur === "folder")
       .onClick(() => void this.setPinnedGrouping("folder")));
-    menu.addItem((i: any) => i.setTitle("Folder tabs").setChecked(cur === "tabs")
+    menu.addItem((i) => i.setTitle("Folder tabs").setChecked(cur === "tabs")
       .onClick(() => void this.setPinnedGrouping("tabs")));
     menu.showAtMouseEvent(e);
   }
@@ -399,7 +401,7 @@ export class StashpadPanelsView extends ItemView {
     if (grouping === "tabs") {
       const folders = [...new Set(pins.map((p) => p.folder))];
       let active = "";
-      try { const t = this.app.loadLocalStorage("stashpad-pinned-tab"); active = typeof t === "string" && folders.includes(t) ? t : ""; } catch { /* ignore */ }
+      try { const t = this.app.loadLocalStorage("stashpad-pinned-tab") as unknown; active = typeof t === "string" && folders.includes(t) ? t : ""; } catch { /* ignore */ }
       const tabs = list.createDiv({ cls: "stashpad-pinned-tabs" });
       const mkTab = (folder: string, label: string) => {
         const t = tabs.createDiv({ cls: "stashpad-pinned-tab" + (folder === active ? " is-active" : ""), text: label });
@@ -437,7 +439,7 @@ export class StashpadPanelsView extends ItemView {
       if (!bucket) { bucket = []; groups.set(pin.folder, bucket); }
       bucket.push({ pin, idx });
     });
-    const mruFolder = (this.plugin.lastActiveStashpadLeaf?.view as any)?.noteFolder as string | undefined;
+    const mruFolder = (this.plugin.lastActiveStashpadLeaf?.view as { noteFolder?: unknown } | undefined)?.noteFolder as string | undefined;
     const order = Array.from(groups.keys());
 
     for (const folder of order) {
@@ -477,7 +479,7 @@ export class StashpadPanelsView extends ItemView {
   private renderPinnedRow(parent: HTMLElement, pin: PinnedNoteRef, idx: number): void {
     const file = this.findFileFor(pin);
     if (!file) return; // pin's target was deleted; silently skip
-    const fm = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {}) as any;
+    const fm = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {});
     const title = this.titleFromFile(file);
     const color = typeof fm.color === "string" ? fm.color : null;
     const completed = fm.completed === true;
@@ -556,15 +558,15 @@ export class StashpadPanelsView extends ItemView {
     row.oncontextmenu = (e) => {
       e.preventDefault();
       const menu = new Menu();
-      menu.addItem((it: any) => it.setTitle(alias ? "Rename nickname…" : "Set nickname…").setIcon("text-cursor-input").onClick(() => {
+      menu.addItem((it) => it.setTitle(alias ? "Rename nickname…" : "Set nickname…").setIcon("text-cursor-input").onClick(() => {
         new PinAliasModal(this.app, title, alias ?? "", (v) => void this.plugin.setPinAlias(pin, v)).open();
       }));
       if (alias) {
-        menu.addItem((it: any) => it.setTitle("Clear nickname").setIcon("eraser").onClick(() => {
+        menu.addItem((it) => it.setTitle("Clear nickname").setIcon("eraser").onClick(() => {
           void this.plugin.setPinAlias(pin, "");
         }));
       }
-      menu.addItem((it: any) => it.setTitle("Unpin from sidebar").setIcon("pin-off").onClick(() => {
+      menu.addItem((it) => it.setTitle("Unpin from sidebar").setIcon("pin-off").onClick(() => {
         void this.plugin.unpinNote(pin);
       }));
       menu.showAtMouseEvent(e);
@@ -592,7 +594,7 @@ export class StashpadPanelsView extends ItemView {
     else if (!next) at = prev.pinnedAt + 1000;
     else at = (prev.pinnedAt + next.pinnedAt) / 2;
     try {
-      await writeOwnProps(this.app, moved.file, (fm: any) => { fm.pinnedAt = at; });
+      await writeOwnProps(this.app, moved.file, (fm: Fm) => { fm.pinnedAt = at; });
     } catch (e) { console.warn("[Stashpad] pin reorder failed", e); }
     this.render();
   }
@@ -604,7 +606,7 @@ export class StashpadPanelsView extends ItemView {
   private renderPinnedSubtree(parent: HTMLElement, folder: string, parentId: StashpadId, depth: number, above: readonly string[]): void {
     const children = this.childrenOf(folder, parentId);
     for (const child of children) {
-      const fm = (this.app.metadataCache.getFileCache(child)?.frontmatter ?? {}) as any;
+      const fm = (this.app.metadataCache.getFileCache(child)?.frontmatter ?? {});
       const childId = readId(fm.id);   // 0.527.0: a bare all-digit id is an id
       if (!childId) continue;
       const color = typeof fm.color === "string" ? fm.color : null;
@@ -644,7 +646,7 @@ export class StashpadPanelsView extends ItemView {
   private findFileFor(pin: PinnedNoteRef): TFile | null {
     const src = (this.filesByDir ?? this.plugin.notesByStashpad()).get(pin.folder) ?? [];
     for (const f of src) {
-      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as any;
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
       if (sameId(fm?.id, pin.id)) return f;   // 0.527.0: lockstep with plugin.fileForPin
     }
     return null;
@@ -660,9 +662,9 @@ export class StashpadPanelsView extends ItemView {
     // fresh `out`, so the sort below never reorders a bucket.
     const src = (this.filesByDir ?? this.plugin.notesByStashpad()).get(folder) ?? [];
     for (const f of src) {
-      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as any;
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
       if (!fm || !readId(fm.id)) continue;
-      const p = fm.parent;
+      const p = fm.parent as unknown;
       // 0.527.0: sameId — `parent: 42` (number) and "42" are the same parent.
       if (sameId(p, parentId) || (parentId === ROOT_ID && (p == null || p === ROOT_ID))) {
         // Skip the home note itself when listing children of root.
@@ -673,8 +675,8 @@ export class StashpadPanelsView extends ItemView {
     if (!sort) return out;
     // Sort by created (created frontmatter ascending), fallback to filename.
     out.sort((a, b) => {
-      const fmA = this.app.metadataCache.getFileCache(a)?.frontmatter as any;
-      const fmB = this.app.metadataCache.getFileCache(b)?.frontmatter as any;
+      const fmA = this.app.metadataCache.getFileCache(a)?.frontmatter;
+      const fmB = this.app.metadataCache.getFileCache(b)?.frontmatter;
       const ca = String(fmA?.created ?? "");
       const cb = String(fmB?.created ?? "");
       return ca.localeCompare(cb);
@@ -687,7 +689,7 @@ export class StashpadPanelsView extends ItemView {
   refreshObscured(): void { this.render(); }
   private titleFromFile(file: TFile): string {
     if (this.plugin.isFileObscured(file)) return "Hidden note"; // 0.653.58 (review (r) r1 M5)
-    const id = this.app.metadataCache.getFileCache(file)?.frontmatter?.id;
+    const id = this.app.metadataCache.getFileCache(file)?.frontmatter?.id as unknown;
     return titleFromTaskFile(file, readId(id));
   }
 
@@ -709,14 +711,14 @@ export class StashpadPanelsView extends ItemView {
    *  button below. Folder-independent (log captures actions across every
    *  Stashpad). */
   private openLogFromPanel(): void {
-    (this.app as any).commands?.executeCommandById?.("stashpad:stashpad-open-log");
+    this.app.commands?.executeCommandById?.("stashpad:stashpad-open-log");
   }
 
   /** 0.71.25: Notifications button → open the in-memory notification
    *  history modal. Delegates to the existing command so the wiring
    *  (author resolver, log-open callback) stays in one place. */
   private openNotificationsFromPanel(): void {
-    (this.app as any).commands?.executeCommandById?.("stashpad:stashpad-open-notification-history");
+    this.app.commands?.executeCommandById?.("stashpad:stashpad-open-notification-history");
   }
 
   /** Home button → navigate the MRU Stashpad to its root. */
@@ -740,26 +742,26 @@ export class StashpadPanelsView extends ItemView {
    *    2. The currently-active leaf if it IS a Stashpad.
    *    3. Any open Stashpad leaf — reveal it.
    *    4. Activate the default Stashpad. */
-  private async resolveTargetStashpad(): Promise<any | null> {
+  private async resolveTargetStashpad(): Promise<PanelTarget | null> {
     const mru = this.plugin.lastActiveStashpadLeaf;
     if (mru && mru.view.getViewType() === STASHPAD_VIEW_TYPE) {
-      this.app.workspace.revealLeaf(mru);
-      return mru.view;
+      void this.app.workspace.revealLeaf(mru);
+      return mru.view as PanelTarget;
     }
     const active = this.findActiveStashpad();
     if (active) return active;
     const leaves = this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE);
     if (leaves.length > 0) {
-      this.app.workspace.revealLeaf(leaves[0]);
-      return leaves[0].view;
+      void this.app.workspace.revealLeaf(leaves[0]);
+      return leaves[0].view as PanelTarget;
     }
     await this.plugin.activateView({ reveal: true });
     return this.findActiveStashpad();
   }
 
-  private findActiveStashpad(): any | null {
+  private findActiveStashpad(): PanelTarget | null {
     const leaf = this.app.workspace.activeLeaf;
-    if (leaf && leaf.view.getViewType() === STASHPAD_VIEW_TYPE) return leaf.view;
+    if (leaf && leaf.view.getViewType() === STASHPAD_VIEW_TYPE) return leaf.view as PanelTarget;
     return null;
   }
 
@@ -909,7 +911,7 @@ export class StashpadPanelsView extends ItemView {
     for (const f of this.app.vault.getMarkdownFiles()) {
       const dir = ofDir(f.parent?.path ?? "");
       if (dir === null) continue;
-      const fm = (this.app.metadataCache.getFileCache(f)?.frontmatter ?? {}) as any;
+      const fm = (this.app.metadataCache.getFileCache(f)?.frontmatter ?? {});
       if (fm.id !== ROOT_ID) continue;
       homeAuthorByFolder.set(dir, this.extractAuthorId(fm.author));
     }
@@ -929,14 +931,14 @@ export class StashpadPanelsView extends ItemView {
       if (dir === null) continue;
       // Skip _authors subfolder bookkeeping files.
       if (dir.endsWith("/_authors") || f.path.includes("/_authors/")) continue;
-      const fm = (this.app.metadataCache.getFileCache(f)?.frontmatter ?? {}) as any;
+      const fm = (this.app.metadataCache.getFileCache(f)?.frontmatter ?? {});
       const id = readId(fm.id);
       if (id === null) continue;
       // Skip the home note itself — it surfaces elsewhere via Home row.
       if (fm.id === ROOT_ID) continue;
       const authorId = this.extractAuthorId(fm.author);
       const contributors: string[] = Array.isArray(fm.contributors)
-        ? fm.contributors.filter((c: any) => typeof c === "string")
+        ? fm.contributors.filter((c: unknown): c is string => typeof c === "string")
         : [];
       const homeAuthor = homeAuthorByFolder.get(dir) ?? null;
       const hasContributors = contributors.length > 0;
@@ -959,8 +961,8 @@ export class StashpadPanelsView extends ItemView {
     }
     // Newest first by frontmatter `modified` (fall back to `created`).
     out.sort((a, b) => {
-      const fmA = (this.app.metadataCache.getFileCache(a.file)?.frontmatter ?? {}) as any;
-      const fmB = (this.app.metadataCache.getFileCache(b.file)?.frontmatter ?? {}) as any;
+      const fmA = (this.app.metadataCache.getFileCache(a.file)?.frontmatter ?? {});
+      const fmB = (this.app.metadataCache.getFileCache(b.file)?.frontmatter ?? {});
       const tA = String(fmA.modified ?? fmA.created ?? "");
       const tB = String(fmB.modified ?? fmB.created ?? "");
       return tB.localeCompare(tA);
@@ -1273,10 +1275,10 @@ export class StashpadPanelsView extends ItemView {
     row.oncontextmenu = (e) => {
       e.preventDefault();
       const menu = new Menu();
-      menu.addItem((it: any) => it.setTitle("Open").setIcon("arrow-right").onClick(() => {
+      menu.addItem((it) => it.setTitle("Open").setIcon("arrow-right").onClick(() => {
         void this.openTaskFromPanel(t.folder, t.id);
       }));
-      menu.addItem((it: any) => it.setTitle("Snooze (reschedule)…").setIcon("alarm-clock").onClick(() => {
+      menu.addItem((it) => it.setTitle("Snooze (reschedule)…").setIcon("alarm-clock").onClick(() => {
         this.snoozeTask(t);
       }));
       menu.showAtMouseEvent(e);
@@ -1358,7 +1360,7 @@ export class StashpadPanelsView extends ItemView {
 export async function openStashpadPanelsView(app: App): Promise<void> {
   const existing = app.workspace.getLeavesOfType(STASHPAD_PANELS_VIEW_TYPE);
   if (existing.length > 0) {
-    app.workspace.revealLeaf(existing[0]);
+    void app.workspace.revealLeaf(existing[0]);
     return;
   }
   const leaf = app.workspace.getLeftLeaf(false);
@@ -1367,7 +1369,7 @@ export async function openStashpadPanelsView(app: App): Promise<void> {
     return;
   }
   await leaf.setViewState({ type: STASHPAD_PANELS_VIEW_TYPE, active: true });
-  app.workspace.revealLeaf(leaf);
+  void app.workspace.revealLeaf(leaf);
 }
 
 /** 0.310.0: open a STANDALONE single-panel view (Pinned / Shared / …) in the
@@ -1383,13 +1385,13 @@ export async function openStashpadSinglePanel(
   const existing = app.workspace.getLeavesOfType(STASHPAD_PANELS_VIEW_TYPE)
     .find((l) => (l.view as StashpadPanelsView)?.getState?.()?.singlePanel === panel);
   if (existing) {
-    app.workspace.revealLeaf(existing);
+    void app.workspace.revealLeaf(existing);
     app.workspace.setActiveLeaf(existing, { focus: true });
     return;
   }
   const prev = app.workspace.activeLeaf;
   const leaf = app.workspace.getLeaf("tab");
   await leaf.setViewState({ type: STASHPAD_PANELS_VIEW_TYPE, active: true, state: { singlePanel: panel, activePanel: panel } });
-  app.workspace.revealLeaf(leaf);
+  void app.workspace.revealLeaf(leaf);
   returnToOriginOnClose(app.workspace, leaf, prev, register);
 }

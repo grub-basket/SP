@@ -139,7 +139,7 @@ function canon(v: unknown): string {
     if (x instanceof Date) return { __date: x.getTime() };
     if (x && typeof x === "object") {
       const out: Record<string, unknown> = {};
-      for (const k of Object.keys(x as object).sort()) out[k] = norm((x as Record<string, unknown>)[k]);
+      for (const k of Object.keys(x).sort()) out[k] = norm((x as Record<string, unknown>)[k]);
       return out;
     }
     if (typeof x === "number" && Number.isNaN(x)) return { __nan: true };

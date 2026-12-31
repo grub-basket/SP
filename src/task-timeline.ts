@@ -1,4 +1,4 @@
-import { App, moment, setIcon, TFile } from "obsidian";
+import { App, moment, setIcon } from "obsidian";
 import { dueDeadlineMs } from "./due-warmth";
 import type StashpadPlugin from "./main";
 import { collectTasks, type TaskItem } from "./task-collect";

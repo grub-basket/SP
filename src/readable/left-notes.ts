@@ -9,7 +9,7 @@ import type { Outcome, ReadableItem, ReadableKind } from "./types";
 
 export const openNote = (plugin: StashpadPlugin, r: NoteRef): Promise<void> => {
   (plugin.app as unknown as { setting?: { close?(): void } }).setting?.close?.();
-  return plugin.openNotificationTarget({ folder: r.path.slice(0, Math.max(0, r.path.lastIndexOf("/"))), id: r.id as never });
+  return plugin.openNotificationTarget({ folder: r.path.slice(0, Math.max(0, r.path.lastIndexOf("/"))), id: r.id });
 };
 /** A readable note's own name, unless it's covered. */
 export const nameFor = (plugin: StashpadPlugin, f: { basename: string }, covered: boolean): string => covered ? "Hidden note" : titleFromBasename(f.basename) || "Untitled";

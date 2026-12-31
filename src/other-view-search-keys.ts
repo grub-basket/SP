@@ -64,10 +64,13 @@ function ownSearchInput(leaf: WorkspaceLeaf): HTMLInputElement | null {
   ) ?? null;
 }
 
+/** The part of a Stashpad view this looks at. */
+type SearchList = { getViewType?: () => string };
+
 /** The Stashpad list tab the search runs on. Reveals it only when the result
  *  will open in that same tab (Search opens in a new tab by default), so
  *  cancelling the search leaves you where you were. */
-async function targetList(host: OtherViewSearchHost): Promise<any | null> {
+async function targetList(host: OtherViewSearchHost): Promise<SearchList | null> {
   const reveal = host.settings.searchOpensInNewTab === false;
   let leaf = preferredStashpadLeaf(host.app, host);
   if (!leaf) {
@@ -83,7 +86,7 @@ async function targetList(host: OtherViewSearchHost): Promise<any | null> {
   // Obsidian 1.7+: a background tab's view is a stub until loaded.
   const l = leaf as WorkspaceLeaf & { isDeferred?: boolean; loadIfDeferred?: () => Promise<void> };
   if (l.isDeferred && l.loadIfDeferred) await l.loadIfDeferred();
-  const v = leaf.view as any;
+  const v = leaf.view as SearchList | undefined;
   return v?.getViewType?.() === STASHPAD_VIEW_TYPE ? v : null;
 }
 

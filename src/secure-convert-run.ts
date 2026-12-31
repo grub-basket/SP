@@ -62,7 +62,7 @@ import { OWN_BUNDLE_CAPS, unzipFiles, zipFiles } from "./zip";
 import { isKeystoreFile } from "./folder-keystore";
 import { SORT_MODES_ORDER } from "./sort-store";
 import { SettingsBackupStore } from "./settings-backup";
-import { deletedFilesGoTo, trashVaultFile, trashPath } from "./trash";
+import { deletedFilesGoTo, trashPath } from "./trash";
 import { isConverting, startConverting, stopConverting } from "./convert-busy";
 import { isSplitting, otherDeviceSplitting } from "./locked-split";
 import { CLAIM_EXT } from "./split-claim";
@@ -813,7 +813,7 @@ async function convertWithKey(
     // the top (in both lists): it's one of the top's notes.
     const pk = keyOf(n.parent);
     const parent = pk !== ROOT_ID && (pk === n.id || !plainIds.has(pk)) ? ROOT_ID : pk;
-    const fm = app.metadataCache.getFileCache(n.file)?.frontmatter as Record<string, unknown> | undefined;
+    const fm = app.metadataCache.getFileCache(n.file)?.frontmatter;
     let title = "";
     if (/^title-/.test(modeOf(parent))) {
       // Round 19: the title the plain list sorts by (its first heading, else
@@ -1216,7 +1216,7 @@ async function convertWithKey(
       });
       const map: Record<string, Uint8Array> = {};
       const enc = new TextEncoder();
-      for (const e of entries) map[e.name] = typeof e.data === "string" ? enc.encode(e.data) : new Uint8Array(e.data as ArrayBuffer);
+      for (const e of entries) map[e.name] = typeof e.data === "string" ? enc.encode(e.data) : new Uint8Array(e.data);
       // An embedded note is a note (purged as one), never an attachment.
       for (const p of groupBundled) if (!/\.md$/i.test(p)) bundled.add(p);
       await convertEntries(map, "live", "plain", rawFmByEntry);
@@ -1448,7 +1448,7 @@ async function convertWithKey(
     const df = clean((d as { folder?: string } | undefined)?.folder ?? "");
     const text = (d as { text?: unknown } | undefined)?.text;
     return (df !== f && !df.startsWith(`${f}/`)) || !!d?.sealed || (typeof text === "string" && !!text.trim());
-  })) as typeof prevDrafts;
+  }));
   // Blind review round 4: a folder moved or renamed waits here for "Encrypt
   // again" (folder-encryption-move.ts); that would write lockable switches
   // back next to the secure marker.
@@ -1491,7 +1491,7 @@ async function convertWithKey(
     st.pinnedNotes = backList(st.pinnedNotes, prevPinned, (x) => clean(x.folder ?? "") === f);
     st.lastSubmitted = backMap(st.lastSubmitted, prevSent, (k) => inF(k));
     st.draftAppendTargets = backMap(st.draftAppendTargets, prevAppend, (k, v) => inF(k) || targetsHere(v as { path?: string; folder?: string } | undefined));
-    st.composerDrafts = backMap(st.composerDrafts, prevDrafts, (_k, d) => inF((d as { folder?: string } | undefined)?.folder)) as typeof prevDrafts;   // (kept ones are still there: backMap skips them)
+    st.composerDrafts = backMap(st.composerDrafts, prevDrafts, (_k, d) => inF((d as { folder?: string } | undefined)?.folder));   // (kept ones are still there: backMap skips them)
     // Round 52: the failed save recorded the drafts it took out as deleted
     // (deletion records outrank a draft edited before them, and sync to the
     // other devices): the ones put back are stamped as edited now, so the
@@ -2638,7 +2638,7 @@ async function notesAlsoHere(plugin: StashpadPlugin, f: string, blob: string, de
   const a = plugin.app.vault.adapter;
   for (const d of deks) {
     let r: Awaited<ReturnType<typeof readLockedEntries>>;
-    try { r = await readLockedEntries(a as unknown as Parameters<typeof readLockedEntries>[0], blob, d); } catch { continue; }
+    try { r = await readLockedEntries(a, blob, d); } catch { continue; }
     let ids: string[];
     try { ids = parseBundle(r.entries, (t) => splitFrontmatter(t)).notes.map((n) => readId(n.fm.id)).filter((x): x is string => !!x); } catch { return 0; }
     let n = 0;

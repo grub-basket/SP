@@ -1,4 +1,5 @@
 import { App, Modal, Notice, Setting, TFile, TFolder } from "obsidian";
+import { type Fm } from "./obsidian-internals";
 import { notify } from "./notify";
 import type StashpadPlugin from "./main";
 import type { StashpadSettings } from "./settings";
@@ -213,7 +214,7 @@ function findHomeNote(app: App, destFolder: string): TFile | null {
   for (const child of folder.children) {
     if (!(child instanceof TFile)) continue;
     if (child.extension !== "md") continue;
-    const fm = (app.metadataCache.getFileCache(child)?.frontmatter ?? {}) as any;
+    const fm = (app.metadataCache.getFileCache(child)?.frontmatter ?? {});
     if (fm.id === ROOT_ID) return child;
   }
   return null;
@@ -275,7 +276,7 @@ export async function buildJdIndexNotes(
     for (const child of destAbstract.children) {
       if (!(child instanceof TFile)) continue;
       if (child.extension !== "md") continue;
-      const fm = (app.metadataCache.getFileCache(child)?.frontmatter ?? {}) as any;
+      const fm = (app.metadataCache.getFileCache(child)?.frontmatter ?? {});
       if (typeof fm.jdPrefix === "string") existingByPrefix.set(fm.jdPrefix, child);
     }
   }
@@ -316,7 +317,7 @@ export async function buildJdIndexNotes(
       // bug — Stashpad ignores notes without an id).
       try {
         let stampedId: string | null = null;
-        await app.fileManager.processFrontMatter(existing, (fm: any) => {
+        await app.fileManager.processFrontMatter(existing, (fm: Fm) => {
           fm.jdPrefix = prefix;
           if (parentId) fm.parent = parentId;
           // 0.527.0: readId — a bare all-digit id (YAML number) is kept, not re-minted.
@@ -563,7 +564,7 @@ export function buildJdPreviewNotice(
 ): Notice {
   const frag = createFragment(); // main-window fragment: Notice rejects a pop-out's (0.575.1)
   // Heading-style title row.
-  frag.createEl("div", { cls: "stashpad-jd-notice-title", text: "Home note updated" });
+  frag.createDiv({ cls: "stashpad-jd-notice-title", text: "Home note updated" });
   // Bulleted summary.
   const ul = frag.createEl("ul", { cls: "stashpad-jd-notice-list" });
   ul.createEl("li", { text: `${result.indexed.length} indexed` });

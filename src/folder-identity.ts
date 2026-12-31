@@ -45,7 +45,7 @@ export function scanHomes(app: App): Array<{ folder: string; id: string | null; 
   for (const f of app.vault.getMarkdownFiles()) {
     const fm = app.metadataCache.getFileCache(f)?.frontmatter;
     if (!fm || fm.id !== ROOT_ID) continue;
-    const raw = fm[FOLDER_ID_KEY];
+    const raw = fm[FOLDER_ID_KEY] as unknown;
     out.push({ folder: f.parent?.path ?? "", id: typeof raw === "string" && raw ? raw : null, file: f });
   }
   return out;

@@ -365,7 +365,7 @@ export class NoteBodyRenderer {
     this.queued.clear();
     if (this.drainHandle !== null) {
       if (this.drainViaTimeout) window.clearTimeout(this.drainHandle);
-      else cancelAnimationFrame(this.drainHandle);
+      else window.cancelAnimationFrame(this.drainHandle);
       this.drainHandle = null;
     }
   }

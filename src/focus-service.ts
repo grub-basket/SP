@@ -1,9 +1,8 @@
 import { TFile, setIcon } from "obsidian";
 import type StashpadPlugin from "./main";
 import { idsOfNote } from "./id-service";
-import { ROOT_ID, fmAddTag, fmHasTag, type StashpadId } from "./types";
+import { ROOT_ID, fmAddTag, fmHasTag } from "./types";
 import { applyCompleteFm, applyUncompleteFm, finishCompletion, undoCompletionCopies, afterUncomplete, respawnOccurrences, sameDue, shownDueMs, STALE_TASK_MESSAGE, type CompletionPlan } from "./task-complete";
-import { archiveOccurrenceSnapshot } from "./recurrence-spawn";
 
 /** The archive half of a roll from `from` (to take back that day's snapshot). */
 /** The plan of a roll that's being taken back (its archive copy, the notes under it). */
@@ -158,14 +157,14 @@ export class FocusService {
           const d = normFocusDate(fm[FOCUS_DONE_KEY]), on = normFocusDate(fm[FOCUS_DATE_KEY]);
           return !!d && !!on && d >= on;
         })(),
-        due: fm.due != null ? String(fm.due) : null,
+        due: fm.due != null ? String((fm as { due?: string }).due) : null,
         repeats: typeof fm.repeat === "string" && fm.repeat.trim() !== "",
         color: typeof fm.color === "string" ? fm.color : null,
-        parent: fm.parent == null || String(fm.parent) === "" || String(fm.parent) === ROOT_ID ? null : String(fm.parent),
+        parent: fm.parent == null || String((fm as { parent?: string }).parent) === "" || String((fm as { parent?: string }).parent) === ROOT_ID ? null : String((fm as { parent?: string }).parent),
         modified: f.stat.mtime,
         todaySec: logSeconds(log, today),
         totalSec: logSeconds(log),
-        created: (() => { const t = Date.parse(String(fm.created ?? "")); return Number.isFinite(t) ? t : 0; })(),
+        created: (() => { const t = Date.parse(String((fm as { created?: string }).created ?? "")); return Number.isFinite(t) ? t : 0; })(),
       });
     }
     return out;
@@ -313,7 +312,7 @@ export class FocusService {
     const keyOf = (f: TFile): string | null => {
       // A note created a moment ago isn't parsed yet: fall back to the -<id>
       // filename suffix (slug-service buildFilename) so it still gets ordered.
-      const id = app.metadataCache.getFileCache(f)?.frontmatter?.id ?? /-([a-z0-9]{4,12})$/.exec(f.basename)?.[1];
+      const id = (app.metadataCache.getFileCache(f)?.frontmatter?.id as unknown) ?? /-([a-z0-9]{4,12})$/.exec(f.basename)?.[1];
       return id == null ? null : focusKey(f.parent?.path ?? "", String(id));
     };
     const changed = new Set(files.map(keyOf).filter((k): k is string => !!k));
@@ -378,11 +377,11 @@ export class FocusService {
       // while the due is still where that roll put it). Ticking again then
       // rolls the same occurrence, instead of skipping one.
       const r = fm[FOCUS_ROLLED_KEY] as { from?: unknown; to?: unknown; day?: unknown; auto?: unknown } | undefined;
-      if (r && typeof r === "object" && r.from != null && String(fm.due ?? "") === String(r.to ?? "")) {
+      if (r && typeof r === "object" && r.from != null && String((fm as { due?: string }).due ?? "") === String((r as { to?: string }).to ?? "")) {
         fm.due = r.from;
         if (r.day != null) fm[REPEAT_DAY_KEY] = r.day; // 0.653.36: its month-end day too
         if (r.auto === true) fm[REOPENED_KEY] = true; // 0.665.3: or the next sweep rolls it again
-        unrolled = unrollPlan({ from: String(r.from), to: String(r.to), archive: fm.repeatMode === "archive", children: fm.repeatChildren ? String(fm.repeatChildren) : undefined });
+        unrolled = unrollPlan({ from: String((r as { from?: string }).from), to: String(r.to), archive: fm.repeatMode === "archive", children: fm.repeatChildren ? String((fm as { repeatChildren?: string }).repeatChildren) : undefined });
       }
       delete fm[FOCUS_ROLLED_KEY];
       delete fm[FOCUS_DONE_KEY];
@@ -444,7 +443,7 @@ export class FocusService {
     if (byPath instanceof TFile) return byPath;
     for (const f of app.vault.getMarkdownFiles()) {
       if ((f.parent?.path ?? "") !== st.folder) continue;
-      const id = app.metadataCache.getFileCache(f)?.frontmatter?.id;
+      const id = app.metadataCache.getFileCache(f)?.frontmatter?.id as unknown;
       if (id != null && String(id) === st.id) return f;
     }
     return null;
@@ -492,13 +491,13 @@ export class FocusService {
         Object.assign(st, { phase: "break", elapsedMs: 0, segStart: end, running: true });
         notify(`🍅 Pomodoro done on **${this.nameIn(this.resolveFile(st), st.title)}** — take a ${Math.round(st.breakMs / 60_000)} min break.`, {
           kind: "success", category: "reminder", duration: 10_000, desktop: true,
-          open: { folder: st.folder, id: st.id as StashpadId, button: "Open note" },
+          open: { folder: st.folder, id: st.id, button: "Open note" },
         });
       } else {
         Object.assign(st, { phase: "work", elapsedMs: 0, segStart: null, running: false, breakMs: 0, workMs: this.workMsFor(st.mode) });
         notify(`Break's over — press play to start the next pomodoro on **${this.nameIn(this.resolveFile(st), st.title)}**.`, {
           kind: "info", category: "reminder", duration: 10_000, desktop: true,
-          open: { folder: st.folder, id: st.id as StashpadId, button: "Open note" },
+          open: { folder: st.folder, id: st.id, button: "Open note" },
         });
         break;
       }

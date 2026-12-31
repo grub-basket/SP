@@ -131,14 +131,14 @@ export class ReEncryptScheduler {
       // 0.648.0 (review round 1): a note locked with its name hidden (blank
       // title on record) is locked with it hidden again.
       title = this.plugin.noteTitleIn(folder, e.rootId, e.title); // covered since?
-      const ok = await this.plugin.lockNoteSubtree(e.folder, e.rootId as unknown as import("./types").StashpadId, null, {
+      const ok = await this.plugin.lockNoteSubtree(e.folder, e.rootId, null, {
         silent: true, leaveElsewhere: true, ...(e.title === "" ? { hideTitle: true } : {}),
         // They may be away: it stays until it's dismissed.
         say: (m) => { if (!this.told.has(`${k}\n${m}`)) { this.told.add(`${k}\n${m}`); notify(m, 0); } },
       });
       // It can fail each time: tried after the next idle wait, not at every check.
       if (!ok) this.lastTouch.set(folder, Date.now());
-      if (ok) notify(`Re-encrypted ${title}.`, { folder, affectedIds: [e.rootId as unknown as import("./types").StashpadId] });
+      if (ok) notify(`Re-encrypted ${title}.`, { folder, affectedIds: [e.rootId] });
     }, 1000);
     // 0.140.1: track so dispose() clears it — a raw setInterval survived plugin
     // unload and wrote stale settings over the reloaded instance.

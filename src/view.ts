@@ -1,4 +1,5 @@
 import { trashVaultFile, linkedFromOutside } from "./trash";
+import { momentFn, type Fm } from "./obsidian-internals";
 import { ListPick } from "./list-pick";
 import { toggleTaskInBody } from "./body-tasks";
 import { frontmatterSplitForWrite } from "./frontmatter-patch";
@@ -23,15 +24,15 @@ import { addCopyTabLinkItem } from "./tab-link-menu";
 import { DetailPanel } from "./detail-view";
 import { PaneList } from "./pane-list";
 import {
-  App, ItemView, Keymap, MarkdownRenderer, Menu, Modal, Notice, Platform,
-  Scope, SuggestModal, TFile, TFolder, WorkspaceLeaf, debounce, type Debouncer,
+  App, ItemView, Keymap, Menu, Modal, Notice, Platform,
+  Scope, SuggestModal, TFile, TFolder, WorkspaceLeaf, debounce, type Debouncer, type MenuItem, type ViewStateResult, type View, type Editor, type Events,
   moment, sanitizeHTMLToDom, setIcon, apiVersion,
 } from "obsidian";
 import {
-  ROOT_ID, STASHPAD_VIEW_TYPE, STASHPAD_HOVER_SOURCE, RESERVED_FRONTMATTER, fmHasTag, fmAddTag, fmRemoveTag, parseAssignees, parseAuthorRef, attachmentLinkPath, toAttachmentLink,
+  ROOT_ID, STASHPAD_VIEW_TYPE, STASHPAD_HOVER_SOURCE, RESERVED_FRONTMATTER, fmHasTag, fmAddTag, fmRemoveTag, parseAuthorRef, attachmentLinkPath, toAttachmentLink,
   archiveSubfolderOf, isArchiveSubfolderPath,
   isReservedSubfolderName,
-  isInReservedSubfolder, writeCompletedFm, yamlQuote, yamlScalar,
+  isInReservedSubfolder, yamlQuote, yamlScalar,
   type StashpadId, type TimeFilter, type TimeUnit, type TreeNode, type ViewConfigState, type ViewMode, type ScrollPolicy, type ComposerDraft,
   type ListPinEdge, siftMatch,
 } from "./types";
@@ -44,13 +45,13 @@ import { UndoRefused, UNDO_BUSY_MESSAGE, type UndoAction } from "./undo-stack";
 import { perf } from "./perf";
 import { formatDateTime, formatDateOnly, formatTimeOnly } from "./format";
 import { parseDue, parseDueString, dueTier, dueLabel, dueRelative, nextDueValue, isBareDateDue, type DueInfo } from "./due-warmth";
-import { parseRecurrence, nextDueOnComplete, parseRepeatMode, recurrenceFor, stampRepeatDay, REPEAT_DAY_KEY, REOPENED_KEY } from "./recurrence";
+import { parseRecurrence, nextDueOnComplete, recurrenceFor, stampRepeatDay, REPEAT_DAY_KEY, REOPENED_KEY } from "./recurrence";
 import { OrderStore } from "./order-store";
 import { SortStore, SORT_MODE_LABELS, SORT_MODES_ORDER, type SortMode } from "./sort-store";
 import { FrontmatterSyncQueue, rebootstrapFolderFrontmatter } from "./frontmatter-sync";
 import { buildFileActions, boldFragment } from "./notifications";
 import { DeleteCopiesModal, isRetiredContent, repointRestoredNotes, retiredAttachments, warnAboutOtherCopies } from "./attachment-split";
-import { newId, readId, sameId, idsOfNote } from "./id-service";
+import { readId, sameId, idsOfNote } from "./id-service";
 import { replacedFor, replyBlurb, replyPayload, secureReplyLine, secureTarget } from "./reply-quotes";
 import { seedDemoContent } from "./demo-content";
 import { anyStashpadLeafOnFolder, preferredStashpadLeafOnFolder, stashpadLeaves } from "./leaf-lookup";
@@ -67,7 +68,7 @@ import { alongGoBy, lockedIds, lockedUnder, offerLockAgain, relockAlong, unlockA
 import { StashpadCommandPalette } from "./command-palette";
 import { setActiveView, clearActiveView } from "./active-view";
 import { FloatingCaptureWindow } from "./floating-capture";
-import { BreadcrumbLevelsModal, type BreadcrumbLevel, ColorPickerModal, ConfirmDeleteModal, ConfirmModal, DropzoneModal, DueDatePickerModal, NoteWorkbenchModal, type WorkbenchState , DuplicateIdsModal, type DuplicateIdGroup, LargeTextModal, HistoryModal, FolderSavedByPersonModal, type FolderSavedRow, NestRepliesModal, QuickCaptureNestModal, AttachmentsGridModal, BodySliceModal} from "./modals";
+import { BreadcrumbLevelsModal, type BreadcrumbLevel, ColorPickerModal, ConfirmDeleteModal, ConfirmModal, DropzoneModal, DueDatePickerModal, NoteWorkbenchModal, type WorkbenchState , LargeTextModal, HistoryModal, FolderSavedByPersonModal, type FolderSavedRow, NestRepliesModal, QuickCaptureNestModal, AttachmentsGridModal, BodySliceModal} from "./modals";
 import { isOpenWindowsDraft, leftAfterSend, letGoOfDraft, relinkMoved, type KeptCopy } from "./kept-text";
 import { TextImportModal } from "./text-import-modal";
 import { AppImportModal, type ExistingSourceIds } from "./stashpad-app-import-modal";
@@ -124,14 +125,14 @@ import { MediaViewerModal, mediaItemName, mediaItemsFor, viewerHandles, type Med
 import { indexOfRef, splitAttachments } from "./attachment-refs";
 import { openShowcaseAtComment, openShowcaseView, renderFeedbackTargetChip, showcaseLanding, spotCommentsHook } from "./showcase-view";
 import { fileKindFor, isImageExt, pickRailMode, type RailMode } from "./file-kinds";
-import { QUICK_ACTION_CATALOG, QUICK_MENU_MORE, NOTE_ACTION_CATALOG, noteAction, defaultActionIcon, CONTEXT_LEAF_IDS, CONTEXT_EXTRA_ACTIONS, QUICK_MENU_EXTRA_IDS, DEFAULT_ROW_BUTTONS, ROW_ONLY_IDS, rowButtonsFor, ZAP_DEFAULT_ORDER, DEFAULT_ZAP_SUBMENUS, defaultContextOrder, actionRunsHere, menuItemShowsHere } from "./note-actions";
+import { QUICK_MENU_MORE, NOTE_ACTION_CATALOG, noteAction, defaultActionIcon, CONTEXT_LEAF_IDS, CONTEXT_EXTRA_ACTIONS, QUICK_MENU_EXTRA_IDS, DEFAULT_ROW_BUTTONS, ROW_ONLY_IDS, rowButtonsFor, ZAP_DEFAULT_ORDER, DEFAULT_ZAP_SUBMENUS, defaultContextOrder, actionRunsHere, menuItemShowsHere, doubleClickActionFor, DOUBLE_CLICK_NONE } from "./note-actions";
 import { guessCommandIcon } from "./icon-guess";
 import { nestBlockMessage, rootRedirectName, withReservedRule, type NestBlocked } from "./nest-guard";
 import { keySavePending } from "./secure-folder-rules";
 import { openSaveRecoveryKey } from "./secure-key-reminder";
 import { holdsNoPlain, inSecureFolder, noPlainReason } from "./secure-write-guard";
 import { SecureListView, type SecureListRoute } from "./secure-view";
-import { setIconSafe, isAnyModalOpen, properCaseFolderPath, computeReorder, arraysEqual, splitIntoChunks, SPLIT_MODE_LABELS, settleNewTab, buildHomeFilename, fileNameOf, planSplit, type SplitMode, rankTags, TAG_FILTER_TAGGED, TAG_FILTER_UNTAGGED } from "./view-helpers";
+import { setIconSafe, isAnyModalOpen, computeReorder, arraysEqual, splitIntoChunks, SPLIT_MODE_LABELS, settleNewTab, buildHomeFilename, fileNameOf, planSplit, type SplitMode, rankTags, TAG_FILTER_TAGGED, TAG_FILTER_UNTAGGED } from "./view-helpers";
 import { absorbDuplicate, dedupeDrafts, draftHasContent, draftDedupKey, draftLeftIn, withLinks } from "./drafts";
 import { matchText, isLeftoverOf, readSent, withSend, withoutSend, type MatchText, type SentText } from "./draft-match";
 import { fixDuplicatedEmphasisOpeners, straightenCurlyQuotes } from "./markdown-input";
@@ -176,6 +177,46 @@ const RENDER_STORM_DELAY_MS = 700;
  *  immediately (optimistic) before the async trash + rebuild. Below it, the
  *  normal render is already snappy, so we don't alter single/small deletes. */
 const OPTIMISTIC_ROWS = 4;
+
+/** The parts of Electron the desktop-only window and clipboard code reaches for. */
+interface ElectronWin {
+  setAlwaysOnTop?: (flag: boolean) => void;
+  setOpacity?: (opacity: number) => void;
+  setMinimumSize?: (width: number, height: number) => void;
+  getBounds?: () => { x: number; y: number };
+  setBounds?: (bounds: { x: number; y: number; width: number; height: number }) => void;
+  setSize?: (width: number, height: number) => void;
+  maximize?: () => void;
+}
+interface ElectronScreen {
+  getPrimaryDisplay?: () => { workArea?: { x: number; y: number; width: number; height: number } };
+}
+interface ElectronRemote {
+  getCurrentWindow?: () => ElectronWin | null;
+  getFocusedWindow?: () => ElectronWin | null;
+  BrowserWindow?: { getAllWindows?: () => ElectronWin[] };
+  screen?: ElectronScreen;
+}
+interface ElectronModule {
+  remote?: ElectronRemote;
+  "@electron/remote"?: ElectronRemote;
+  BrowserWindow?: ElectronRemote["BrowserWindow"];
+  screen?: ElectronScreen;
+  clipboard?: { writeImage?: (img: unknown) => void };
+  nativeImage?: { createFromBuffer: (buf: unknown) => { isEmpty: () => boolean } };
+}
+type ElectronHost = {
+  require?: (m: string) => ElectronModule | undefined;
+  electron?: { remote?: ElectronRemote };
+  "@electron/remote"?: ElectronRemote;
+  electronWindow?: ElectronWin;
+};
+type MomentStep = { subtract: (n: number, unit: unknown) => MomentStep; valueOf: () => number };
+type PopoutWorkspace = {
+  saveLayout?: () => unknown;
+  openPopoutLeaf?: () => WorkspaceLeaf | undefined;
+  moveLeafToPopout?: (leaf: WorkspaceLeaf) => unknown;
+};
 
 /** 0.717.0: does this element take typing (or open its own picker, for a select)?
  *  Checkboxes, radios, sliders and button-like inputs don't, so tapping one needn't
@@ -859,6 +900,9 @@ export class StashpadView extends ItemView {
    *  "opened" by an unrelated double-tap. */
   private aimedTapTargetId: string | null = null;
   private aimedTapAt = 0;
+  /** 0.734.0: when a click last chose a note for the in-list picker, so a double
+   *  click there doesn't also run the double-click action on it. */
+  private listPickerClickAt = 0;
   private static readonly AIMED_TAP_WINDOW_MS = 600;
   /** 0.285.0: WHOLE-ROW GRAB AREA — the single source of truth for which parts
    *  of a note row are NOT a drag handle. A press on any element matching this
@@ -1230,11 +1274,11 @@ export class StashpadView extends ItemView {
    *  since updateHeader() doesn't always refresh the visible view-header DOM. */
   private refreshHeaderTitle(): void {
     const text = this.getDisplayText();
-    try { (this.leaf as any).updateHeader?.(); } catch { /* ignore */ }
+    try { (this.leaf as WorkspaceLeaf & { updateHeader?: () => void }).updateHeader?.(); } catch { /* ignore */ }
     // Direct DOM update for the in-view title — reads from the leaf's view-header.
-    const headerEl: HTMLElement | undefined = (this as any).headerEl ?? (this as any).containerEl?.querySelector?.(".view-header");
+    const headerEl: HTMLElement | null | undefined = (this as ItemView & { headerEl?: HTMLElement }).headerEl ?? this.containerEl?.querySelector?.<HTMLElement>(".view-header");
     const titleEl = headerEl?.querySelector?.(".view-header-title") as HTMLElement | null
-      ?? (this as any).titleEl as HTMLElement | null;
+      ?? (this as ItemView & { titleEl?: HTMLElement }).titleEl as HTMLElement | null;
     if (titleEl && titleEl.textContent !== text) titleEl.setText(text);
   }
   getIcon(): string {
@@ -1344,7 +1388,7 @@ export class StashpadView extends ItemView {
       // Obsidian's global hotkey dispatch (Cmd+P, Cmd+O, etc.). Without
       // a parent, the new scope becomes a dead-end and every key the
       // user presses while focus is in the view gets swallowed.
-      viewScope = new Scope((this.app as any).scope);
+      viewScope = new Scope(this.app.scope);
       viewScope.register([], "Escape", () => {
         // 0.91.1: when the in-list parent picker is active, Escape CANCELS the
         // picker without touching the selection. This Scope handler is what
@@ -1433,11 +1477,11 @@ export class StashpadView extends ItemView {
         evt.preventDefault();
         return false; // consumed — Obsidian's global search never fires
       });
-      (this.app as any).keymap?.pushScope(viewScope);
+      this.app.keymap?.pushScope(viewScope);
     };
     const popViewScope = (): void => {
       if (!viewScope) return;
-      try { (this.app as any).keymap?.popScope(viewScope); } catch { /* ignore */ }
+      try { this.app.keymap?.popScope(viewScope); } catch { /* ignore */ }
       viewScope = null;
     };
     this.viewRoot.addEventListener("focusin", pushViewScope);
@@ -1503,7 +1547,7 @@ export class StashpadView extends ItemView {
       if (file.extension !== "md") return;
       // 0.696.2 (T3205): a title worked out between the save and this is the old heading.
       this.titleMemo.delete(`${file.path}::${file.stat.mtime}`);
-      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as any;
+      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
       this.completedState.set(file.path, !!fm?.completed);
       // 0.85.1: resync the task-ness override too, now that the cache is fresh.
       this.taskTaggedState.set(file.path, this.taggedFromFm(fm));
@@ -1514,7 +1558,7 @@ export class StashpadView extends ItemView {
       // 0.523.7: queue this note's parent for a progress recount. This runs
       // before the tree hook's 16ms-coalesced repaint, which drains the set.
       const dirtyId = readId(fm?.id);   // 0.527.0: bare all-digit ids too, as text
-      if (dirtyId && file.path.startsWith(this.noteFolder + "/")) this.progressDirtyIds.add(dirtyId as StashpadId);
+      if (dirtyId && file.path.startsWith(this.noteFolder + "/")) this.progressDirtyIds.add(dirtyId);
       // 0.340.1: a just-created note's cache is now indexed — repaint its body
       // ONCE from the fresh cache so links/embeds/tags that were stale at
       // primeRender resolve, without waiting for an unrelated render.
@@ -1681,13 +1725,13 @@ export class StashpadView extends ItemView {
       if (hadComposerFocus) this.focusComposerOnNextRender = true;
       this.debouncedRender();
     });
-    (this.app.vault as any).on("modify", this.onFileModify);
-    (this.app.vault as any).on("create", this.onFileCreate);
+    (this.app.vault as Events).on("modify", this.onFileModify as (...data: unknown[]) => unknown);
+    (this.app.vault as Events).on("create", this.onFileCreate as (...data: unknown[]) => unknown);
     // Bind to the leaf's OWN window — a popout/tiny-window leaf lives in its own
     // Electron window with its own document, so keydowns there never reach the
     // main window's listener and list-level shortcuts were dead. Equals `window`
     // for normal leaves. Captured so onClose removes it from the same one. 0.140.17
-    this.keydownWindow = (this.containerEl?.ownerDocument?.defaultView ?? window) as Window;
+    this.keydownWindow = (this.containerEl?.ownerDocument?.defaultView ?? window);
     this.keydownWindow.addEventListener("keydown", this.onDocKeyDown, true);
     // 0.409.0: a leaf can be MOVED between windows (drag a popout tab into the
     // main window, or vice versa) after onOpen. The listener above stays bound to
@@ -2088,7 +2132,7 @@ export class StashpadView extends ItemView {
     const files = folder ? collectMarkdown(this.app, folder) : this.app.vault.getMarkdownFiles();
     let onDisk = 0;
     for (const f of files) {
-      const id = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
+      const id: unknown = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
       if (readId(id)) onDisk++;
     }
     return onDisk;
@@ -2392,27 +2436,27 @@ export class StashpadView extends ItemView {
     this.drawerCaretObservers = [];
     // Cancel any pending debounced render so it can't fire post-close (the
     // render() isConnected guard also catches it — belt and suspenders). 0.140.9
-    (this.debouncedRender as any)?.cancel?.();
+    this.debouncedRender?.cancel?.();
     // Tear down the tiny-opacity popover's document listeners if it's still open. 0.140.17
     this.tinyOpacityClose?.();
     this.detachTreeHook?.();
     this.detachSettings?.();
-    (this.app.vault as any).off("modify", this.onFileModify);
-    (this.app.vault as any).off("create", this.onFileCreate);
+    (this.app.vault as Events).off("modify", this.onFileModify as (...data: unknown[]) => unknown);
+    (this.app.vault as Events).off("create", this.onFileCreate as (...data: unknown[]) => unknown);
     this.keydownWindow.removeEventListener("keydown", this.onDocKeyDown, true);
     this.listResizeObserver?.disconnect();
     this.listResizeObserver = null;
     // 0.295.2: stop scrollListToBottom's pin watchdog — it polls scrollHeight
     // every frame for up to 30s and holds the list element alive until then.
     if (this.pinWatchdogRaf != null) {
-      cancelAnimationFrame(this.pinWatchdogRaf);
+      window.cancelAnimationFrame(this.pinWatchdogRaf);
       this.pinWatchdogRaf = null;
     }
     this.stickToListBottom = false;
     this.bodyRenderer.dispose();
     // 0.295.2 (perf): drop any clamp measurement queued for a frame that will
     // never usefully run — the rows are about to be detached.
-    if (this.clampRaf !== null) { cancelAnimationFrame(this.clampRaf); this.clampRaf = null; }
+    if (this.clampRaf !== null) { window.cancelAnimationFrame(this.clampRaf); this.clampRaf = null; }
     this.clampBatch = [];
     if (this.clampWidthTimer !== null) { window.clearTimeout(this.clampWidthTimer); this.clampWidthTimer = null; }
     this.barOverflowRO?.disconnect();
@@ -2509,7 +2553,7 @@ export class StashpadView extends ItemView {
       splitPane: { ...this.splitPane, open: this.splitPane.open && !this.splitAutoOpened },
     };
   }
-  async setState(state: unknown, result: any): Promise<void> {
+  async setState(state: unknown, result: ViewStateResult): Promise<void> {
     const s = (state as (Partial<ViewConfigState> & {
       folderOverride?: string | null;
       tagFilter?: string | null;
@@ -2565,7 +2609,7 @@ export class StashpadView extends ItemView {
         // in this same setState() picks it up (populateContextBody).
         const ctx = (s as { context?: { id?: string; mode?: string } }).context;
         if (ctx && ctx.id && (ctx.mode === "flat" || ctx.mode === "thread")) {
-          this.contextView = { id: ctx.id as StashpadId, mode: ctx.mode };
+          this.contextView = { id: ctx.id, mode: ctx.mode };
         }
         if ("tagFilter" in s) this.tagFilter = s.tagFilter ?? null;
         if ("colorFilter" in s) this.colorFilter = s.colorFilter ?? null;
@@ -2591,8 +2635,8 @@ export class StashpadView extends ItemView {
         if ("compactMode" in s) this.compactMode = !!s.compactMode;
         // 0.67.2: restore nav stacks from view state. Validate the
         // shape so a malformed entry doesn't crash navigation later.
-        const isSnap = (x: any): x is NavSnapshot =>
-          x && typeof x.folder === "string" && typeof x.focusId === "string";
+        const isSnap = (x: Partial<NavSnapshot> | null | undefined): x is NavSnapshot =>
+          x! && typeof x.folder === "string" && typeof x.focusId === "string";
         // 0.279.3: trim to the cap on load, so a state saved before the cap
         // existed (or by an older build) doesn't restore an unbounded stack. Keep
         // the NEWEST entries (the tail) — those are the most recent nav targets.
@@ -2836,7 +2880,7 @@ export class StashpadView extends ItemView {
       // the same state. It swallows its own write errors; the .catch keeps the
       // old debounced fallback in case a future build rejects instead.
       try {
-        const ws: any = this.app.workspace;
+        const ws = this.app.workspace as PopoutWorkspace;
         if (typeof ws.saveLayout === "function")
           void Promise.resolve(ws.saveLayout()).catch(() => {
             try { this.app.workspace.requestSaveLayout(); } catch { /* ignore */ }
@@ -2926,7 +2970,7 @@ export class StashpadView extends ItemView {
     const folders = this.plugin.quickDestinationFolders(current);
     const menu = new Menu();
     const currentName = current.split("/").pop() || current || "Stashpad";
-    menu.addItem((i: any) => i
+    menu.addItem((i) => i
       .setTitle(currentName)
       .setIcon(this.plugin.getFolderIcon(current) ?? "folder")
       .setChecked(true)
@@ -2937,7 +2981,7 @@ export class StashpadView extends ItemView {
       menu.addSeparator();
       for (const folder of folders) {
         const name = folder.split("/").pop() || folder;
-        menu.addItem((i: any) => i
+        menu.addItem((i) => i
           .setTitle(name)
           .setIcon(this.plugin.getFolderIcon(folder) ?? "folder")
           // 0.433.0: honour "Folders always open in a new tab" here too. The
@@ -2956,13 +3000,13 @@ export class StashpadView extends ItemView {
       }
     }
     menu.addSeparator();
-    menu.addItem((i: any) => i
+    menu.addItem((i) => i
       .setTitle("Search all folders…")
       .setIcon("search")
       .onClick(() => this.openFolderPicker()));
     // The full picker creates a folder when you type a name that doesn't
     // exist yet — surface that intent here too. Same modal, create-by-typing.
-    menu.addItem((i: any) => i
+    menu.addItem((i) => i
       .setTitle("New folder…")
       .setIcon("folder-plus")
       .onClick(() => this.openFolderPicker()));
@@ -2970,7 +3014,7 @@ export class StashpadView extends ItemView {
     // only way in (no room for the desktop gear in the composer row); on
     // desktop it is a second, more discoverable door. Opens where this menu was.
     menu.addSeparator();
-    menu.addItem((i: any) => i
+    menu.addItem((i) => i
       .setTitle("Manage this folder…")
       .setIcon("settings")
       .onClick(() => this.openFolderManageMenu(e)));
@@ -3059,7 +3103,7 @@ export class StashpadView extends ItemView {
         category: recentCat,
         folder: this.noteFolder,
       }))
-      .catch((e: any) => e instanceof UndoRefused   // 0.648.1: it already said why
+      .catch((e: unknown) => e instanceof UndoRefused   // 0.648.1: it already said why
         ? (e.setAside ? this.plugin.notifications.show({
             message: `Taken off the undo list: ${label}. Its Undo was refused twice for the same reason (above), so Undo now goes to the step before it.`,
             kind: "warning",
@@ -3087,7 +3131,7 @@ export class StashpadView extends ItemView {
         category: recentCat,
         folder: this.noteFolder,
       }))
-      .catch((e: any) => e instanceof UndoRefused ? (e.unsaid ? notify(e.message) : undefined) : this.plugin.notifications.show({   // it already said why (unless unsaid)
+      .catch((e: unknown) => e instanceof UndoRefused ? (e.unsaid ? notify(e.message) : undefined) : this.plugin.notifications.show({   // it already said why (unless unsaid)
         message: `Redo failed: ${(e as Error).message}`,
         kind: "error",
         category: "system",
@@ -3492,7 +3536,7 @@ export class StashpadView extends ItemView {
         // the tree. Skip when a live note already carries this id.
         const fmHead = n.content.split("\n---")[0] ?? "";
         const idm = /^id:\s*["']?([^"'\s]+)/m.exec(fmHead);
-        const nid = idm?.[1] as StashpadId | undefined;
+        const nid = idm?.[1];
         if (nid && this.tree.get(nid)?.file) continue;
         if (!(await this.app.vault.adapter.exists(n.path))) {
           markMadeHere(n.path);
@@ -3593,7 +3637,7 @@ export class StashpadView extends ItemView {
     try { this.app.saveLocalStorage(this.draftPointerKey(this.noteFolder), id); } catch { /* ignore */ }
   }
   private getDraftPointer(): string | null {
-    try { const v = this.app.loadLocalStorage(this.draftPointerKey(this.noteFolder)); return typeof v === "string" && v ? v : null; } catch { return null; }
+    try { const v: unknown = this.app.loadLocalStorage(this.draftPointerKey(this.noteFolder)); return typeof v === "string" && v ? v : null; } catch { return null; }
   }
   /** Every draft for `folder`, newest-edited first, with EXACT-duplicate content
    *  collapsed (0.340.0). "new" drafts with identical trimmed text — e.g. four
@@ -3715,7 +3759,7 @@ export class StashpadView extends ItemView {
     // draft becomes an ordinary new note — the same fail-safe the send path has.
     const savedFile = saved?.path ? this.app.vault.getAbstractFileByPath(saved.path) : null;
     this.appendTarget = savedFile instanceof TFile
-      ? { id: saved!.id as StashpadId, label: saved!.label ?? savedFile.basename, path: saved!.path, folder: saved!.folder, mode: saved!.mode === "prepend" ? "prepend" : "append", file: savedFile }
+      ? { id: saved.id, label: saved.label ?? savedFile.basename, path: saved.path, folder: saved.folder, mode: saved.mode === "prepend" ? "prepend" : "append", file: savedFile }
       : null;
     this.refreshAppendButton();
     this.bringBackDestination();
@@ -3729,8 +3773,8 @@ export class StashpadView extends ItemView {
   private resolveDraftReply(d: Pick<ComposerDraft, "replyTo"> | null | undefined): { id: StashpadId; title: string; path: string } | null {
     const r = d?.replyTo;
     if (!r) return null;
-    if (!r.path) return r.id ? this.replyTargetNow({ ...r, id: r.id as StashpadId }) : null;
-    return this.app.vault.getAbstractFileByPath(r.path) instanceof TFile ? { id: r.id as StashpadId, title: r.title, path: r.path } : null;
+    if (!r.path) return r.id ? this.replyTargetNow({ ...r, id: r.id }) : null;
+    return this.app.vault.getAbstractFileByPath(r.path) instanceof TFile ? { id: r.id, title: r.title, path: r.path } : null;
   }
 
   /** 0.653.53 (review (m) r19 M1): another tab saved newer text of the draft
@@ -4090,7 +4134,7 @@ export class StashpadView extends ItemView {
     if (cur?.kind !== "edit" || !cur.edit) return;
     if (this.editIsSaving(cur.id)) return;
     const live = this.composerInputEl?.value ?? cur.text;
-    const node = this.tree.get(cur.edit.id as StashpadId);
+    const node = this.tree.get(cur.edit.id);
     if (!node?.file) { notify("The note being edited is gone."); return; }
     // 0.656.9 (review lows L73, L160): the window opens FIRST, with the text;
     // the composer's edit draft goes only once it's open (the window keeps
@@ -4116,7 +4160,7 @@ export class StashpadView extends ItemView {
    *  false when the save was refused (text is put back in the composer). */
   private async submitComposerEdit(draft: ComposerDraft, text: string): Promise<boolean> {
     const edit = draft.edit!;
-    const node = this.tree.get(edit.id as StashpadId);
+    const node = this.tree.get(edit.id);
     if (!node?.file) { notify("The note being edited is gone — the text stays in the composer."); return false; }
     // 0.656.4 (review lows L124): what the box held as the save started, its
     // folder (following a rename) and the edit's own reply target. Text typed
@@ -4752,7 +4796,7 @@ export class StashpadView extends ItemView {
     if (this.timeFilterCalendar) {
       // Calendar-aligned: start of the current period, then back N-1 whole
       // periods. At n === 1 this is exactly the old Today/Week/Month/Year.
-      const m = (moment as any)().startOf(meta.startOf);
+      const m = (moment as unknown as () => { startOf: (u: string) => MomentStep })().startOf(meta.startOf);
       return (n > 1 ? m.subtract(n - 1, meta.plural) : m).valueOf();
     }
     return Date.now() - n * meta.ms;
@@ -4812,7 +4856,7 @@ export class StashpadView extends ItemView {
     const t = this.timeFilterAnchor;
     if (t === null) return "";
     const fmt = this.timeFilterUnit === "hour" ? "D MMM HH:mm" : "D MMM YYYY";
-    return (moment as any)(t).format(fmt);
+    return momentFn(t).format(fmt);
   }
 
   /** Compact label for the bar / accordion summary. */
@@ -4935,7 +4979,7 @@ export class StashpadView extends ItemView {
   /** True if `node`'s own frontmatter `attachments` array is non-empty. */
   private nodeHasAttachment(node: TreeNode): boolean {
     if (!node.file) return false;
-    const a = this.app.metadataCache.getFileCache(node.file)?.frontmatter?.attachments;
+    const a: unknown = this.app.metadataCache.getFileCache(node.file)?.frontmatter?.attachments;
     return Array.isArray(a) && a.length > 0;
   }
   /** True if `node` or any descendant has an attachment — keeps parents
@@ -5277,7 +5321,7 @@ export class StashpadView extends ItemView {
       // folder where another note had its id renames it, and the slot, the
       // cursor and the Undo below must follow the renamed note, never the
       // other one.
-      const rootId = rootBefore ? ((res.idRemap[String(rootBefore)] ?? res.rootId ?? rootBefore) as StashpadId) : null;
+      const rootId = rootBefore ? ((res.idRemap[String(rootBefore)] ?? res.rootId ?? rootBefore)) : null;
       if (res.ok) {
         this.pick.unselect();
         if (rootId) {
@@ -5512,7 +5556,7 @@ export class StashpadView extends ItemView {
       e.preventDefault();
       // openLinkText with the file's path opens it in Obsidian's default
       // viewer for the extension (PDF viewer, image preview, etc.).
-      this.app.workspace.openLinkText(file.path, "", false);
+      void this.app.workspace.openLinkText(file.path, "", false);
     };
   }
 
@@ -5570,10 +5614,10 @@ export class StashpadView extends ItemView {
     // Compare by CALENDAR DAY, not an epoch window: a bare `2026-08-18` (created
     // or due) parses as UTC midnight, which a local ms-window would shift out of
     // the day. moment().format normalises both sides to the local calendar day.
-    const dayStr = (moment as any)(dayStart).format("YYYY-MM-DD");
+    const dayStr = momentFn(dayStart).format("YYYY-MM-DD");
     const sameDay = (v: unknown): boolean => {
       if (v == null || v === "") return false;
-      const m = (moment as any)(typeof v === "number" ? v : String(v));
+      const m = momentFn(typeof v === "number" ? v : String(v));
       return m.isValid() && m.format("YYYY-MM-DD") === dayStr;
     };
     if (sameDay(n.created)) return true;
@@ -5740,15 +5784,15 @@ export class StashpadView extends ItemView {
   }
 
   private applyChipSnapshot(s: Record<string, unknown>): void {
-    if (typeof s.tagFilter === "string" || s.tagFilter === null) this.tagFilter = s.tagFilter as string | null;
-    if (typeof s.colorFilter === "string" || s.colorFilter === null) this.colorFilter = s.colorFilter as string | null;
-    if (typeof s.authorFilter === "string" || s.authorFilter === null) this.authorFilter = s.authorFilter as string | null;
+    if (typeof s.tagFilter === "string" || s.tagFilter === null) this.tagFilter = s.tagFilter;
+    if (typeof s.colorFilter === "string" || s.colorFilter === null) this.colorFilter = s.colorFilter;
+    if (typeof s.authorFilter === "string" || s.authorFilter === null) this.authorFilter = s.authorFilter;
     if (typeof s.importedOnly === "boolean") this.importedOnly = s.importedOnly;
     if (typeof s.timeFilterCalendar === "boolean") this.timeFilterCalendar = s.timeFilterCalendar;
-    if (typeof s.dateFilter === "number" || s.dateFilter === null) this.dateFilter = s.dateFilter as number | null;
+    if (typeof s.dateFilter === "number" || s.dateFilter === null) this.dateFilter = s.dateFilter;
     if (typeof s.timeFilterCount === "number") this.timeFilterCount = s.timeFilterCount;
     if (typeof s.timeFilterUnit === "string") this.timeFilterUnit = s.timeFilterUnit as TimeUnit;
-    if (typeof s.timeFilterAnchor === "number" || s.timeFilterAnchor === null) this.timeFilterAnchor = s.timeFilterAnchor as number | null;
+    if (typeof s.timeFilterAnchor === "number" || s.timeFilterAnchor === null) this.timeFilterAnchor = s.timeFilterAnchor;
   }
 
   /** Clear carried-over filters, then apply this folder's saved chip set. */
@@ -5757,7 +5801,7 @@ export class StashpadView extends ItemView {
     this.importedOnly = false; this.dateFilter = null;
     this.timeFilterCount = 0; this.timeFilterAnchor = null;
     try {
-      const s = this.app.loadLocalStorage(this.chipStoreKey(folder.replace(/\/+$/, "")));
+      const s: unknown = this.app.loadLocalStorage(this.chipStoreKey(folder.replace(/\/+$/, "")));
       if (s && typeof s === "object") this.applyChipSnapshot(s as Record<string, unknown>);
     } catch { /* ignore */ }
   }
@@ -5787,13 +5831,13 @@ export class StashpadView extends ItemView {
     doc.querySelectorAll(".stashpad-day-filter-pop").forEach((p) => p.remove());
     const pop = doc.body.createDiv({ cls: "stashpad-day-filter-pop" });
     const input = pop.createEl("input", { type: "date" });
-    input.value = (moment as any)(this.dateFilter ?? Date.now()).format("YYYY-MM-DD");
+    input.value = momentFn(this.dateFilter ?? Date.now()).format("YYYY-MM-DD");
     const row = pop.createDiv({ cls: "stashpad-day-filter-pop-btns" });
     let done = false;
     const cleanup = (): void => { if (done) return; done = true; pop.remove(); doc.removeEventListener("mousedown", onDoc, true); };
     const onDoc = (ev: MouseEvent): void => { if (!pop.contains(ev.target as Node) && ev.target !== anchor) cleanup(); };
     row.createEl("button", { cls: "mod-cta", text: "Apply" }).onclick = () => {
-      const ms = (moment as any)(input.value, "YYYY-MM-DD").startOf("day").valueOf();
+      const ms = momentFn(input.value, "YYYY-MM-DD").startOf("day").valueOf();
       cleanup();
       if (Number.isFinite(ms)) this.setDateFilter(ms);
     };
@@ -5874,11 +5918,11 @@ export class StashpadView extends ItemView {
         // 0.339.0: "by <person>" matches the creator OR any contributor (editor),
         // so a collaborator can see every note they've touched in this folder —
         // the folder-level companion to the per-note history "by <person>" filter.
-        const fm = this.app.metadataCache.getFileCache(n.file)?.frontmatter as Record<string, unknown> | undefined;
+        const fm = this.app.metadataCache.getFileCache(n.file)?.frontmatter;
         const a = parseAuthorRef(fm?.author);
         let match = !!a && a.id === authorId;
         if (!match && Array.isArray(fm?.contributors)) {
-          match = (fm!.contributors as unknown[]).some((c) => typeof c === "string" && parseAuthorRef(c)?.id === authorId);
+          match = (fm.contributors as unknown[]).some((c) => typeof c === "string" && parseAuthorRef(c)?.id === authorId);
         }
         if (!match) return false;
       }
@@ -5969,7 +6013,7 @@ export class StashpadView extends ItemView {
     const cache = this.app.metadataCache.getFileCache(node.file);
     if (!cache) return false;
     if (cache.tags && cache.tags.length > 0) return true;
-    const fmTags = cache.frontmatter?.tags;
+    const fmTags: unknown = cache.frontmatter?.tags;
     if (fmTags) {
       const arr = Array.isArray(fmTags) ? fmTags : [fmTags];
       if (arr.some((t) => typeof t === "string" && t.trim().length > 0)) return true;
@@ -5989,7 +6033,7 @@ export class StashpadView extends ItemView {
         if (raw === tagLower) return true;
       }
     }
-    const fmTags = cache.frontmatter?.tags;
+    const fmTags: unknown = cache.frontmatter?.tags;
     if (fmTags) {
       const arr = Array.isArray(fmTags) ? fmTags : [fmTags];
       for (const t of arr) {
@@ -6018,7 +6062,7 @@ export class StashpadView extends ItemView {
           if (raw) counts.set(raw, (counts.get(raw) ?? 0) + 1);
         }
       }
-      const fmTags = cache?.frontmatter?.tags;
+      const fmTags: unknown = cache?.frontmatter?.tags;
       if (fmTags) {
         const arr = Array.isArray(fmTags) ? fmTags : [fmTags];
         for (const t of arr) {
@@ -6127,7 +6171,7 @@ export class StashpadView extends ItemView {
     const list = this.listEl;
     if (!list) return null;
     const listTop = list.getBoundingClientRect().top;
-    const rows = Array.from(list.querySelectorAll(".stashpad-note")) as HTMLElement[];
+    const rows = Array.from(list.querySelectorAll<HTMLElement>(".stashpad-note"));
     if (rows.length === 0) return null;
     let best: { id: StashpadId; offsetFromListTop: number } | null = null;
     for (const row of rows) {
@@ -6679,7 +6723,7 @@ export class StashpadView extends ItemView {
             const maxTop = Math.max(0, listForRestore.scrollHeight - listForRestore.clientHeight);
             listForRestore.scrollTop = Math.min(target, maxTop);
             // Release after the scroll event fires (microtask).
-            Promise.resolve().then(() => { this.suppressScrollSave = false; });
+            void Promise.resolve().then(() => { this.suppressScrollSave = false; });
           };
           // 0.270.1: re-assert only on the steps where the geometry moved.
           // The final step releases the scroll-save guard, so the scroll
@@ -6738,12 +6782,12 @@ export class StashpadView extends ItemView {
               // scroll-padding-top on the list makes scrollIntoView leave room for
               // the heading, so a "start" target lands just BELOW it.
               if (align === "start") {
-                const heading = listForScroll.querySelector(".is-heading-row") as HTMLElement | null;
+                const heading = listForScroll.querySelector<HTMLElement>(".is-heading-row");
                 listForScroll.style.scrollPaddingTop = heading ? `${heading.offsetHeight}px` : "";
               }
               row.scrollIntoView({ block: align, behavior: "auto" });
             }
-            Promise.resolve().then(() => { this.suppressScrollSave = false; });
+            void Promise.resolve().then(() => { this.suppressScrollSave = false; });
           };
           // 0.270.1: re-assert only on the steps where the geometry moved —
           // an unconditional re-scroll of a settled 300-row list is the churn
@@ -6893,7 +6937,7 @@ export class StashpadView extends ItemView {
    *  the per-folder icon changes in settings, so open tabs update live without
    *  a full re-render). */
   refreshFolderSwitcherIcon(): void {
-    const span = this.containerEl.querySelector(".stashpad-folder-btn .stashpad-btn-icon") as HTMLElement | null;
+    const span = this.containerEl.querySelector<HTMLElement>(".stashpad-folder-btn .stashpad-btn-icon");
     if (span) { span.empty(); setIcon(span, this.plugin.getFolderIcon(this.noteFolder) ?? "folder"); }
   }
 
@@ -7014,7 +7058,7 @@ export class StashpadView extends ItemView {
     const activeDay = this.dateFilter !== null;
     if (activeDay) dayBtn.addClass("is-active");
     dayBtn.title = activeDay
-      ? `Showing notes for ${(moment as any)(this.dateFilter).format("D MMM YYYY")} — created that day, linking to it, or due then. Click to change or clear.`
+      ? `Showing notes for ${momentFn(this.dateFilter).format("D MMM YYYY")} — created that day, linking to it, or due then. Click to change or clear.`
       : "Filter to one day: notes created that day, linking to it (“[[YYYY-MM-DD]]”), or with a task due then.";
     dayBtn.onclick = (e) => { e.preventDefault(); this.openDayFilterPicker(dayBtn); };
     // 0.270.2: pinned-notes-vs-filters, as a filter-bar control rather than a
@@ -7087,7 +7131,7 @@ export class StashpadView extends ItemView {
       e.preventDefault();
       const duplicate = getSettings().popoutDuplicates;
       try {
-        const ws = this.app.workspace as any;
+        const ws = this.app.workspace as PopoutWorkspace;
         if (duplicate) {
           // Spawn a new popout leaf carrying this leaf's full state, then
           // re-set it so the popout shows the same folder/focus. Original
@@ -7161,7 +7205,7 @@ export class StashpadView extends ItemView {
     const built: Built[] = [];
     for (const g of [...GROUPS].sort((a, b) => a.displayIdx - b.displayIdx)) {
       const members = g.memberSel
-        .map((s) => bar.querySelector(s) as HTMLElement | null)
+        .map((s) => bar.querySelector(s))
         .filter((e): e is HTMLElement => !!e);
       if (members.length === 0) continue;
       const wrapper = createDiv({ cls: "stashpad-bar-group" });
@@ -7281,11 +7325,11 @@ export class StashpadView extends ItemView {
       top: `${r.bottom + 4}px`,
     });
 
-    const scope = new Scope((this.app as any).scope);
+    const scope = new Scope(this.app.scope);
     const close = (): void => {
       pop.remove();
       doc.removeEventListener("mousedown", outside, true);
-      try { (this.app as any).keymap?.popScope(scope); } catch { /* ignore */ }
+      try { this.app.keymap?.popScope(scope); } catch { /* ignore */ }
     };
     const outside = (ev: MouseEvent): void => {
       if (!pop.contains(ev.target as Node) && ev.target !== anchor && !anchor.contains(ev.target as Node)) close();
@@ -7340,7 +7384,7 @@ export class StashpadView extends ItemView {
     renderAccordion();
 
     scope.register([], "Escape", (ev: KeyboardEvent) => { ev.preventDefault(); close(); return false; });
-    (this.app as any).keymap?.pushScope(scope);
+    this.app.keymap?.pushScope(scope);
     window.setTimeout(() => { doc.addEventListener("mousedown", outside, true); }, 0);
   }
 
@@ -7377,7 +7421,7 @@ export class StashpadView extends ItemView {
     cRow.onclick = (e) => { e.preventDefault(); e.stopPropagation(); onPicked(); this.toggleCompactMode(); };
     addRow(getSettings().popoutDuplicates ? "Duplicate to new window" : "Move to new window", () => {
       try {
-        const ws = this.app.workspace as any;
+        const ws = this.app.workspace as PopoutWorkspace;
         if (getSettings().popoutDuplicates) {
           const popLeaf = ws.openPopoutLeaf?.();
           if (popLeaf) void popLeaf.setViewState({ ...this.leaf.getViewState(), active: true });
@@ -7401,7 +7445,7 @@ export class StashpadView extends ItemView {
   toggleCompactMode(): void {
     this.compactMode = !this.compactMode;
     this.render();
-    try { (this.app.workspace as any).requestSaveLayout?.(); } catch { /* ignore */ }
+    try { this.app.workspace.requestSaveLayout?.(); } catch { /* ignore */ }
   }
 
   /** Select-mode toggle + ⋯ actions menu. Rendered at the START of the
@@ -7555,12 +7599,12 @@ export class StashpadView extends ItemView {
     const cmdId = this.plugin.settings.composerActionCommand;
     if (cmdId) {
       const cmdBtn = actions.createEl("button", { cls: "stashpad-mobile-action-btn stashpad-composer-command-btn" });
-      const cmd = (this.app as any).commands?.commands?.[cmdId];
+      const cmd = this.app.commands?.commands?.[cmdId];
       setIconSafe(cmdBtn, cmd?.icon || "terminal", "⌘");
       cmdBtn.title = cmd?.name ? `Run: ${cmd.name}` : "Run command";
       cmdBtn.onclick = (e) => {
         e.preventDefault();
-        (this.app as any).commands?.executeCommandById(cmdId);
+        this.app.commands?.executeCommandById!(cmdId);
       };
       foldOnPhone(cmdBtn, { id: "phone:command", group: "nav", label: () => cmd?.name ?? "Run command", icon: () => cmd?.icon || "terminal", run: () => cmdBtn.click() });
     }
@@ -7600,7 +7644,7 @@ export class StashpadView extends ItemView {
   private zapLeafVisible(id: string): boolean {
     if (!this.actionRunsOnThisDevice(id)) return false;   // 0.621.0
     if (id === "forkVersion" || id === "markVersionFinal") return !!this.plugin.settings.enableSheetVersions;
-    if (id.startsWith("cmd:")) return !!(this.app as any).commands?.commands?.[id.slice(4)];
+    if (id.startsWith("cmd:")) return !!this.app.commands?.commands?.[id.slice(4)];
     return true;
   }
 
@@ -7610,13 +7654,13 @@ export class StashpadView extends ItemView {
    *  resolve their own targets via getActionTargets(), so a multi-selection is
    *  honoured. Anything not special-cased falls through to the ⋮ menu's leaf
    *  renderer, so every catalog action works here too. */
-  private renderZapLeaf(menu: any, id: string, node: TreeNode | null, depth: number): void {
+  private renderZapLeaf(menu: Menu, id: string, node: TreeNode | null, depth: number): void {
     if (!this.zapLeafVisible(id)) return;
     if (id === "sep") { menu.addSeparator(); return; }
-    const A = (title: string, icon: string, onClick: (e?: MouseEvent | KeyboardEvent) => void | Promise<void>, disabled = false): void =>
-      menu.addItem((it: any) => it.setTitle(title).setIcon(icon).setDisabled(disabled).onClick(onClick));
+    const A = (title: string, icon: string, onClick: (e?: MouseEvent | KeyboardEvent) => void | Promise<void>, disabled = false): Menu =>
+      menu.addItem((it: MenuItem) => it.setTitle(title).setIcon(icon).setDisabled(disabled).onClick(onClick));
     const icon = (x: string): string => this.actionIcon(x);
-    const exec = (cid: string): void => { (this.app as any).commands?.executeCommandById?.(cid); };
+    const exec = (cid: string): void => { this.app.commands?.executeCommandById?.(cid); };
     const none = !node;
     const many = this.selection.size > 1;
     if (id.startsWith("zapsub:")) {
@@ -7624,7 +7668,7 @@ export class StashpadView extends ItemView {
       if (!cfg || depth > 3) return;   // depth cap: a hand-edited cycle can't recurse forever
       const items = cfg.items.filter((x) => x !== id && this.zapLeafVisible(x));
       if (!items.some((x) => x !== "sep")) return;
-      menu.addItem((it: any) => {
+      menu.addItem((it: MenuItem) => {
         it.setTitle(cfg.name || "Submenu").setIcon(cfg.icon || "folder");
         const sub = it.setSubmenu?.();
         for (const sid of items) this.renderZapLeaf(sub ?? menu, sid, node, depth + 1);
@@ -7633,7 +7677,7 @@ export class StashpadView extends ItemView {
     }
     if (id.startsWith("cmd:")) {
       const cid = id.slice(4);
-      const nm: string = (this.app as any).commands?.commands?.[cid]?.name || cid;
+      const nm: string = this.app.commands?.commands?.[cid]?.name || cid;
       A(nm, (getSettings().commandIcons ?? {})[id] || guessCommandIcon(nm, getSettings().slugStopWords), () => exec(cid));
       return;
     }
@@ -7712,7 +7756,7 @@ export class StashpadView extends ItemView {
   /** Open Obsidian's command palette (the "more commands" escape hatch from the
    *  ⚡ + context menus). Type "Stashpad" to narrow to this plugin's commands. */
   private openCommandPalette(): void {
-    (this.app as any).commands?.executeCommandById?.("command-palette:open");
+    this.app.commands?.executeCommandById?.("command-palette:open");
   }
 
   /** 0.90.0: open Stashpad's OWN command palette (default Mod+K) — only this
@@ -7772,11 +7816,11 @@ export class StashpadView extends ItemView {
       minWidth: `${Math.max(r.width, 200)}px`,
     });
 
-    const scope = new Scope((this.app as any).scope);
+    const scope = new Scope(this.app.scope);
     const close = (): void => {
       pop.remove();
       doc.removeEventListener("mousedown", outside, true);
-      try { (this.app as any).keymap?.popScope(scope); } catch { /* ignore */ }
+      try { this.app.keymap?.popScope(scope); } catch { /* ignore */ }
     };
     const outside = (ev: MouseEvent): void => {
       if (!pop.contains(ev.target as Node) && ev.target !== anchor && !anchor.contains(ev.target as Node)) close();
@@ -7843,7 +7887,7 @@ export class StashpadView extends ItemView {
     });
 
     scope.register([], "Escape", (ev: KeyboardEvent) => { ev.preventDefault(); close(); return false; });
-    (this.app as any).keymap?.pushScope(scope);
+    this.app.keymap?.pushScope(scope);
 
     renderList();
     window.setTimeout(() => { doc.addEventListener("mousedown", outside, true); input.focus(); }, 0);
@@ -7927,11 +7971,11 @@ export class StashpadView extends ItemView {
     // Escape Scope handler both captured it, which crashed the whole
     // wiring and left the popover non-functional. Declare scope +
     // close + outside FIRST, then attach.
-    const scope = new Scope((this.app as any).scope);
+    const scope = new Scope(this.app.scope);
     const close = (): void => {
       pop.remove();
       doc.removeEventListener("mousedown", outside, true);
-      try { (this.app as any).keymap?.popScope(scope); } catch { /* ignore */ }
+      try { this.app.keymap?.popScope(scope); } catch { /* ignore */ }
     };
     const outside = (ev: MouseEvent): void => {
       if (!pop.contains(ev.target as Node) && ev.target !== anchor && !anchor.contains(ev.target as Node)) {
@@ -7946,7 +7990,7 @@ export class StashpadView extends ItemView {
       close();
       return false;
     });
-    (this.app as any).keymap?.pushScope(scope);
+    this.app.keymap?.pushScope(scope);
 
     this.populateColorMenuBody(pop, colors, close);
 
@@ -8022,7 +8066,7 @@ export class StashpadView extends ItemView {
     const close = (): void => {
       pop.remove();
       doc.removeEventListener("mousedown", outside, true);
-      try { (this.app as any).keymap?.popScope(scope); } catch { /* ignore */ }
+      try { this.app.keymap?.popScope(scope); } catch { /* ignore */ }
     };
     const outside = (ev: MouseEvent): void => {
       if (!pop.contains(ev.target as Node) && ev.target !== anchor && !anchor.contains(ev.target as Node)) {
@@ -8033,13 +8077,13 @@ export class StashpadView extends ItemView {
 
     // Same Scope-based Escape handling as the color-filter popover so a
     // press here doesn't escape the Stashpad view entirely.
-    const scope = new Scope((this.app as any).scope);
+    const scope = new Scope(this.app.scope);
     scope.register([], "Escape", (ev: KeyboardEvent) => {
       ev.preventDefault();
       close();
       return false;
     });
-    (this.app as any).keymap?.pushScope(scope);
+    this.app.keymap?.pushScope(scope);
     window.setTimeout(() => { doc.addEventListener("mousedown", outside, true); }, 0);
   }
 
@@ -8119,7 +8163,7 @@ export class StashpadView extends ItemView {
     const close = (): void => {
       pop.remove();
       doc.removeEventListener("mousedown", outside, true);
-      try { (this.app as any).keymap?.popScope(scope); } catch { /* ignore */ }
+      try { this.app.keymap?.popScope(scope); } catch { /* ignore */ }
     };
     const outside = (ev: MouseEvent): void => {
       if (!pop.contains(ev.target as Node) && ev.target !== anchor && !anchor.contains(ev.target as Node)) close();
@@ -8208,9 +8252,9 @@ export class StashpadView extends ItemView {
     };
     renderAccordion();
 
-    const scope = new Scope((this.app as any).scope);
+    const scope = new Scope(this.app.scope);
     scope.register([], "Escape", (ev: KeyboardEvent) => { ev.preventDefault(); close(); return false; });
-    (this.app as any).keymap?.pushScope(scope);
+    this.app.keymap?.pushScope(scope);
     window.setTimeout(() => { doc.addEventListener("mousedown", outside, true); }, 0);
   }
 
@@ -8262,15 +8306,15 @@ export class StashpadView extends ItemView {
     const close = (): void => {
       pop.remove();
       doc.removeEventListener("mousedown", outside, true);
-      try { (this.app as any).keymap?.popScope(scope); } catch { /* ignore */ }
+      try { this.app.keymap?.popScope(scope); } catch { /* ignore */ }
     };
     const outside = (ev: MouseEvent): void => {
       if (!pop.contains(ev.target as Node) && ev.target !== anchor && !anchor.contains(ev.target as Node)) close();
     };
     this.populateViewMenuBody(pop, close);
-    const scope = new Scope((this.app as any).scope);
+    const scope = new Scope(this.app.scope);
     scope.register([], "Escape", (ev: KeyboardEvent) => { ev.preventDefault(); close(); return false; });
-    (this.app as any).keymap?.pushScope(scope);
+    this.app.keymap?.pushScope(scope);
     window.setTimeout(() => { doc.addEventListener("mousedown", outside, true); }, 0);
   }
 
@@ -8474,11 +8518,11 @@ export class StashpadView extends ItemView {
     const dir = this.noteFolder.replace(/\/+$/, "");
     for (const f of this.app.vault.getMarkdownFiles()) {
       if ((f.parent?.path?.replace(/\/+$/, "") ?? "") !== dir) continue;
-      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as Record<string, unknown> | undefined;
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
       const a = parseAuthorRef(fm?.author);
       if (a) authors.set(a.id, a.name);
       if (Array.isArray(fm?.contributors)) {
-        for (const c of fm!.contributors as unknown[]) { const cr = typeof c === "string" ? parseAuthorRef(c) : null; if (cr) authors.set(cr.id, cr.name); }
+        for (const c of fm.contributors as unknown[]) { const cr = typeof c === "string" ? parseAuthorRef(c) : null; if (cr) authors.set(cr.id, cr.name); }
       }
     }
     // 0.122.7: divider above "By author" + a leading icon; dropped the
@@ -8699,9 +8743,9 @@ export class StashpadView extends ItemView {
     dayRow.createDiv({ cls: "stashpad-view-popover-desc", text: "Notes created that day, linking to it, or with a task due then." });
     const dayControls = dayRow.createDiv({ cls: "stashpad-day-filter-pop-btns" });
     const dayInput = dayControls.createEl("input", { type: "date" });
-    dayInput.value = (moment as any)(this.dateFilter ?? Date.now()).format("YYYY-MM-DD");
+    dayInput.value = momentFn(this.dateFilter ?? Date.now()).format("YYYY-MM-DD");
     dayInput.onchange = () => {
-      const ms = (moment as any)(dayInput.value, "YYYY-MM-DD").startOf("day").valueOf();
+      const ms = momentFn(dayInput.value, "YYYY-MM-DD").startOf("day").valueOf();
       if (Number.isFinite(ms)) { this.dateFilter = ms; this.refreshList(); }
     };
     if (this.dateFilter !== null) {
@@ -9095,11 +9139,11 @@ export class StashpadView extends ItemView {
    *  global to land in the correct context. Otherwise calls bleed into
    *  the main window (which the user saw shrink + hide other windows).
    *  0.61.2. */
-  private getOwnElectronWindow(): any | null {
+  private getOwnElectronWindow(): ElectronWin | null {
     try {
-      const ownerWindow = (this.containerEl?.ownerDocument?.defaultView ?? window) as any;
+      const ownerWindow = (this.containerEl?.ownerDocument?.defaultView ?? window) as ElectronHost;
       const electron = ownerWindow?.require?.("electron")
-        ?? (window as any).require?.("electron");
+        ?? (window as ElectronHost).require?.("electron");
       const remote = electron?.remote
         ?? ownerWindow?.electron?.remote
         ?? (ownerWindow)?.["@electron/remote"];
@@ -9115,10 +9159,10 @@ export class StashpadView extends ItemView {
       // module when the popout itself can't access require().
       if (!win) {
         try {
-          const mainElectron = (window as any).require?.("electron");
+          const mainElectron = (window as ElectronHost).require?.("electron");
           const mainRemote = mainElectron?.remote ?? mainElectron?.["@electron/remote"];
           const BrowserWindow = mainRemote?.BrowserWindow ?? mainElectron?.BrowserWindow;
-          const all: any[] = BrowserWindow?.getAllWindows?.() ?? [];
+          const all: ElectronWin[] = BrowserWindow?.getAllWindows?.() ?? [];
           if (all.length === 1) {
             win = all[0];
           } else if (all.length > 1) {
@@ -9224,10 +9268,10 @@ export class StashpadView extends ItemView {
       // Maximise on Windows/Linux; on macOS the system "maximize" button
       // does true fullscreen which is more disruptive, so prefer setSize
       // to the screen's workArea bounds when available.
-      const isMac = (Platform as any).isMacOS ?? false;
+      const isMac = (Platform as { isMacOS?: boolean }).isMacOS ?? false;
       if (isMac) {
-        const electron = (this.containerEl?.ownerDocument?.defaultView as any)?.require?.("electron")
-          ?? (window as any).require?.("electron");
+        const electron = (this.containerEl?.ownerDocument?.defaultView as ElectronHost | null | undefined)?.require?.("electron")
+          ?? (window as ElectronHost).require?.("electron");
         const screen = electron?.remote?.screen ?? electron?.screen;
         const wa = screen?.getPrimaryDisplay?.().workArea;
         if (wa) {
@@ -9241,7 +9285,7 @@ export class StashpadView extends ItemView {
     } catch { /* ignore */ }
     this.render();
     // Persist state so reload doesn't snap back to tiny.
-    try { await (this.app.workspace as any).requestSaveLayout?.(); } catch { /* ignore */ }
+    try { await this.app.workspace.requestSaveLayout?.(); } catch { /* ignore */ }
   }
 
   /** Enter tiny mode (called by the command or right after the popout
@@ -9250,7 +9294,7 @@ export class StashpadView extends ItemView {
     this.tinyMode = true;
     this.applyTinyWindow();
     this.render();
-    try { (this.app.workspace as any).requestSaveLayout?.(); } catch { /* ignore */ }
+    try { this.app.workspace.requestSaveLayout?.(); } catch { /* ignore */ }
   }
 
   /** 0.653.61 (review (r) r3 M1): a covered note is named "Hidden note", in the
@@ -9358,7 +9402,7 @@ export class StashpadView extends ItemView {
       this.openCrumbMenu(evt as MouseEvent, ROOT_ID);
     });
     if (Platform.isMobile) {
-      const homeEl = bar.querySelector(".stashpad-crumb-home") as HTMLElement | null;
+      const homeEl = bar.querySelector<HTMLElement>(".stashpad-crumb-home");
       if (homeEl) this.attachLongPress(homeEl, () => this.openCrumbMenu(null, ROOT_ID));
     }
     // 0.59.0: children count chip at the end of the breadcrumb. Counts
@@ -9419,11 +9463,11 @@ export class StashpadView extends ItemView {
         isCurrent: n.id === this.focusId,
       });
     });
-    new BreadcrumbLevelsModal(this.app, levels, (id) => this.navigateTo(id as StashpadId), {
+    new BreadcrumbLevelsModal(this.app, levels, (id) => this.navigateTo(id), {
       // Same context menu as the inline crumbs (navigate / open in new
       // Stashpad tab / open in editor), via right-click + long-press. The
       // `close` lets a chosen action dismiss the modal.
-      onContext: (id, evt, anchorEl, close) => this.openCrumbMenu(evt, id as StashpadId, anchorEl, close),
+      onContext: (id, evt, anchorEl, close) => this.openCrumbMenu(evt, id, anchorEl, close),
       attachLongPress: (el, cb) => this.attachLongPress(el, cb),
     }).open();
   }
@@ -9470,27 +9514,27 @@ export class StashpadView extends ItemView {
     // four that fit a path level. Dropped "Navigate here" (tapping the crumb
     // does that) and React / Reply / Make a reply to… / Reply to… (in-list) /
     // Remove reply link — still in the note's own ⋮ menu once you're there.
-    menu.addItem((it: any) => it.setTitle("Open in new Stashpad tab").setIcon("list-tree").onClick(() => { onAction?.(); this.cmdOpenInNewStashpadTab(node); }));
+    menu.addItem((it) => it.setTitle("Open in new Stashpad tab").setIcon("list-tree").onClick(() => { onAction?.(); this.cmdOpenInNewStashpadTab(node); }));
     // 0.483.0: a link to THIS level of the path, not to wherever the view
     // happens to be focused. Every crumb is an ancestor, so the breadcrumb is
     // the natural place to ask for "a link to that bit of the path" — one
     // right-click instead of navigating there, copying, and navigating back.
-    menu.addItem((it: any) => it.setTitle("Copy Stashpad link").setIcon("link").onClick(() => { onAction?.(); void this.cmdCopyCrumbLink(id); }));
+    menu.addItem((it) => it.setTitle("Copy Stashpad link").setIcon("link").onClick(() => { onAction?.(); void this.cmdCopyCrumbLink(id); }));
     if (node.file) {
-      menu.addItem((it: any) => it.setTitle("Edit in Stashpad").setIcon("pencil-line").onClick(() => { onAction?.(); void this.cmdEdit(node); }));
-      menu.addItem((it: any) => it.setTitle("Open in Obsidian editor (new tab)").setIcon("pencil").onClick(() => { onAction?.(); this.cmdOpenInEditor(node); }));
+      menu.addItem((it) => it.setTitle("Edit in Stashpad").setIcon("pencil-line").onClick(() => { onAction?.(); void this.cmdEdit(node); }));
+      menu.addItem((it) => it.setTitle("Open in Obsidian editor (new tab)").setIcon("pencil").onClick(() => { onAction?.(); this.cmdOpenInEditor(node); }));
     }
     // 0.599.2: Move is back on the breadcrumb (user ask). A note crumb moves
     // that note (with its children) to a new parent, the same picker as the
     // row's ⋮ menu but aimed at the crumb, not the selection. The Home crumb
     // is the folder itself, so it offers the folder's own Move and Merge.
     if (id !== ROOT_ID && node.file) {
-      menu.addItem((it: any) => it.setTitle("Move…").setIcon("folder-input").onClick(() => { onAction?.(); this.cmdMovePicker([node]); }));
+      menu.addItem((it) => it.setTitle("Move…").setIcon("folder-input").onClick(() => { onAction?.(); this.cmdMovePicker([node]); }));
     } else if (id === ROOT_ID && this.noteFolder) {
       const folder = this.noteFolder;
       menu.addSeparator();
-      menu.addItem((it: any) => it.setTitle("Move folder…").setIcon("folder-tree").onClick(() => { onAction?.(); moveFolderFlow(this.plugin, folder); }));
-      menu.addItem((it: any) => it.setTitle("Merge into another folder…").setIcon("folder-input").onClick(() => { onAction?.(); void runFoldFlow(this.plugin, folder); }));
+      menu.addItem((it) => it.setTitle("Move folder…").setIcon("folder-tree").onClick(() => { onAction?.(); moveFolderFlow(this.plugin, folder); }));
+      menu.addItem((it) => it.setTitle("Merge into another folder…").setIcon("folder-input").onClick(() => { onAction?.(); void runFoldFlow(this.plugin, folder); }));
     }
     if (evt && (evt.clientX > 0 || evt.clientY > 0)) {
       menu.showAtMouseEvent(evt);
@@ -9550,7 +9594,6 @@ export class StashpadView extends ItemView {
    *    toggle (when content overflows) inserts before the pencil. */
   private renderFocusedHeader(parent: HTMLElement, node: TreeNode, opts: { asRow?: boolean } = {}): void {
     if (!node.file) return;
-    const file = node.file;
     const wrap = parent.createDiv({ cls: "stashpad-focused" });
     // 0.476.1: reflect the note's own color on the pinned heading — a swatch on
     // its grip + a colored ring — the same signal list rows carry. Without this,
@@ -10025,7 +10068,6 @@ export class StashpadView extends ItemView {
     const isObscuredRow = this.isObscured(node);
     const isPinnedRow = this.isListPinned(node.id);
     const isTaskRow = this.isTask(node);
-    const file = node.file;
     const childCount = this.tree.getChildren(node.id).length;
     const isSelected = this.selection.has(node.id);
     const isCursor = idx === this.cursorIdx;
@@ -10585,7 +10627,7 @@ export class StashpadView extends ItemView {
   private measureClassic(live: StashpadView["clampBatch"], sig: string): void {
     const cursorRows = new Set<HTMLElement>();
     for (const b of live) {
-      const r = b.container.closest?.(".stashpad-note.is-cursor-expanded") as HTMLElement | null;
+      const r = b.container.closest?.<HTMLElement>(".stashpad-note.is-cursor-expanded");
       if (r) cursorRows.add(r);
     }
     for (const r of cursorRows) r.removeClass("is-cursor-expanded");
@@ -10700,7 +10742,7 @@ export class StashpadView extends ItemView {
       // Clipping doesn't remove line boxes, so every line is still readable.
       const cursorRows = new Set<HTMLElement>();
       for (const b of live) {
-        const r = b.container.closest?.(".stashpad-note.is-cursor-expanded") as HTMLElement | null;
+        const r = b.container.closest?.<HTMLElement>(".stashpad-note.is-cursor-expanded");
         if (r) cursorRows.add(r);
       }
       for (const r of cursorRows) r.removeClass("is-cursor-expanded");
@@ -10876,10 +10918,10 @@ export class StashpadView extends ItemView {
     // would both append to the container — producing duplicated bodies,
     // ghost rows, and "row that doesn't visually change on select" because
     // the second resolve attached over a stale shell.
-    const token = ((container as any).__stashpadRenderToken ?? 0) + 1;
-    (container as any).__stashpadRenderToken = token;
+    const token = ((container as HTMLElement & { __stashpadRenderToken?: number }).__stashpadRenderToken ?? 0) + 1;
+    (container as HTMLElement & { __stashpadRenderToken?: number }).__stashpadRenderToken = token;
     void this.bodyRenderer.getOrComputeRender(file).then((entry) => {
-      if ((container as any).__stashpadRenderToken !== token) return;
+      if ((container as HTMLElement & { __stashpadRenderToken?: number }).__stashpadRenderToken !== token) return;
       const { text, attachments } = entry;
       // Clear any stale content that earlier renders left behind before
       // appending fresh nodes.
@@ -10989,7 +11031,7 @@ export class StashpadView extends ItemView {
     toggle.addEventListener("mousedown", (e) => { e.stopPropagation(); });
     toggle.onclick = (e) => {
       e.stopPropagation();
-      const rowEl = container.closest?.(".stashpad-note") as HTMLElement | null;
+      const rowEl = container.closest?.(".stashpad-note");
       const isCursorExpandedNow = !!rowEl?.classList.contains("is-cursor-expanded");
       const currentlyExpanded = this.isNoteExpanded(node.id) || isCursorExpandedNow;
       const next = !currentlyExpanded;
@@ -11033,8 +11075,8 @@ export class StashpadView extends ItemView {
   private sameFolderReplyTargetId(node: TreeNode): StashpadId | null {
     const r = this.resolveReplySourceFile(node);
     if (!r || r.folder !== this.noteFolder) return null;
-    const t = this.tree.get(r.id as StashpadId);
-    return t && t.id !== node.id ? (r.id as StashpadId) : null;
+    const t = this.tree.get(r.id);
+    return t && t.id !== node.id ? (r.id) : null;
   }
 
   /** 0.413.0: every descendant of `id` (depth-first), for the nest-all operation. */
@@ -11071,10 +11113,10 @@ export class StashpadView extends ItemView {
    *  synthesized read-only (no children, null parent) — enough for renderNote to
    *  paint the row from the file. Used by cross-folder thread context. */
   private nodeForFileAcrossFolders(file: TFile, id: string): TreeNode {
-    const local = this.tree.get(id as StashpadId);
+    const local = this.tree.get(id);
     if (local?.file) return local;
-    const created = this.app.metadataCache.getFileCache(file)?.frontmatter?.created;
-    return { id: id as StashpadId, parent: null, children: [], file, created: typeof created === "string" ? created : "" };
+    const created: unknown = this.app.metadataCache.getFileCache(file)?.frontmatter?.created;
+    return { id: id, parent: null, children: [], file, created: typeof created === "string" ? created : "" };
   }
 
   /** 0.427.0: a vault-wide reply index — dest file path → the Stashpad notes
@@ -11086,14 +11128,14 @@ export class StashpadView extends ItemView {
     for (const f of this.app.vault.getMarkdownFiles()) {
       const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
       const nid = readId(fm?.id);
-      const rt = fm?.replyTo;
+      const rt: unknown = fm?.replyTo;
       if (!nid || typeof rt !== "string" || !rt) continue;
       const linktext = rt.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].split("#")[0].trim();
       if (!linktext) continue;
       const dest = this.app.metadataCache.getFirstLinkpathDest(linktext, f.path);
       if (!dest) continue;
       const list = idx.get(dest.path);
-      if (list) list.push({ file: f, id: nid as StashpadId }); else idx.set(dest.path, [{ file: f, id: nid as StashpadId }]);
+      if (list) list.push({ file: f, id: nid }); else idx.set(dest.path, [{ file: f, id: nid }]);
     }
     return idx;
   }
@@ -11116,8 +11158,8 @@ export class StashpadView extends ItemView {
     let cur: TreeNode | null = self;
     while (cur) {
       const r = this.resolveReplySourceFile(cur);
-      if (!r || seenUp.has(r.id as StashpadId)) break;
-      seenUp.add(r.id as StashpadId);
+      if (!r || seenUp.has(r.id)) break;
+      seenUp.add(r.id);
       const target = this.nodeForFileAcrossFolders(r.file, r.id);
       upstream.unshift(target); // root of the thread first
       cur = target;
@@ -11213,8 +11255,8 @@ export class StashpadView extends ItemView {
           mode: "pick", placeholder: "Nest the new note under which note?", allowCreate: false,
           onPick: (item) => {
             picked = true;
-            if (item.crossFolder) void write(body, (item.crossId ?? item.id.replace(/^cross:/, "")) as StashpadId, item.crossFolder);
-            else void write(body, item.id as StashpadId, folder());
+            if (item.crossFolder) void write(body, (item.crossId ?? item.id.replace(/^cross:/, "")), item.crossFolder);
+            else void write(body, item.id, folder());
           },
           // The picker closes BEFORE it reports a pick, so look a moment later.
           onClose: () => { window.setTimeout(() => { if (!picked) void this.keepAsDraft(folder(), body, "Your capture text"); }, 200); },
@@ -11231,7 +11273,7 @@ export class StashpadView extends ItemView {
     const items = new Map<string, { path: string; file: TFile | null; node: TreeNode; title: string; hidden: boolean }>();
     for (const node of this.tree.allNodes()) {
       if (!node.file) continue;
-      const fm = this.app.metadataCache.getFileCache(node.file)?.frontmatter as any;
+      const fm = this.app.metadataCache.getFileCache(node.file)?.frontmatter;
       const atts = Array.isArray(fm?.attachments) ? fm.attachments : [];
       for (const raw of atts) {
         if (typeof raw !== "string" || !raw) continue;
@@ -11257,7 +11299,7 @@ export class StashpadView extends ItemView {
    *  focused note). The preview modal wires its own button to quickCaptureUnder. */
   cmdQuickCaptureUnder(): void {
     const target = this.getActionTargets()[0] ?? this.headingNode() ?? this.tree.get(this.focusId) ?? null;
-    this.quickCaptureUnder((target?.id ?? this.focusId ?? ROOT_ID) as StashpadId);
+    this.quickCaptureUnder((target?.id ?? this.focusId ?? ROOT_ID));
   }
 
   /** 0.463.0 (/dump): open a small, NON-BLOCKING floating window bound to the
@@ -11266,7 +11308,7 @@ export class StashpadView extends ItemView {
    *  ("write while reading"). Re-invoking re-binds the target and refocuses. */
   openFloatingCapture(): void {
     const target = this.getActionTargets()[0] ?? this.headingNode() ?? this.tree.get(this.focusId) ?? null;
-    const parentId = (target?.id ?? this.focusId ?? ROOT_ID) as StashpadId;
+    const parentId = (target?.id ?? this.focusId ?? ROOT_ID);
     const label = target && parentId !== ROOT_ID ? (this.titleForNode(target).trim() || "this note") : "Home";
     if (!this.floatingCapture) this.floatingCapture = new FloatingCaptureWindow(this.app);
     // 0.653.8: report whether the note was written (the null used to be
@@ -11356,7 +11398,7 @@ export class StashpadView extends ItemView {
       const idx = new Map<string, StashpadId[]>();
       for (const n of this.tree.allNodes()) {
         if (!n.file) continue;
-        const rt = this.app.metadataCache.getFileCache(n.file)?.frontmatter?.replyTo;
+        const rt: unknown = this.app.metadataCache.getFileCache(n.file)?.frontmatter?.replyTo;
         if (typeof rt !== "string" || !rt) continue;
         const linktext = rt.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].split("#")[0].trim();
         if (!linktext) continue;
@@ -11393,7 +11435,7 @@ export class StashpadView extends ItemView {
       const menu = new Menu();
       for (const r of ordered) {
         const title = this.titleForNode(r).trim() || "(untitled)";
-        menu.addItem((it: any) => it
+        menu.addItem((it) => it
           .setTitle(title.length > 60 ? title.slice(0, 60) + "…" : title)
           .setIcon("corner-down-right")
           .onClick(() => { this.revealAndSelectNote(r.id); }));
@@ -11729,18 +11771,18 @@ export class StashpadView extends ItemView {
   private openAttachmentMenu(evt: MouseEvent, path: string, file: TFile | null, ext: string): void {
     const menu = new Menu();
     if (file && IMG_EXT.has(ext)) {
-      menu.addItem((it: any) => it.setTitle("Copy image").setIcon("copy").onClick(() => void this.copyAttachmentImage(file)));
+      menu.addItem((it) => it.setTitle("Copy image").setIcon("copy").onClick(() => void this.copyAttachmentImage(file)));
     }
     if (file) {
-      menu.addItem((it: any) => it.setTitle("Open in new tab").setIcon("external-link").onClick(() => { const ws = this.app.workspace; const prev = ws.activeLeaf; const l = ws.getLeaf("tab"); void l.openFile(file).then(() => { settleNewTab(ws, prev); returnToOriginOnClose(ws, l, prev, (ref) => this.plugin.registerEvent(ref)); }); }));
+      menu.addItem((it) => it.setTitle("Open in new tab").setIcon("external-link").onClick(() => { const ws = this.app.workspace; const prev = ws.activeLeaf; const l = ws.getLeaf("tab"); void l.openFile(file).then(() => { settleNewTab(ws, prev); returnToOriginOnClose(ws, l, prev, (ref) => this.plugin.registerEvent(ref)); }); }));
       for (const a of buildFileActions(this.app, file.path, Platform.isMobile)) {
-        menu.addItem((it: any) => it.setTitle(a.label).setIcon(a.label.startsWith("Reveal") ? "folder-open" : "arrow-up-right").onClick(() => void a.onClick()));
+        menu.addItem((it) => it.setTitle(a.label).setIcon(a.label.startsWith("Reveal") ? "folder-open" : "arrow-up-right").onClick(() => void a.onClick()));
       }
     }
     if (file && file.extension !== "md") {
-      menu.addItem((it: any) => it.setTitle("Find and delete all copies…").setIcon("trash-2").onClick(() => { new DeleteCopiesModal(this.plugin, file).open(); }));
+      menu.addItem((it) => it.setTitle("Find and delete all copies…").setIcon("trash-2").onClick(() => { new DeleteCopiesModal(this.plugin, file).open(); }));
     }
-    menu.addItem((it: any) => it.setTitle("Copy path").setIcon("link").onClick(() => void navigator.clipboard?.writeText(path).then(() => new Notice("Path copied."), () => {})));
+    menu.addItem((it) => it.setTitle("Copy path").setIcon("link").onClick(() => void navigator.clipboard?.writeText(path).then(() => new Notice("Path copied."), () => {})));
     menu.showAtMouseEvent(evt);
   }
 
@@ -11748,7 +11790,7 @@ export class StashpadView extends ItemView {
    *  it can be pasted into chat apps / email / editors. Desktop only (Electron). */
   private async copyAttachmentImage(file: TFile): Promise<void> {
     try {
-      const electron = (window as unknown as { require?: (m: string) => any }).require?.("electron");
+      const electron = (window as ElectronHost).require?.("electron");
       if (!electron?.clipboard?.writeImage || !electron?.nativeImage) {
         notify("Copying an image to the clipboard needs the desktop app.");
         return;
@@ -12281,7 +12323,7 @@ export class StashpadView extends ItemView {
       frac,
       swapped: r.swapped === true,
       listFolder: typeof r.listFolder === "string" ? r.listFolder : "",
-      listFocus: (typeof r.listFocus === "string" && r.listFocus ? r.listFocus : ROOT_ID) as StashpadId,
+      listFocus: (typeof r.listFocus === "string" && r.listFocus ? r.listFocus : ROOT_ID),
     };
   }
 
@@ -12731,9 +12773,9 @@ export class StashpadView extends ItemView {
   private async previewReplySource(node: TreeNode): Promise<void> {
     const resolved = this.resolveReplySourceFile(node);
     if (!resolved) { this.sayNoReplySource(node); return; }
-    const treeNode = resolved.folder === this.noteFolder ? this.tree.get(resolved.id as StashpadId) : null;
+    const treeNode = resolved.folder === this.noteFolder ? this.tree.get(resolved.id) : null;
     const previewNode: TreeNode = treeNode
-      ?? { id: resolved.id as StashpadId, parent: null, children: [], file: resolved.file, created: "" };
+      ?? { id: resolved.id, parent: null, children: [], file: resolved.file, created: "" };
     await this.openNotePreview(previewNode);
   }
 
@@ -12820,7 +12862,7 @@ export class StashpadView extends ItemView {
     if (!resolved) { this.sayNoReplySource(node); return; }
     // 0.406.0: same folder → reveal + cursor-select it in this list (handles an
     // off-screen/virtualized reply too, instead of falling through to a new tab).
-    if (resolved.folder === this.noteFolder) { this.revealAndSelectNote(resolved.id as StashpadId); return; }
+    if (resolved.folder === this.noteFolder) { this.revealAndSelectNote(resolved.id); return; }
     await this.openNoteInNewTab(resolved.folder, resolved.id);
   }
 
@@ -12889,7 +12931,7 @@ export class StashpadView extends ItemView {
       ?? (row.isConnected ? row : null);
     const align = (): void => {
       if (!list) return;
-      if (id) this.virtEnsureId(id as StashpadId);
+      if (id) this.virtEnsureId(id);
       const cur = currentRow();
       if (!cur) return;
       const heading = list.querySelector<HTMLElement>(".is-heading-row");
@@ -12950,7 +12992,7 @@ export class StashpadView extends ItemView {
     const fmNow = this.app.metadataCache.getFileCache(file)?.frontmatter;
     const prev = {
       link: readId(fmNow?.replyTo) || null,
-      blurb: typeof fmNow?.replyToBlurb === "string" ? (fmNow.replyToBlurb as string) : null,
+      blurb: typeof fmNow?.replyToBlurb === "string" ? (fmNow.replyToBlurb) : null,
     };
     const payload = target ? this.buildReplyPayload(target) : null;
     const next = payload ? { link: payload.link, blurb: payload.blurb || null } : null;
@@ -13373,7 +13415,7 @@ export class StashpadView extends ItemView {
     let composerScope: Scope | null = null;
     const pushComposerScope = (): void => {
       if (composerScope) return;
-      composerScope = new Scope((this.app as any).scope);
+      composerScope = new Scope(this.app.scope);
       composerScope.register([], "Escape", () => {
         // 0.473.1: two Escapes IN the composer exit the current composer MODE.
         // Both keypresses must land in the composer (the user's spec), so when
@@ -13416,11 +13458,11 @@ export class StashpadView extends ItemView {
       // the DOM keydown reaches the textarea and native undo runs.
       composerScope.register(["Mod"], "z", () => true);
       composerScope.register(["Mod", "Shift"], "z", () => true);
-      (this.app as any).keymap?.pushScope(composerScope);
+      this.app.keymap?.pushScope(composerScope);
     };
     const popComposerScope = (): void => {
       if (!composerScope) return;
-      try { (this.app as any).keymap?.popScope(composerScope); } catch { /* ignore */ }
+      try { this.app.keymap?.popScope(composerScope); } catch { /* ignore */ }
       composerScope = null;
     };
     ta.addEventListener("focus", pushComposerScope);
@@ -13699,7 +13741,7 @@ export class StashpadView extends ItemView {
       const menu = new Menu();
       const current = getSettings().splitMode;
       (["lines", "paragraphs", "headings"] as SplitMode[]).forEach((m) => {
-        menu.addItem((it: any) => it
+        menu.addItem((it) => it
           .setTitle(SPLIT_MODE_LABELS[m])
           .setChecked(m === current)
           .onClick(async () => {
@@ -13752,7 +13794,7 @@ export class StashpadView extends ItemView {
       const menu = new Menu();
       if (t) {
         const flip = t.mode === "prepend" ? "append" : "prepend";
-        menu.addItem((i: any) => i
+        menu.addItem((i) => i
           .setTitle(flip === "prepend" ? "Prepend instead (write at the top)" : "Append instead (write at the bottom)")
           .setIcon(flip === "prepend" ? "corner-right-up" : "corner-down-right")
           .onClick(() => {
@@ -13760,9 +13802,9 @@ export class StashpadView extends ItemView {
             this.composerInputEl?.focus();
           }));
       }
-      menu.addItem((i: any) => i.setTitle("Change target note…").setIcon("search")
+      menu.addItem((i) => i.setTitle("Change target note…").setIcon("search")
         .onClick(() => this.openAppendPicker(t?.mode ?? "append")));
-      menu.addItem((i: any) => i.setTitle("Cancel (create a new note instead)").setIcon("x").onClick(() => {
+      menu.addItem((i) => i.setTitle("Cancel (create a new note instead)").setIcon("x").onClick(() => {
         this.setAppendTarget(null);
         this.composerInputEl?.focus();
       }));
@@ -13785,12 +13827,6 @@ export class StashpadView extends ItemView {
       this.modeEnterSubmits = !this.modeEnterSubmits;
       this.syncComposerModeUI();
       ta.focus();
-    };
-
-    const appendLink = (link: string) => {
-      const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
-      ta.value += `${sep}${link}\n`;
-      this.composerDraft = ta.value;
     };
 
     // 0.201.2: the paperclip absorbed the 0.199.3 dropzone button's powers
@@ -13860,7 +13896,7 @@ export class StashpadView extends ItemView {
     });
     // Button order (0.430.0, per user): attachment · destination · send-mode ·
     // split. append() moves the already-created nodes into this order without
-    // disturbing their handlers or the appendLink dependency above.
+    // disturbing their handlers.
     expandedGroup.append(clipBtn, destBtn, enterBtn, splitBtn);
     // Keep the mobile duplicate-hints toggle immediately left of the destination
     // button (it was created before destBtn; the append() above moved dest past it).
@@ -14609,7 +14645,7 @@ export class StashpadView extends ItemView {
     callout.toggleClass("is-collapsed", collapsed);
     // Obsidian turns the arrow by this class, on the arrow itself.
     callout.querySelector(":scope > .callout-title > .callout-fold")?.toggleClass("is-collapsed", collapsed);
-    const content = callout.querySelector(":scope > .callout-content") as HTMLElement | null;
+    const content = callout.querySelector<HTMLElement>(":scope > .callout-content");
     if (!content) return;
     // Collapsing needs no inline style — `is-collapsed` plus this plugin's own
     // stylesheet already hides the content. The ONLY thing an inline value is
@@ -14662,14 +14698,14 @@ export class StashpadView extends ItemView {
   private rememberCalloutFold(callout: HTMLElement, collapsed: boolean, id: StashpadId): void {
     const body = callout.closest(
       ".stashpad-note-text, .stashpad-focused-body, .stashpad-detail-body",
-    ) as HTMLElement | null;
+    );
     if (!body || !id) return;
     const idx = Array.from(body.querySelectorAll<HTMLElement>(".callout")).indexOf(callout);
     if (idx < 0) return;
     let saved = this.calloutFold.get(id);
     if (!saved) {
       if (this.calloutFold.size >= StashpadView.CALLOUT_FOLD_MAX) {
-        const oldest = this.calloutFold.keys().next().value;
+        const oldest = this.calloutFold.keys().next().value as string | undefined;
         if (oldest !== undefined) this.calloutFold.delete(oldest);
       }
       saved = new Map();
@@ -14694,7 +14730,7 @@ export class StashpadView extends ItemView {
     // it stays tappable on a phone.
     const fold = el?.closest?.(".callout-fold") as HTMLElement | null;
     if (!fold) return false;
-    const callout = fold.closest(".callout") as HTMLElement | null;
+    const callout = fold.closest<HTMLElement>(".callout");
     if (!callout || !callout.classList.contains("is-collapsible")) return false;
     e.preventDefault();
     e.stopPropagation();
@@ -14734,8 +14770,8 @@ export class StashpadView extends ItemView {
       const raw = tag.getAttribute("href") || tag.textContent || "";
       const name = raw.replace(/^#/, "").trim();
       if (name) {
-        const sp = (this.app as any).internalPlugins?.plugins?.["global-search"];
-        const open = sp?.instance?.openGlobalSearch?.bind(sp.instance);
+        const sp = this.app.internalPlugins?.plugins?.["global-search"];
+        const open = (sp?.instance as { openGlobalSearch?: (q: string) => void } | undefined)?.openGlobalSearch?.bind(sp!.instance);
         if (open) open(`tag:#${name}`);
       }
       return;
@@ -14790,7 +14826,7 @@ export class StashpadView extends ItemView {
     if (!cb) return false;
     // The rendered body container — scope the ordinal count to THIS note's body
     // so multiple rows' checkboxes never cross-map.
-    const bodyEl = cb.closest(".stashpad-note-text") as HTMLElement | null;
+    const bodyEl = cb.closest(".stashpad-note-text");
     if (!bodyEl) return false;
     // 0.653.58: an embedded note's checkboxes aren't lines of this one. A body
     // put back from its HTML has that note's content NEXT to `.internal-embed`
@@ -14804,7 +14840,7 @@ export class StashpadView extends ItemView {
     // check appears immediately; the async write reconciles to source truth.
     const optimistic = !cb.checked;
     cb.checked = optimistic;
-    const li = cb.closest(".task-list-item") as HTMLElement | null;
+    const li = cb.closest(".task-list-item");
     li?.toggleClass("is-checked", optimistic);
     void this.writeBodyCheckboxToggle(node, ordinal, all.length, cb);
     return true;
@@ -14821,7 +14857,7 @@ export class StashpadView extends ItemView {
     const show = (checked: boolean): void => {
       if (!cb.isConnected) return;
       cb.checked = checked;
-      (cb.closest(".task-list-item") as HTMLElement | null)?.toggleClass("is-checked", checked);
+      (cb.closest(".task-list-item"))?.toggleClass("is-checked", checked);
     };
     // 0.691.3 (review lows): in one read + write, so an edit landing between the
     // two isn't overwritten, and only this line changes (it used to turn a whole
@@ -15023,7 +15059,7 @@ export class StashpadView extends ItemView {
       return;
     }
     list.querySelectorAll<HTMLElement>(":scope > .stashpad-note.is-wrap-actions").forEach((r) => {
-      r.toggleClass("is-in-text-selection", this.selectionTouchesRow(sel!, r));
+      r.toggleClass("is-in-text-selection", this.selectionTouchesRow(sel, r));
     });
   }
 
@@ -15066,7 +15102,7 @@ export class StashpadView extends ItemView {
       // 0.458.0 (/dump): Alt/Option + drag over a whole-row-draggable note selects
       // its text instead of reordering. Un-draggable for this gesture; disarm
       // restores it on mouseup/dragend.
-      if (getSettings().altDragSelectsText && (e as MouseEvent).altKey && hit.row.draggable) {
+      if (getSettings().altDragSelectsText && (e).altKey && hit.row.draggable) {
         hit.row.draggable = false;
         hit.row.dataset.altSel = "1";
         return;
@@ -15084,7 +15120,7 @@ export class StashpadView extends ItemView {
       // this case — it only fires on an already-draggable row, and a
       // selectable-text row starts NON-draggable — so the opt-out is repeated
       // here rather than inherited.
-      const altEscape = getSettings().altDragSelectsText && (e as MouseEvent).altKey;
+      const altEscape = getSettings().altDragSelectsText && (e).altKey;
       const reserved = !altEscape && this.isMultiGrabRow(hit.node.id)
         ? StashpadView.DRAG_RESERVED_SELECTOR_MULTI
         : StashpadView.DRAG_RESERVED_SELECTOR;
@@ -15136,7 +15172,7 @@ export class StashpadView extends ItemView {
     // (matching the registered source's defaultMod). Fires once per row entry;
     // Page Preview owns the popover lifecycle from there.
     list.addEventListener("mouseover", (e) => {
-      const me = e as MouseEvent;
+      const me = e;
       if (!(me.metaKey || me.ctrlKey)) return;
       const hit = this.rowFromEvent(list, me);
       const file = hit?.node.file;
@@ -15152,17 +15188,19 @@ export class StashpadView extends ItemView {
     });
   }
 
-  /** 0.75.0: double-click / double-tap focuses (navigates into) the note —
-   *  same as ArrowRight or the enter arrow. Settings-gated, on by default.
+  /** 0.75.0: double-click / double-tap runs the action set for this kind of
+   *  device (0.734.0: `doubleClickAction` / `doubleTapAction`); by default it
+   *  navigates into the note, same as ArrowRight or the enter arrow.
    *  Skip when the dblclick lands on a link / tag so those keep their own
    *  behavior, and clear the word-selection the browser makes on double-click
    *  so it doesn't flash before nav.
    *  0.296.0 (perf): lifted out of the per-row closure in renderNote; the body
    *  is unchanged (it only ever read `this` state, no per-row captures). */
   private handleRowDblClick(e: MouseEvent, idx: number, node: TreeNode): void {
-    if (!this.plugin.settings.doubleClickToFocus) return;
+    const action = doubleClickActionFor(this.plugin.settings, Platform.isMobile);
+    if (action === DOUBLE_CLICK_NONE) return;
     // Mobile: if this double-tap began during the keyboard-dismiss reflow,
-    // open the note that was under the finger when it STARTED (recorded on
+    // act on the note that was under the finger when it STARTED (recorded on
     // the first, dismissing tap) — not the row that slid under the reflowed
     // second tap. One fluid double-tap on the note above the composer.
     const absorbed = this.shouldAbsorbDismissTap();
@@ -15172,7 +15210,8 @@ export class StashpadView extends ItemView {
       this.traceTap("dblclick", e, idx, false);
       e.preventDefault();
       window.getSelection()?.removeAllRanges();
-      this.navigateTo(aimed);
+      const aimedNode = this.tree.get(aimed);
+      if (aimedNode) this.runDoubleClickAction(action, aimedNode, e);
       return;
     }
     this.traceTap("dblclick", e, idx, absorbed);
@@ -15180,10 +15219,36 @@ export class StashpadView extends ItemView {
     const t = e.target as HTMLElement | null;
     // 0.76.12: also skip the task checkbox — double-clicking it
     // should toggle, never navigate.
-    if (t?.closest?.(".internal-link, .tag, a, .stashpad-note-task-checkbox")) return;
+    // 0.734.0: and every other control in the row. Two quick clicks on a reaction
+    // or a checkbox in the text must not also archive (or open) the note.
+    if (t?.closest?.(StashpadView.ROW_CONTROLS)) return;
     e.preventDefault();
     window.getSelection()?.removeAllRanges();
-    this.navigateTo(node.id);
+    this.runDoubleClickAction(action, node, e);
+  }
+
+  /** 0.734.0: things in a row that do something themselves when clicked. */
+  private static readonly ROW_CONTROLS = "a, button, input, .internal-link, .tag, .stashpad-note-task-checkbox, .callout-fold, "
+    + ".stashpad-note-enter, .stashpad-row-breadcrumb-seg, .stashpad-version-tab, .stashpad-reply-quote, .stashpad-att, .stashpad-spoiler";
+
+  /** 0.734.0: run the chosen double-click action on `node`. */
+  private runDoubleClickAction(action: string, node: TreeNode, e: MouseEvent): void {
+    if (action === "focus") { this.navigateTo(node.id); return; }
+    // Picking several notes (select mode, Shift, Mod): two quick clicks are two
+    // picks. An action would drop that selection and act on this note alone.
+    if (this.mobileSelectMode || e.shiftKey || e.metaKey || e.ctrlKey) return;
+    // The first click answered "move / reply to which note?": that was its job.
+    if (Date.now() - this.listPickerClickAt < 800) return;
+    // This note alone. A tap that only closed the keyboard picked nothing, so an
+    // earlier selection holding this note would have come along.
+    if (this.currentChildren.some((n) => n.id === node.id)) { this.pick.only([node.id]); this.pickForMenu(node.id); }
+    if (action === "preview") { if (node.file) void this.openNotePreview(node); return; }
+    if (action === "quick") { this.openQuickMenu(e, node); return; }
+    if (action.startsWith("cmd:") && !this.app.commands?.commands?.[action.slice(4)]) {
+      notify(`The command set for ${Platform.isMobile ? "double-tap" : "double-click"} isn't available. Pick another in Stashpad's settings.`);
+      return;
+    }
+    this.runQuickAction(action, node, e);
   }
 
   /** 0.296.0 (perf): `rowEl` is passed in — this used to be a per-row closure,
@@ -15274,8 +15339,8 @@ export class StashpadView extends ItemView {
       const raw = tag.getAttribute("href") || tag.textContent || "";
       const name = raw.replace(/^#/, "").trim();
       if (name) {
-        const sp = (this.app as any).internalPlugins?.plugins?.["global-search"];
-        const open = sp?.instance?.openGlobalSearch?.bind(sp.instance);
+        const sp = this.app.internalPlugins?.plugins?.["global-search"];
+        const open = (sp?.instance as { openGlobalSearch?: (q: string) => void } | undefined)?.openGlobalSearch?.bind(sp!.instance);
         if (open) open(`tag:#${name}`);
       }
       return;
@@ -15302,6 +15367,7 @@ export class StashpadView extends ItemView {
     e.stopPropagation();
     if (this.inListPicker) {
       this.inListPicker.activeIdx = idx;
+      this.listPickerClickAt = Date.now();
       void this.commitInListPicker();
       return;
     }
@@ -15331,7 +15397,7 @@ export class StashpadView extends ItemView {
   private cursorRowNearViewport(): boolean {
     const list = this.listEl;
     if (!list || this.cursorIdx < 0) return false;
-    const row = list.querySelector(`[data-idx="${this.cursorIdx}"]`) as HTMLElement | null;
+    const row = list.querySelector(`[data-idx="${this.cursorIdx}"]`);
     if (!row) return false;
     const lr = list.getBoundingClientRect();
     const rr = row.getBoundingClientRect();
@@ -15467,7 +15533,7 @@ export class StashpadView extends ItemView {
       // 0.363.0: the focused heading row is sticky at the list top, so the usable
       // top is BELOW it — otherwise moving the cursor up scrolls it right under the
       // heading (hidden). Offset topBound by the heading height.
-      const heading = list.querySelector(".is-heading-row") as HTMLElement | null;
+      const heading = list.querySelector(".is-heading-row");
       const headH = heading ? heading.getBoundingClientRect().height : 0;
       const topBound = lr.top + headH + pad;
       let bottomBound = lr.bottom - pad;
@@ -16070,7 +16136,7 @@ export class StashpadView extends ItemView {
     // Structural pre-check FIRST, before mutating anything, so a fallback render
     // never lands on half-updated rows.
     for (const row of rows) {
-      const node = this.tree.get((row.dataset.id ?? "") as StashpadId);
+      const node = this.tree.get((row.dataset.id ?? ""));
       if (!node) return false;
       const wantsCheckbox = this.isTask(node) || this.compactMode;
       if (wantsCheckbox !== !!row.querySelector(".stashpad-note-task-checkbox")) return false;
@@ -16089,7 +16155,7 @@ export class StashpadView extends ItemView {
     this.repaintSelectionClasses();
     this.repaintDueSlots();
     for (const row of rows) {
-      const node = this.tree.get((row.dataset.id ?? "") as StashpadId);
+      const node = this.tree.get((row.dataset.id ?? ""));
       if (!node) continue;
       const cb = row.querySelector<HTMLElement>(".stashpad-note-task-checkbox");
       if (cb) {
@@ -16134,7 +16200,7 @@ export class StashpadView extends ItemView {
     if (!list) return;
     for (const row of Array.from(list.querySelectorAll<HTMLElement>(".stashpad-note"))) {
       const id = row.dataset.id ?? "";
-      const node = this.tree.get(id as StashpadId);
+      const node = this.tree.get(id);
       if (!node) continue;
       const color = this.colorForNode(node);
 
@@ -16182,7 +16248,7 @@ export class StashpadView extends ItemView {
   private repaintFocusedHeaderColor(): void {
     const wrap = this.viewRoot?.querySelector<HTMLElement>(".stashpad-focused");
     if (!wrap) return;
-    const node = this.tree.get((wrap.dataset.headingId ?? "") as StashpadId);
+    const node = this.tree.get((wrap.dataset.headingId ?? ""));
     if (!node) return;
     const color = this.colorForNode(node);
     wrap.classList.toggle("has-color", !!color);
@@ -16252,13 +16318,13 @@ export class StashpadView extends ItemView {
     const s = this.plugin.settings;
     if (id === "local" && s.authorName) return "Someone"; // from before ids without a name
     if (id === s.authorId || id === "local") return (s.authorName || "You");
-    const reg = (this.plugin as any).authorRegistry;
+    const reg = this.plugin.authorRegistry;
     let rec = reg?.get?.(id);
     if (!rec?.name && !this._reactionAuthorsWarmed) {
       // Warm the in-memory registry from the _authors stubs ONCE (cheap after),
       // so other people's reactions resolve to their display names.
       this._reactionAuthorsWarmed = true;
-      try { (this.plugin as any).collectKnownAuthors?.(); } catch { /* ignore */ }
+      try { this.plugin.collectKnownAuthors?.(); } catch { /* ignore */ }
       rec = reg?.get?.(id);
     }
     return rec?.name || (id.length > 8 ? id.slice(0, 8) + "\u2026" : id);
@@ -17151,7 +17217,7 @@ export class StashpadView extends ItemView {
 
   /** What the two phone bars have in common (src/phone-bar.ts). */
   private phoneBarOpts(ids: readonly string[], watch: PhoneBarOpts["watch"]): PhoneBarOpts {
-    const commands = (this.app as any).commands;
+    const commands = this.app.commands;
     return {
       ids, watch,
       root: this.viewRoot,
@@ -17161,7 +17227,7 @@ export class StashpadView extends ItemView {
         const c = commands?.commands?.[id] as { name: string } | undefined;
         return c ? { name: c.name, icon: getSettings().commandIcons[`cmd:${id}`] || guessCommandIcon(c.name, getSettings().slugStopWords) } : null;
       },
-      runCommand: (id) => { commands?.executeCommandById(id); },
+      runCommand: (id) => { commands?.executeCommandById!(id); },
       snippetIds: () => (getSettings().snippets ?? []).map((sn) => `snippet:${sn.id}`),
       newLine: () => this.composerAutocomplete?.newLine(),
       keyboardLock: this.keyboardLockSwitch,
@@ -17346,7 +17412,7 @@ export class StashpadView extends ItemView {
             this.composerInputEl?.focus();
             return;
           }
-          const id = (item.crossId ?? item.id.replace(/^cross:/, "")) as StashpadId;
+          const id = (item.crossId ?? item.id.replace(/^cross:/, ""));
           bind(file, id, titleFromBasename(file.basename), item.crossFolder);
           return;
         }
@@ -17501,7 +17567,7 @@ export class StashpadView extends ItemView {
     if (!folders.length) { this.openDestinationPicker(wasFocused, afterPick); return; }
     const menu = new Menu();
     if (this.nextDestination) {
-      menu.addItem((i: any) => i.setTitle("Clear destination").setIcon("x").onClick(() => {
+      menu.addItem((i) => i.setTitle("Clear destination").setIcon("x").onClick(() => {
         this.nextDestination = null;
         this.nextDestinationFolder = null;
         this.nextDestinationLabel = null;
@@ -17512,7 +17578,7 @@ export class StashpadView extends ItemView {
     }
     for (const folder of folders) {
       const name = folder.split("/").pop() || folder;
-      menu.addItem((i: any) => i
+      menu.addItem((i) => i
         .setTitle(name)
         .setIcon(this.plugin.getFolderIcon(folder) ?? "folder")
         .onClick(() => {
@@ -17529,7 +17595,7 @@ export class StashpadView extends ItemView {
         }));
     }
     menu.addSeparator();
-    menu.addItem((i: any) => i
+    menu.addItem((i) => i
       .setTitle("More… (pick a note)")
       .setIcon("search")
       .onClick(() => this.openDestinationPicker(wasFocused, afterPick)));
@@ -17663,19 +17729,6 @@ export class StashpadView extends ItemView {
     // open the regular suggest, but install a filter that ignores any
     // note whose ancestor chain doesn't contain the current focusId.
     const focusId = this.focusId;
-    const inSubtree = (id: StashpadId): boolean => {
-      if (id === focusId) return true;
-      const seen = new Set<StashpadId>();   // cycle guard
-      let cur: TreeNode | undefined = this.tree.get(id);
-      while (cur && cur.id !== ROOT_ID && !seen.has(cur.id)) {
-        seen.add(cur.id);
-        if (cur.parent === focusId) return true;
-        if (cur.id === focusId) return true;
-        if (!cur.parent) return false;
-        cur = this.tree.get(cur.parent);
-      }
-      return focusId === ROOT_ID;
-    };
     const subtreeTree = new Proxy(this.tree, {
       get: (target, prop) => {
         if (prop === "getRoot") {
@@ -17686,7 +17739,7 @@ export class StashpadView extends ItemView {
           // scoped to focusId.
           return (id: StashpadId) => target.getChildren(id);
         }
-        return (target as any)[prop];
+        return (target as unknown as Record<string | symbol, unknown>)[prop];
       },
     });
     new StashpadSuggest(this.app, subtreeTree, (n) => this.titleForNode(n), {
@@ -17704,7 +17757,7 @@ export class StashpadView extends ItemView {
         const cursor = ctx ? item.node.id : undefined;
         const newTab = this.plugin.settings.searchOpensInNewTab !== false;
         if (newTab) { void this.openNoteInNewTab(this.noteFolder, focusTarget, cursor); return; }
-        if (cursor) { this.pendingCursorId = cursor as StashpadId; this.pendingExpandId = cursor as StashpadId; } // 0.440.0: expand on reveal
+        if (cursor) { this.pendingCursorId = cursor; this.pendingExpandId = cursor; } // 0.440.0: expand on reveal
         this.navigateTo(focusTarget);
       },
       // No cross-folder source — in-parent search is intentionally local.
@@ -17717,7 +17770,7 @@ export class StashpadView extends ItemView {
   private openSearchInstance: StashpadSuggest | null = null;
   /** 0.322.0: recent searches — per device (local storage), newest first, cap 12. */
   private recentSearches(): string[] {
-    try { const v = this.app.loadLocalStorage("stashpad-recent-searches"); return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").slice(0, 12) : []; }
+    try { const v: unknown = this.app.loadLocalStorage("stashpad-recent-searches"); return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").slice(0, 12) : []; }
     catch { return []; }
   }
   private pushRecentSearch(q: string): void {
@@ -17774,7 +17827,7 @@ export class StashpadView extends ItemView {
     // If a search modal is already open, focus its input + select all
     // so the next keystroke replaces the query. Don't stack a new modal.
     if (this.openSearchInstance) {
-      const existing = (this.openSearchInstance as any).inputEl as HTMLInputElement | undefined;
+      const existing = (this.openSearchInstance as { inputEl?: HTMLInputElement }).inputEl;
       if (existing) {
         if (preset != null) {
           existing.value = preset;
@@ -17841,10 +17894,10 @@ export class StashpadView extends ItemView {
             });
             settleNewTab(ws, prev);
             returnToOriginOnClose(ws, leaf, prev, (ref) => this.plugin.registerEvent(ref));
-            ws.revealLeaf(leaf);
+            void ws.revealLeaf(leaf);
             // The freshly-mounted view rebuilt its tree during
             // setViewState. Reach into it to create the note + navigate.
-            const newView = leaf.view as any;
+            const newView = leaf.view as StashpadView;
             if (newView && typeof newView.createNoteUnder === "function") {
               const newId = await newView.createNoteUnder(trimmed, parentId);
               if (newId && typeof newView.navigateTo === "function") newView.navigateTo(newId);
@@ -17888,7 +17941,7 @@ export class StashpadView extends ItemView {
           const focusTarget = ctx ? (item.node.parent ?? ROOT_ID) : item.node.id;
           const cursor = ctx ? item.node.id : undefined;
           if (newTab) void this.openNoteInNewTab(this.noteFolder, focusTarget, cursor);
-          else { if (cursor) { this.pendingCursorId = cursor as StashpadId; this.pendingExpandId = cursor as StashpadId; } this.navigateTo(focusTarget); }
+          else { if (cursor) { this.pendingCursorId = cursor; this.pendingExpandId = cursor; } this.navigateTo(focusTarget); }
         }
       },
       crossFolderNotes: () => this.collectCrossFolderDestinations(),
@@ -17918,7 +17971,7 @@ export class StashpadView extends ItemView {
     // 0.506.0: seed the query + populate results (SuggestModal refreshes on an
     // `input` event — the same mechanism note-picker relies on).
     if (preset != null) {
-      const inputEl = (instance as any).inputEl as HTMLInputElement | undefined;
+      const inputEl = (instance as { inputEl?: HTMLInputElement }).inputEl;
       if (inputEl) {
         inputEl.value = preset;
         inputEl.dispatchEvent(new Event("input"));
@@ -18428,7 +18481,7 @@ export class StashpadView extends ItemView {
       const src = sourceFolder;
       this.plugin.notifications.show({
         message: `Nothing was moved: “${going.get(id)!.file.basename}” and “${twin.basename}” have the same id (${id}), often a copy made by sync. Give one of them a new id (Review duplicates), then try again.`,
-        kind: "warning", category: "move", folder: src, duration: 0, affectedIds: [id as StashpadId],
+        kind: "warning", category: "move", folder: src, duration: 0, affectedIds: [id],
         actions: [{ label: "Review duplicates", onClick: () => { this.plugin.openDuplicatesModal([{ folder: src, groups: [] }]); } }],
       });
       return false;
@@ -19017,7 +19070,7 @@ export class StashpadView extends ItemView {
         // old parent put under one of those children) would make a loop.
         await refuseIfLocked(this.plugin, folder, [...around, ...reassignments.map((r) => r.childId)], "undone"); // 0.686.3
         this.refuseIfParentLoop([
-          ...deletedSnap.notes.map((n) => { const fm = splitFrontmatter(n.content).fm; return { id: readId(fm.id) ?? ("" as StashpadId), to: readId(fm.parent) ?? ROOT_ID }; }).filter((m) => !!m.id),
+          ...deletedSnap.notes.map((n) => { const fm = splitFrontmatter(n.content).fm; return { id: readId(fm.id) ?? (""), to: readId(fm.parent) ?? ROOT_ID }; }).filter((m) => !!m.id),
           ...reassignments.filter((r) => parentIs(this.tree.get(r.childId)?.parent, r.newParent)).map((r) => ({ id: r.childId, to: r.oldParent })),
         ]);
         // Restore the deleted siblings first (children may need to be re-parented to them).
@@ -19040,7 +19093,7 @@ export class StashpadView extends ItemView {
           if (!(rf instanceof TFile)) continue;
           // 0.709.2: the line, where the note it was to is encrypted now.
           const q = await this.plugin.replies.quoteNow(rp.path, { link: readId(rp.oldReplyTo), blurb: typeof rp.oldBlurb === "string" ? rp.oldBlurb : null });
-          await writeOwnProps(this.app, rf, (fm: any) => {
+          await writeOwnProps(this.app, rf, (fm: Fm) => {
             if (rp.oldReplyTo === undefined) delete fm.replyTo; else fm.replyTo = q.link ?? rp.oldReplyTo;
             if (q.blurb !== null) fm.replyToBlurb = q.blurb; else if (rp.oldBlurb === undefined) delete fm.replyToBlurb; else fm.replyToBlurb = rp.oldBlurb;
           });
@@ -19090,7 +19143,7 @@ export class StashpadView extends ItemView {
         // 0.435.0: re-apply the inbound-reply repoints to the kept note.
         for (const rp of replyRepoints) {
           const rf = this.app.vault.getAbstractFileByPath(rp.path);
-          if (rf instanceof TFile) { const payload = keptReplyPayload(); await writeOwnProps(this.app, rf, (fm: any) => { fm.replyTo = payload.link; fm.replyToBlurb = payload.blurb; }); }
+          if (rf instanceof TFile) { const payload = keptReplyPayload(); await writeOwnProps(this.app, rf, (fm: Fm) => { fm.replyTo = payload.link; fm.replyToBlurb = payload.blurb; }); }
         }
         this.tree.rebuild(folder);
         this.render();
@@ -19141,10 +19194,10 @@ export class StashpadView extends ItemView {
         const rf = this.app.vault.getAbstractFileByPath((this.tree.get(r.id)?.file ?? null)?.path ?? "");
         const file = rf instanceof TFile ? rf : this.tree.get(r.id)?.file ?? null;
         if (!file || mergedAwayPaths.has(file.path) || file.path === oldestPath) continue;
-        const priorFm = this.app.metadataCache.getFileCache(file)?.frontmatter as any;
+        const priorFm = this.app.metadataCache.getFileCache(file)?.frontmatter;
         replyRepoints.push({ path: file.path, oldReplyTo: priorFm?.replyTo, oldBlurb: priorFm?.replyToBlurb });
         const payload = keptReplyPayload();
-        await writeOwnProps(this.app, file, (fm: any) => { fm.replyTo = payload.link; fm.replyToBlurb = payload.blurb; });
+        await writeOwnProps(this.app, file, (fm: Fm) => { fm.replyTo = payload.link; fm.replyToBlurb = payload.blurb; });
       }
       await trashVaultFile(this.app, t.file);
       await this.log.append({ type: "delete", id: t.id, payload: { mergedInto: oldest.id } });
@@ -19198,11 +19251,11 @@ export class StashpadView extends ItemView {
       onPick: async (item) => {
         const targetId = item.id;
         if (!targetId) return;
-        const union = [...new Set([...selectedIds, targetId as StashpadId])];
+        const union = [...new Set([...selectedIds, targetId])];
         if (union.length < 2) { notify("Pick a different note to merge into."); return; }
         const targets = union.map((id) => this.tree.get(id)).filter((n): n is TreeNode => !!n?.file);
         // 0.435.0: "Merge INTO X" now actually keeps X (was: kept the oldest).
-        await this.cmdMerge({ targets, keepId: targetId as StashpadId });
+        await this.cmdMerge({ targets, keepId: targetId });
       },
     }).open();
   }
@@ -19397,7 +19450,7 @@ export class StashpadView extends ItemView {
           const f = path ? (this.app.vault.getAbstractFileByPath(path) as TFile | null) : null;
           if (f) {
             try {
-              await this.app.fileManager.processFrontMatter(f, (m: any) => { m.color = hex; });
+              await this.app.fileManager.processFrontMatter(f, (m: Fm) => { m.color = hex; });
             } catch { /* color is cosmetic — never fail the import over it */ }
           }
           // Carry the friendly color name across as a folder color alias, so a
@@ -19683,7 +19736,7 @@ export class StashpadView extends ItemView {
         const f = path ? (this.app.vault.getAbstractFileByPath(path) as TFile | null) : null;
         if (!f) continue;
         try {
-          await this.app.fileManager.processFrontMatter(f, (m: any) => {
+          await this.app.fileManager.processFrontMatter(f, (m: Fm) => {
             if (n.color) m.color = n.color;
             // Obsidian's own tag key, so they work in search, the tag pane and
             // Bases without anything extra. Merged with whatever is already
@@ -19741,7 +19794,7 @@ export class StashpadView extends ItemView {
           const hostFile = hostPath ? (this.app.vault.getAbstractFileByPath(hostPath) as TFile | null) : null;
           if (hostFile) {
             try {
-              await this.app.fileManager.processFrontMatter(hostFile, (m: any) => { m.stashpadAppReference = true; });
+              await this.app.fileManager.processFrontMatter(hostFile, (m: Fm) => { m.stashpadAppReference = true; });
             } catch { /* the filename check below still covers it */ }
           }
           for (const h of helpers) {
@@ -19945,7 +19998,7 @@ export class StashpadView extends ItemView {
     const sourceFile = source.file;
     const oldRaw = await this.app.vault.read(sourceFile);
     const body = this.stripFrontmatter(oldRaw);
-    const sourceFm = (this.app.metadataCache.getFileCache(sourceFile)?.frontmatter ?? {}) as Record<string, any>;
+    const sourceFm = (this.app.metadataCache.getFileCache(sourceFile)?.frontmatter ?? {}) as Record<string, unknown>;
 
     const cloneId = this.plugin.mintNoteId();
     const nowIso = new Date().toISOString();
@@ -19980,7 +20033,7 @@ export class StashpadView extends ItemView {
     const newFile = this.app.vault.getAbstractFileByPath(path) as TFile | null;
     if (newFile) {
       try {
-        await this.app.fileManager.processFrontMatter(newFile, (m: any) => {
+        await this.app.fileManager.processFrontMatter(newFile, (m: Fm) => {
           for (const [k, v] of Object.entries(sourceFm)) {
             if (RESERVED_FRONTMATTER.includes(k)) continue;
             // A duplicate is a NEW note, not a member of the source's version
@@ -20070,7 +20123,7 @@ export class StashpadView extends ItemView {
     // snapshot the markdown files themselves.
     const snapNodes: TreeNode[] = createdPaths
       .map((p) => this.app.vault.getAbstractFileByPath(p))
-      .filter((f): f is TFile => !!f && (f as any).extension === "md")
+      .filter((f): f is TFile => !!f && (f as { extension?: string }).extension === "md")
       .map((file) => ({ id: parseIdFromFilename(file.basename) ?? file.basename, parent: null, children: [], file, created: new Date().toISOString() }));
     const snap = await this.snapshotNotes(snapNodes, false);
 
@@ -20146,7 +20199,7 @@ export class StashpadView extends ItemView {
     const rootFile = createdPaths[0] ? this.app.vault.getAbstractFileByPath(createdPaths[0]) as TFile | null : null;
     if (rootFile) {
       try {
-        await this.app.fileManager.processFrontMatter(rootFile, (m: any) => { m[FORKED_FROM_KEY] = `[[${node.file!.basename}]]`; });
+        await this.app.fileManager.processFrontMatter(rootFile, (m: Fm) => { m[FORKED_FROM_KEY] = `[[${node.file!.basename}]]`; });
       } catch { /* ignore */ }
     }
     this.tree.rebuild(folder);
@@ -20156,7 +20209,7 @@ export class StashpadView extends ItemView {
     await this.syncForkSiblings(this.forkFamilyFiles({ originName: node.file.basename, include: [node.file, rootFile] }));
     const snapNodes: TreeNode[] = createdPaths
       .map((p) => this.app.vault.getAbstractFileByPath(p))
-      .filter((f): f is TFile => !!f && (f as any).extension === "md")
+      .filter((f): f is TFile => !!f && (f as { extension?: string }).extension === "md")
       .map((file) => ({ id: parseIdFromFilename(file.basename) ?? file.basename, parent: null, children: [], file, created: new Date().toISOString() }));
     const snap = await this.snapshotNotes(snapNodes, false);
     this.pushUndo(folder, {
@@ -20194,7 +20247,7 @@ export class StashpadView extends ItemView {
    *  the file itself names one already (the cache can lag). */
   private async seedSheetGroup(file: TFile, gid: string): Promise<string> {
     let group = gid;
-    await writeOwnProps(this.app, file, (m: any) => {
+    await writeOwnProps(this.app, file, (m: Fm) => {
       const has = sheetIdOf(m);
       if (has) { group = has; return; }
       m[SHEET_KEY] = gid;
@@ -20211,7 +20264,7 @@ export class StashpadView extends ItemView {
     if (this.app.vault.getAbstractFileByPath(file.path) !== file) return;
     if (this.app.vault.getMarkdownFiles().some((f) => f !== file && sheetIdOf(this.app.metadataCache.getFileCache(f)?.frontmatter) === gid)) return;
     try {
-      await writeOwnProps(this.app, file, (m: any) => {
+      await writeOwnProps(this.app, file, (m: Fm) => {
         if (sheetIdOf(m) !== gid) return;
         for (const k of [SHEET_KEY, SHEET_ORDER_KEY, SHEET_ORIGIN_KEY]) if (was[k] === undefined) delete m[k];
       });
@@ -20240,7 +20293,7 @@ export class StashpadView extends ItemView {
   private async syncForkSiblings(family: TFile[]): Promise<void> {
     for (const f of family) {
       const others = family.filter((o) => o.path !== f.path).map((o) => `[[${o.basename}]]`);
-      await writeOwnProps(this.app, f, (m: any) => {
+      await writeOwnProps(this.app, f, (m: Fm) => {
         if (others.length) m[SIBLINGS_KEY] = others;
         else delete m[SIBLINGS_KEY];
       });
@@ -20265,7 +20318,7 @@ export class StashpadView extends ItemView {
     // Snapshot the source frontmatter BEFORE ensureSheetGroup mutates it — the
     // metadata cache lags processFrontMatter, so reading it afterward returns
     // stale/partial data (drops color/tags, miscounts order).
-    const srcFm = { ...(this.app.metadataCache.getFileCache(src.file)?.frontmatter ?? {}) } as Record<string, any>;
+    const srcFm = { ...(this.app.metadataCache.getFileCache(src.file)?.frontmatter ?? {}) } as Record<string, unknown>;
     const gid = await this.ensureSheetGroup(src.file);
     const seeded = sheetIdOf(srcFm) ? null : src.file; // this fork made it a version group
     let shownBefore = this.plugin.loadActiveVersions(folder).get(gid) ?? null;
@@ -20293,7 +20346,7 @@ export class StashpadView extends ItemView {
     if (!newRootId || !createdPaths.length) { notify("Sheets: could not create version."); return; }
     const rootFile = this.app.vault.getAbstractFileByPath(createdPaths[0]) as TFile | null;
     if (rootFile) {
-      await this.app.fileManager.processFrontMatter(rootFile, (m: any) => {
+      await this.app.fileManager.processFrontMatter(rootFile, (m: Fm) => {
         m[SHEET_KEY] = gid;
         m[SHEET_ORDER_KEY] = order;
         delete m[SHEET_FINAL_KEY];
@@ -20369,7 +20422,7 @@ export class StashpadView extends ItemView {
       const wasFinal = sheetIsFinal(nodeFm(this.app, m));
       const shouldBeFinal = makeFinal && m.id === node.id;
       if (wasFinal === shouldBeFinal) continue;
-      await writeOwnProps(this.app, m.file, (fm: any) => {
+      await writeOwnProps(this.app, m.file, (fm: Fm) => {
         if (shouldBeFinal) fm[SHEET_FINAL_KEY] = true;
         else delete fm[SHEET_FINAL_KEY];
       });
@@ -20711,7 +20764,7 @@ export class StashpadView extends ItemView {
       const createdPaths = summary.notePaths.slice();
       const snapNodes: TreeNode[] = createdPaths
         .map((p) => this.app.vault.getAbstractFileByPath(p))
-        .filter((f): f is TFile => !!f && (f as TFile).extension === "md")
+        .filter((f): f is TFile => !!f && (f as { extension?: string }).extension === "md")
         .map((file) => ({ id: parseIdFromFilename(file.basename) ?? file.basename, parent: null, children: [], file, created: new Date().toISOString() }));
       const snap = await this.snapshotNotes(snapNodes, false);
       this.pushUndo(folder, {
@@ -20963,7 +21016,7 @@ export class StashpadView extends ItemView {
     this.render();
     const snapNodes: TreeNode[] = createdPaths
       .map((p) => this.app.vault.getAbstractFileByPath(p))
-      .filter((f): f is TFile => !!f && (f as any).extension === "md")
+      .filter((f): f is TFile => !!f && (f as { extension?: string }).extension === "md")
       .map((file) => ({ id: parseIdFromFilename(file.basename) ?? file.basename, parent: null, children: [], file, created: new Date().toISOString() }));
     const snap = await this.snapshotNotes(snapNodes, false);
     this.pushUndo(folder, {
@@ -21171,7 +21224,7 @@ export class StashpadView extends ItemView {
         this.render();
         const snapNodes: TreeNode[] = createdPaths
           .map((p) => this.app.vault.getAbstractFileByPath(p))
-          .filter((f): f is TFile => !!f && (f as any).extension === "md")
+          .filter((f): f is TFile => !!f && (f as { extension?: string }).extension === "md")
           .map((file) => ({ id: parseIdFromFilename(file.basename) ?? file.basename, parent: null, children: [], file, created: new Date().toISOString() }));
         const snap = await this.snapshotNotes(snapNodes, false);
         this.pushUndo(folder, {
@@ -21450,7 +21503,7 @@ export class StashpadView extends ItemView {
     this.plugin.notifyStashpadSelectionChanged(this);
   }
   private openBookmarks(): void {
-    const bookmarks = (this.app as any).internalPlugins?.plugins?.bookmarks?.instance?.items ?? [];
+    const bookmarks = (this.app.internalPlugins?.plugins?.bookmarks?.instance as { items?: { type?: string; path: string; title?: string }[] } | undefined)?.items ?? [];
     const allowed = this.allowedByBases();
     const menu = new Menu();
     let added = 0;
@@ -21459,10 +21512,10 @@ export class StashpadView extends ItemView {
       if (allowed && !allowed.has(b.path)) continue;
       const id = this.tree.idForPath(b.path);
       if (!id) continue;
-      menu.addItem((it: any) => it.setTitle(b.title || b.path).onClick(() => this.navigateTo(id)));
+      menu.addItem((it) => it.setTitle(b.title || b.path).onClick(() => this.navigateTo(id)));
       added++;
     }
-    if (!added) menu.addItem((it: any) => it.setTitle("(no bookmarks in scope)").setDisabled(true));
+    if (!added) menu.addItem((it) => it.setTitle("(no bookmarks in scope)").setDisabled(true));
     menu.showAtMouseEvent(new MouseEvent("click", { clientX: 200, clientY: 400 }));
   }
 
@@ -21761,7 +21814,7 @@ export class StashpadView extends ItemView {
    *  desktop), so this is often the only place the user sees them. */
   private activeFilterLabels(): string[] {
     const out: string[] = [];
-    if (this.dateFilter !== null) out.push(`Day: ${(moment as any)(this.dateFilter).format("D MMM YYYY")}`);
+    if (this.dateFilter !== null) out.push(`Day: ${momentFn(this.dateFilter).format("D MMM YYYY")}`);
     if (this.timeFilterCount > 0) out.push(this.timeFilterLongLabel());
     if (this.tagFilter === TAG_FILTER_TAGGED) out.push("Tagged only");
     else if (this.tagFilter === TAG_FILTER_UNTAGGED) out.push("Untagged only");
@@ -22043,7 +22096,7 @@ export class StashpadView extends ItemView {
     for (const f of files) {
       const fc = this.app.metadataCache.getFileCache(f);
       if (fc) parsed++;
-      const id = fc?.frontmatter?.id;
+      const id: unknown = fc?.frontmatter?.id;
       if (readId(id)) withId++;
     }
     const mc = this.app.metadataCache as unknown as { initialized?: boolean; isCacheClean?: () => boolean };
@@ -22276,7 +22329,7 @@ export class StashpadView extends ItemView {
     const dir = this.app.vault.getAbstractFileByPath(folder);
     const files = this.app.vault.getMarkdownFiles().filter((f) => f.parent === dir);
     for (const f of files) {
-      const id = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
+      const id: unknown = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
       if (id !== ROOT_ID) continue;
       if (f.path === desiredPath) return f;
       // Found an old-style home note. Rename it to the new path. Skip if
@@ -22350,7 +22403,7 @@ export class StashpadView extends ItemView {
       const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
       const id = readId(fm?.id);
       if (!id || id === ROOT_ID) continue;
-      const parent = fm?.parent;
+      const parent: unknown = fm?.parent;
       if (parent === null || parent === undefined || parent === "" || parent === "null") {
         await writeOwnProps(this.app, f, (front) => { front.parent = ROOT_ID; });
         await this.log.append({ type: "parent_change", id, payload: { from: null, to: ROOT_ID, reason: "migration" } });
@@ -22375,7 +22428,7 @@ export class StashpadView extends ItemView {
     // Already open on that parent? Leave it alone.
     let existing = false;
     ws.iterateAllLeaves((l) => {
-      const v: any = l.view;
+      const v = l.view as StashpadView;
       if (v?.getViewType?.() === STASHPAD_VIEW_TYPE && v?.focusId === focusId && v?.noteFolder === this.noteFolder) existing = true;
     });
     if (existing) return;
@@ -22432,7 +22485,7 @@ export class StashpadView extends ItemView {
       },
     });
     ws.setActiveLeaf(leaf, { focus: true });
-    ws.revealLeaf(leaf);
+    void ws.revealLeaf(leaf);
     settleNewTab(ws, originLeaf); // 0.199.0 background-tabs behavior
     // 0.57.5: when this spawned tab closes, the originating Stashpad tab
     // regains focus (see returnToOriginOnClose — shared by every opener).
@@ -22470,7 +22523,7 @@ export class StashpadView extends ItemView {
       },
     });
     ws.setActiveLeaf(leaf, { focus: true });
-    ws.revealLeaf(leaf);
+    void ws.revealLeaf(leaf);
     settleNewTab(ws, originLeaf); // 0.199.0 background-tabs behavior
     // 0.133.0: closing the search-opened tab returns to the tab you searched
     // from, not the tab to the right.
@@ -22495,7 +22548,7 @@ export class StashpadView extends ItemView {
       },
     });
     ws.setActiveLeaf(leaf, { focus: true });
-    ws.revealLeaf(leaf);
+    void ws.revealLeaf(leaf);
     // 0.199.0 background-tabs behavior. 0.535.0: both callers (the header
     // folder menu + Search's folder result) are folder switches, so the
     // folderSwitchTakesFocus exception applies.
@@ -22625,14 +22678,14 @@ export class StashpadView extends ItemView {
     this.plugin.markEditorBypass(leaf, file);
     await leaf.openFile(file, { active: true });
     ws.setActiveLeaf(leaf, { focus: true });
-    ws.revealLeaf(leaf);
+    void ws.revealLeaf(leaf);
 
     // When the edit tab closes, reveal the originating Stashpad leaf instead
     // of whatever Obsidian picked (the tab to the right).
     returnToOriginOnClose(ws, leaf, originLeaf, (ref) => this.plugin.registerEvent(ref));
 
-    const view: any = leaf.view;
-    const editor: any = view?.editor;
+    const view = leaf.view as View & { editor?: Editor };
+    const editor = view?.editor;
     if (!editor) return;
     // Wait one frame so the editor has its document loaded.
     window.requestAnimationFrame(() => {
@@ -22765,7 +22818,7 @@ export class StashpadView extends ItemView {
         importedOnly: this.importedOnly,
         author: this.authorFilter ?? null,
         // 0.538.1: both narrow the list too, and were missing here.
-        day: this.dateFilter !== null ? (moment as any)(this.dateFilter).format("YYYY-MM-DD") : null,
+        day: this.dateFilter !== null ? momentFn(this.dateFilter).format("YYYY-MM-DD") : null,
         find: this.findText?.trim() || null,
       },
       mdFilesUnderFolder: onDisk,
@@ -22817,7 +22870,7 @@ export class StashpadView extends ItemView {
     if (!node?.file) return null;
     const ov = this.listPinnedState.get(node.file.path);
     if (ov) return ov.pinned ? (ov.edge ?? "top") : null;
-    const raw = this.app.metadataCache.getFileCache(node.file)?.frontmatter?.listPinned;
+    const raw: unknown = this.app.metadataCache.getFileCache(node.file)?.frontmatter?.listPinned;
     if (raw === true || raw === "top") return "top";
     if (raw === "bottom") return "bottom";
     return null;
@@ -22844,7 +22897,7 @@ export class StashpadView extends ItemView {
     if (!node?.file) return 0;
     const ov = this.listPinnedState.get(node.file.path);
     if (ov) return ov.at;
-    const v = this.app.metadataCache.getFileCache(node.file)?.frontmatter?.listPinnedAt;
+    const v: unknown = this.app.metadataCache.getFileCache(node.file)?.frontmatter?.listPinnedAt;
     const t = typeof v === "string" ? Date.parse(v) : NaN;
     return Number.isNaN(t) ? 0 : t;
   }
@@ -22881,7 +22934,7 @@ export class StashpadView extends ItemView {
     const changed: StashpadId[] = [];
     for (const t of targets) {
       if (!t.file) continue;
-      const fm = this.app.metadataCache.getFileCache(t.file)?.frontmatter as any;
+      const fm = this.app.metadataCache.getFileCache(t.file)?.frontmatter;
       const pr = { id: t.id, path: t.file.path, before: {} as FmSnap, wrote: {} as FmSnap };
       const at = anyUnpinned ? (typeof fm?.listPinnedAt === "string" ? Date.parse(fm.listPinnedAt) || Date.parse(stamp) : Date.parse(stamp)) : 0;
       // Override now so the re-sort below reflects the new state immediately
@@ -22996,7 +23049,7 @@ export class StashpadView extends ItemView {
       }
       if (stale || already) { priorStates.pop(); if (stale) staleTasks++; continue; }
       // The snapshot is dated from the file's due, as undo looks for it (0.665.1).
-      const plan = ps.plan as CompletionPlan | null;
+      const plan = ps.plan;
       if (plan && await finishCompletion(this.app, t.file, plan, () => this.plugin.mintNoteId())) spawned++;
       // 0.653.10 (review (o) H1): un-completing takes back the next occurrence
       // that completing it spawned (untouched ones only).
@@ -23188,7 +23241,7 @@ export class StashpadView extends ItemView {
 
   /** Tag-ness of a frontmatter shape: the `task` tag or the legacy `task: true`
    *  boolean (NOT the bare `completed` field — that's `isTask`, not tagged). */
-  private taggedFromFm(fm: any): boolean {
+  private taggedFromFm(fm: Fm | null | undefined): boolean {
     if (!fm) return false;
     return fmHasTag(fm, "task") || fm.task === true;
   }
@@ -23201,7 +23254,7 @@ export class StashpadView extends ItemView {
     const targets = node ? [node] : this.getActionTargets();
     if (this.nonePicked(targets)) return;
     const first = targets[0];
-    const curFm = first.file ? this.app.metadataCache.getFileCache(first.file)?.frontmatter as any : null;
+    const curFm = first.file ? this.app.metadataCache.getFileCache(first.file)?.frontmatter : null;
     const current = curFm && (typeof curFm.due === "string" || typeof curFm.due === "number") ? String(curFm.due) : null;
     // 0.78.1: offer known authors (registry, newest-first) for assignment,
     // and pre-fill any assignees already on the first target.
@@ -23330,7 +23383,7 @@ export class StashpadView extends ItemView {
     const targets = this.getActionTargets();
     if (this.nonePicked(targets)) return;
     const first = targets[0];
-    const curFm = first.file ? this.app.metadataCache.getFileCache(first.file)?.frontmatter as any : null;
+    const curFm = first.file ? this.app.metadataCache.getFileCache(first.file)?.frontmatter : null;
     const current = curFm && (typeof curFm.due === "string" || typeof curFm.due === "number") ? String(curFm.due) : null;
     const knownAuthors = this.plugin.collectKnownAuthors();
     const lists = pickerLists(targets.map((t) => t.file ? this.app.metadataCache.getFileCache(t.file)?.frontmatter : null));
@@ -23383,7 +23436,7 @@ export class StashpadView extends ItemView {
     // touched note, so "defined" is not a task signal, but `true` only ever means
     // a genuinely completed task.
     if (this.completedState.get(node.file.path) === true) return true;
-    const fm = this.app.metadataCache.getFileCache(node.file)?.frontmatter as any;
+    const fm = this.app.metadataCache.getFileCache(node.file)?.frontmatter;
     return fm?.completed !== undefined;
   }
 
@@ -23402,7 +23455,7 @@ export class StashpadView extends ItemView {
     const nodes = targets.filter((t) => !!t.file && t.id !== ROOT_ID);
     if (nodes.length === 0) { notify("Nothing to add to Today."); return; }
     const today = dayKey(Date.now());
-    const fmOf = (t: TreeNode): any => this.app.metadataCache.getFileCache(t.file!)?.frontmatter;
+    const fmOf = (t: TreeNode): Fm | undefined => this.app.metadataCache.getFileCache(t.file!)?.frontmatter;
     const remove = nodes.every((t) => normFocusDate(fmOf(t)?.[FOCUS_DATE_KEY]) === today);
     const n = await this.plugin.focus.setFocus(nodes.map((t) => t.file!), !remove);
     if (!remove) {
@@ -23435,7 +23488,7 @@ export class StashpadView extends ItemView {
     // changes; a tag, a completion or another change made since stays.
     const KEYS = ["completed", "completedAt", "task"];
     const prior: { id: StashpadId; path: string; tags: unknown; wroteTags: unknown; before: FmSnap; wrote: FmSnap }[] = [];
-    const write = (m: any, p: typeof prior[number]): void => {
+    const write = (m: Fm, p: typeof prior[number]): void => {
       p.before = snapKeys(m, KEYS);
       p.tags = snapKeys(m, ["tags"]).tags;
       if (makeTask) {
@@ -23455,7 +23508,7 @@ export class StashpadView extends ItemView {
       const wasTagged = this.isTaskTagged(t);
       if (wasTagged === makeTask) continue;
       const p = { id: t.id, path: t.file.path, tags: undefined as unknown, wroteTags: undefined as unknown, before: {} as FmSnap, wrote: {} as FmSnap };
-      await writeOwnProps(this.app, t.file, (m: any) => write(m, p));
+      await writeOwnProps(this.app, t.file, (m: Fm) => write(m, p));
       prior.push(p);
       this.completedState.set(t.file.path, p.wrote.completed === true); // 0.76.11
       this.taskTaggedState.set(t.file.path, makeTask);           // 0.85.1
@@ -23492,11 +23545,11 @@ export class StashpadView extends ItemView {
 
     if (prior.length === 0) return;
     const folder = this.noteFolder;
-    const each = async (fn: (m: any, p: typeof prior[number]) => void): Promise<void> => {
+    const each = async (fn: (m: Fm, p: typeof prior[number]) => void): Promise<void> => {
       for (const p of prior) {
         const f = this.fileForNote(p.id, p.path); // by id: the note may have re-slugged
         if (!f) continue;
-        await this.processOwnFrontMatter(f, (m: any) => {
+        await this.processOwnFrontMatter(f, (m: Fm) => {
           fn(m, p);
           this.completedState.set(f.path, m.completed === true); // 0.85.1: pre-cache-event
           this.taskTaggedState.set(f.path, this.taggedFromFm(m));
@@ -23546,7 +23599,7 @@ export class StashpadView extends ItemView {
     // double click, another surface or device) isn't rolled again.
     const shown = shownDueMs(this.app, node.file);
     let stale = false, already = false;
-    await writeOwnProps(this.app, node.file, (m: any) => {
+    await writeOwnProps(this.app, node.file, (m: Fm) => {
       if ((m.completed === true) === !was) { already = true; return; } // 0.665.1: a double click
       if (!was && shown !== undefined && !sameDue(m.due, shown)) { stale = true; return; }
       before = snapKeys(m, SNAP_KEYS);
@@ -23575,7 +23628,7 @@ export class StashpadView extends ItemView {
     if (rolled || spawned || plan?.archive || respawn.length > 0 || !this.repaintCompletedState([node.id])) this.render();
     else this.refreshParentProgress(node); // 0.325.0: tick the parent's done/total in place
     const folder = this.noteFolder;
-    const planDone = plan as CompletionPlan | null;
+    const planDone = plan;
     this.pushUndo(folder, {
       label: was ? "Mark incomplete" : "Mark complete",
       ids: () => [node.id],
@@ -23586,7 +23639,7 @@ export class StashpadView extends ItemView {
         // 0.653.10 (review (o) M5): a change made since (a snooze, a
         // completion on another device) stays.
         let kept: string[] = [], done = false;
-        await writeOwnProps(this.app, f, (m: any) => { kept = restoreKeys(m, SNAP_KEYS, before, wrote); done = m.completed === true; }, { view: this, painted: "view" });
+        await writeOwnProps(this.app, f, (m: Fm) => { kept = restoreKeys(m, SNAP_KEYS, before, wrote); done = m.completed === true; }, { view: this, painted: "view" });
         if (kept.length > 0) notify("Undo kept a change made since.");
         // 0.653.10 (review (o) H1): take back the copies the tick made, or
         // re-make the occurrence the untick took back — 0.653.19 (review (o)
@@ -23606,7 +23659,7 @@ export class StashpadView extends ItemView {
         const f = this.fileForNote(node.id, path);
         if (!f) return;
         let kept: string[] = [], done = false;
-        await writeOwnProps(this.app, f, (m: any) => { kept = restoreKeys(m, SNAP_KEYS, wrote, before); done = m.completed === true; }, { view: this, painted: "view" });
+        await writeOwnProps(this.app, f, (m: Fm) => { kept = restoreKeys(m, SNAP_KEYS, wrote, before); done = m.completed === true; }, { view: this, painted: "view" });
         if (kept.length > 0) notify("Redo kept a change made since.");
         // 0.653.24 (review (o) r7 M1): not over a completion changed since.
         if (completionKept(kept, planDone?.rolledTo != null)) { /* its copies stay */ }
@@ -23946,7 +23999,7 @@ export class StashpadView extends ItemView {
     // them.
     if (this.plugin.getObscureAll()) return true;
     const pending = this.obscuredState.get(node.file.path);
-    const own = pending !== undefined
+    const own: unknown = pending !== undefined
       ? (pending === "absent" ? undefined : pending)
       : this.app.metadataCache.getFileCache(node.file)?.frontmatter?.obscured;
     if (own === true || own === false) return own;
@@ -24023,11 +24076,11 @@ export class StashpadView extends ItemView {
     const prior: { id: StashpadId; path: string; was: unknown }[] = [];
     for (const t of targets) {
       if (!t.file) continue;
-      const fmNow = this.app.metadataCache.getFileCache(t.file)?.frontmatter as any;
+      const fmNow = this.app.metadataCache.getFileCache(t.file)?.frontmatter;
       prior.push({ id: t.id, path: t.file.path, was: fmNow?.obscured });
       const willBe: boolean | "absent" =
         makeObscured ? true : (this.defaultObscured() ? false : "absent");
-      await writeOwnProps(this.app, t.file, (m: any) => {
+      await writeOwnProps(this.app, t.file, (m: Fm) => {
         if (willBe === true) m.obscured = true;
         else if (willBe === false) m.obscured = false;  // explicit opt-out
         else delete m.obscured;
@@ -24044,7 +24097,7 @@ export class StashpadView extends ItemView {
         const f = this.plugin.fileByFrontmatterId(this.noteFolder, r.id)
           ?? this.app.vault.getAbstractFileByPath(r.path);
         if (!(f instanceof TFile)) continue;
-        await writeOwnProps(this.app, f, (m: any) => {
+        await writeOwnProps(this.app, f, (m: Fm) => {
           // `was` is now three-valued (true / false / absent) since an explicit
           // false is meaningful — restoring it as "absent" would silently
           // re-obscure a note the user had opted out.
@@ -24079,7 +24132,7 @@ export class StashpadView extends ItemView {
     if (!node.file) return false;
     const override = this.taskTaggedState.get(node.file.path);
     if (override !== undefined) return override;
-    const fm = this.app.metadataCache.getFileCache(node.file)?.frontmatter as any;
+    const fm = this.app.metadataCache.getFileCache(node.file)?.frontmatter;
     return this.taggedFromFm(fm);
   }
 
@@ -24087,7 +24140,7 @@ export class StashpadView extends ItemView {
    *  hex triple/sextuple), or null when unset/invalid. */
   private colorForNode(node: TreeNode): string | null {
     if (!node.file) return null;
-    const raw = this.app.metadataCache.getFileCache(node.file)?.frontmatter?.color;
+    const raw: unknown = this.app.metadataCache.getFileCache(node.file)?.frontmatter?.color;
     if (typeof raw !== "string") return null;
     const v = raw.trim();
     if (!/^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(v)) return null;
@@ -25074,7 +25127,7 @@ export class StashpadView extends ItemView {
       const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as { id?: unknown; author?: unknown; modified?: unknown } | undefined;
       const id = readId(fm?.id);
       if (!id) continue; // not a Stashpad note (e.g. a stray .md)
-      const node = this.tree.get(id) ?? { id: id as StashpadId, parent: null, children: [], file, created: "" };
+      const node = this.tree.get(id) ?? { id: id, parent: null, children: [], file, created: "" };
       const title = this.titleForNode(node).trim();
 
       let authorName = "Unknown", authorId = "", t = 0;
@@ -25103,7 +25156,7 @@ export class StashpadView extends ItemView {
     const label = folder.split("/").pop() || folder;
     new FolderSavedByPersonModal(this.app, label, rows, truncatedAt, {
       onHistory: (row) => {
-        const target: TreeNode = this.tree.get(row.id) ?? { id: row.id as StashpadId, parent: null, children: [], file: row.file, created: "" };
+        const target: TreeNode = this.tree.get(row.id) ?? { id: row.id, parent: null, children: [], file: row.file, created: "" };
         new HistoryModal(this.app, this.plugin, row.file, {
           onRestore: async (body: string) => {
             const md = await this.app.vault.cachedRead(row.file);
@@ -25112,7 +25165,7 @@ export class StashpadView extends ItemView {
         }).open();
       },
       onFocus: (row) => {
-        if (this.tree.get(row.id)) this.navigateTo(row.id as StashpadId);
+        if (this.tree.get(row.id)) this.navigateTo(row.id);
         else void this.app.workspace.openLinkText(row.file.path, "", false);
       },
     }).open();
@@ -25541,7 +25594,6 @@ export class StashpadView extends ItemView {
     const lines = body.split(/\r?\n/);
     // Split needs ≥2 chars to be meaningful; editing has no such floor.
     if (surface === "split" && body.trim().length < 2) { notify("Note is too short to split."); return; }
-    const originalContent = md;
     const originalPath = file.path;
     // 0.211.4 (H6): undo/redo closures below run long after this point, and Stashpad
     // auto-renames a note ~30s after its first line changes. Capture the stable id so
@@ -25871,7 +25923,7 @@ export class StashpadView extends ItemView {
       },
     });
     ws.setActiveLeaf(leaf, { focus: true });
-    ws.revealLeaf(leaf);
+    void ws.revealLeaf(leaf);
     // The `context` in the view state above should be enough, but a fresh
     // (possibly deferred) tab can drop an unknown state key on the first
     // deserialize — so set it directly on the new view too, then repaint.
@@ -26019,16 +26071,16 @@ export class StashpadView extends ItemView {
     // file creation via processFrontMatter (so we don't have to hand-roll
     // YAML serialization). Auto-managed fields (id/parent/created/
     // attachments) always win over the template.
-    let templateFm: Record<string, any> | null = null;
+    let templateFm: Record<string, unknown> | null = null;
     {
       const tplPath = opts.skipTemplate ? undefined : (this.plugin.settings.noteTemplates ?? {})[folder];
       if (tplPath) {
         const tplFile = this.app.vault.getAbstractFileByPath(tplPath) as TFile | null;
-        if (tplFile && (tplFile as any).extension === "md") {
+        if (tplFile && (tplFile as { extension?: string }).extension === "md") {
           try {
             const tplRaw = await this.app.vault.cachedRead(tplFile);
             const tplBody = this.stripFrontmatter(tplRaw);
-            templateFm = (this.app.metadataCache.getFileCache(tplFile)?.frontmatter ?? {}) as Record<string, any>;
+            templateFm = (this.app.metadataCache.getFileCache(tplFile)?.frontmatter ?? {});
             // Body merge:
             //   - "{{body}}" token in the template → substitute user body.
             //   - else if user body is empty → use template body.
@@ -26154,24 +26206,24 @@ export class StashpadView extends ItemView {
       remote ||= folder !== this.noteFolder; // 0.653.47: switched while it was written, so not this tab's tree
       try {
         const f = this.app.vault.getAbstractFileByPath(path);
-        if (f && (f as any).extension === "md") {
+        if (f instanceof TFile && f.extension === "md") {
           if (!remote) {
             // Local create: synthetic insert so the row appears instantly
             // (before the metadataCache parses), render, and sync the
             // redundant recovery fields.
             this.tree.insertSynthetic({
-              id, parent: parentId, children: [], file: f as TFile, created,
+              id, parent: parentId, children: [], file: f, created,
             });
             // 0.159.0: seed the render cache from the body we JUST wrote, so the
             // new row paints its real body immediately — no filename-title
             // placeholder and no `cachedRead` (the slow network round-trip). On a
             // slow/network drive this is the difference between an instant, stable
             // new row and the body→title→body flash while the read resolves.
-            await this.bodyRenderer.primeRender(f as TFile, body);
+            await this.bodyRenderer.primeRender(f, body);
             // 0.340.1: the primed body was rendered before the cache indexed this
             // note, so schedule one repaint from the fresh cache on its first
             // "changed" event (resolves links/embeds/tags that were stale).
-            this.pendingMetaRepaint.add((f as TFile).path);
+            this.pendingMetaRepaint.add(f.path);
             // 0.337.0: record the ORIGINAL version and seed the tracker's known
             // body, so the note's first edit registers as a real change (not a
             // skipped first-sighting) and history begins at creation.
@@ -26180,7 +26232,7 @@ export class StashpadView extends ItemView {
               // just-written frontmatter yet, so a cache lookup would find no id.
               const ha = this.authorship.currentAuthorLink();
               void this.plugin.history.capture(folder, id, body, ha ? { id: ha.id, name: ha.name } : null);
-              this.authorship.seedKnownBody((f as TFile).path, body, String(created));
+              this.authorship.seedKnownBody(f.path, body, String(created));
             }
             // Batched splits defer the render to a single pass at the end
             // (see createNotesBatch) so a long paste doesn't repaint per note.
@@ -26247,7 +26299,7 @@ export class StashpadView extends ItemView {
           // values written above always win. Applies local + remote.
           if (templateFm) {
             try {
-              await this.app.fileManager.processFrontMatter(f as TFile, (m: any) => {
+              await this.app.fileManager.processFrontMatter(f, (m: Fm) => {
                 for (const [k, v] of Object.entries(templateFm)) {
                   if (RESERVED_FRONTMATTER.includes(k)) continue;
                   if (SHEET_COPY_SKIP_KEYS.includes(k)) continue; // templates don't seed version groups
@@ -26729,7 +26781,7 @@ export class StashpadView extends ItemView {
     const firstLine = body.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
     const title = (firstLine
       .replace(/!\[\[[^\]]*\]\]/g, "")                                   // drop embeds (not title text)
-      .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, a, b) => b || a) // wikilink → alias/target
+      .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, a: string, b: string) => b || a) // wikilink → alias/target
       .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")                         // md image/link → text
       .replace(/^#+\s*/, "").replace(/[*_`>]/g, "").trim()
       || node.file.basename).slice(0, 80) || "Note";
@@ -26951,7 +27003,7 @@ export class StashpadView extends ItemView {
             const name = path.split("/").pop() ?? path;
             if (kept.length && (keptText.includes(name) || keptText.includes(encodeURI(name)))) continue;
             if (this.attachmentReferencedElsewhere(path, before)) continue;
-            const f = this.app.vault.getAbstractFileByPath(path) as TFile | null;
+            const f = this.app.vault.getAbstractFileByPath(path);
             if (!(f instanceof TFile)) continue;
             try {
               if (!sameBytes(new Uint8Array(await this.app.vault.readBinary(f)), new Uint8Array(data))) { changed.push(path); continue; }
@@ -27093,7 +27145,7 @@ export class StashpadView extends ItemView {
     if (!node.file) return;
     const s = this.plugin.settings;
     if (!s.showAuthor && !s.showContributors && !s.showLastEdit && !this.openDue(node)) return;
-    const fm = (this.app.metadataCache.getFileCache(node.file)?.frontmatter ?? {}) as Record<string, any>;
+    const fm = (this.app.metadataCache.getFileCache(node.file)?.frontmatter ?? {}) as Record<string, unknown>;
     const authorRaw = typeof fm.author === "string" ? fm.author : "";
     const contributorsRaw: string[] = Array.isArray(fm.contributors)
       ? fm.contributors.filter((c: unknown): c is string => typeof c === "string" && c.trim() !== "")
@@ -27537,7 +27589,7 @@ export class StashpadView extends ItemView {
   private virtTeardown(): void {
     const v = this.virt;
     if (!v) return;
-    if (v.raf != null) cancelAnimationFrame(v.raf);
+    if (v.raf != null) window.cancelAnimationFrame(v.raf);
     v.list.removeEventListener("scroll", v.onScroll);
     this.virt = null;
   }
@@ -27948,7 +28000,7 @@ export class StashpadView extends ItemView {
     // frontmatter change arrived since: then this computer owns the rename.
     if (arrivedFromElsewhere(file.path, raw) && !bodyStampedHere(file.path, body)) return;
     const newSlug = bodyToSlug(body, this.activeStopwords());
-    const created = this.app.metadataCache.getFileCache(file)?.frontmatter?.created;
+    const created: unknown = this.app.metadataCache.getFileCache(file)?.frontmatter?.created;
     const desired = this.slugRenameTarget(file, newSlug, id, created);
     if (!desired) return;
     if (!file.parent) return; // deleted while it was read
@@ -27988,7 +28040,7 @@ export class StashpadView extends ItemView {
       this.externalEditDebouncers.delete(at);
       // 0.712.2: locked or deleted meanwhile: its name would be back in the log.
       if (!(this.app.vault.getAbstractFileByPath(file.path) instanceof TFile)) return;
-      const fmId = this.app.metadataCache.getFileCache(file)?.frontmatter?.id;
+      const fmId: unknown = this.app.metadataCache.getFileCache(file)?.frontmatter?.id;
       // 0.527.0: readId — a bare all-digit id was misfiled under the filename
       // guess or __root__.
       const id = (readId(fmId) ?? parseIdFromFilename(file.basename)) ?? ROOT_ID;
@@ -28088,7 +28140,7 @@ export class StashpadView extends ItemView {
     if (!root) return;
     if (tickOnly) {
       for (const slot of Array.from(root.querySelectorAll<HTMLElement>(".stashpad-note-due[data-id]"))) {
-        const node = this.tree.get((slot.dataset.id ?? "") as StashpadId);
+        const node = this.tree.get((slot.dataset.id ?? ""));
         if (node) this.fillDueSlot(slot, node);
       }
       return;
@@ -28099,7 +28151,7 @@ export class StashpadView extends ItemView {
       if (!content.querySelector(":scope > .stashpad-note-text:not(.is-lazy-placeholder)")) continue;
       const row = content.closest<HTMLElement>(".stashpad-note");
       const id = row ? row.dataset.id : content.closest(".stashpad-focused") ? this.focusId : undefined;
-      const node = id ? this.tree.get(id as StashpadId) : undefined;
+      const node = id ? this.tree.get(id) : undefined;
       if (!node) continue;
       const slot = content.querySelector<HTMLElement>(".stashpad-note-due[data-id]");
       if (!!this.openDue(node) === !!slot) { if (slot) this.fillDueSlot(slot, node); continue; }
@@ -28109,7 +28161,7 @@ export class StashpadView extends ItemView {
   }
   private formatTime(iso: string): string {
     if (!iso) return "";
-    const d = (moment as any)(iso);
+    const d = momentFn(iso);
     if (!d.isValid()) return "";
     const settings = getSettings();
     if (settings.useTemplatesFormat) {
@@ -28130,7 +28182,7 @@ export class StashpadView extends ItemView {
     // seconds (display formatTime stops at minutes) so paste targets like
     // logs / chat threads keep ordering even within the same minute.
     if (!iso) return "";
-    const d = (moment as any)(iso);
+    const d = momentFn(iso);
     if (!d.isValid()) return "";
     const settings = getSettings();
     if (settings.useTemplatesFormat) {
@@ -28342,7 +28394,7 @@ export class StashpadView extends ItemView {
     // the previous loop instead of leaving two pollers racing on one list.
     const startedAt = performance.now();
     let lastH = list.scrollHeight;
-    if (this.pinWatchdogRaf != null) cancelAnimationFrame(this.pinWatchdogRaf);
+    if (this.pinWatchdogRaf != null) window.cancelAnimationFrame(this.pinWatchdogRaf);
     const watchdog = (): void => {
       this.pinWatchdogRaf = null;
       if (!this.stickToListBottom) return;
@@ -28383,8 +28435,8 @@ export class StashpadView extends ItemView {
     const norm = (): void => {
       if (opts.normalizeToNode && node) this.pickForMenu(node.id);
     };
-    const add = (target: { addItem: (cb: (it: any) => unknown) => unknown }): void => {
-      target.addItem((it: any) => {
+    const add = (target: { addItem: (cb: (it: MenuItem) => unknown) => unknown }): void => {
+      target.addItem((it) => {
         it.setTitle("Copy Stashpad link").setIcon("link");
         // Right-click (normalizeToNode) links the clicked note; the ⚡ menu links
         // the WHOLE selection (multi-link) via the no-arg selection path.
@@ -28393,20 +28445,20 @@ export class StashpadView extends ItemView {
       });
       // 0.167.0: one unified "Export…" entry — the modal now picks .stash / OKF /
       // plain .zip + content scope, so the two old items collapsed into one.
-      target.addItem((it: any) => it.setTitle("Export…").setIcon("package").onClick(() => { norm(); void this.cmdExportStash(); }));
+      target.addItem((it) => it.setTitle("Export…").setIcon("package").onClick(() => { norm(); void this.cmdExportStash(); }));
       // Export the selection / subtree / thread to HTML or PDF via the export
       // dialog (format + scope + split + save-location).
-      target.addItem((it: any) => it.setTitle("Export to HTML / PDF…").setIcon("file-code").onClick(() => { norm(); this.cmdExportDoc(); }));
+      target.addItem((it) => it.setTitle("Export to HTML / PDF…").setIcon("file-code").onClick(() => { norm(); this.cmdExportDoc(); }));
       // 0.209.9: desktop-only reveal. Hidden on mobile rather than shown-and-broken,
       // since showItemInFolder is an Electron API with no mobile equivalent.
       if (!Platform.isMobile) {
-        target.addItem((it: any) => it
+        target.addItem((it) => it
           .setTitle("Reveal in Finder / file manager")
           .setIcon("folder-open")
           .onClick(() => { norm(); void this.cmdRevealInFileManager(); }));
       }
     };
-    menu.addItem((it: any) => {
+    menu.addItem((it) => {
       it.setTitle("Share & export").setIcon("share-2");
       const sub = typeof it.setSubmenu === "function" ? it.setSubmenu() : null;
       if (sub && typeof sub.addItem === "function") add(sub);
@@ -28443,7 +28495,7 @@ export class StashpadView extends ItemView {
     // star-menu entries / item buttons carry `cmd:<id>`).
     if (id.startsWith("cmd:")) {
       this.pickForMenu(node.id);
-      (this.app as any).commands?.executeCommandById?.(id.slice(4));
+      this.app.commands?.executeCommandById?.(id.slice(4));
       return;
     }
     this.pickForMenu(node.id);
@@ -28527,7 +28579,7 @@ export class StashpadView extends ItemView {
     // ids. 0.579.0: from the list for THIS platform.
     const ids = rowButtonsFor(getSettings(), Platform.isMobile).filter((id) => !DEFAULT_ROW_BUTTONS.includes(id));
     if (!ids.length) return;
-    const cmdRegistry: Record<string, { name?: string }> = (this.app as any).commands?.commands ?? {};
+    const cmdRegistry: Record<string, { name?: string }> = this.app.commands?.commands ?? {};
     const resolve = (id: string): { icon: string; label: string } | null => {
       if (id.startsWith("cmd:")) {
         const cid = id.slice(4);
@@ -28572,7 +28624,7 @@ export class StashpadView extends ItemView {
     // 0.579.0: `ids` / `inlineMax` let the mobile row render its own list
     // (`itemButtonsMobile`, a smaller inline cap) through the same code.
     if (!ids.length) return null;
-    const cmdRegistry: Record<string, { name?: string }> = (this.app as any).commands?.commands ?? {};
+    const cmdRegistry: Record<string, { name?: string }> = this.app.commands?.commands ?? {};
     const resolve = (id: string): { icon: string; label: string } | null => {
       // 0.621.0: an action that can't run on this kind of device has no button here.
       if (!this.actionRunsOnThisDevice(id)) return null;
@@ -28713,7 +28765,7 @@ export class StashpadView extends ItemView {
     // 0.579.1: catalog + the menu-only actions the dispatcher can run (moveInList,
     // in the default list) — the catalog alone dropped them while settings listed them.
     const byId = new Map([...NOTE_ACTION_CATALOG, ...CONTEXT_EXTRA_ACTIONS.filter((a) => QUICK_MENU_EXTRA_IDS.includes(a.id))].map((a) => [a.id, a]));
-    const cmdRegistry: Record<string, { name?: string }> = (this.app as any).commands?.commands ?? {};
+    const cmdRegistry: Record<string, { name?: string }> = this.app.commands?.commands ?? {};
     const menu = new Menu();
     let added = 0;
     for (const id of ids) {
@@ -28724,7 +28776,7 @@ export class StashpadView extends ItemView {
         if (!cmdRegistry[cid]) continue;   // uninstalled/disabled
         const label = cmdRegistry[cid]?.name || cid;
         const icon = (cfg.commandIcons ?? {})[id] || guessCommandIcon(label, cfg.slugStopWords);
-        menu.addItem((it: any) => it.setTitle(label).setIcon(icon).onClick((e: MouseEvent | KeyboardEvent) => this.runQuickAction(id, node, e)));
+        menu.addItem((it) => it.setTitle(label).setIcon(icon).onClick((e: MouseEvent | KeyboardEvent) => this.runQuickAction(id, node, e)));
         added += 1;
         continue;
       }
@@ -28732,46 +28784,46 @@ export class StashpadView extends ItemView {
       if (!def) continue;   // stale/unknown id
       if (id === "moveInList" && node.id === this.focusId) continue;   // 0.579.2: see renderCtxLeaf
       const live = this.statefulActionMeta(id, node); // 0.575.2: Pin ↔ Unpin
-      menu.addItem((it: any) => it.setTitle(live?.label ?? def.label).setIcon(live?.icon ?? this.actionIcon(id)).onClick((e: MouseEvent | KeyboardEvent) => this.runQuickAction(id, node, e)));
+      menu.addItem((it) => it.setTitle(live?.label ?? def.label).setIcon(live?.icon ?? this.actionIcon(id)).onClick((e: MouseEvent | KeyboardEvent) => this.runQuickAction(id, node, e)));
       added += 1;
     }
     if (added === 0) { this.openNoteMenu(evt, node); return; }   // nothing configured → fall back to full menu
     // "More commands…" escape hatch to the full ⋮ menu, on by default.
     if (getSettings().quickMenuIncludeMore) {
       menu.addSeparator();
-      menu.addItem((it: any) => it.setTitle(QUICK_MENU_MORE.label).setIcon(QUICK_MENU_MORE.icon).onClick((e: MouseEvent | KeyboardEvent) => this.runQuickAction("more", node, e)));
+      menu.addItem((it) => it.setTitle(QUICK_MENU_MORE.label).setIcon(QUICK_MENU_MORE.icon).onClick((e: MouseEvent | KeyboardEvent) => this.runQuickAction("more", node, e)));
     }
     menu.showAtMouseEvent(evt);
   }
 
   /** 0.321.3: the "Task ▸" submenu, extracted so renderCtxLeaf can place it. */
-  private addTaskSubmenu(menu: any, node: TreeNode, focusClicked: () => void): void {
+  private addTaskSubmenu(menu: Menu, node: TreeNode, focusClicked: () => void): void {
     let taskSubmenu: { close?: () => void } | null = null;
     const taskAct = (fn: () => unknown): void => {
       focusClicked();
       try { taskSubmenu?.close?.(); } catch { /* not all builds expose it */ }
-      menu.close();
+      (menu as { close(): void }).close();
       void fn();
     };
-    const addTaskItems = (target: { addItem: (cb: (it: any) => unknown) => unknown }): void => {
+    const addTaskItems = (target: { addItem: (cb: (it: MenuItem) => unknown) => unknown }): void => {
       const isTaskNote = this.isTask(node);
       if (isTaskNote) {
         const isDone = this.isCompleted(node);
-        target.addItem((it: any) => it.setTitle(isDone ? "Mark incomplete" : "Mark complete").setIcon(isDone ? "circle" : "check-circle").onClick(() => taskAct(() => this.cmdToggleComplete())));
+        target.addItem((it) => it.setTitle(isDone ? "Mark incomplete" : "Mark complete").setIcon(isDone ? "circle" : "check-circle").onClick(() => taskAct(() => this.cmdToggleComplete())));
       } else {
-        target.addItem((it: any) => it.setTitle("Mark complete").setIcon("check-circle").onClick(() => taskAct(() => this.toggleCompletedForNode(node))));
-        target.addItem((it: any) => it.setTitle("Turn into task").setIcon("square-check-big").onClick(() => taskAct(() => this.cmdToggleTask())));
+        target.addItem((it) => it.setTitle("Mark complete").setIcon("check-circle").onClick(() => taskAct(() => this.toggleCompletedForNode(node))));
+        target.addItem((it) => it.setTitle("Turn into task").setIcon("square-check-big").onClick(() => taskAct(() => this.cmdToggleTask())));
       }
-      target.addItem((it: any) => it.setTitle("Assign / schedule…").setIcon("user-plus").onClick(() => taskAct(() => this.cmdAssign())));
+      target.addItem((it) => it.setTitle("Assign / schedule…").setIcon("user-plus").onClick(() => taskAct(() => this.cmdAssign())));
       // 0.577.0: today's Focus list (focus-view.ts).
       const onToday = !!node.file && normFocusDate(this.app.metadataCache.getFileCache(node.file)?.frontmatter?.[FOCUS_DATE_KEY]) === dayKey(Date.now());
-      target.addItem((it: any) => it.setTitle(onToday ? "Remove from Today (Focus)" : "Add to Today (Focus)").setIcon("target").onClick(() => taskAct(() => this.cmdAddToFocus())));
+      target.addItem((it) => it.setTitle(onToday ? "Remove from Today (Focus)" : "Add to Today (Focus)").setIcon("target").onClick(() => taskAct(() => this.cmdAddToFocus())));
       if (isTaskNote) {
-        target.addItem((it: any) => it.setTitle("Snooze (reschedule)…").setIcon("alarm-clock").onClick(() => taskAct(() => this.cmdSnooze(node))));
-        target.addItem((it: any) => it.setTitle("Remove from tasks").setIcon("square").onClick(() => taskAct(() => this.cmdToggleTask())));
+        target.addItem((it) => it.setTitle("Snooze (reschedule)…").setIcon("alarm-clock").onClick(() => taskAct(() => this.cmdSnooze(node))));
+        target.addItem((it) => it.setTitle("Remove from tasks").setIcon("square").onClick(() => taskAct(() => this.cmdToggleTask())));
       }
     };
-    menu.addItem((it: any) => {
+    menu.addItem((it: MenuItem) => {
       it.setTitle("Task").setIcon("square-check-big");
       const sub = typeof it.setSubmenu === "function" ? it.setSubmenu() : null;
       if (sub && typeof sub.addItem === "function") { taskSubmenu = sub; addTaskItems(sub); }
@@ -28782,7 +28834,7 @@ export class StashpadView extends ItemView {
   /** 0.320.0: render ONE reorderable context-menu leaf item by catalog id.
    *  `focusClicked` normalises the selection to the right-clicked row for the
    *  selection-based commands. */
-  private renderCtxLeaf(menu: any, id: string, node: TreeNode, file: TFile, focusClicked: () => void, opts?: { ignoreHidden?: boolean }): void {
+  private renderCtxLeaf(menu: Menu, id: string, node: TreeNode, file: TFile, focusClicked: () => void, opts?: { ignoreHidden?: boolean }): void {
     // 0.367.0: a HIDDEN id renders nothing — the way baked-in defaults (which the
     // seed keeps re-adding) are removed for good. `sep` is never hidden (it has no
     // stable identity to hide); everything else — leaves, `submenu:<key>`, `cmd:` —
@@ -28792,23 +28844,23 @@ export class StashpadView extends ItemView {
     if (!opts?.ignoreHidden && id !== "sep" && (getSettings().contextMenuHidden ?? []).includes(id)) return;
     // 0.621.0: an action that can't run on this kind of device isn't offered.
     if (!this.actionRunsOnThisDevice(id)) return;
-    const A = (title: string, icon: string, onClick: (e?: MouseEvent | KeyboardEvent) => void | Promise<void>): void =>
-      menu.addItem((it: any) => it.setTitle(title).setIcon(icon).onClick(onClick));
+    const A = (title: string, icon: string, onClick: (e?: MouseEvent | KeyboardEvent) => void | Promise<void>): Menu =>
+      menu.addItem((it: MenuItem) => it.setTitle(title).setIcon(icon).onClick(onClick));
     // 0.321.2: an arbitrary Obsidian command leaf (used inside custom submenus).
     if (id.startsWith("cmd:")) {
       const cid = id.slice(4);
-      const reg: Record<string, { name?: string }> = (this.app as any).commands?.commands ?? {};
+      const reg: Record<string, { name?: string }> = this.app.commands?.commands ?? {};
       if (!reg[cid]) return;   // uninstalled/disabled
       const nm = reg[cid]?.name || cid;
       const icon = (getSettings().commandIcons ?? {})[id] || guessCommandIcon(nm, getSettings().slugStopWords);
-      A(nm, icon, () => { focusClicked(); (this.app as any).commands?.executeCommandById?.(cid); });
+      A(nm, icon, () => { focusClicked(); this.app.commands?.executeCommandById?.(cid); });
       return;
     }
     // 0.321.2: a user-defined submenu.
     if (id.startsWith("submenu:")) {
       const cfg = getSettings().contextSubmenus?.[id.slice(8)];
       if (!cfg || !cfg.items.length) return;
-      menu.addItem((it: any) => {
+      menu.addItem((it: MenuItem) => {
         it.setTitle(cfg.name || "Submenu").setIcon(cfg.icon || "folder");
         const sub = it.setSubmenu?.();
         if (!sub) { // no submenu support → flatten inline
@@ -28835,12 +28887,12 @@ export class StashpadView extends ItemView {
       case "fork":         A("Fork into a separate note…", this.actionIcon("fork"), () => { focusClicked(); this.cmdForkNote(); }); break;
       case "setDue":       A("Set due date…", this.actionIcon("setDue"), () => { focusClicked(); this.cmdSetDue(); }); break;
       case "attributeBot":
-        menu.addItem((it: any) => {
+        menu.addItem((it: MenuItem) => {
           it.setTitle("Attribute to AI…").setIcon(this.actionIcon("attributeBot") || "bot");
           const sub = it.setSubmenu?.();
           if (sub) {
-            sub.addItem((s: any) => s.setTitle("As contributor").setIcon("bot").onClick(() => { focusClicked(); this.attributeSelectionToBot(false); }));
-            sub.addItem((s: any) => s.setTitle("As author").setIcon("user-pen").onClick(() => { focusClicked(); this.attributeSelectionToBot(true); }));
+            sub.addItem((s: MenuItem) => s.setTitle("As contributor").setIcon("bot").onClick(() => { focusClicked(); this.attributeSelectionToBot(false); }));
+            sub.addItem((s: MenuItem) => s.setTitle("As author").setIcon("user-pen").onClick(() => { focusClicked(); this.attributeSelectionToBot(true); }));
           } else {
             it.onClick(() => { focusClicked(); this.attributeSelectionToBot(false); });
           }
@@ -28868,7 +28920,7 @@ export class StashpadView extends ItemView {
         break;
       case "shareExport":  this.addShareExportSubmenu(menu, node, { normalizeToNode: true }); break;
       case "encrypt":
-        if (this.plugin.encryption?.isConfigured?.()) menu.addItem((it: any) => it.setTitle("Encrypt (lock) note + children").setIcon(this.actionIcon("encrypt")).onClick(async () => {
+        if (this.plugin.encryption?.isConfigured?.()) menu.addItem((it: MenuItem) => it.setTitle("Encrypt (lock) note + children").setIcon(this.actionIcon("encrypt")).onClick(async () => {
           const ord = this.order.getOrder(this.noteFolder, node.parent ?? ROOT_ID); const idx = ord.indexOf(node.id);
           const prevSibling = idx > 0 ? ord[idx - 1] : null;
           const r = await this.plugin.lockNoteSubtree(this.noteFolder, node.id, prevSibling); if (r) this.render();
@@ -28889,13 +28941,13 @@ export class StashpadView extends ItemView {
       }
       case "pinList": {
         const pinEdge = this.listPinEdge(node.id);
-        menu.addItem((it: any) => {
+        menu.addItem((it: MenuItem) => {
           it.setTitle("Pin in list").setIcon(pinEdge ? "pin-off" : "pin");
           const sub = it.setSubmenu?.();
           if (!sub) { it.onClick(() => { focusClicked(); void this.cmdToggleListPin("top"); }); return; }
-          sub.addItem((s: any) => s.setTitle("Top of list").setIcon("arrow-up-to-line").setChecked(pinEdge === "top").onClick(() => { focusClicked(); void this.cmdToggleListPin("top"); }));
-          sub.addItem((s: any) => s.setTitle("Bottom of list").setIcon("arrow-down-to-line").setChecked(pinEdge === "bottom").onClick(() => { focusClicked(); void this.cmdToggleListPin("bottom"); }));
-          if (pinEdge) { sub.addSeparator(); sub.addItem((s: any) => s.setTitle("Unpin from list").setIcon("pin-off").onClick(() => { focusClicked(); void this.cmdToggleListPin(pinEdge); })); }
+          sub.addItem((s: MenuItem) => s.setTitle("Top of list").setIcon("arrow-up-to-line").setChecked(pinEdge === "top").onClick(() => { focusClicked(); void this.cmdToggleListPin("top"); }));
+          sub.addItem((s: MenuItem) => s.setTitle("Bottom of list").setIcon("arrow-down-to-line").setChecked(pinEdge === "bottom").onClick(() => { focusClicked(); void this.cmdToggleListPin("bottom"); }));
+          if (pinEdge) { sub.addSeparator(); sub.addItem((s: MenuItem) => s.setTitle("Unpin from list").setIcon("pin-off").onClick(() => { focusClicked(); void this.cmdToggleListPin(pinEdge); })); }
         });
         break;
       }
@@ -28911,18 +28963,18 @@ export class StashpadView extends ItemView {
         // (matches the sidebar Pin/Unpin toggle above), instead of leaving a
         // "Pin to top of list" leaf with a checkmark that reads as still-unpinned.
         const isTop = this.listPinEdge(node.id) === "top";
-        menu.addItem((it: any) => it.setTitle(isTop ? "Unpin from top of list" : "Pin to top of list").setIcon(isTop ? "pin-off" : this.actionIcon("pinListTop")).onClick(() => { focusClicked(); void this.cmdToggleListPin("top"); }));
+        menu.addItem((it: MenuItem) => it.setTitle(isTop ? "Unpin from top of list" : "Pin to top of list").setIcon(isTop ? "pin-off" : this.actionIcon("pinListTop")).onClick(() => { focusClicked(); void this.cmdToggleListPin("top"); }));
         break;
       }
       case "pinListBottom": {
         const isBottom = this.listPinEdge(node.id) === "bottom";
-        menu.addItem((it: any) => it.setTitle(isBottom ? "Unpin from bottom of list" : "Pin to bottom of list").setIcon(isBottom ? "pin-off" : this.actionIcon("pinListBottom")).onClick(() => { focusClicked(); void this.cmdToggleListPin("bottom"); }));
+        menu.addItem((it: MenuItem) => it.setTitle(isBottom ? "Unpin from bottom of list" : "Pin to bottom of list").setIcon(isBottom ? "pin-off" : this.actionIcon("pinListBottom")).onClick(() => { focusClicked(); void this.cmdToggleListPin("bottom"); }));
         break;
       }
       case "copy": {
         const tsMods = parseModifierTokens(getSettings().copyTimestampModifiers);
         const tsHint = tsMods.length ? ` (hold ${humanCombo(tsMods.join("+"))} for timestamps)` : "";
-        menu.addItem((it: any) => {
+        menu.addItem((it: MenuItem) => {
           it.setTitle("Copy").setIcon(this.actionIcon("copy"));
           const sub = it.setSubmenu?.();
           // 0.357.0: clone + fork moved OFF the top level and INTO this Copy
@@ -28931,20 +28983,20 @@ export class StashpadView extends ItemView {
           // Copy item degrades to a plain "Copy text" click — clone/fork still
           // reach users via their catalog leaves / the command palette.
           if (!sub) { it.onClick((evt: MouseEvent | KeyboardEvent) => { focusClicked(); void this.cmdCopy(eventHasMods(evt, tsMods)); }); return; }
-          sub.addItem((s: any) => s.setTitle(`Copy text${tsHint}`).setIcon(this.actionIcon("copy")).onClick((evt: MouseEvent | KeyboardEvent) => { focusClicked(); void this.cmdCopy(eventHasMods(evt, tsMods)); }));
-          sub.addItem((s: any) => s.setTitle(`Copy tree${tsHint}`).setIcon(this.actionIcon("copyTree")).onClick((evt: MouseEvent | KeyboardEvent) => { focusClicked(); void this.cmdCopyTree(eventHasMods(evt, tsMods)); }));
-          sub.addItem((s: any) => s.setTitle("Copy tree with level markers").setIcon(this.actionIcon("copyLevelMarkers")).onClick((evt: MouseEvent | KeyboardEvent) => { focusClicked(); void this.cmdCopyTreeLevelMarkers(eventHasMods(evt, tsMods)); }));
-          sub.addItem((s: any) => s.setTitle("Copy focused subtree").setIcon(this.actionIcon("copySubtree")).onClick((evt: MouseEvent | KeyboardEvent) => { focusClicked(); void this.cmdCopyFocusedSubtree(eventHasMods(evt, tsMods)); }));
+          sub.addItem((s: MenuItem) => s.setTitle(`Copy text${tsHint}`).setIcon(this.actionIcon("copy")).onClick((evt: MouseEvent | KeyboardEvent) => { focusClicked(); void this.cmdCopy(eventHasMods(evt, tsMods)); }));
+          sub.addItem((s: MenuItem) => s.setTitle(`Copy tree${tsHint}`).setIcon(this.actionIcon("copyTree")).onClick((evt: MouseEvent | KeyboardEvent) => { focusClicked(); void this.cmdCopyTree(eventHasMods(evt, tsMods)); }));
+          sub.addItem((s: MenuItem) => s.setTitle("Copy tree with level markers").setIcon(this.actionIcon("copyLevelMarkers")).onClick((evt: MouseEvent | KeyboardEvent) => { focusClicked(); void this.cmdCopyTreeLevelMarkers(eventHasMods(evt, tsMods)); }));
+          sub.addItem((s: MenuItem) => s.setTitle("Copy focused subtree").setIcon(this.actionIcon("copySubtree")).onClick((evt: MouseEvent | KeyboardEvent) => { focusClicked(); void this.cmdCopyFocusedSubtree(eventHasMods(evt, tsMods)); }));
           if (!tsMods.length) {
             // No timestamp modifier configured → offer timestamps explicitly.
             sub.addSeparator();
-            sub.addItem((s: any) => s.setTitle("Copy text with timestamps").setIcon(this.actionIcon("copy")).onClick(() => { focusClicked(); void this.cmdCopy(true); }));
-            sub.addItem((s: any) => s.setTitle("Copy tree with timestamps").setIcon(this.actionIcon("copyTree")).onClick(() => { focusClicked(); void this.cmdCopyTree(true); }));
+            sub.addItem((s: MenuItem) => s.setTitle("Copy text with timestamps").setIcon(this.actionIcon("copy")).onClick(() => { focusClicked(); void this.cmdCopy(true); }));
+            sub.addItem((s: MenuItem) => s.setTitle("Copy tree with timestamps").setIcon(this.actionIcon("copyTree")).onClick(() => { focusClicked(); void this.cmdCopyTree(true); }));
           }
           // 0.357.0: clone (duplicate) + fork, relocated here from the top level.
           sub.addSeparator();
-          sub.addItem((s: any) => s.setTitle("Clone (duplicate / copy)").setIcon(this.actionIcon("clone")).onClick(() => { focusClicked(); void this.cmdClone(); }));
-          sub.addItem((s: any) => s.setTitle("Fork into a separate note…").setIcon(this.actionIcon("fork")).onClick(() => { focusClicked(); this.cmdForkNote(); }));
+          sub.addItem((s: MenuItem) => s.setTitle("Clone (duplicate / copy)").setIcon(this.actionIcon("clone")).onClick(() => { focusClicked(); void this.cmdClone(); }));
+          sub.addItem((s: MenuItem) => s.setTitle("Fork into a separate note…").setIcon(this.actionIcon("fork")).onClick(() => { focusClicked(); this.cmdForkNote(); }));
         });
         break;
       }

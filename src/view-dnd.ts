@@ -153,7 +153,7 @@ export class ViewDnD {
   }
 
   private cancelPendingOver(): void {
-    if (this.overRaf) cancelAnimationFrame(this.overRaf);
+    if (this.overRaf) window.cancelAnimationFrame(this.overRaf);
     this.overRaf = 0;
     this.pendingOver = null;
   }

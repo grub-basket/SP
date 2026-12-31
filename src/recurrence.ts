@@ -142,7 +142,7 @@ export const AUTO_DONE_KEY = "autoDone";
 /** 0.665.0: a due the user picked. It starts its own month-end day: a "31st" task
  *  moved to April 30 by hand went on landing on the 31st. */
 export function setPickedDue(fm: Record<string, unknown>, iso: string | null): void {
-  if (String(fm.due ?? "") !== (iso ?? "")) { delete fm[REPEAT_DAY_KEY]; delete fm[REOPENED_KEY]; }
+  if (String((fm as { due?: string }).due ?? "") !== (iso ?? "")) { delete fm[REPEAT_DAY_KEY]; delete fm[REOPENED_KEY]; }
   if (iso === null) delete fm.due; else fm.due = iso;
 }
 /** 0.203.0: short + initial forms, for the day-picker UI and rule labels. */

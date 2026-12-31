@@ -142,7 +142,7 @@ export interface SecureStripOpts {
   /** Open the viewer for a file. */
   onOpen(ref: SecureFileRef): void;
   /** When given, each chip has × (take it off). */
-  onRemove?(ref: SecureFileRef): void;
+  onRemove?: (ref: SecureFileRef) => void;
   /** Where small pictures get their previews (null: icons only). */
   previews: SecurePreviews | null;
   session: SecureSession;

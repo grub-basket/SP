@@ -302,8 +302,8 @@ export function renderTaskTriage(
  *  there's no per-row vault scan. */
 function parentContextForTask(plugin: StashpadPlugin, t: TaskItem): string | null {
   const app = plugin.app;
-  const fm = app.metadataCache.getFileCache(t.file)?.frontmatter as any;
-  const pid = fm?.parent;
+  const fm = app.metadataCache.getFileCache(t.file)?.frontmatter;
+  const pid = fm?.parent as unknown;
   if (!pid || pid === "__root__") return null; // at home — no parent to show
   const raw = typeof fm?.parentLink === "string" ? fm.parentLink : null;
   if (!raw) return null;

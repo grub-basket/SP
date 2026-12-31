@@ -170,7 +170,7 @@ export class RenderCacheStore implements RenderCacheLike {
       }
       if (!parsed && (await adapter.exists(this.legacyPath))) {
         // Legacy (or fallback-mode) vault file.
-        parsed = JSON.parse(await adapter.read(this.legacyPath));
+        parsed = JSON.parse(await adapter.read(this.legacyPath)) as { schema?: number; entries?: Record<string, RenderEntry>; used?: Record<string, number> } | null;
         if (!this.idbBroken && parsed) {
           // Migrate into IndexedDB, then remove the on-share copy. The file
           // holds note plaintext — leaving it behind would strand readable

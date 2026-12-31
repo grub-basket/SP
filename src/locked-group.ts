@@ -304,7 +304,7 @@ async function ensureDir(a: GroupAdapter, dir: string): Promise<void> {
   }
 }
 async function writeVerified(a: GroupAdapter, path: string, bytes: Uint8Array): Promise<void> {
-  await a.writeBinary(path, bytes.slice().buffer as ArrayBuffer);
+  await a.writeBinary(path, bytes.slice().buffer);
   const back = await readOrNull(a, path);
   if (!back || !sameBytes(back, bytes)) {
     // Never leave a half-written file behind (an index that won't open would
@@ -641,7 +641,7 @@ export interface SplitDeviceCtx {
   markOurs(groupId: string): void;
   now(): number;
   /** A file's last-modified time (ms), or null when it can't be told. */
-  mtime(path: string): Promise<number | null>;
+  mtime: (path: string) => Promise<number | null>;
   /** 0.648.0 (review round 1): does a locked file or parked index OTHER than
    *  `except` name this group id anywhere in the vault (its parts are then
    *  that file's, and must stay)? Omitted: nothing else is known to. */

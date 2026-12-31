@@ -132,22 +132,22 @@ export interface SecureSessionDeps {
   /** 0.623.0: where a deleted note goes (`<folder>/_trash/<id>.stashsec`),
    *  and the move there and back (bytes unchanged; an existing destination
    *  is refused with an error whose `code` is "exists"). */
-  trashPath?(folder: string, noteId: string): string;
-  move?(from: string, to: string): Promise<void>;
+  trashPath?: (folder: string, noteId: string) => string;
+  move?: (from: string, to: string) => Promise<void>;
   /** 0.625.0: delete a file in the folder's trash for good, with its hidden
    *  `.bak` (Obsidian's "Deleted files" setting decides where it goes; it
    *  stays sealed). */
-  purge?(path: string): Promise<void>;
+  purge?: (path: string) => Promise<void>;
   /** 0.631.0: attached files (secure-file-store.ts): write one (once, never
    *  replacing), open one, move one (trash and back; `code` "exists" /
    *  "missing" like `move`), whether one is there, every `.stashatt` directly
    *  in a folder, and delete one for good (still sealed). */
-  writeFile?(folder: string, key: SecureKey, info: SecureFileInfo, data: Uint8Array): Promise<{ path: string }>;
-  readFile?(path: string, key: SecureKey): Promise<SecureResult<{ info: SecureFileInfo; data: Uint8Array }>>;
-  moveFile?(from: string, to: string): Promise<void>;
-  fileExists?(path: string): Promise<boolean>;
+  writeFile?: (folder: string, key: SecureKey, info: SecureFileInfo, data: Uint8Array) => Promise<{ path: string }>;
+  readFile?: (path: string, key: SecureKey) => Promise<SecureResult<{ info: SecureFileInfo; data: Uint8Array }>>;
+  moveFile?: (from: string, to: string) => Promise<void>;
+  fileExists?: (path: string) => Promise<boolean>;
   listFiles?(dir: string): string[];
-  purgeFile?(path: string): Promise<void>;
+  purgeFile?: (path: string) => Promise<void>;
   /** 0.685.0: the new-note box's unsent text, kept encrypted on this device
    *  (secure-drafts.ts; a folder renamed while open: under its new name).
    *  Without them it's in memory only. */
@@ -793,7 +793,7 @@ export class SecureSession {
     const pre = await this.deps.inspect(path);
     if (stale()) return false;
     if (pre.ok) {
-      const cur = this.trashIdx!.get(id);
+      const cur = this.trashIdx.get(id);
       if (cur && cur.path === path && cur.saveId === pre.value.saveId) return this.trashProblemsByPath.delete(path);
       if (!secureKeyFor(key, pre.value.keyId)) return this.failTrash(id, path, "other-key", "sealed with a different folder key");
     } else if (pre.reason === "missing") {
@@ -807,7 +807,7 @@ export class SecureSession {
       if (r.reason === "missing") return this.dropTrashPath(path);
       return this.failTrash(id, path, r.reason, r.detail);
     }
-    this.trashIdx!.set(id, { path, header: r.value.header, saveId: r.value.prefix.saveId });
+    this.trashIdx.set(id, { path, header: r.value.header, saveId: r.value.prefix.saveId });
     this.trashProblemsByPath.delete(path);
     this.bumpTrash(path);
     return true;

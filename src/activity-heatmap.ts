@@ -159,7 +159,7 @@ export async function renderActivityHeatmap(
     if (!e) { e = { total: 0, byBucket: new Map(), events: [] }; days.set(day, e); }
     e.total++; counted++;
     e.byBucket.set(bucket, (e.byBucket.get(bucket) ?? 0) + 1);
-    e.events.push({ ts: M(ms).format("YYYY-MM-DDTHH:mm:ss"), type, id, payload: {} } as LogEvent);
+    e.events.push({ ts: M(ms).format("YYYY-MM-DDTHH:mm:ss"), type, id, payload: {} });
   }
   for (const r of rows) {
     addNoteDay(r.id, r.created, "create", "created");

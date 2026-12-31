@@ -1,4 +1,4 @@
-import { Modal, Platform, TFile } from "obsidian";
+import { Modal, Platform } from "obsidian";
 import type { TreeNode } from "./types";
 import type { StashpadView } from "./view";
 import { EMOJI_SHORTCODES } from "./emoji-shortcodes";
@@ -100,7 +100,7 @@ export function renderReactionChips(view: StashpadView, host: HTMLElement, node:
   host.empty();
   const file = node.file;
   if (!file) return;
-  const map = override ?? readReactions(view.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown>);
+  const map = override ?? readReactions(view.app.metadataCache.getFileCache(file)?.frontmatter);
   const me = myReactionIds(view);
   // Most popular first; ties keep a stable emoji order.
   const entries = Object.entries(map).sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
@@ -199,7 +199,7 @@ const RECENT_KEY = "stashpad-recent-reactions";
 const RECENT_CAP = 24;
 function loadRecent(view: StashpadView): string[] {
   try {
-    const raw = view.app.loadLocalStorage(RECENT_KEY);
+    const raw = view.app.loadLocalStorage(RECENT_KEY) as unknown;
     return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string").slice(0, RECENT_CAP) : [];
   } catch { return []; }
 }
@@ -226,7 +226,7 @@ const GROUP_ICONS = ["😀", "👋", "🐻", "🍎", "🚗", "⚽", "💡", "�
 function buildReactionPickerBody(
   view: StashpadView, node: TreeNode, host: HTMLElement, close: () => void, autofocus: boolean,
 ): void {
-  const map = readReactions(view.app.metadataCache.getFileCache(node.file!)?.frontmatter as Record<string, unknown>);
+  const map = readReactions(view.app.metadataCache.getFileCache(node.file!)?.frontmatter);
   const me = myReactionIds(view);
   const mine = new Set<string>(Object.entries(map).filter(([, ids]) => isMyReaction(ids, me)).map(([e]) => e));
   let editing = false;

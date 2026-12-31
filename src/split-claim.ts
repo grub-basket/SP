@@ -105,7 +105,7 @@ export async function readOtherClaims(a: GroupAdapter, folder: string, device: s
 export async function writeClaim(a: GroupAdapter, folder: string, claim: SplitClaim): Promise<void> {
   const dir = claimDir(folder);
   if (!(await a.exists(dir))) await a.mkdir(dir);
-  await a.writeBinary(claimPath(folder, claim.device), new TextEncoder().encode(JSON.stringify(claim)).buffer as ArrayBuffer);
+  await a.writeBinary(claimPath(folder, claim.device), new TextEncoder().encode(JSON.stringify(claim)).buffer);
 }
 
 /** Remove this device's claim (and `_old-bundles` if that leaves it empty). */

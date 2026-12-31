@@ -20,7 +20,7 @@ async function notesBy(app: App, src: TFile): Promise<{ file: TFile; fm: Fm }[]>
   for (const f of src.parent?.children ?? []) {
     if (!(f instanceof TFile) || f.extension !== "md" || f.path === src.path) continue;
     const cache = app.metadataCache.getFileCache(f);
-    const fm = cache ? cache.frontmatter as Fm | undefined : (await readNote(app, f))?.fm;
+    const fm = cache ? cache.frontmatter : (await readNote(app, f))?.fm;
     if (fm) out.push({ file: f, fm });
   }
   return out;

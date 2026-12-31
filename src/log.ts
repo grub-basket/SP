@@ -1,4 +1,4 @@
-import type { App } from "obsidian";
+import type { App, DataAdapter } from "obsidian";
 import type { LogEvent } from "./types";
 import { inSecureFolder } from "./secure-write-guard";
 
@@ -76,13 +76,13 @@ export class StashpadLog {
     // about authorship; centralising it here means every log entry
     // (create / parent_change / delete / etc.) carries who did it.
     const author = ev.author ?? this.getAuthor() ?? "";
-    const stamped: any = { ts: new Date().toISOString(), ...ev };
+    const stamped = { ts: new Date().toISOString(), ...ev } as { ts: string; author?: string };
     if (author) stamped.author = author; else delete stamped.author;
     const line = JSON.stringify(stamped) + "\n";
     this.writeChain = this.writeChain.then(async () => {
       try {
         await this.ensureDir();
-        const adapter: any = this.app.vault.adapter;
+        const adapter = this.app.vault.adapter as Omit<DataAdapter, "append"> & { append?: DataAdapter["append"] };
         if (typeof adapter.append === "function") {
           await adapter.append(this.logPath, line);
         } else {
@@ -102,7 +102,7 @@ export class StashpadLog {
     const adapter = this.app.vault.adapter;
     if (!(await adapter.exists(this.statePath))) return {};
     try {
-      return JSON.parse(await adapter.read(this.statePath));
+      return JSON.parse(await adapter.read(this.statePath)) as Record<string, { parent: string | null; path: string }>;
     } catch {
       return {};
     }

@@ -316,8 +316,8 @@ export async function runCheck(
       // Windows keeps a network folder's listing for a few seconds, so the
       // first listing after a change can be out of date. A changed folder is
       // listed once more after SETTLE_MS before its time is trusted.
-      const settling = sameTime && !last!.settled && checkStart - last!.at >= SETTLE_MS;
-      if (sameTime && !settling && checkStart - last!.at < relistMs) {
+      const settling = sameTime && !last.settled && checkStart - last.at >= SETTLE_MS;
+      if (sameTime && !settling && checkStart - last.at < relistMs) {
         result.foldersUnchanged++;
         failuresInRow = 0;
         for (const child of vault.childrenOf(folder)) {

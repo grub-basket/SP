@@ -55,14 +55,14 @@ export function safeDigitLiteral(text: string, key: string, expected: number): s
 
 /** Quote one file's bare numeric `id` / `parent`. See the module comment. */
 export async function quoteNumericIdsInFile(app: App, file: TFile): Promise<QuoteResult> {
-  const fm = app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+  const fm = app.metadataCache.getFileCache(file)?.frontmatter;
   if (!needsIdQuoting(fm)) return "none";
   let text: string;
   try { text = await app.vault.cachedRead(file); } catch { return "failed"; }
   const plan: Array<{ key: string; lit: string }> = [];
   let unsafe = false;
   for (const key of QUOTABLE_ID_KEYS) {
-    const v = fm?.[key];
+    const v = fm?.[key] as unknown;
     if (!isNumberValue(v)) continue;
     const lit = safeDigitLiteral(text, key, v);
     if (lit === null) unsafe = true;

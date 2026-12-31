@@ -87,7 +87,7 @@ export class KeyfileStore {
   private async readValid(path: string): Promise<VaultKeyfile | null> {
     try {
       if (!(await this.a.exists(path))) return null;
-      const j = JSON.parse(await this.a.read(path));
+      const j = JSON.parse(await this.a.read(path)) as unknown;
       return this.validate(j) ? j : null;
     } catch { return null; }
   }

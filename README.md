@@ -62,7 +62,8 @@ read it in ten years.
 
 Notes don't have to stay a flat feed. Double-click a note, or press →, to drill into it,
 and whatever you capture next nests underneath, as deep as you want. Press ← to climb
-back out. Any note can become a temporary root, so you can work inside one branch without
+back out. (Settings can make a double-click, or a double-tap on a phone or tablet, do
+something else, such as edit the note.) Any note can become a temporary root, so you can work inside one branch without
 the rest of the tree in the way. If you'd rather see everything in one stream, there's a
 flat view mode too.
 

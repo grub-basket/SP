@@ -49,7 +49,7 @@ function base64(bytes: ArrayBuffer): string {
   const arr = new Uint8Array(bytes);
   const chunk = 0x8000;
   for (let i = 0; i < arr.length; i += chunk) {
-    bin += String.fromCharCode.apply(null, Array.from(arr.subarray(i, i + chunk)) as unknown as number[]);
+    bin += String.fromCharCode.apply(null, Array.from(arr.subarray(i, i + chunk)));
   }
   return btoa(bin);
 }
@@ -613,12 +613,16 @@ async function maybeSaveDialog(view: StashpadView, vaultPath: string, data: stri
   try {
     const req = (window as unknown as { require?: (m: string) => unknown }).require;
     if (!req) return;
-    const electron = req("electron") as { remote?: any } | undefined;
-    const remote = electron?.remote ?? (tryRequire(req, "@electron/remote") as { dialog?: any; getCurrentWindow?: () => unknown } | null);
+    type Remote = {
+      dialog?: { showSaveDialog?: (win: unknown, opts: object) => Promise<{ canceled?: boolean; filePath?: string } | undefined> };
+      getCurrentWindow?: () => unknown;
+    };
+    const electron = req("electron") as { remote?: Remote } | undefined;
+    const remote = electron?.remote ?? (tryRequire(req, "@electron/remote") as Remote | null);
     const dialog = remote?.dialog;
     if (!dialog?.showSaveDialog) return;
     const fs = req("fs") as { promises: { writeFile(p: string, d: Uint8Array | string): Promise<void>; mkdir(p: string, o: { recursive: boolean }): Promise<unknown> } };
-    const res = await dialog.showSaveDialog(remote.getCurrentWindow?.() ?? undefined, {
+    const res = await dialog.showSaveDialog(remote!.getCurrentWindow?.() ?? undefined, {
       defaultPath: vaultPath.split("/").pop(),
       filters: [{ name: fmt.toUpperCase(), extensions: [fmt] }],
     });

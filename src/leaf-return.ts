@@ -44,7 +44,7 @@ export function returnToOriginOnClose(
     // background close shouldn't hijack the tab the user just switched to.
     if (lastActive === newLeaf && isOpen(originLeaf)) {
       ws.setActiveLeaf(originLeaf, { focus: true });
-      ws.revealLeaf(originLeaf);
+      void ws.revealLeaf(originLeaf);
     }
   });
   register?.(off); // plugin-owned → cleaned on unload

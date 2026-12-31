@@ -1,4 +1,5 @@
 import { readId, sameId } from "./id-service";
+import { type Fm } from "./obsidian-internals";
 import { App, ItemView, Menu, Platform, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import { notify } from "./notify";
 import type StashpadPlugin from "./main";
@@ -159,7 +160,7 @@ export class StashpadFolderPanelView extends ItemView {
     const launchBtn = head.createEl("button", { cls: "stashpad-folderpanel-iconbtn stashpad-folderpanel-heading-launcher" });
     setIcon(launchBtn, "layout-grid");
     launchBtn.setAttr("aria-label", "Launch View");
-    launchBtn.onmousedown = (e) => { if (e.button === 0) { e.preventDefault(); e.stopPropagation(); (this.app as any).commands.executeCommandById("stashpad:stashpad-open-view-launcher"); } };
+    launchBtn.onmousedown = (e) => { if (e.button === 0) { e.preventDefault(); e.stopPropagation(); this.app.commands!.executeCommandById!("stashpad:stashpad-open-view-launcher"); } };
     const newBtn = head.createEl("button", { cls: "stashpad-folderpanel-iconbtn stashpad-folderpanel-heading-newfolder" });
     setIcon(newBtn, "folder-plus");
     newBtn.setAttr("aria-label", "New Stashpad folder (folder switcher)");
@@ -339,7 +340,7 @@ export class StashpadFolderPanelView extends ItemView {
   private pinnedTabActive: string | null = null;
   private getPinnedTab(): string {
     if (this.pinnedTabActive != null) return this.pinnedTabActive;
-    try { const v = this.app.loadLocalStorage("stashpad-pinned-tab"); this.pinnedTabActive = typeof v === "string" ? v : ""; }
+    try { const v = this.app.loadLocalStorage("stashpad-pinned-tab") as unknown; this.pinnedTabActive = typeof v === "string" ? v : ""; }
     catch { this.pinnedTabActive = ""; }
     return this.pinnedTabActive;
   }
@@ -356,7 +357,7 @@ export class StashpadFolderPanelView extends ItemView {
     const folders = [...firstAt.keys()].sort((a, b) => (firstAt.get(a)! - firstAt.get(b)!) || a.localeCompare(b));
     let active = this.getPinnedTab();
     if (active && !folders.includes(active)) active = "";   // its folder lost all pins
-    const activeStashpad = (this.plugin.lastActiveStashpadLeaf?.view as any)?.noteFolder as string | undefined;
+    const activeStashpad = (this.plugin.lastActiveStashpadLeaf?.view as { noteFolder?: unknown } | undefined)?.noteFolder as string | undefined;
 
     const tabs = list.createDiv({ cls: "stashpad-pinned-tabs" });
     const mkTab = (folder: string, label: string): void => {
@@ -482,7 +483,7 @@ export class StashpadFolderPanelView extends ItemView {
       return m;
     };
     const groupKeys = [...noteGroups.keys()].sort((a, b) => groupMinAt(a) - groupMinAt(b) || a.localeCompare(b));
-    const activeFolder = (this.plugin.lastActiveStashpadLeaf?.view as any)?.noteFolder as string | undefined;
+    const activeFolder = (this.plugin.lastActiveStashpadLeaf?.view as { noteFolder?: unknown } | undefined)?.noteFolder as string | undefined;
     for (const folder of groupKeys) {
       const header = list.createDiv({ cls: "stashpad-pinned-group-header" });
       if (folder === activeFolder) header.addClass("is-active-folder");
@@ -553,7 +554,7 @@ export class StashpadFolderPanelView extends ItemView {
       if (!e.dataTransfer?.types?.includes(TYPE)) return;
       e.preventDefault(); row.removeClass("drop-before"); row.removeClass("drop-after");
       let data: { folder: string; idx: number } | null = null;
-      try { data = JSON.parse(e.dataTransfer.getData(TYPE) || "null"); } catch { data = null; }
+      try { data = JSON.parse(e.dataTransfer.getData(TYPE) || "null") as { folder: string; idx: number } | null; } catch { data = null; }
       if (!data || data.folder !== folder || data.idx === idx) return; // same-group only
       const rect = row.getBoundingClientRect();
       const before = (e.clientY - rect.top) < rect.height / 2;
@@ -627,7 +628,7 @@ export class StashpadFolderPanelView extends ItemView {
       this.plugin.settings.folderPanelPinnedAt[moved.folder] = at;
       await this.plugin.saveSettings();
     } else {
-      try { await writeOwnProps(this.app, moved.file, (fm: any) => { fm.pinnedAt = at; }); }
+      try { await writeOwnProps(this.app, moved.file, (fm: Fm) => { fm.pinnedAt = at; }); }
       catch (e) { console.warn("[Stashpad] pin reorder failed", e); }
     }
     this.render();
@@ -637,7 +638,7 @@ export class StashpadFolderPanelView extends ItemView {
    *  child-count badge (borrowed from the Pinned panel). Reuses the
    *  `.stashpad-pinned-*` classes so styling + note colors stay identical. */
   private renderPinNote(list: HTMLElement, folder: string, id: string, file: TFile, idx: number, draggable: boolean): HTMLElement {
-    const fm = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {}) as any;
+    const fm = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {});
     const color = typeof fm.color === "string" ? fm.color : null;
     const completed = fm.completed === true;
     const children = this.childrenOf(folder, id);
@@ -714,7 +715,7 @@ export class StashpadFolderPanelView extends ItemView {
    *  the panel stayed half drawn (0.696.2, T3185): such a child has no toggle. */
   private renderPinSubtree(parent: HTMLElement, folder: string, parentId: StashpadId, depth: number, above: readonly string[]): void {
     for (const child of this.childrenOf(folder, parentId)) {
-      const fm = (this.app.metadataCache.getFileCache(child)?.frontmatter ?? {}) as any;
+      const fm = (this.app.metadataCache.getFileCache(child)?.frontmatter ?? {});
       const childId = readId(fm.id);
       if (!childId) continue;
       const color = typeof fm.color === "string" ? fm.color : null;
@@ -750,7 +751,7 @@ export class StashpadFolderPanelView extends ItemView {
    *  unresolved). Prefers the `parentLink` [[wikilink]] recovery field; falls
    *  back to scanning the same folder for the `parent` id. Runs on right-click
    *  only, so the scan cost is fine. */
-  private resolvePinnedParent(fm: any, file: TFile): TFile | null {
+  private resolvePinnedParent(fm: Fm | undefined, file: TFile): TFile | null {
     const raw = typeof fm?.parentLink === "string" ? fm.parentLink : null;
     if (raw) {
       const linktext = raw.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].split("#")[0].trim();
@@ -762,7 +763,7 @@ export class StashpadFolderPanelView extends ItemView {
       const folder = file.parent?.path?.replace(/\/+$/, "") ?? "";
       for (const f of this.app.vault.getMarkdownFiles()) {
         if ((f.parent?.path?.replace(/\/+$/, "") ?? "") !== folder) continue;
-        if (sameId((this.app.metadataCache.getFileCache(f)?.frontmatter as any)?.id, pid)) return f;
+        if (sameId((this.app.metadataCache.getFileCache(f)?.frontmatter)?.id, pid)) return f;
       }
     }
     return null;
@@ -775,9 +776,9 @@ export class StashpadFolderPanelView extends ItemView {
     // orders the survivors exactly as sort-then-filter did.
     const src = (this.filesByDir ?? this.plugin.notesByStashpad()).get(folder) ?? [];
     for (const f of src) {
-      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as any;
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
       if (!fm || !readId(fm.id)) continue;
-      const p = fm.parent;
+      const p = fm.parent as unknown;
       if (sameId(p, parentId) || (parentId === ROOT_ID && (p == null || p === ROOT_ID))) {
         if (fm.id === ROOT_ID) continue;
         if (keep && !keep(fm)) continue;
@@ -785,8 +786,8 @@ export class StashpadFolderPanelView extends ItemView {
       }
     }
     out.sort((a, b) => {
-      const ca = (this.app.metadataCache.getFileCache(a)?.frontmatter as any)?.created ?? "";
-      const cb = (this.app.metadataCache.getFileCache(b)?.frontmatter as any)?.created ?? "";
+      const ca = ((this.app.metadataCache.getFileCache(a)?.frontmatter)?.created ?? "") as string;
+      const cb = ((this.app.metadataCache.getFileCache(b)?.frontmatter)?.created ?? "") as string;
       return String(ca).localeCompare(String(cb));
     });
     return out;
@@ -819,9 +820,9 @@ export class StashpadFolderPanelView extends ItemView {
     const set = new Set<string>();
     const fallback = (this.plugin.settings.folder || "Stashpad").replace(/\/+$/, "");
     for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
-      let f = ((leaf.view as any)?.noteFolder ?? "").replace(/\/+$/, "");
+      let f = ((leaf.view as { noteFolder?: string } | undefined)?.noteFolder ?? "").replace(/\/+$/, "");
       if (!f) {
-        const st = ((leaf.getViewState?.() as any)?.state ?? {}) as { folderOverride?: string | null };
+        const st = ((leaf.getViewState?.() as { state?: unknown } | undefined)?.state ?? {}) as { folderOverride?: string | null };
         f = (((st.folderOverride ?? "") || fallback)).replace(/\/+$/, "");
       }
       if (f) set.add(f);
@@ -858,7 +859,7 @@ export class StashpadFolderPanelView extends ItemView {
     // when a folder has two colored Home notes the same (last) one still wins.
     const groups = this.filesByDir ? this.filesByDir.values() : [this.app.vault.getMarkdownFiles()];
     for (const files of groups) for (const f of files) {
-      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as any;
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
       if (!fm || fm.id !== ROOT_ID || typeof fm.color !== "string" || !fm.color.trim()) continue;
       const dir = (f.parent?.path ?? "").replace(/\/+$/, "");
       if (dir) this.homeColorByFolder.set(dir, fm.color);
@@ -1087,7 +1088,7 @@ export class StashpadFolderPanelView extends ItemView {
       const box = list.createDiv({ cls: "stashpad-folderpanel-pinlist" });
       for (const f of homePinned) {
         const prow = box.createDiv({ cls: "stashpad-folderpanel-pinrow" });
-        const fmc = (this.app.metadataCache.getFileCache(f)?.frontmatter ?? {}) as any;
+        const fmc = (this.app.metadataCache.getFileCache(f)?.frontmatter ?? {});
         const pic = prow.createSpan({ cls: "stashpad-folderpanel-pinrow-icon" });
         setIcon(pic, "arrow-up-to-line");
         if (typeof fmc.color === "string") pic.style.color = fmc.color;
@@ -1162,10 +1163,10 @@ export class StashpadFolderPanelView extends ItemView {
 /** Open the folder panel in the LEFT sidebar (reuse if already open). */
 export async function openFolderPanelView(app: App): Promise<void> {
   const existing = app.workspace.getLeavesOfType(STASHPAD_FOLDER_PANEL_VIEW_TYPE);
-  if (existing.length > 0) { app.workspace.revealLeaf(existing[0]); return; }
+  if (existing.length > 0) { void app.workspace.revealLeaf(existing[0]); return; }
   const leaf = app.workspace.getLeftLeaf(false);
   if (!leaf) { notify("Stashpad: couldn't open the folder panel."); return; }
   await leaf.setViewState({ type: STASHPAD_FOLDER_PANEL_VIEW_TYPE, active: true });
-  app.workspace.revealLeaf(leaf);
+  void app.workspace.revealLeaf(leaf);
 }
 

@@ -7,7 +7,7 @@
 // with a user's own unrelated frontmatter, AND a note only counts as a version
 // when it carries BOTH `sheet-group` and a numeric `sheet-order` (see
 // isVersionMember) — so a stray single key can never silently hide a note.
-import { App, TFile } from "obsidian";
+import { App } from "obsidian";
 import { TreeNode } from "./types";
 
 export const SHEET_KEY = "sheet-group"; // group id shared by all versions (string)
@@ -91,7 +91,7 @@ export function newSheetGroupId(): string {
 /** Read a node's frontmatter via the metadata cache. */
 export function nodeFm(app: App, node: TreeNode): Fm {
   if (!node.file) return null;
-  return app.metadataCache.getFileCache(node.file)?.frontmatter as Fm;
+  return app.metadataCache.getFileCache(node.file)?.frontmatter;
 }
 
 /** Sort group members by order, then created, then id — stable + deterministic. */

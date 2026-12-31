@@ -11,7 +11,7 @@ export class CommandPickModal extends FuzzySuggestModal<PickCommand> {
     this.setPlaceholder("Pick a command to add…");
   }
   getItems(): PickCommand[] {
-    const registry: Record<string, { name?: string; id?: string }> = (this.app as any).commands?.commands ?? {};
+    const registry: Record<string, { name?: string; id?: string }> = this.app.commands?.commands ?? {};
     return Object.keys(registry)
       .filter((id) => !this.exclude.has(id))
       .map((id) => ({ id, name: registry[id]?.name || id }))

@@ -503,13 +503,13 @@ export class FolderKeystore {
    *  readPrimaryText) parsed and checked as read() does, or null. */
   parseKeyText(text: string | null | undefined): StashKey | null {
     if (!text) return null;
-    try { const j = JSON.parse(text); return this.validate(j) ? j : null; } catch { return null; }
+    try { const j = JSON.parse(text) as unknown; return this.validate(j) ? j : null; } catch { return null; }
   }
 
   private async readPath(path: string): Promise<StashKey | null> {
     try {
       if (!(await this.a.exists(path))) return null;
-      const j = JSON.parse(await this.a.read(path));
+      const j = JSON.parse(await this.a.read(path)) as unknown;
       if (!this.validate(j)) return null;
       this.unreadableSince.delete(path);     // 0.633.0: a readable copy ends any "unreadable" record (copyLooksMidSync)
       return j;
@@ -719,7 +719,7 @@ export class FolderKeystore {
       try {
         if (!(await this.a.exists(primaryPath))) return "skipped";
         raw = await this.a.read(primaryPath);
-        const j = JSON.parse(raw);
+        const j = JSON.parse(raw) as unknown;
         primary = this.validate(j) ? j : null;
       } catch { return "skipped"; }
       if (!primary) return "skipped";          // never spread an unreadable key
@@ -785,7 +785,7 @@ export class FolderKeystore {
       };
       let copy: StashKey | null = null;
       try {
-        const j = JSON.parse(await this.a.read(copyPath));
+        const j = JSON.parse(await this.a.read(copyPath)) as unknown;
         copy = this.validate(j) ? j : null;
       } catch { copy = null; }
       if (copy) return judge(copy);
@@ -839,15 +839,15 @@ export class FolderKeystore {
     return this.withLock(folder, async () => {
       try {
         const copyPath = this.copyPath(folder);
-        const cj = JSON.parse(await this.a.read(copyPath));
+        const cj = JSON.parse(await this.a.read(copyPath)) as unknown;
         if (!this.validate(cj)) return "skipped";
-        const copy = cj as StashKey;
+        const copy = cj;
         if (!newerKeyFile(loaded, copy)) return "skipped";
         const primaryPath = this.keyPath(folder);
         if (await this.a.exists(primaryPath)) {
           try {
-            const pj = JSON.parse(await this.a.read(primaryPath));
-            if (this.validate(pj) && newerKeyFile(pj as StashKey, loaded)) return "skipped";
+            const pj = JSON.parse(await this.a.read(primaryPath)) as unknown;
+            if (this.validate(pj) && newerKeyFile(pj, loaded)) return "skipped";
           } catch { /* an unreadable `.stashkey` isn't newer */ }
         }
         return (await this.writeCopy(folder, JSON.stringify(loaded, null, 2))) ? "upgraded" : "failed";
@@ -888,7 +888,7 @@ export class FolderKeystore {
       let primary: StashKey | null = null;
       try {
         if (!(await this.a.exists(primaryPath))) return "skipped";
-        const j = JSON.parse(await this.a.read(primaryPath));
+        const j = JSON.parse(await this.a.read(primaryPath)) as unknown;
         primary = this.validate(j) ? j : null;
       } catch { return "skipped"; }
       if (!primary) return "skipped";
@@ -898,7 +898,7 @@ export class FolderKeystore {
       let copy: StashKey | null = null;
       try {
         text = await this.a.read(this.copyPath(folder));
-        const j = JSON.parse(text);
+        const j = JSON.parse(text) as unknown;
         copy = this.validate(j) ? j : null;
       } catch { return "skipped"; }
       if (!copy || copy.keyId !== sk.keyId || keyRev(copy) !== keyRev(sk)
@@ -931,7 +931,7 @@ export class FolderKeystore {
         const raw = await this.a.read(primaryPath);
         const pj = JSON.parse(raw) as unknown;
         if (!this.validate(pj)) return "failed";
-        const primary = pj as StashKey;
+        const primary = pj;
         const put = async (): Promise<"current" | "failed"> => ((await this.writeCopy(folder, raw)) ? "current" : "failed");
         // "elsewhere" (fix review 7): the copy holds another device's change
         // (a newer revision, another key, the key that replaced this one), so
@@ -946,7 +946,7 @@ export class FolderKeystore {
         else return put();
         if (copyRaw === raw) return "current";
         if (copyRaw !== null) {
-          try { const j = JSON.parse(copyRaw) as unknown; if (this.validate(j)) return judge(j as StashKey); } catch { /* unreadable */ }
+          try { const j = JSON.parse(copyRaw) as unknown; if (this.validate(j)) return judge(j); } catch { /* unreadable */ }
         }
         // Unreadable on the first read: only "stale" is damage. One that reads
         // now (just finished arriving, or a passing read error) is judged like
@@ -1011,7 +1011,7 @@ export class FolderKeystore {
     if (raw !== null) {
       try {
         const j = JSON.parse(raw) as unknown;
-        if (this.validate(j)) { this.unreadableSince.delete(p); return { state: "readable", copy: j as StashKey }; }
+        if (this.validate(j)) { this.unreadableSince.delete(p); return { state: "readable", copy: j }; }
       } catch { /* unreadable */ }
     }
     const sig = raw === null ? "(can't read)" : `${raw.length}:${fnv1a(raw)}`;

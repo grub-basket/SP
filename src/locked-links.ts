@@ -153,7 +153,7 @@ export class LockedLinks {
     const kept = new Set<string>();
     let failed = 0, shown = 0, lateKept = false;
     for (const file of app.vault.getMarkdownFiles()) {
-      const fm = app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined, id = readId(fm?.id);
+      const fm = app.metadataCache.getFileCache(file)?.frontmatter, id = readId(fm?.id);
       if (!fm || id === null || plugin.secureFolderOf(file.path)) continue;
       const found = new Set<string>();
       let foundLate = false;

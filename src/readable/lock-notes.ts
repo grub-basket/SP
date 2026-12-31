@@ -4,7 +4,7 @@ import type StashpadPlugin from "../main";
 import { readId, sameId } from "../id-service";
 import { inLockBatch, type LockBatch } from "../lock-batch";
 import { OrderStore } from "../order-store";
-import { ROOT_ID, type StashpadId } from "../types";
+import { ROOT_ID } from "../types";
 import { canRedo, followsIds, undoLock, type PutAway } from "../undo-lock";
 import { UndoRefused } from "../undo-stack";
 import { homeOf } from "./rules";
@@ -53,13 +53,13 @@ async function lockEach(plugin: StashpadPlugin, refs: readonly NoteRef[], batch:
     if (closed.has(dir)) { out.left++; continue; }
     // Asked once per folder, not once per note.
     if (!(await plugin.ensureFolderUnlocked(dir))) { closed.add(dir); out.left++; continue; }
-    if (!orders.has(dir)) orders.set(dir, await new OrderStore(plugin.app).load(dir) as Record<string, string[]>);
-    const order = orders.get(dir)?.[readId(fm?.parent) ?? ROOT_ID] ?? [], at = order.indexOf(r.id), prev = (at > 0 ? order[at - 1] : null) as StashpadId | null;
-    const done = await plugin.lockNoteSubtree(dir, r.id as StashpadId, prev, { silent: true, batch });
+    if (!orders.has(dir)) orders.set(dir, await new OrderStore(plugin.app).load(dir));
+    const order = orders.get(dir)?.[readId(fm?.parent) ?? ROOT_ID] ?? [], at = order.indexOf(r.id), prev = (at > 0 ? order[at - 1] : null);
+    const done = await plugin.lockNoteSubtree(dir, r.id, prev, { silent: true, batch });
     if (!done) { out.left++; continue; }
     for (const id of done.away.ids) took.add(id);
     if (done.unpurged.includes(path) || await a.exists(path)) out.left++; else out.locked++;
-    blobs.set(dir, [...(blobs.get(dir) ?? []), { blob: done.blobPath, rootId: r.id as StashpadId, prevSibling: prev }]);
+    blobs.set(dir, [...(blobs.get(dir) ?? []), { blob: done.blobPath, rootId: r.id, prevSibling: prev }]);
   }
   for (const [dir, items] of blobs) {
     plugin.refreshOpenViewsForFolder(dir);

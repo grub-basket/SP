@@ -331,7 +331,7 @@ export function applyMarkerState<P extends { secure?: SecureMarker }>(
     if (want === undefined) {
       if (st.stamps[f]?.icon !== null) continue;            // no marker and no removal record: leave it alone
       if (have === null) continue;                          // already has none (a malformed one is left alone)
-      const next = { ...cur } as P;
+      const next = { ...cur };
       delete next.secure;
       write(f, Object.keys(next).length ? next : undefined);
       continue;
@@ -339,7 +339,7 @@ export function applyMarkerState<P extends { secure?: SecureMarker }>(
     if (have === want) continue;
     const m = parseMarker(want);
     if (!m) continue;
-    write(f, { ...(cur ?? {}), secure: m } as P);
+    write(f, { ...(cur ?? {}), secure: m });
   }
   return { prefs: out, changed: out !== base };
 }

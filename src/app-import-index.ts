@@ -52,10 +52,10 @@ export function readAppImports(app: App, folder: string, unindexed: ReadonlyMap<
     if (!fm) continue;
     const appId = readId(fm.stashpadAppId), id = readId(fm.id);
     const live = !!id && !f.path.slice(prefix.length).split("/").slice(0, -1).some(isReservedSubfolderName);
-    if (appId && live && !out.here.has(appId)) out.here.set(appId, id as StashpadId);
+    if (appId && live && !out.here.has(appId)) out.here.set(appId, id);
     else if (appId && !live) out.away.add(appId);
     const section = readId(fm.stashpadAppSectionRoot);
-    if (section && live && !out.sections.has(section)) out.sections.set(section, id as StashpadId);
+    if (section && live && !out.sections.has(section)) out.sections.set(section, id);
   }
   for (const id of out.here.keys()) out.away.delete(id);
   return out;

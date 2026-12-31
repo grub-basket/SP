@@ -84,7 +84,7 @@ export function applyHeaderPatch(h: SecureNoteHeader, p: SecureHeaderPatch): { n
   for (const [k, v] of Object.entries(p.fm ?? {})) {
     if (FORBIDDEN_FM.has(k)) throw new Error(`A secure note's “${k}” can't be changed this way.`);
     const had = Object.prototype.hasOwnProperty.call(h.fm ?? {}, k);
-    const was = had ? (h.fm as Record<string, unknown>)[k] : null;
+    const was = had ? (h.fm)[k] : null;
     const want = v === undefined ? null : v;
     if (JSON.stringify(was) === JSON.stringify(want)) continue;
     (inverse.fm ??= {})[k] = was;

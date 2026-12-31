@@ -3,7 +3,7 @@ import { addCopyTabLinkItem } from "./tab-link-menu";
 import { notify } from "./notify";
 import { snapKeys, restoreKeys, completionKept, TASK_UNDO_KEYS, type FmSnap } from "./fm-undo";
 import type StashpadPlugin from "./main";
-import { STASHPAD_KANBAN_VIEW_TYPE, type StashpadId, fmAddTag, fmRemoveTag, writeCompletedFm } from "./types";
+import { STASHPAD_KANBAN_VIEW_TYPE, fmAddTag, fmRemoveTag, writeCompletedFm } from "./types";
 import { collectIndexRows, type IndexRow } from "./aggregate-index";
 import { ColorPickerModal } from "./modals";
 import { applyCompleteFm, applyUncompleteFm, finishCompletion, undoCompletionCopies, afterUncomplete, respawnOccurrences, sameDue, STALE_TASK_MESSAGE, type CompletionPlan } from "./task-complete";
@@ -141,9 +141,9 @@ export class StashpadKanbanView extends ItemView {
     const f = this.cleanFolder(this.folder ?? "");
     const scoped = f ? all.filter((r) => this.cleanFolder(r.folder) === f) : all;
     return scoped.map((r) => {
-      const raw = this.app.metadataCache.getFileCache(r.file)?.frontmatter?.completed;
+      const raw = this.app.metadataCache.getFileCache(r.file)?.frontmatter?.completed as unknown;
       const completed = raw === true ? true : raw === false ? false : undefined;
-      return Object.assign({}, r, { completed }) as Card;
+      return Object.assign({}, r, { completed });
     });
   }
 
@@ -248,7 +248,7 @@ export class StashpadKanbanView extends ItemView {
         localFwd = () => { card.completed = plan?.rolledTo != null ? false : true; };
         localBack = () => { card.completed = prev; };
         afterFirstWrite = async () => {
-          const first = plan as CompletionPlan | null;
+          const first = plan;
           if (first && (first.spawnNextIso || first.archive || first.children)) {
             await finishCompletion(this.app, file, first, () => this.plugin.mintNoteId());
             this.dropRows(); // a new occurrence card exists now
@@ -431,7 +431,7 @@ export class StashpadKanbanView extends ItemView {
       const tagRow = el.createDiv({ cls: "stashpad-kanban-card-tags" });
       for (const t of card.tags.slice(0, 4)) tagRow.createSpan({ cls: "stashpad-kanban-tag", text: `#${t}` });
     }
-    const reveal = (): void => void this.plugin.revealNoteByRef(card.folder, card.id as StashpadId);
+    const reveal = (): void => void this.plugin.revealNoteByRef(card.folder, card.id);
     el.onclick = reveal;
     // 0.365.1: keyboard-reachable. Cards are plain divs, so without a role, a tab
     // stop and Enter / Space to open, the board was mouse/touch only.
@@ -457,11 +457,11 @@ export async function openKanbanView(plugin: StashpadPlugin, folder: string | nu
   if (secure) { notify(`“${secure.split("/").pop() || secure}” is a secure folder. The board isn't available in it yet.`); return; }
   const existing = workspace.getLeavesOfType(STASHPAD_KANBAN_VIEW_TYPE)
     .find((l) => ((l.getViewState()?.state as { folder?: string | null } | undefined)?.folder ?? null) === want);
-  if (existing) { workspace.revealLeaf(existing); return; }
+  if (existing) { void workspace.revealLeaf(existing); return; }
   const originLeaf = workspace.getMostRecentLeaf();
   const leaf = workspace.getLeaf("tab");
   await leaf.setViewState({ type: STASHPAD_KANBAN_VIEW_TYPE, active: true, state: { folder: want } });
-  workspace.revealLeaf(leaf);
+  void workspace.revealLeaf(leaf);
   settleNewTab(workspace, originLeaf);
   returnToOriginOnClose(workspace, leaf, originLeaf, (ref) => plugin.registerEvent(ref));
 }

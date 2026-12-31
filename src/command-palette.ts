@@ -30,7 +30,7 @@ export class StashpadCommandPalette extends SuggestModal<PaletteCommand> {
     this.setPlaceholder("Run a Stashpad command…");
 
     const registry: Record<string, { name?: string }> =
-      (this.app as any).commands?.commands ?? {};
+      this.app.commands?.commands ?? {};
     this.commands = Object.keys(registry)
       .filter((id) => id.startsWith("stashpad:"))
       // Don't list the palette-opener inside its own palette.
@@ -49,7 +49,7 @@ export class StashpadCommandPalette extends SuggestModal<PaletteCommand> {
 
   onChooseSuggestion(cmd: PaletteCommand): void {
     this.beforeRun?.();
-    (this.app as any).commands?.executeCommandById?.(cmd.id);
+    this.app.commands?.executeCommandById?.(cmd.id);
   }
 }
 

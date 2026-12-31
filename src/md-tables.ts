@@ -192,7 +192,7 @@ export function formatTable(ctx: TableCtx): {
     return cells.slice(0, colCount);
   });
   // Column widths from header + body (skip the delimiter row's dashes).
-  const widths = new Array(colCount).fill(3);
+  const widths = new Array<number>(colCount).fill(3);
   rows.forEach((cells, i) => {
     if (i === delimIdx) return;
     cells.forEach((c, j) => { widths[j] = Math.max(widths[j], displayWidth(c)); });

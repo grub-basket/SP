@@ -8,7 +8,7 @@ import { inLockBatch, type LockBatch } from "../lock-batch";
 import type { LockedFile } from "../locked-files";
 import { notify } from "../notify";
 import { splitFrontmatter } from "../stash-package";
-import { ROOT_ID, type StashpadId } from "../types";
+import { ROOT_ID } from "../types";
 import type { Look, Outcome, ReadableItem } from "./types";
 
 /** `at` / `id`: where NoteHistoryStore keeps them. `label`: names no note. */
@@ -63,7 +63,7 @@ async function sealEach(plugin: StashpadPlugin, folder: string, ids: readonly st
     for (const id of mine) if (folder !== l.dir) await plugin.history.moveTo(folder, l.dir, id);
     const r = await plugin.unlockBundleAtResult(l.blob, { silent: true });
     if (!r.ok || !r.rootId) { said.push("A locked note couldn't be unlocked, so its versions stay."); continue; }
-    const again = await plugin.lockNoteSubtree(l.dir, r.rootId, readId(meta?.prevSibling) as StashpadId | null, { silent: true, leaveElsewhere: true, batch, ...(meta?.title ? {} : { hideTitle: true }) });
+    const again = await plugin.lockNoteSubtree(l.dir, r.rootId, readId(meta?.prevSibling), { silent: true, leaveElsewhere: true, batch, ...(meta?.title ? {} : { hideTitle: true }) });
     plugin.refreshOpenViewsForFolder(l.dir);
     if (!again) { said.push(`A note in “${nameOf(l.dir)}” was unlocked for this and couldn't be locked again. Lock it from its menu.`); continue; }
     for (const id of mine) if (!(await plugin.history.stores(folder, id)) && !(await plugin.history.stores(l.dir, id))) left.delete(id);

@@ -8,6 +8,9 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
+  artifact-metadata: write
 
 jobs:
   release:
@@ -96,6 +99,16 @@ jobs:
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+
+      # Before the tag: if this fails, nothing is tagged and the run can be retried.
+      - name: Attest plugin assets
+        if: steps.check.outputs.exists == 'false'
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            main.js
+            manifest.json
+            styles.css
 
       - name: Create and push tag
         if: steps.check.outputs.exists == 'false'

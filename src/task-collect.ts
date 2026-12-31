@@ -62,7 +62,7 @@ export function collectTasks(app: App, plugin: StashpadPlugin): TaskItem[] {
     const dir = ofDir(f.parent?.path ?? "");
     if (dir === null) continue;
     const cache = app.metadataCache.getFileCache(f);
-    const fm = (cache?.frontmatter ?? {}) as any;
+    const fm = (cache?.frontmatter ?? {});
     const id = readId(fm.id);
     if (!id || id === ROOT_ID) continue;
     const completed = fm.completed === true;

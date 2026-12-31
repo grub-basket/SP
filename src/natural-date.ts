@@ -115,7 +115,7 @@ function extractTime(text: string): { rest: string; minutes: number | null } {
   for (const m of matchesUnless(t, re, (c) => !c[1] && /[\d.]/.test(charBefore(c)))) {
     const hasAt = !!m[1], hasMin = m[4] != null, ap = m[5]?.replace(/\./g, "").toLowerCase();
     if (!hasAt && !ap && m[3] !== ":") continue;
-    let h = parseInt(m[2], 10); const min = hasMin ? parseInt(m[4]!, 10) : 0;
+    let h = parseInt(m[2], 10); const min = hasMin ? parseInt(m[4], 10) : 0;
     if (h > 24 || min > 59) continue;
     if (ap === "pm" && h < 12) h += 12;
     if (ap === "am" && h === 12) h = 0;

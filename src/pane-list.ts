@@ -9,10 +9,19 @@ import { notify } from "./notify";
 
 export interface PaneListState { folder: string; focusId: StashpadId }
 
+/** The parts of the owning Stashpad view the list uses (some are private there). */
+type PaneOwner = {
+  noteFolder?: string;
+  sortStore?: { getMode?: (folder: string, parent: StashpadId) => string };
+  order?: { getOrder?: (folder: string, parent: StashpadId) => string[] | undefined };
+  navigateTo?: (id: StashpadId) => void;
+  createNoteUnder?: (body: string, parent: StashpadId, opts: { record: boolean; targetFolder: string; keepComposer: boolean; noSentNotice: boolean }) => Promise<StashpadId | null>;
+} | null | undefined;
+
 export interface PaneListHost {
   /** The Stashpad view the pane lives in. Note creation goes through its
    *  createNoteUnder (templates, undo, folder guards all apply). */
-  owner(): any;
+  owner(): unknown;
   state(): PaneListState;
   /** Save a new folder / level with the tab. */
   setState(s: PaneListState): void;
@@ -162,7 +171,7 @@ export class PaneList extends Component {
    *  that list's own state, so they aren't reproduced here. */
   private childrenOf(parentId: StashpadId): TreeNode[] {
     const kids = this.tree.getChildren(parentId).filter((n) => n.file);
-    const owner = this.opts.owner();
+    const owner = this.opts.owner() as PaneOwner;
     try {
       if (owner?.sortStore?.getMode?.(this.folder, parentId) === "manual") {
         const order: string[] = owner.order?.getOrder?.(this.folder, parentId) ?? [];
@@ -230,7 +239,7 @@ export class PaneList extends Component {
 
   private goUp(): void {
     const node = this.tree.get(this.currentFocus());
-    const parent = (node?.parent as StashpadId | null | undefined) ?? ROOT_ID;
+    const parent = (node?.parent) ?? ROOT_ID;
     this.opts.setState({ folder: this.folder, focusId: this.tree.get(parent) ? parent : ROOT_ID });
     this.renderList(true);
   }
@@ -243,7 +252,7 @@ export class PaneList extends Component {
 
   private openFolderMenu(e: MouseEvent): void {
     const current = this.folder;
-    const owner = this.opts.owner();
+    const owner = this.opts.owner() as PaneOwner;
     const menu = new Menu();
     const label = (f: string): string => f.split("/").pop() || f || "Stashpad";
     const add = (f: string, note?: string): void => {
@@ -266,7 +275,7 @@ export class PaneList extends Component {
   }
 
   private async openInMain(id: StashpadId): Promise<void> {
-    const owner = this.opts.owner();
+    const owner = this.opts.owner() as PaneOwner;
     try {
       if (owner?.noteFolder === this.folder && typeof owner.navigateTo === "function") {
         owner.navigateTo(id);
@@ -283,7 +292,7 @@ export class PaneList extends Component {
   private async submit(): Promise<void> {
     const text = this.inputEl.value.trim();
     if (!text || this.submitting) return;
-    const owner = this.opts.owner();
+    const owner = this.opts.owner() as PaneOwner;
     if (typeof owner?.createNoteUnder !== "function") return;
     this.ensureTree();
     if (!this.folderExists(this.folder)) {

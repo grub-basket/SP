@@ -146,7 +146,13 @@ import { isConflictCopy } from "./conflict-copy";
 // Obsidian types `moment` as the namespace (not callable); a callable view.
 const momentFn = moment as unknown as (...args: unknown[]) => moment.Moment;
 
-interface LogEv { ts: string; type: string; id: string; payload?: any; author?: string; }
+/** The keys each log event's payload is read for. */
+type LogPayload = {
+  path?: string; parent?: string; attachmentsRemoved?: unknown; mergedInto?: string; to?: string; lastPath?: string;
+  reason?: string; from?: string; count?: number; dir?: string; undo?: boolean; redo?: boolean; noteCount?: number;
+  attachmentsWritten?: number; collisionsRenamed?: number; into?: string; color?: string; encrypted?: boolean; replyTo?: string;
+};
+interface LogEv { ts: string; type: string; id: string; payload?: LogPayload; author?: string; }
 
 /** 0.315.0: the Stashpad-log UI, host-agnostic. Extracted from LogModal so it
  *  renders identically into a Modal's contentEl (LogModal, below) or a dedicated
@@ -173,7 +179,7 @@ export class LogPanel {
     this.events = [];
     for (const line of this.text.trim().split(/\r?\n/)) {
       if (!line) continue;
-      try { this.events.push(JSON.parse(line)); } catch { /* ignore */ }
+      try { this.events.push(JSON.parse(line) as LogEv); } catch { /* ignore */ }
     }
     this.events.reverse();
 
@@ -309,10 +315,10 @@ export class LogPanel {
 
   private shellAct(kind: "reveal" | "open"): void {
     try {
-      const full = (this.app.vault.adapter as any).getFullPath?.(this.jsonlPath);
+      const full = (this.app.vault.adapter as { getFullPath?: (p: string) => string }).getFullPath?.(this.jsonlPath);
       if (!full) throw new Error("no full path");
        
-      const { shell } = (window as any).require("electron");
+      const { shell } = (window as Window & typeof globalThis & { require: (m: string) => { shell: { showItemInFolder: (p: string | undefined) => void; openPath: (p: string | undefined) => unknown } } }).require("electron");
       if (kind === "reveal") shell.showItemInFolder(full);
       else shell.openPath(full);
     } catch (e) {
@@ -325,7 +331,7 @@ export class LogPanel {
    *  source. Derived from this.jsonlPath rather than hardcoded. */
   private async exportCopy(): Promise<string | null> {
     try {
-      const stamp = (moment as any)().format("YYYY-MM-DD_HHmmss");
+      const stamp = momentFn().format("YYYY-MM-DD_HHmmss");
       const dir = this.jsonlPath.replace(/\/[^/]+$/, "") || "";
       const exportPath = dir ? `${dir}/${stamp}-log.jsonl` : `${stamp}-log.jsonl`;
       await this.app.vault.adapter.write(exportPath, this.text);
@@ -374,8 +380,8 @@ export class LogPanel {
     const row = activeDocument.createElement("div");
     row.className = `stashpad-log-row stashpad-log-${ev.type}`;
 
-    const when = (moment as any)(ev.ts).isValid()
-      ? (moment as any)(ev.ts).format("YYYY-MM-DD HH:mm:ss")
+    const when = momentFn(ev.ts).isValid()
+      ? momentFn(ev.ts).format("YYYY-MM-DD HH:mm:ss")
       : ev.ts;
 
     const ts = activeDocument.createElement("span");
@@ -409,7 +415,7 @@ export class LogPanel {
   }
 
   private describe(ev: LogEv): string {
-    const p = ev.payload ?? {};
+    const p: LogPayload = ev.payload ?? {};
     switch (ev.type) {
       case "create": return `Created "${p.path ?? ev.id}" under ${p.parent ?? "?"}`;
       case "delete": {
@@ -547,7 +553,7 @@ function splitWordDiff(a: string, b: string): SplitDiffPart[] {
   while (p < ax0.length && p < bx0.length && ax0[p] === bx0[p]) p++;
   const ax = ax0.slice(p), bx = bx0.slice(p);
   const n = ax.length, m = bx.length;
-  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
   for (let i = n - 1; i >= 0; i--) {
     for (let j = m - 1; j >= 0; j--) {
       dp[i][j] = ax[i] === bx[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
@@ -1702,7 +1708,7 @@ export class NoteWorkbench {
           card.createDiv({ cls: "stashpad-split-part-body", text: c });
         });
       }
-      const btn = this.host.querySelector(".stashpad-split-confirm-btn span:last-child") as HTMLElement | null;
+      const btn = this.host.querySelector(".stashpad-split-confirm-btn span:last-child");
       if (btn) btn.setText(chunks.length >= 2 ? `Split into ${chunks.length}` : "Split");
     };
     input.oninput = paint;
@@ -2240,9 +2246,9 @@ export class NoteWorkbenchView extends ItemView {
     const prev = this.prevLeaf;
     this.closingIntentionally = true;
     const canReturn = !!prev && this.leafStillOpen(prev);
-    if (canReturn) this.app.workspace.setActiveLeaf(prev!, { focus: true });
+    if (canReturn) this.app.workspace.setActiveLeaf(prev, { focus: true });
     this.leaf.detach();
-    if (canReturn && this.leafStillOpen(prev!)) this.app.workspace.setActiveLeaf(prev!, { focus: true });
+    if (canReturn && this.leafStillOpen(prev)) this.app.workspace.setActiveLeaf(prev, { focus: true });
   }
 
   async onClose(): Promise<void> {
@@ -2360,7 +2366,7 @@ export class ExportStashModal extends Modal {
 
     // Live preview of the final on-disk filename (timestamp appended at
     // export; "-encrypted" tag added when encryption is on — see below).
-    const preview = this.contentEl.createEl("div", { cls: "stashpad-export-preview" });
+    const preview = this.contentEl.createDiv({ cls: "stashpad-export-preview" });
 
     // 0.166.0 / 0.167.0: what to export — the whole note, only its frontmatter, or
     // only its body. Non-"full" drops the structure Stashpad needs to re-import, so
@@ -2469,17 +2475,17 @@ export class ExportStashModal extends Modal {
     const meter = pwArea.createDiv({ cls: "stashpad-export-strength" });
     const meterBar = meter.createDiv({ cls: "stashpad-strength-bar" });
     const meterSegs = [0, 1, 2, 3].map(() => meterBar.createDiv({ cls: "stashpad-strength-seg" }));
-    const meterLabel = meter.createEl("span", { cls: "stashpad-strength-label" });
+    const meterLabel = meter.createSpan({ cls: "stashpad-strength-label" });
 
     const genRow = pwArea.createDiv({ cls: "stashpad-export-genrow" });
     const genBtn = genRow.createEl("button", { cls: "stashpad-export-gen", text: "Generate strong passphrase" });
     const showBtn = genRow.createEl("button", { cls: "stashpad-export-show", text: "Show" });
 
-    const hint = pwArea.createEl("div", { cls: "stashpad-export-pw-hint" });
+    const hint = pwArea.createDiv({ cls: "stashpad-export-pw-hint" });
     // 0.84.15: name the scheme so it's clear up front. 0.85.3: probe this device
     // and state explicitly which suite WILL be used — the strong default or the
     // fallback — rather than describing both abstractly.
-    const suite = pwArea.createEl("div", { cls: "stashpad-export-pw-suite" });
+    const suite = pwArea.createDiv({ cls: "stashpad-export-pw-suite" });
     suite.setText("Encryption: AES-256-GCM. Checking key-derivation suite for this device…");
     if (this.opts.kdfProbe) {
       void this.opts.kdfProbe().then((argonOk) => {
@@ -2687,7 +2693,7 @@ export class StashPasswordModal extends Modal {
       text: "This export is password-protected. Enter its password to import it.",
     });
     if (this.errorMsg) {
-      this.contentEl.createEl("div", { cls: "stashpad-export-error", text: this.errorMsg });
+      this.contentEl.createDiv({ cls: "stashpad-export-error", text: this.errorMsg });
     }
     const input = this.contentEl.createEl("input", { type: "password" });
     input.addClass("stashpad-export-name");
@@ -2806,8 +2812,8 @@ export class EncryptionPasswordModal extends Modal {
     // 0.195.0: the badge alone said nothing. Beta encryption can lose data even when
     // the key is safe, so the risk + liability travel with every password dialog.
     const betaRow = this.contentEl.createDiv({ cls: "stashpad-beta-row" });
-    betaRow.createEl("span", { cls: "stashpad-beta-badge", text: "BETA" });
-    betaRow.createEl("span", { cls: "stashpad-beta-note", text: "Beta, unaudited encryption — not proven to protect anything, and data can be lost with or without your key. Keep unencrypted backups. Stashpad isn't liable for data loss or for a failure to keep your data private." });
+    betaRow.createSpan({ cls: "stashpad-beta-badge", text: "BETA" });
+    betaRow.createSpan({ cls: "stashpad-beta-note", text: "Beta, unaudited encryption — not proven to protect anything, and data can be lost with or without your key. Keep unencrypted backups. Stashpad isn't liable for data loss or for a failure to keep your data private." });
 
     let introEl: HTMLElement | null = null;
     if (this.opts.intro) {
@@ -2929,7 +2935,7 @@ export class EncryptionPasswordModal extends Modal {
       const meter = this.contentEl.createDiv({ cls: "stashpad-export-strength" });
       const bar = meter.createDiv({ cls: "stashpad-strength-bar" });
       const segs = [0, 1, 2, 3].map(() => bar.createDiv({ cls: "stashpad-strength-seg" }));
-      const label = meter.createEl("span", { cls: "stashpad-strength-label" });
+      const label = meter.createSpan({ cls: "stashpad-strength-label" });
       const counter = this.contentEl.createDiv({ cls: "stashpad-encryption-counter" });
 
       const refresh = () => {
@@ -2969,7 +2975,7 @@ export class EncryptionPasswordModal extends Modal {
         showBtn.setText(show ? "Hide" : "Show");
       };
 
-      const suite = this.contentEl.createEl("div", { cls: "stashpad-export-pw-suite" });
+      const suite = this.contentEl.createDiv({ cls: "stashpad-export-pw-suite" });
       suite.setText("Encryption: AES-256-GCM. Checking key-derivation suite…");
       if (this.opts.suiteText) {
         suite.setText(this.opts.suiteText);
@@ -3046,7 +3052,7 @@ export class EncryptionPasswordModal extends Modal {
       rememberCb.onchange = () => { note.toggle(rememberCb!.checked); };
     }
 
-    const errEl = this.contentEl.createEl("div", { cls: "stashpad-export-error" });
+    const errEl = this.contentEl.createDiv({ cls: "stashpad-export-error" });
     errEl.hide();
     errRef.el = errEl;
     // Confirming review 8: a key write's raw system error ("…: EACCES: …,
@@ -3142,7 +3148,7 @@ export class TypeToConfirmModal extends Modal {
     input.addClass("stashpad-export-name", "stashpad-encryption-field");
     input.placeholder = this.opts.phrase;
 
-    const errEl = this.contentEl.createEl("div", { cls: "stashpad-export-error" });
+    const errEl = this.contentEl.createDiv({ cls: "stashpad-export-error" });
     errEl.hide();
 
     const footer = this.contentEl.createDiv({ cls: "stashpad-export-footer" });
@@ -3229,7 +3235,7 @@ export class OpenDeepLinkModal extends Modal {
     // 0.172.x: green confirmation shown ONLY when the link was auto-pasted from
     // the clipboard (the auto-prefill below), so it's clear the field wasn't
     // pre-populated by magic — Stashpad read a link off your clipboard.
-    const autoHint = this.contentEl.createEl("div", { cls: "stashpad-open-link-autohint" });
+    const autoHint = this.contentEl.createDiv({ cls: "stashpad-open-link-autohint" });
     setIcon(autoHint.createSpan({ cls: "stashpad-open-link-autohint-icon" }), "clipboard-check");
     autoHint.createSpan({ text: "Link automatically pasted from your clipboard." });
     autoHint.hide();
@@ -3809,7 +3815,7 @@ export class ComposerDraftsModal extends Modal {
       const titles: ScannedNote[] = [];
       let complete = true;
       const scan = async (f: TFile): Promise<void> => {
-        const cachedFm = this.app.metadataCache.getFileCache(f)?.frontmatter as Record<string, unknown> | undefined;
+        const cachedFm = this.app.metadataCache.getFileCache(f)?.frontmatter;
         let content: string;
         try { content = await this.app.vault.cachedRead(f); } catch { complete = false; return; }
         const { fm, body } = splitFrontmatter(content);
@@ -4263,13 +4269,13 @@ export class SnippetImportModal extends Modal {
     // Conflict handling.
     new Setting(contentEl).setName("When a trigger already exists with a different value")
       .setDesc("Replace overwrites the existing value; Keep both adds the imported one as a variation.")
-      .addDropdown((d) => { d.addOption("keep-both", "Keep both (merge variations)"); d.addOption("replace", "Replace existing"); d.setValue(this.mode).onChange((v) => { this.mode = v as any; this.updateSummary(); }); });
+      .addDropdown((d) => { d.addOption("keep-both", "Keep both (merge variations)"); d.addOption("replace", "Replace existing"); d.setValue(this.mode).onChange((v) => { this.mode = v as "replace" | "keep-both"; this.updateSummary(); }); });
 
     this.summaryEl = contentEl.createDiv({ cls: "stashpad-import-summary setting-item-description" });
 
     const actions = new Setting(contentEl);
     actions.addButton((b) => b.setButtonText("Cancel").onClick(() => this.close()));
-    actions.addButton((b) => { this.importBtn = b.buttonEl as HTMLButtonElement; b.setButtonText("Import").setCta().onClick(() => this.doImport()); });
+    actions.addButton((b) => { this.importBtn = b.buttonEl; b.setButtonText("Import").setCta().onClick(() => this.doImport()); });
     this.updateSummary();
   }
 
@@ -4404,8 +4410,8 @@ export class HistoryModal extends Modal {
       const editWord = g.count === 1 ? "edit" : "edits";
       row.createDiv({ cls: "stashpad-hist-when", text: `${g.label} · ${g.count} ${editWord}` });
       const span = g.firstT === g.lastT
-        ? (moment as any)(g.lastT).format("MMM D, HH:mm")
-        : `${(moment as any)(g.firstT).format("MMM D, HH:mm")} – ${(moment as any)(g.lastT).format("MMM D, HH:mm")}`;
+        ? momentFn(g.lastT).format("MMM D, HH:mm")
+        : `${momentFn(g.firstT).format("MMM D, HH:mm")} – ${momentFn(g.lastT).format("MMM D, HH:mm")}`;
       row.createDiv({ cls: "stashpad-hist-who", text: span });
       row.onclick = () => { this.selectedGroup = gi; this.render(); };
     }
@@ -4478,9 +4484,9 @@ export class HistoryModal extends Modal {
       .sort((a, b) => b.e.t - a.e.t);
     for (const { e, i } of visible) {
       const row = list.createDiv({ cls: "stashpad-hist-item" + (this.selected === i ? " is-active" : "") });
-      row.createDiv({ cls: "stashpad-hist-when", text: (moment as any)(e.t).fromNow() });
+      row.createDiv({ cls: "stashpad-hist-when", text: momentFn(e.t).fromNow() });
       // 0.355.0: show the AUTHOR NAME on each row next to its timestamp.
-      row.createDiv({ cls: "stashpad-hist-who", text: `${this.authorLabel(e)} · ${(moment as any)(e.t).format("MMM D, HH:mm")}` });
+      row.createDiv({ cls: "stashpad-hist-who", text: `${this.authorLabel(e)} · ${momentFn(e.t).format("MMM D, HH:mm")}` });
       row.onclick = () => { this.selected = i; this.render(); };
     }
 
@@ -4594,7 +4600,7 @@ export class FolderSavedByPersonModal extends Modal {
         const el = list.createDiv({ cls: "stashpad-saved-row" });
         const main = el.createDiv({ cls: "stashpad-saved-main" });
         main.createDiv({ cls: "stashpad-saved-title", text: row.title || "(untitled)" });
-        const when = `${(moment as any)(row.t).fromNow()} · ${(moment as any)(row.t).format("MMM D, HH:mm")}`;
+        const when = `${momentFn(row.t).fromNow()} · ${momentFn(row.t).format("MMM D, HH:mm")}`;
         const meta = main.createDiv({ cls: "stashpad-saved-when", text: when });
         if (row.source === "frontmatter") meta.createSpan({ cls: "stashpad-saved-src", text: " · no recorded history" });
         const actions = el.createDiv({ cls: "stashpad-saved-actions" });
@@ -4658,25 +4664,25 @@ export class FormatInspectorModal extends Modal {
     menu.addItem((it) => it.setTitle("Remove formatting").setIcon("eraser").onClick(() => this.apply(span, { remove: true })));
     // Replace with a different emphasis (not links — that would drop the target).
     const emphasis = FORMAT_KINDS.filter((k) => k.type !== "link");
-    menu.addItem((it: any) => {
+    menu.addItem((it) => {
       it.setTitle("Replace with").setIcon("replace");
       const sub = typeof it.setSubmenu === "function" ? it.setSubmenu() : null;
       if (sub) {
         for (const k of emphasis) {
           if (k.type === span.type) continue;
-          sub.addItem((si: any) => si.setTitle(k.label).setIcon(k.icon).onClick(() => this.apply(span, { replaceWith: k.type })));
+          sub.addItem((si) => si.setTitle(k.label).setIcon(k.icon).onClick(() => this.apply(span, { replaceWith: k.type })));
         }
       } else {
         // No submenu on this Obsidian: fall back to flat "Replace: X" items.
         it.onClick(() => {});
       }
     });
-    menu.addItem((it: any) => {
+    menu.addItem((it) => {
       it.setTitle("Add a layer").setIcon("layers");
       const sub = typeof it.setSubmenu === "function" ? it.setSubmenu() : null;
       if (sub) {
         for (const k of emphasis) {
-          sub.addItem((si: any) => si.setTitle(k.label).setIcon(k.icon).onClick(() => this.apply(span, { layer: k.type })));
+          sub.addItem((si) => si.setTitle(k.label).setIcon(k.icon).onClick(() => this.apply(span, { layer: k.type })));
         }
       }
     });
@@ -4785,7 +4791,7 @@ export class ConfirmModal extends Modal {
           e.preventDefault();
           // Open in a new tab and leave the confirm up — the user is inspecting
           // in order to answer it, so dismissing here would lose their place.
-          this.app.workspace.openLinkText(path, "", true);
+          void this.app.workspace.openLinkText(path, "", true);
         };
       }
     }
@@ -5147,7 +5153,7 @@ export class DueDatePickerModal extends Modal {
     // showPicker(). Wrapped in try — showPicker throws outside a user
     // gesture or on platforms that lack it (the input is still
     // directly editable / clickable as a fallback).
-    dateIcon.onclick = () => { try { (dateInput as any).showPicker?.(); } catch { /* noop */ } };
+    dateIcon.onclick = () => { try { (dateInput as HTMLInputElement & { showPicker?: () => void }).showPicker?.(); } catch { /* noop */ } };
     // 0.76.23: the clock opens Stashpad's numpad time picker (the same
     // control as the search When-builder) instead of the OS time
     // picker — consistent UX + works the same everywhere. The time
@@ -5361,7 +5367,7 @@ export class DueDatePickerModal extends Modal {
       // tested across time zones, missed occurrences and multi-device sync, and a
       // missed reminder for something that mattered is exactly the failure a user
       // would (reasonably) blame the plugin for. Say so before they rely on it.
-      det.createEl("div", { cls: "stashpad-due-recur-warning" }).setText(
+      det.createDiv({ cls: "stashpad-due-recur-warning" }).setText(
         "Recurring tasks are experimental — not thoroughly tested across time zones, "
         + "missed occurrences, or syncing between devices. Please don't rely on a "
         + "repeat for anything with real consequences; keep a reminder you trust for "
@@ -5907,7 +5913,7 @@ export class NotificationHistoryPanel {
    *      least one affected note's author (covers "someone else
    *      touched my notes" AND "I touched someone else's notes").
    *    - "<id>": records authored by the given authorId. */
-  private authorFilter: "all" | "me" | "cross" | string = "all";
+  private authorFilter: "all" | "me" | "cross" | (string & {}) = "all";
   private authorSelEl: HTMLSelectElement | null = null;
 
   constructor(
@@ -6223,7 +6229,7 @@ export class ImportLogModal extends Modal {
     const list = this.contentEl.createDiv({ cls: "stashpad-import-log-list" });
     for (const e of this.entries) {
       const row = list.createDiv({ cls: "stashpad-import-log-row" });
-      const when = (moment as any)(e.ts).format("YYYY-MM-DD HH:mm");
+      const when = momentFn(e.ts).format("YYYY-MM-DD HH:mm");
       row.createSpan({ cls: "stashpad-import-log-when", text: when });
       const kindLabel = e.kind === "folder" ? "folder" : e.kind === "md" ? "note" : "file";
       row.createSpan({ cls: `stashpad-import-log-kind is-${e.kind}`, text: kindLabel });
@@ -6294,7 +6300,7 @@ export class RecentLinksModal extends Modal {
       this.renderList();
     };
     limitInput.addEventListener("blur", commit);
-    limitInput.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") commit(); });
+    limitInput.addEventListener("keydown", (e) => { if ((e).key === "Enter") commit(); });
 
     const clear = footer.createEl("button", { cls: "mod-warning", text: "Clear log" });
     clear.onclick = () => {
@@ -6988,7 +6994,7 @@ export class DuplicateIdsModal extends Modal {
         b.createSpan({ text: label });
         return b;
       };
-      act("Open", "file-text", "↗").onclick = () => { this.app.workspace.openLinkText(f.path, "", true); };
+      act("Open", "file-text", "↗").onclick = () => { void this.app.workspace.openLinkText(f.path, "", true); };
       if (!f.isShown && shown) {
         const cmp = act("Compare", "git-compare", "⇄");
         cmp.title = `Diff this copy against ${shown.path}`;
@@ -7054,7 +7060,7 @@ export class DuplicateIdsModal extends Modal {
     const menu = new Menu();
     for (const o of others) {
       const name = o.path.slice(o.path.lastIndexOf("/") + 1).replace(/\.md$/, "");
-      menu.addItem((it: any) => it
+      menu.addItem((it) => it
         .setTitle(o.isShown ? `${name}  (the one in the list)` : name)
         .setIcon(o.isShown ? "eye" : "file")
         .onClick(() => { void this.confirmMerge(sourcePath, o.path, folder); }));
@@ -7077,7 +7083,7 @@ export class DuplicateIdsModal extends Modal {
     // plainly that those fields differ and are NOT merged (the kept copy's win).
     const fmOf = (p: string): Record<string, unknown> => {
       const f = this.app.vault.getAbstractFileByPath(p);
-      return f instanceof TFile ? ((this.app.metadataCache.getFileCache(f)?.frontmatter ?? {}) as Record<string, unknown>) : {};
+      return f instanceof TFile ? ((this.app.metadataCache.getFileCache(f)?.frontmatter ?? {})) : {};
     };
     const A = fmOf(targetPath), B = fmOf(sourcePath);
     let structuralDelta = 0;
@@ -7157,7 +7163,7 @@ export class DuplicateIdsModal extends Modal {
     const fmOf = (p: string): Record<string, unknown> => {
       const f = this.app.vault.getAbstractFileByPath(p);
       if (!(f instanceof TFile)) return {};
-      return (this.app.metadataCache.getFileCache(f)?.frontmatter ?? {}) as Record<string, unknown>;
+      return (this.app.metadataCache.getFileCache(f)?.frontmatter ?? {});
     };
     const A = fmOf(shownPath), B = fmOf(hiddenPath);
     const keys = [...new Set([...Object.keys(A), ...Object.keys(B)])].sort();
@@ -7275,7 +7281,7 @@ export class DuplicateIdsModal extends Modal {
     }
     const row = c.createDiv({ cls: "stashpad-modal-btns stashpad-dupes-footer" });
     row.createEl("button", { text: "← Back to list" }).onclick = () => this.render();
-    row.createEl("button", { text: "Open hidden copy" }).onclick = () => { this.app.workspace.openLinkText(hiddenPath, "", true); };
+    row.createEl("button", { text: "Open hidden copy" }).onclick = () => { void this.app.workspace.openLinkText(hiddenPath, "", true); };
   }
 
   onClose(): void { this.contentEl.empty(); }
@@ -7575,7 +7581,7 @@ export class RecoveryKeyModal extends Modal {
     // times). The button's visible text ("Reveal key" / "Hide key") is its
     // label and says the state; no aria-pressed on top, because a toggle whose
     // label also changes reads as a contradiction ("Hide key, pressed").
-    const keyEl = this.contentEl.createEl("div", { cls: "stashpad-recovery-key", text: masked });
+    const keyEl = this.contentEl.createDiv({ cls: "stashpad-recovery-key", text: masked });
     keyEl.setAttr("aria-hidden", "true");
     const row = this.contentEl.createDiv({ cls: "stashpad-export-footer" });
     let shown = false;

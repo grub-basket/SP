@@ -1,4 +1,5 @@
 import { trashVaultFile } from "../trash";
+import { momentFn } from "../obsidian-internals";
 import { notify } from "../notify";
 import { FuzzySuggestModal, Notice, TFile, moment } from "obsidian";
 import { ROOT_ID, type StashpadId, type TreeNode } from "../types";
@@ -160,7 +161,7 @@ async function runExport(view: StashpadView, roots: TreeNode[], all: TreeNode[],
         ? ` (encrypted · ${info.label})`
         : ` (encrypted · ${info.label} — Argon2id unavailable on this device, this export is weaker)`;
     }
-    const stamp = (moment as any)().format("YYYYMMDD-HHmmss");
+    const stamp = momentFn().format("YYYYMMDD-HHmmss");
     const { folder: exportFolder, base: outBase } = await exportTarget(view.app, view.noteFolder, view.plugin.settings.exportFolder, `${safeBaseName(baseName)}-${stamp}`, [`.${STASH_EXT}`]);
     const outPath = `${exportFolder}/${outBase}.${STASH_EXT}`;
     await view.app.vault.createBinary(outPath, buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer);
@@ -218,7 +219,7 @@ async function runPlainZipExport(
     const buf = await buildFilteredZip(view.app, notes, content, leftOut);
     const locked = lockedLeftOutWords(view.plugin, view.noteFolder, all);
 
-    const stamp = (moment as any)().format("YYYYMMDD-HHmmss");
+    const stamp = momentFn().format("YYYYMMDD-HHmmss");
     const { folder: exportFolder, base } = await exportTarget(view.app, view.noteFolder, view.plugin.settings.exportFolder, `${safeBaseName(baseName)}-${stamp}`, [".zip"]);
     const outPath = `${exportFolder}/${base}.zip`;
     await view.app.vault.createBinary(outPath, buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer);

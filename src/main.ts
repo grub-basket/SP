@@ -1,4 +1,5 @@
 import { deletedFilesGoTo, trashHiddenFile, trashVaultFile } from "./trash";
+import { type Fm } from "./obsidian-internals";
 import { anyLocked, joinUnder, lockedFollow, lockedUnder, marksUnder } from "./locked-along";
 import { parentIsIn } from "./parent-here";
 import { inLockBatch, type LockBatch } from "./lock-batch";
@@ -9,7 +10,7 @@ import { remapDrafts, followMoves } from "./draft-remap";
 import { creditOf, mergeAuthorIn, namesAuthor, undoCredit } from "./author-merge";
 import { stopStamps } from "./authorship-tracker";
 import { TeamSeen } from "./team-seen";
-import { FileSystemAdapter, MarkdownView, Notice, Platform, Plugin, SuggestModal, TextFileView, FuzzySuggestModal, Modal, Setting, TFile, TFolder, WorkspaceLeaf, apiVersion, setIcon, debounce, type App, type CachedMetadata, type Events, type TAbstractFile } from "obsidian";
+import { FileSystemAdapter, MarkdownView, Notice, Platform, Plugin, SuggestModal, TextFileView, FuzzySuggestModal, Modal, Setting, TFile, TFolder, WorkspaceLeaf, apiVersion, setIcon, debounce, type App, type CachedMetadata, type Events, type TAbstractFile, type Vault, type EventRef } from "obsidian";
 import { SIBLINGS_KEY, wikilinkName } from "./sheets-versions";
 import { freshId, hasFmValue, newId, readId, sameId, idsOfNote } from "./id-service";
 import { type ComposerDraft, STASHPAD_DETAIL_VIEW_TYPE, STASHPAD_FOLDER_PANEL_VIEW_TYPE, STASHPAD_PANELS_VIEW_TYPE, STASHPAD_VIEW_TYPE, STASHPAD_HOVER_SOURCE, parseAuthorRef, toAttachmentLink, owningFolder, isInReservedSubfolder, isArchiveSubfolderPath, archiveSubfolderOf, type PinnedNoteRef, type StashpadId , isReservedSubfolderName} from "./types";
@@ -68,7 +69,7 @@ import { FOLDER_ID_KEY, findMovedFolder, forgetFolderMove, mintFolderId, readFol
 import {
   onSettingsChange,
   DEFAULT_SETTINGS, StashpadSettings, StashpadSettingTab, setSettings, SETTINGS_TABS,
-  buildDefaultBindings, COMMAND_META, type CommandBindingMap, isWithinObscureSchedule,
+  buildDefaultBindings, COMMAND_META, isWithinObscureSchedule,
   isWithinMaintenanceWindow, maintenanceSweepObeysWindow, MAINTENANCE_SWEEPS, type MaintenanceSweepId,
 } from "./settings";
 import { DEFAULT_STOPWORDS, bodyToSlug, buildAttachmentName, parseLegacyAttachmentPrefix, parseIdFromFilename, isNoteId, stripInlineMarkdown, createdMsOf, reslugName, titleFromBasename, splitDatePrefix } from "./slug-service";
@@ -286,6 +287,17 @@ interface DeepLinkLanding {
 /** 0.635.0: this device's record of a Replace key (see rekeyRecs). */
 interface SecureRekeyRec { unfinished?: boolean; remindOldCopy?: boolean; forgetWhenSaved?: boolean; copyStuck?: boolean; waits?: Record<string, RekeyWait> }
 
+/** What this file uses of a Stashpad tab's view, private parts included.
+ *  Members are optional: a tab that isn't loaded has none of them. */
+type TabView = Partial<Pick<StashpadView,
+  | "getViewType" | "getState" | "containerEl" | "leaf" | "noteFolder" | "focusId" | "currentChildren" | "cursorIdx" | "selection"
+  | "tree" | "render" | "debouncedRender" | "getActionTargets" | "nestBlockHere" | "secureHoldHere"
+  | "secureListCommand" | "cmdRevealInFileManager" | "selectionDiagnostics" | "copyEmptyFolderReport" | "clearObscureReveals"
+  | "refreshFolderSwitcherIcon">> & {
+    folderOverride?: string | null; compactMode?: boolean; firstSelectedId?: StashpadId | null;
+    setFolderOverride?: (folder: string) => Promise<void>;
+  };
+
 export default class StashpadPlugin extends Plugin {
   settings: StashpadSettings = { ...DEFAULT_SETTINGS };
   /** 0.577.0: Focus view timer + Today-list writes (focus-service.ts). */
@@ -455,7 +467,7 @@ export default class StashpadPlugin extends Plugin {
     if (this.settings && this.settings.captureErrors === false) return;
     const onError = (e: ErrorEvent) => {
       try {
-        const stack = e.error?.stack ? String(e.error.stack) : "";
+        const stack = (e.error as Error | undefined)?.stack ? String((e.error as Error).stack) : "";
         // Only ours, or an error with no stack to attribute (kept, tagged).
         if (stack && !this.stackIsOurs(stack)) return;
         this.recordError(stack ? "error" : "error?", e.message || String(e.error ?? "?"), stack);
@@ -470,7 +482,7 @@ export default class StashpadPlugin extends Plugin {
         // names this plugin, and the filter below dropped every un-caught
         // write failure (complete, due date, task toggles…) on a network
         // share. Keep those, tagged "?" because they could be another plugin's.
-        if (e.reason && typeof e.reason === "object" && this.recordedWriteErrors.has(e.reason)) return;
+        if (e.reason && typeof e.reason === "object" && this.recordedWriteErrors.has(e.reason as object)) return;
         const code = (e.reason as { code?: unknown } | undefined)?.code;
         if (stack && !this.stackIsOurs(stack) && typeof code === "string" && /^E[A-Z]+$/.test(code)) {
           const msg = typeof reason?.message === "string" ? reason.message : "";
@@ -1141,7 +1153,7 @@ export default class StashpadPlugin extends Plugin {
   markLinkersQuiet(file: TFile, extra: readonly TFile[] = [], ms = 5000): void {
     const until = Date.now() + ms;
     for (const f of extra) this.linkRewriteQuiet.set(f, until);
-    const resolved = this.app.metadataCache.resolvedLinks as Record<string, Record<string, number>>;
+    const resolved = this.app.metadataCache.resolvedLinks;
     for (const [src, targets] of Object.entries(resolved)) {
       if (!targets || !(file.path in targets)) continue;
       const sf = this.app.vault.getAbstractFileByPath(src);
@@ -1314,7 +1326,7 @@ export default class StashpadPlugin extends Plugin {
       // the backup's, or one still on its way from another device) would delete
       // it again. Drafts are merged draft by draft now, so drafts made since the
       // backup are kept alongside the restored ones.
-      const bag = snap as Record<string, unknown>;
+      const bag = snap;
       const restored = bag.composerDrafts as Record<string, ComposerDraft> | undefined;
       if (restored && typeof restored === "object" && !Array.isArray(restored)) {
         // Record deletions made here but not saved yet FIRST, so the re-read
@@ -1654,7 +1666,7 @@ export default class StashpadPlugin extends Plugin {
    *  folder (`.obsidian/plugins/<id>/.stashpad/...`). Used for the log,
    *  integrity state, and the relocated data.json. */
   pluginPrivatePath(rel = ""): string {
-    const dir = (this.manifest as any).dir as string;
+    const dir = this.manifest.dir as string;
     const base = `${dir.replace(/\/+$/, "")}/.stashpad`;
     if (!rel) return base;
     return `${base}/${rel.replace(/^\/+/, "")}`;
@@ -1707,7 +1719,7 @@ export default class StashpadPlugin extends Plugin {
     //    legacy copy (kept as `.bak`) so we never re-migrate. After every device
     //    migrates, the standard data.json syncs normally; a one-time
     //    last-writer-wins on the first cross-device launch is acceptable.
-    const stdData = `${(this.manifest as any).dir.replace(/\/+$/, "")}/data.json`;
+    const stdData = `${(this.manifest as { dir: string }).dir.replace(/\/+$/, "")}/data.json`;
     const legacyData = this.pluginPrivatePath("data.json");
     if (await adapter.exists(legacyData)) {
       try {
@@ -1831,7 +1843,7 @@ export default class StashpadPlugin extends Plugin {
       // so the discovery passes. We don't overwrite an existing body.
       const homeFile = this.app.vault.getAbstractFileByPath(homePath) as TFile | null;
       if (homeFile) {
-        await this.app.fileManager.processFrontMatter(homeFile, (fm) => {
+        await this.app.fileManager.processFrontMatter(homeFile, (fm: Fm) => {
           if (!readId(fm.id)) fm.id = ROOT_ID;
           if (!("parent" in fm)) fm.parent = null;
           if (!hasFmValue(fm.created)) {   // 0.527.1: never overwrite a present created
@@ -2196,7 +2208,7 @@ export default class StashpadPlugin extends Plugin {
         const holder = await liveIdHolder(this.app, cleaned, hit.id, file);
         if (holder) { console.warn("[Stashpad] snapshot repair: the id is in use by another note", file.path, holder.path); skipped++; continue; }
         let changed = false;
-        await this.app.fileManager.processFrontMatter(file, (fm) => {
+        await this.app.fileManager.processFrontMatter(file, (fm: Fm) => {
           if (readId(fm.id)?.trim()) return;   // came back between the read and this write
           changed = true;
           fm.id = hit.id;
@@ -4196,21 +4208,22 @@ export default class StashpadPlugin extends Plugin {
    *  such entry point needs. 0.650.1: pulled out of `onload`'s `call()` so the
    *  search hotkeys from other tabs (src/other-view-search-keys.ts) go through
    *  the same guards on the list tab they target, not just the active one. */
-  callOnView(v: any, method: string, ...args: unknown[]): void {
+  callOnView(target: object | null | undefined, method: string, ...args: unknown[]): void {
+    const v = target as TabView | null | undefined;
     // 0.522.0: a tab on a folder that can't be a Stashpad runs no view
     // commands (paste, import, …) — they would write notes into it.
     const blocked = v?.nestBlockHere?.() as NestVerdict | null | undefined;
     if (blocked) { this.explainNestBlock(blocked); return; }
     // 0.618.0: nor on a secure folder (open, locked or on the hold), apart
     // from the few commands that touch no plain note or file (0.620.6).
-    const hold = v?.secureHoldHere?.() as string | null | undefined;
+    const hold = v?.secureHoldHere?.();
     const route = hold ? SECURE_METHOD_ROUTES.get(method) : undefined;
     if (hold && route && v && typeof v.secureListCommand === "function") { v.secureListCommand(route, ...args); return; }
     if (hold && !SECURE_ALLOWED_METHODS.has(method)) {
       notify(`“${hold.split("/").pop() || hold}” is a secure folder. That command isn't available in it yet.`);
       return;
     }
-    if (v && typeof v[method] === "function") v[method](...args);
+    if (v && typeof (v as Record<string, unknown>)[method] === "function") (v as Record<string, (...a: unknown[]) => void>)[method](...args);
   }
 
   /** 0.522.0: tell the user why a folder can't be a Stashpad, with a way to the
@@ -4244,9 +4257,9 @@ export default class StashpadPlugin extends Plugin {
   closeStashpadTabsFor(cleaned: string): number {
     let closed = 0;
     for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
-      let f = ((leaf.view as any)?.noteFolder ?? "") as string;
+      let f = ((leaf.view as TabView)?.noteFolder ?? "");
       if (!f) {
-        const st = ((leaf.getViewState?.() as any)?.state ?? {}) as { folderOverride?: string | null };
+        const st = (leaf.getViewState?.()?.state ?? {}) as { folderOverride?: string | null };
         f = (st.folderOverride ?? "") || this.settings.folder || "Stashpad";
       }
       f = (f || "").replace(/\/+$/, "");
@@ -4546,7 +4559,7 @@ export default class StashpadPlugin extends Plugin {
       const st = (vs.state ?? {}) as { folderOverride?: string | null };
       // Live views carry the resolved folder on `noteFolder` (may be the default,
       // with folderOverride null); deferred leaves only have the persisted override.
-      const liveFolder = !(leaf as any).isDeferred ? ((leaf.view as any)?.noteFolder as string | undefined) : undefined;
+      const liveFolder = !leaf.isDeferred ? ((leaf.view as TabView)?.noteFolder) : undefined;
       const target = remap(liveFolder ?? st.folderOverride);
       if (!target) continue;
       void leaf.setViewState({ ...vs, state: { ...(vs.state ?? {}), folderOverride: target } });
@@ -5189,7 +5202,7 @@ export default class StashpadPlugin extends Plugin {
   async repairDuplicateIds(folder: string, groups: DuplicateIdGroup[]): Promise<number> {
     const used = new Set<string>();
     for (const f of this.app.vault.getMarkdownFiles()) {
-      const id = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
+      const id: unknown = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
       { const r = readId(id); if (r) used.add(r); }
     }
     // Record the NEW id too, not just the path. Changing a note's id makes
@@ -5234,7 +5247,7 @@ export default class StashpadPlugin extends Plugin {
         const fresh = freshId((c) => used.has(c));
         used.add(fresh);
         try {
-          await this.app.fileManager.processFrontMatter(af, (fm) => { fm.id = fresh; });
+          await this.app.fileManager.processFrontMatter(af, (fm: Fm) => { fm.id = fresh; });
           changed.push({ path: file.path, from: g.id, to: fresh });
           holders.splice(holders.indexOf(af.path), 1);
         } catch (e) {
@@ -5274,9 +5287,9 @@ export default class StashpadPlugin extends Plugin {
             // re-slug that our own id change triggered, so the captured path is
             // stale. Find it by the id we just wrote; fall back to the path.
             const af = this.fileByFrontmatterId(folder, c.to)
-              ?? (this.app.vault.getAbstractFileByPath(c.path) as TFile | null);
+              ?? (this.app.vault.getAbstractFileByPath(c.path));
             if (af instanceof TFile) {
-              try { await this.app.fileManager.processFrontMatter(af, (fm) => { fm.id = c.from; }); }
+              try { await this.app.fileManager.processFrontMatter(af, (fm: Fm) => { fm.id = c.from; }); }
               catch (e) { console.warn("[Stashpad] couldn't restore id for", c.to, e); }
             }
           }
@@ -5448,7 +5461,7 @@ export default class StashpadPlugin extends Plugin {
       await writeOwnProps(this.app, tgt, (m) => {
         fmIn = asNote(m);
         for (const [k, v] of Object.entries(srcFm)) {
-          if (RESERVED_FRONTMATTER.includes(k as never)) continue;   // Stashpad owns these
+          if (RESERVED_FRONTMATTER.includes(k)) continue;   // Stashpad owns these
           const cur = m[k];
           const empty = cur === undefined || cur === null || cur === ""
             || (Array.isArray(cur) && cur.length === 0);
@@ -6831,7 +6844,7 @@ export default class StashpadPlugin extends Plugin {
       const now = Date.now();
       if (now - (this.lastOpenLogged.get(file.path) ?? 0) < 60000) return;
       this.lastOpenLogged.set(file.path, now);
-      const fmId = this.app.metadataCache.getFileCache(file)?.frontmatter?.id;
+      const fmId: unknown = this.app.metadataCache.getFileCache(file)?.frontmatter?.id;
       void this.newLog().append({ type: "open", id: readId(fmId) ?? ROOT_ID, payload: { path: file.path } });
     }));
     this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => {
@@ -7219,7 +7232,7 @@ export default class StashpadPlugin extends Plugin {
         // before the view's own onOpen/loadConfig has established noteFolder, so
         // reading it synchronously yields "" and the folder is never recorded.
         // (Caught in testing — lastUsedFolder stayed empty with a view open.)
-        window.setTimeout(() => this.recordFolderUsed(((leaf.view as any)?.noteFolder ?? "").trim()), 0);
+        window.setTimeout(() => this.recordFolderUsed(((leaf.view as TabView)?.noteFolder ?? "").trim()), 0);
         // 0.74.1: auto-open the right-sidebar detail panel when the
         // user enters a Stashpad view, if the setting is on AND the
         // panel isn't already open. Defer one tick so the leaf is
@@ -7253,7 +7266,7 @@ export default class StashpadPlugin extends Plugin {
     // is still useful on its own as a generic "Stashpad view is focused"
     // marker for other CSS rules.
     const refreshActiveClass = (): void => {
-      const v = getActiveView();
+      const v = getActiveView() as TabView | null;
       const stashpadActive = !!v
         && this.app.workspace.activeLeaf
         && this.app.workspace.activeLeaf.view === v;
@@ -7292,7 +7305,7 @@ export default class StashpadPlugin extends Plugin {
         console.warn("[Stashpad] inject popout styles failed", e);
       }
     };
-    this.registerEvent((this.app.workspace as any).on("window-open", (win: any) => {
+    this.registerEvent(this.app.workspace.on("window-open", (win) => {
       const doc = win?.doc ?? win?.win?.document ?? null;
       if (doc) injectStashpadStyles(doc);
     }));
@@ -7351,9 +7364,9 @@ export default class StashpadPlugin extends Plugin {
     // a tiny window was open) — walk all known windows and inject.
     window.setTimeout(() => {
       try {
-        const ws = this.app.workspace as any;
+        const ws = this.app.workspace;
         if (typeof ws.iterateAllLeaves === "function") {
-          ws.iterateAllLeaves((leaf: any) => {
+          ws.iterateAllLeaves((leaf) => {
             const d = leaf?.view?.containerEl?.ownerDocument;
             if (d && d !== document) injectStashpadStyles(d);
           });
@@ -7372,12 +7385,12 @@ export default class StashpadPlugin extends Plugin {
     //                              and visualViewport.height (the
     //                              keyboard's height when open, 0 when
     //                              closed).
-    const vv: VisualViewport | undefined = (window as any).visualViewport;
+    const vv: VisualViewport | undefined = (window as { visualViewport?: VisualViewport }).visualViewport;
     const refreshGeometry = (): void => {
       // Toolbar measurement: try a few selectors Obsidian has used.
-      const toolbar = document.querySelector(
+      const toolbar = document.querySelector<HTMLElement>(
         ".mobile-toolbar, .mobile-toolbar-container",
-      ) as HTMLElement | null;
+      );
       const tbH = toolbar && toolbar.isConnected ? toolbar.offsetHeight : 0;
       document.body.style.setProperty("--stashpad-toolbar-h", `${tbH}px`);
       // Keyboard height via visualViewport.
@@ -7414,7 +7427,7 @@ export default class StashpadPlugin extends Plugin {
       // --keyboard-height, which is what moves the floating bar.
       const obsKb = parseFloat(getComputedStyle(document.body).getPropertyValue("--keyboard-height"));
       if (obsKb > 0) return;
-      const bar = document.querySelector(".mobile-navbar") as HTMLElement | null;
+      const bar = document.querySelector<HTMLElement>(".mobile-navbar");
       let hasBar = false;
       let overlap = 0;
       if (bar && bar.isConnected) {
@@ -7430,7 +7443,7 @@ export default class StashpadPlugin extends Plugin {
           // Two lookups, not one selector list: a list returns the first match
           // in DOCUMENT order, which would be the outer .workspace.
           const ws = (document.querySelector(".workspace-split.mod-root")
-            ?? document.querySelector(".workspace")) as HTMLElement | null;
+            ?? document.querySelector(".workspace"));
           const wsBottom = ws ? ws.getBoundingClientRect().bottom : window.innerHeight;
           overlap = Math.max(0, Math.round(wsBottom - restingTop));
         }
@@ -7659,7 +7672,7 @@ export default class StashpadPlugin extends Plugin {
       name: "Reveal selected notes in Finder / file manager",
       checkCallback: (checking: boolean) => {
         if (Platform.isMobile) return false;
-        const view = getActiveView();
+        const view = getActiveView() as StashpadView | null;
         if (!view) return false;
         if (!checking) void view.cmdRevealInFileManager();
         return true;
@@ -7669,22 +7682,22 @@ export default class StashpadPlugin extends Plugin {
       id: "stashpad-selection-diagnostics",
       name: "Diagnose selection (select-all mismatch)",
       callback: () => {
-        const view = getActiveView();
+        const view = getActiveView() as StashpadView | null;
         if (!view) { notify("Open a Stashpad view first, then run this right after the bad selection."); return; }
-        const snap = view.selectionDiagnostics();
+        const snap = view.selectionDiagnostics() as Record<string, number>;
         const report = JSON.stringify(snap, null, 2);
         this.trace("selection-diagnostics", snap);
-        const shortfall = (snap.currentChildren as number) - (snap.actionTargets as number);
+        const shortfall = (snap.currentChildren) - (snap.actionTargets);
         const headline = shortfall > 0
           ? `⚠️ ${snap.actionTargets} of ${snap.currentChildren} listed notes would be acted on (${shortfall} short).`
           : `✅ All ${snap.currentChildren} listed notes are selected and actionable.`;
         const n = new Notice("", 0);
         n.noticeEl.createDiv({ text: headline });
         n.noticeEl.createDiv({ text: `tree ${snap.treeChildrenOfFocus} · list ${snap.currentChildren} · selected ${snap.selectionSize} · targets ${snap.actionTargets}` });
-        if ((snap.selectedWithoutFile as number) > 0) {
+        if ((snap.selectedWithoutFile) > 0) {
           n.noticeEl.createDiv({ text: `${snap.selectedWithoutFile} selected note(s) have no file yet — those are dropped by actions.` });
         }
-        if ((snap.selectedNotInTree as number) > 0) {
+        if ((snap.selectedNotInTree) > 0) {
           n.noticeEl.createDiv({ text: `${snap.selectedNotInTree} selected id(s) are no longer in the tree.` });
         }
         // Class, not an inline style: the community-store lint
@@ -7703,7 +7716,7 @@ export default class StashpadPlugin extends Plugin {
       id: "stashpad-copy-empty-folder-report",
       name: "Diagnostics: copy missing / empty folder report",
       callback: () => {
-        const view = getActiveView();
+        const view = getActiveView() as StashpadView | null;
         if (!view) { notify("Open the Stashpad folder that looks wrong first, then run this."); return; }
         void view.copyEmptyFolderReport();
       },
@@ -7740,7 +7753,7 @@ export default class StashpadPlugin extends Plugin {
     // with the settings "Lock now" buttons and the idle auto-lock — the session
     // key now simply lives until Obsidian closes.)
 
-    const call = (method: string, ...args: unknown[]): void => this.callOnView(getActiveView(), method, ...args);
+    const call = (method: string, ...args: unknown[]): void => this.callOnView(getActiveView() as TabView | null, method, ...args);
 
     this.addCommand({
       id: "stashpad-toggle-split",
@@ -8109,7 +8122,7 @@ export default class StashpadPlugin extends Plugin {
       id: "stashpad-link-previews-selection",
       name: "Add link previews to the selected note(s)",
       callback: () => {
-        const v = getActiveView();
+        const v = getActiveView() as TabView | null;
         const targets: TFile[] = (v?.getActionTargets?.() ?? [])
           .map((n: { file?: TFile | null }) => n.file)
           .filter((f: TFile | null | undefined): f is TFile => !!f);
@@ -8120,7 +8133,7 @@ export default class StashpadPlugin extends Plugin {
       id: "stashpad-link-previews-refresh",
       name: "Refresh link previews on the selected note(s) (overwrites)",
       callback: () => {
-        const v = getActiveView();
+        const v = getActiveView() as TabView | null;
         const targets: TFile[] = (v?.getActionTargets?.() ?? [])
           .map((n: { file?: TFile | null }) => n.file)
           .filter((f: TFile | null | undefined): f is TFile => !!f);
@@ -8711,7 +8724,7 @@ export default class StashpadPlugin extends Plugin {
       id: "stashpad-run-integrity-check",
       name: "Run integrity check on active Stashpad folder",
       checkCallback: (checking) => {
-        const v = getActiveView();
+        const v = getActiveView() as TabView | null;
         const folder = (v && (v).noteFolder) as string | undefined;
         if (!folder) return false;
         if (checking) return true;
@@ -8939,7 +8952,6 @@ export default class StashpadPlugin extends Plugin {
       { key: "popoutDuplicates",          label: "Open in new window — duplicate tab" },
       { key: "autoExpandCursorRow",       label: "Expand the cursor row's body automatically" },
       { key: "autoOpenDetailPanel",       label: "Auto-open the detail panel" },
-      { key: "doubleClickToFocus",        label: "Double-click a note to open it" },
     ];
     for (const t of TOGGLES) {
       const cmdId = `stashpad-toggle-${String(t.key).replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
@@ -8947,8 +8959,8 @@ export default class StashpadPlugin extends Plugin {
         id: cmdId,
         name: `Toggle: ${t.label}`,
         callback: async () => {
-          const next = !(this.settings as any)[t.key];
-          (this.settings as any)[t.key] = next;
+          const next = !(this.settings as unknown as Record<string, unknown>)[t.key];
+          (this.settings as unknown as Record<string, unknown>)[t.key] = next;
           await this.saveSettings();
           notify(`${t.label}: ${next ? "ON" : "OFF"}`);
         },
@@ -8958,7 +8970,7 @@ export default class StashpadPlugin extends Plugin {
       id: "stashpad-open-settings",
       name: "Open Stashpad settings",
       callback: () => {
-        const setting = (this.app as any).setting;
+        const setting = this.app.setting;
         if (!setting?.open || !setting?.openTabById) return;
         setting.open();
         setting.openTabById(this.manifest.id);
@@ -8970,7 +8982,7 @@ export default class StashpadPlugin extends Plugin {
       id: "stashpad-search-settings",
       name: "Search Stashpad settings…",
       callback: () => {
-        const setting = (this.app as any).setting;
+        const setting = this.app.setting;
         if (!setting?.open || !setting?.openTabById) return;
         setting.open();
         setting.openTabById(this.manifest.id);
@@ -8995,7 +9007,7 @@ export default class StashpadPlugin extends Plugin {
           // list, then polls for and clicks the matching page row (the old code
           // here only opened the page list, so the section never opened).
           if (this.settingTab) { this.settingTab.openSettingsPage(t.label); return; }
-          const setting = (this.app as any).setting;
+          const setting = this.app.setting;
           if (!setting?.open || !setting?.openTabById) return;
           setting.open();
           setting.openTabById(this.manifest.id);
@@ -9007,7 +9019,7 @@ export default class StashpadPlugin extends Plugin {
     // separable from the cheap single-file Preview that the user can
     // inspect before committing.
     const openSettingsToJd = (): void => {
-      const setting = (this.app as any).setting;
+      const setting = this.app.setting;
       if (!setting?.open || !setting?.openTabById) return;
       setting.open();
       setting.openTabById(this.manifest.id);
@@ -9333,7 +9345,7 @@ export default class StashpadPlugin extends Plugin {
     // weren't picked up live. Checking the folder per event is one string compare.
     let watchedFor: string | null | undefined;
     let ownedPaths = new Set<string>();
-    this.registerEvent((this.app.vault as any).on("raw", (changedPath: string) => {
+    this.registerEvent((this.app.vault as Vault & { on(name: "raw", callback: (path: string) => void): EventRef }).on("raw", (changedPath: string) => {
       const cf = this.store.getConfigFolder();
       if (cf !== watchedFor) { ownedPaths = new Set(this.store.watchPaths()); watchedFor = cf; }
       if (ownedPaths.has(changedPath)) this.scheduleExternalDataJsonReload();
@@ -9493,12 +9505,12 @@ export default class StashpadPlugin extends Plugin {
   private pendingBuildVersion: string | null = null;
   private async checkForSyncedBuild(): Promise<void> {
     try {
-      const dir = (this.manifest as any).dir as string | undefined;
+      const dir = this.manifest.dir;
       if (!dir) return;
       const path = `${dir.replace(/\/+$/, "")}/manifest.json`;
       const adapter = this.app.vault.adapter;
       if (!(await adapter.exists(path))) return;
-      const onDisk = JSON.parse(await adapter.read(path))?.version as string | undefined;
+      const onDisk = (JSON.parse(await adapter.read(path)) as { version?: string } | null)?.version;
       const loaded = this.manifest.version;
       if (typeof onDisk !== "string" || !onDisk || onDisk === loaded) return;
       // 0.76.35: ONLY nudge when the on-disk build is strictly newer than
@@ -9689,7 +9701,7 @@ export default class StashpadPlugin extends Plugin {
     // (We can't activate them here — app:reload tears down this JS context.)
     try { window.localStorage?.setItem(UNGHOST_FLAG, "1"); } catch { /* private mode */ }
     try {
-      if ((this.app as any).commands?.executeCommandById?.("app:reload")) return;
+      if (this.app.commands?.executeCommandById?.("app:reload")) return;
     } catch (e) {
       console.warn("[Stashpad] app:reload command failed", e);
     }
@@ -9710,7 +9722,7 @@ export default class StashpadPlugin extends Plugin {
     try { window.localStorage?.removeItem(UNGHOST_FLAG); } catch { /* ignore */ }
     for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
       try {
-        const l = leaf as any;
+        const l = leaf;
         if (l.isDeferred && typeof l.loadIfDeferred === "function") await l.loadIfDeferred();
       } catch (e) {
         console.warn("[Stashpad] un-ghost leaf failed", e);
@@ -9773,8 +9785,8 @@ export default class StashpadPlugin extends Plugin {
             this.authorRenameInFlight.add(file.path);
             this.authorRenameInFlight.add(targetPath);
             await this.app.fileManager.renameFile(file, targetPath);
-            const f2 = this.app.vault.getAbstractFileByPath(targetPath) as TFile | null;
-            if (f2) target = f2;
+            const f2 = this.app.vault.getAbstractFileByPath(targetPath);
+            if (f2 instanceof TFile) target = f2;
           } catch (e) {
             // The rename never fired, so the reverse listener won't consume
             // these guard entries — drop them here or they leak forever and
@@ -9805,7 +9817,7 @@ export default class StashpadPlugin extends Plugin {
       const raw = await this.app.vault.read(file);
       const replaced = raw.replace(/^# .*$/m, () => `# ${name}`);
       if (replaced !== raw) await this.app.vault.modify(file, replaced);
-      await this.app.fileManager.processFrontMatter(file, (m: any) => {
+      await this.app.fileManager.processFrontMatter(file, (m: Fm) => {
         // Stashpad owns these stubs, so the alias list is authoritative:
         // set it to exactly the current display name. This avoids
         // accumulating stale names across renames (an old name would
@@ -9975,7 +9987,7 @@ export default class StashpadPlugin extends Plugin {
       let stampedId: string | undefined;
       let stampedParent = false;
       let stampedCreated = false;
-      await this.app.fileManager.processFrontMatter(file, (m) => {
+      await this.app.fileManager.processFrontMatter(file, (m: Fm) => {
         // Re-check inside the write against the file's TRUE frontmatter
         // (the metadataCache may have been stale when we built this
         // task — common on mobile right after a sync brings the file
@@ -10005,7 +10017,7 @@ export default class StashpadPlugin extends Plugin {
         this.notifications.show({
           message: `${this.fileNameIn(file)} had lost its Stashpad properties, so its id and its place in the list were put back.`,
           kind: "success", category: "import", folder: dir,
-          affectedIds: [lost.id as StashpadId], affectedPaths: [file.path],
+          affectedIds: [lost.id], affectedPaths: [file.path],
           open: this.adoptionOpenTarget([file]),
         });
         return;
@@ -10027,7 +10039,7 @@ export default class StashpadPlugin extends Plugin {
         kind: "success",
         category: "import",
         folder: file.parent?.path?.replace(/\/+$/, "") ?? undefined,
-        affectedIds: id ? [id as StashpadId] : undefined,
+        affectedIds: id ? [id] : undefined,
         affectedPaths: [file.path],
         open: this.adoptionOpenTarget([file]),
       });
@@ -10107,7 +10119,7 @@ export default class StashpadPlugin extends Plugin {
       const id = readId(fm?.id)?.trim() ?? "", parent = readId(fm?.parent)?.trim() ?? "";
       if (!id || !parent || parent === ROOT_ID || await this.parentHereIn(dir)(parent) || !this.arrivedIn(file, dir)) return;
       let changed = false;
-      await writeOwnProps(this.app, file, (m: any) => {
+      await writeOwnProps(this.app, file, (m: Fm) => {
         // Re-check against disk truth (cache may have lagged). 0.659.0 (review
         // lows L51): only the parent that was found missing. "Not empty and not
         // Home" also took a valid parent written since the check.
@@ -10149,7 +10161,7 @@ export default class StashpadPlugin extends Plugin {
       // Plain .stash imports straight away.
       const buf = await resolveStashBytes(this.app, raw);
       if (!buf) return;
-      const view = getActiveView();
+      const view = getActiveView() as TabView | null;
       const existingIds = this.importService.liveRootIds(destFolder);
       // Phase 2 review (n) round 1: claimInto (no duplicate ids across two
       // bundles imported before the metadata cache catches up).
@@ -10230,7 +10242,7 @@ export default class StashpadPlugin extends Plugin {
       if (!sameId(fm?.id, id)) continue;
       const author = extract(fm?.author);
       if (author) out.add(author);
-      const contribs = fm?.contributors;
+      const contribs: unknown = fm?.contributors;
       if (Array.isArray(contribs)) {
         for (const c of contribs) {
           const cid = extract(c);
@@ -10466,7 +10478,7 @@ export default class StashpadPlugin extends Plugin {
     const ROOT_ID = "__root__";
     const seen = new Set<string>();
     for (const f of this.app.vault.getMarkdownFiles()) {
-      const id = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
+      const id: unknown = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
       if (id !== ROOT_ID) continue;
       const folder = f.parent?.path;
       // 0.629.0 (secure folders step 5, leak audit): a secure folder's Home is
@@ -10968,9 +10980,9 @@ export default class StashpadPlugin extends Plugin {
   /** 0.612.0: the cursored (else first selected) note of one Stashpad view —
    *  the split pane's detail panel reads its own view through this. */
   selectionOfView(v: unknown): { folder: string; id: StashpadId; file: TFile } | null {
-    const view = v as any;
+    const view = v as TabView | null | undefined;
     if (!view || view.getViewType?.() !== STASHPAD_VIEW_TYPE) return null;
-    const folder = (view.noteFolder as string | undefined) ?? "";
+    const folder = (view.noteFolder) ?? "";
     if (!folder) return null;
     // Prefer the cursor row; fall back to the first selected id.
     const children: Array<{ id: StashpadId; file: TFile | null }> = view.currentChildren ?? [];
@@ -10978,8 +10990,8 @@ export default class StashpadPlugin extends Plugin {
     if (typeof view.cursorIdx === "number" && view.cursorIdx >= 0) {
       node = children[view.cursorIdx];
     }
-    if (!node && view.selection?.size > 0) {
-      const firstId = view.firstSelectedId ?? [...view.selection][0];
+    if (!node && (view.selection?.size as number) > 0) {
+      const firstId = view.firstSelectedId ?? [...view.selection!][0];
       node = children.find((n) => n.id === firstId);
     }
     if (!node?.file) return null;
@@ -11071,7 +11083,7 @@ export default class StashpadPlugin extends Plugin {
   private dropSidebarPinOverride(path: string): void {
     if (this.sidebarPinOverride.delete(path)) this.sidebarPinGeneration++;
   }
-  private async writeSidebarPin(file: TFile, pinned: boolean, mutate: (fm: any) => void): Promise<void> {
+  private async writeSidebarPin(file: TFile, pinned: boolean, mutate: (fm: Fm) => void): Promise<void> {
     const prev = this.sidebarPinOverride.get(file.path);
     this.sidebarPinOverride.set(file.path, { pinned, at: Date.now(), pending: (prev?.pending ?? 0) + 1 });
     this.sidebarPinGeneration++;
@@ -11109,7 +11121,7 @@ export default class StashpadPlugin extends Plugin {
     const file = this.fileForPin(pin.folder, pin.id);
     if (!file) return;
     if (this.sidebarPinnedFm(file)) return;
-    await this.writeSidebarPin(file, true, (fm: any) => {
+    await this.writeSidebarPin(file, true, (fm) => {
       fm.pinned = true;
       fm.pinnedAt = Date.now();
     });
@@ -11121,7 +11133,7 @@ export default class StashpadPlugin extends Plugin {
     const file = this.fileForPin(pin.folder, pin.id);
     if (!file) return;
     if (!this.sidebarPinnedFm(file)) return;
-    await this.writeSidebarPin(file, false, (fm: any) => {
+    await this.writeSidebarPin(file, false, (fm) => {
       delete fm.pinned;
       delete fm.pinnedAt;
     });
@@ -11142,7 +11154,7 @@ export default class StashpadPlugin extends Plugin {
     const file = this.fileForPin(pin.folder, pin.id);
     if (!file) return;
     const trimmed = alias.trim();
-    await writeOwnProps(this.app, file, (fm: any) => {
+    await writeOwnProps(this.app, file, (fm: Fm) => {
       if (trimmed) fm.pinAlias = trimmed;
       else delete fm.pinAlias;
     });
@@ -11161,7 +11173,7 @@ export default class StashpadPlugin extends Plugin {
     for (const f of this.app.vault.getMarkdownFiles()) {
       const dir = ofDir(f.parent?.path ?? "");
       if (dir === null) continue;
-      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as any;
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
       // 0.527.0: readId, so a pinned note with an unquoted all-digit id is
       // listed (it used to be skipped as "no id") under its text form.
       const pinId = readId(fm?.id);
@@ -11186,7 +11198,7 @@ export default class StashpadPlugin extends Plugin {
    *  Obsidian's local storage, so it is never synced. */
   deviceId(): string {
     try {
-      const cur = this.app.loadLocalStorage("stashpad-device-id");
+      const cur: unknown = this.app.loadLocalStorage("stashpad-device-id");
       if (typeof cur === "string" && cur) return cur;
       const id = `${Platform.isMobile ? "phone" : "desktop"}-${Math.random().toString(36).slice(2, 6)}`;
       this.app.saveLocalStorage("stashpad-device-id", id);
@@ -11280,7 +11292,7 @@ export default class StashpadPlugin extends Plugin {
   /** 0.322.1: capture the active Stashpad view's launchable state (folder +
    *  filters + focus) — a subset of getState() that setState() re-applies. */
   private captureViewState(): Record<string, unknown> | null {
-    const v: any = getActiveView();
+    const v = getActiveView() as TabView | null;
     if (!v || typeof v.getState !== "function") return null;
     const s = v.getState() ?? {};
     const pick = ["folderOverride", "timeFilterCount", "timeFilterUnit", "timeFilterAnchor", "timeFilterCalendar", "tagFilter", "colorFilter", "focusId"];
@@ -11294,7 +11306,7 @@ export default class StashpadPlugin extends Plugin {
     const state = this.captureViewState();
     if (!state) { notify("Open a Stashpad view first."); return; }
     const folder = (state.folderOverride as string | null) || this.settings.folder;
-    const suggested = `${(folder.split("/").pop() || folder)}${state.tagFilter ? " #" + state.tagFilter : ""}${state.colorFilter ? " •color" : ""}`;
+    const suggested = `${(folder.split("/").pop() || folder)}${state.tagFilter ? " #" + (state.tagFilter as string) : ""}${state.colorFilter ? " •color" : ""}`;
     new NamePromptModal(this.app, "Save this view", "View name", suggested, async (name) => {
       const nm = name.trim(); if (!nm) return;
       const list = (this.settings.savedViews ?? []).filter((x) => x.name !== nm);
@@ -11311,7 +11323,7 @@ export default class StashpadPlugin extends Plugin {
     const prev = ws.activeLeaf; // 0.486.0: see activateView — return-on-close was missing here too
     const leaf = ws.getLeaf("tab");
     await leaf.setViewState({ type: STASHPAD_VIEW_TYPE, state, active: true });
-    ws.revealLeaf(leaf);
+    void ws.revealLeaf(leaf);
     settleNewTab(ws, prev);
     returnToOriginOnClose(ws, leaf, prev, (ref) => this.registerEvent(ref));
   }
@@ -11391,7 +11403,7 @@ export default class StashpadPlugin extends Plugin {
       try {
         if (this.app.metadataCache.getFileCache(file)?.frontmatter?.pinned !== true) {
           const at = stamp;
-          await writeOwnProps(this.app, file, (fm: any) => {
+          await writeOwnProps(this.app, file, (fm: Fm) => {
             fm.pinned = true;
             fm.pinnedAt = at;
           });
@@ -11408,7 +11420,7 @@ export default class StashpadPlugin extends Plugin {
   private refreshPanelsView(): void {
     const leaves = this.app.workspace.getLeavesOfType(STASHPAD_PANELS_VIEW_TYPE);
     for (const leaf of leaves) {
-      const v = leaf.view as any;
+      const v = leaf.view as { render?: () => void };
       if (v && typeof v.render === "function") v.render();
     }
   }
@@ -11417,7 +11429,7 @@ export default class StashpadPlugin extends Plugin {
    *  how rows render (e.g. hide-locked-titles) so the change shows immediately. */
   refreshAllStashpadViews(): void {
     for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
-      const v = leaf.view as any;
+      const v = leaf.view as TabView;
       if (v && typeof v.render === "function") v.render();
     }
   }
@@ -11488,7 +11500,7 @@ export default class StashpadPlugin extends Plugin {
    *  stale peek defeats exactly the moment the switch exists for. */
   reHideAndRefreshAllViews(): void {
     for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
-      const v = leaf.view as any;
+      const v = leaf.view as TabView;
       v?.clearObscureReveals?.();
       if (typeof v?.render === "function") v.render();
     }
@@ -11663,7 +11675,7 @@ export default class StashpadPlugin extends Plugin {
    *  archive flag, so its icon updates without waiting for a vault event. */
   refreshFolderPanels(): void {
     for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_FOLDER_PANEL_VIEW_TYPE)) {
-      const v = leaf.view as any;
+      const v = leaf.view as { refresh?: () => void };
       if (v && typeof v.refresh === "function") v.refresh();
     }
   }
@@ -11702,7 +11714,7 @@ export default class StashpadPlugin extends Plugin {
    *  then the note's own `obscured` frontmatter, then the folder default. */
   isFileObscured(file: TFile): boolean {
     if (this.getObscureAll()) return true;
-    const own = this.app.metadataCache.getFileCache(file)?.frontmatter?.obscured;
+    const own: unknown = this.app.metadataCache.getFileCache(file)?.frontmatter?.obscured;
     if (own === true || own === false) return own;
     const folder = (file.parent?.path ?? "").replace(/\/+$/, "");
     const pf = this.settings.obscureFolders?.[folder];
@@ -11810,9 +11822,9 @@ export default class StashpadPlugin extends Plugin {
   refreshFolderIconFor(folder: string): void {
     const key = (folder || "").replace(/\/+$/, "");
     for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
-      const v = leaf.view as any;
+      const v = leaf.view as TabView;
       if (v && (v.noteFolder || "").replace(/\/+$/, "") === key) {
-        try { (leaf as any).updateHeader?.(); } catch { /* ignore */ }
+        try { (leaf as WorkspaceLeaf & { updateHeader?: () => void }).updateHeader?.(); } catch { /* ignore */ }
         try { v.refreshFolderSwitcherIcon?.(); } catch { /* ignore */ }
       }
     }
@@ -11857,7 +11869,7 @@ export default class StashpadPlugin extends Plugin {
 
     const folderForLeaf = (leaf: WorkspaceLeaf): string => {
       const state = leaf.getViewState();
-      const fOverride = (state.state as any)?.folderOverride;
+      const fOverride = state.state?.folderOverride;
       if (typeof fOverride === "string" && fOverride.trim()) {
         return fOverride.trim().replace(/^\/+|\/+$/g, "");
       }
@@ -11875,7 +11887,7 @@ export default class StashpadPlugin extends Plugin {
         .slice()
         .sort((a, b) => (a === lastUsed ? -1 : b === lastUsed ? 1 : 0)),
     );
-    const activeView = getActiveView();
+    const activeView = getActiveView() as TabView | null;
     const activeFolder = activeView ? ((activeView).noteFolder ?? "").trim().replace(/^\/+|\/+$/g, "") : "";
 
     // Collect every folder path in the vault (for the create guard:
@@ -11883,8 +11895,8 @@ export default class StashpadPlugin extends Plugin {
     // folder).
     const allVaultFolderPaths = new Set<string>();
     for (const f of this.app.vault.getAllLoadedFiles()) {
-      if ((f as any).children) {
-        const path = (f as any).path as string;
+      if ((f as { children?: unknown }).children) {
+        const path = f.path;
         if (path && path !== "/" && !path.startsWith(".")) {
           allVaultFolderPaths.add(path);
         }
@@ -12028,7 +12040,7 @@ export default class StashpadPlugin extends Plugin {
       }, () => { /* unreadable: title-only */ }));
       void Promise.allSettled(reads).then(() => {
         if (modalClosed || !modalRef) return;
-        const ie = (modalRef as any).inputEl as HTMLInputElement | undefined;
+        const ie = (modalRef as { inputEl?: unknown }).inputEl as HTMLInputElement | undefined;
         if (ie && ie.value.trim()) ie.dispatchEvent(new Event("input", { bubbles: true }));
       });
       return rows;
@@ -12065,7 +12077,7 @@ export default class StashpadPlugin extends Plugin {
           return true;
         };
         const filtered = !q ? baseItems.slice() : baseItems.filter((it) => {
-          const f = "folder" in it ? (it as any).folder : "";
+          const f = "folder" in it ? it.folder : "";
           return matchesAll(it.label) || matchesAll(f);
         });
         // Switch-current items: only when there's an active Stashpad
@@ -12216,7 +12228,7 @@ export default class StashpadPlugin extends Plugin {
         if (item.kind === "reveal") {
           // 0.539.0: picked from the New tab screen — don't leave it behind.
           const emptyTab = plugin.claimEmptyTabTarget();
-          plugin.app.workspace.revealLeaf(item.leaf);
+          void plugin.app.workspace.revealLeaf(item.leaf);
           emptyTab?.detach();
           return;
         }
@@ -12230,7 +12242,7 @@ export default class StashpadPlugin extends Plugin {
           const v = activeView;
           if (v && typeof v.setFolderOverride === "function") {
             await v.setFolderOverride(item.folder);
-            plugin.app.workspace.revealLeaf(v.leaf);
+            void plugin.app.workspace.revealLeaf(v.leaf!);
           }
           return;
         }
@@ -12312,14 +12324,14 @@ export default class StashpadPlugin extends Plugin {
    *  one — so "Open tiny window" from a folder you're working in keeps
    *  you in that folder. 0.61.1. */
   async openTinyWindow(): Promise<void> {
-    const active = getActiveView();
+    const active = getActiveView() as TabView | null;
     const folderOverride = (active)?.folderOverride ?? null;
     const focusId = (active)?.focusId ?? "__root__";
     // 0.61.8: carry over compactMode from the active tab so the tiny
     // window inherits the user's chrome preference. The exit-compact
     // button in the tiny header then has something to toggle.
     const compactMode = !!(active)?.compactMode;
-    const popLeaf = (this.app.workspace as any).openPopoutLeaf?.();
+    const popLeaf = (this.app.workspace as { openPopoutLeaf?: () => WorkspaceLeaf }).openPopoutLeaf?.();
     if (!popLeaf) {
       notify("Stashpad: couldn't open popout window on this build.");
       return;
@@ -12333,11 +12345,11 @@ export default class StashpadPlugin extends Plugin {
         tinyMode: true,
         tinyAlwaysOnTop: false,
         compactMode,
-      } as any,
+      },
     });
     // The view's onOpen path will detect tinyMode and apply the window
     // shrink + always-on-top. Reveal to be safe.
-    try { this.app.workspace.revealLeaf(popLeaf); } catch { /* ignore */ }
+    try { void this.app.workspace.revealLeaf(popLeaf); } catch { /* ignore */ }
   }
 
   async activateView(opts: { reveal: boolean } = { reveal: true }): Promise<void> {
@@ -12351,7 +12363,7 @@ export default class StashpadPlugin extends Plugin {
         // Same bug as 0.68.1 (sidebar buttons) and 0.484.0 (drafts);
         // `focusLastStashpadTab` two methods below already did it correctly.
         const active = this.activeStashpadLeafIfOpen();
-        workspace.revealLeaf(active && existing.includes(active) ? active : existing[0]);
+        void workspace.revealLeaf(active && existing.includes(active) ? active : existing[0]);
         return;
       }
     }
@@ -12361,7 +12373,7 @@ export default class StashpadPlugin extends Plugin {
     const prev = workspace.activeLeaf;
     const leaf = workspace.getLeaf("tab");
     await leaf.setViewState({ type: STASHPAD_VIEW_TYPE, active: true });
-    workspace.revealLeaf(leaf);
+    void workspace.revealLeaf(leaf);
     settleNewTab(workspace, prev);
     returnToOriginOnClose(workspace, leaf, prev, (ref) => this.registerEvent(ref));
   }
@@ -12377,7 +12389,7 @@ export default class StashpadPlugin extends Plugin {
       ? this.lastActiveStashpadLeaf
       : leaves[0] ?? null;
     if (!leaf) { await this.activateView({ reveal: true }); return; }
-    ws.revealLeaf(leaf);
+    void ws.revealLeaf(leaf);
     ws.setActiveLeaf(leaf, { focus: true });
   }
 
@@ -12443,7 +12455,7 @@ export default class StashpadPlugin extends Plugin {
       // Fix review: an entry is dropped by what it IS (file, top note, time),
       // not by path alone: the same note locked again under the same name
       // while this ran is a new entry and stays.
-      const entryKey = (e: { blob: string; rootId?: unknown; created?: unknown }): string => `${e.blob}\u0000${String(e.rootId ?? "")}\u0000${String(e.created ?? "")}`;
+      const entryKey = (e: { blob: string; rootId?: string; created?: string }): string => `${e.blob}\u0000${String(e.rootId ?? "")}\u0000${String(e.created ?? "")}`;
       const dropped = new Set(orig.filter((e) => !kept.has(e.blob)).map(entryKey));
       const origBlobs = new Set(orig.map((e) => e.blob));
       // Round 2 (h): an entry to add is looked at once more, here, with no
@@ -12504,7 +12516,7 @@ export default class StashpadPlugin extends Plugin {
     const seenAtRoot = new Set<string>();
     for (const e of this.settings.lockedSubtrees ?? []) {
       if ((e.folder ?? "").replace(/\/+$/, "") !== cleaned) continue;
-      const own = (e.parentId ?? ROOT_ID) as StashpadId;
+      const own = (e.parentId ?? ROOT_ID);
       const stray = !!isThere && own !== ROOT_ID && !isThere(own);
       const pid = stray ? ROOT_ID : own;
       // A stray's left neighbour isn't at ROOT; naming the missing parent puts it last (populateListBody).
@@ -14160,7 +14172,7 @@ export default class StashpadPlugin extends Plugin {
       if (orphansNow.length === 0) break;
       let meta: Awaited<ReturnType<typeof readLockedMeta>> = null;
       try { meta = await readLockedMeta(this.app, blob); } catch { /* unreadable meta */ }
-      const rootId = readId(meta?.rootId) as StashpadId | null;
+      const rootId = readId(meta?.rootId);
       if (!meta || !rootId) continue; // not a note-subtree blob (e.g. a rawfolder bundle) — skip
       // 0.648.0 (review round 1): only a locked file that holds an orphan's
       // note is cycled (unlocked and locked again); it used to cycle every
@@ -14175,7 +14187,7 @@ export default class StashpadPlugin extends Plugin {
         // 0.648.0: locked again the way it was (a hidden name stays hidden, its
         // place among its siblings kept), and a re-lock that fails counts as a
         // failure: its notes are plain now.
-        const back = await this.lockNoteSubtree(cleaned, u.rootId ?? rootId, readId(meta.prevSibling) as StashpadId | null, { silent: true, leaveElsewhere: true, batch, ...(meta.title === "" ? { hideTitle: true } : {}) });
+        const back = await this.lockNoteSubtree(cleaned, u.rootId ?? rootId, readId(meta.prevSibling), { silent: true, leaveElsewhere: true, batch, ...(meta.title === "" ? { hideTitle: true } : {}) });
         if (!back) failed++;
       } catch (e) { console.warn("[Stashpad] orphan-fold cycle failed", blob, e); failed++; }
     }
@@ -14199,7 +14211,7 @@ export default class StashpadPlugin extends Plugin {
    *  then protected on its own instead). */
   private async bundleHoldsOwnerOf(blob: string, dek: Uint8Array, orphans: readonly string[], exts: readonly string[]): Promise<boolean> {
     let names: string[];
-    try { names = Object.keys((await readLockedEntries(this.app.vault.adapter as unknown as Parameters<typeof readLockedEntries>[0], blob, dek)).entries); }
+    try { names = Object.keys((await readLockedEntries(this.app.vault.adapter, blob, dek)).entries); }
     catch { return false; }
     // Notes and (fix review) attachments: an attachment's companion
     // (`diagram.png.edtz`) belongs to a bundle that holds `attachments/diagram.png`.
@@ -14418,7 +14430,7 @@ export default class StashpadPlugin extends Plugin {
     let dek: Uint8Array | null = null;
     for (const d of deks) {
       try {
-        const r = await readLockedEntries(this.app.vault.adapter as unknown as Parameters<typeof readLockedEntries>[0], blobPath, d);
+        const r = await readLockedEntries(this.app.vault.adapter, blobPath, d);
         if (r.damaged.length) return false;   // parts that won't open here: it stays as it is
         dek = d;
         break;
@@ -14596,7 +14608,7 @@ export default class StashpadPlugin extends Plugin {
       this.encBlobGone(blobPath);
       this.settings.lockedSubtrees = (this.settings.lockedSubtrees ?? []).filter((e) => e.blob !== blobPath);
       await this.saveSettings();
-      rootId = (r.idRemap[meta.rootId] ?? meta.rootId) as StashpadId;
+      rootId = (r.idRemap[meta.rootId] ?? meta.rootId);
     } catch (e) {
       console.warn("[Stashpad] fold: couldn't unlock", blobPath, e);
       await restoreOriginal();
@@ -14644,7 +14656,7 @@ export default class StashpadPlugin extends Plugin {
         return null;
       };
       return {
-        status: "moved", newBlob: relocked.blobPath, rootId, oldRootId: meta.rootId as StashpadId, check,
+        status: "moved", newBlob: relocked.blobPath, rootId, oldRootId: meta.rootId, check,
         // Original FIRST, then drop the new copy: if writing the original back
         // fails, this throws with the new blob still on disk — never zero copies.
         undo: async () => {
@@ -14665,7 +14677,7 @@ export default class StashpadPlugin extends Plugin {
     // Couldn't lock under the destination's key: put it back under the old one.
     let back: LockResult | null = null;
     // 0.648.0: back where it was, as it was (hidden name, place among siblings).
-    try { back = await this.lockNoteSubtree(dest, rootId, readId(meta.prevSibling) as StashpadId | null, { silent: true, leaveElsewhere: true, batch: opts.batch, blobFolder: resident, ...(meta.title === "" ? { hideTitle: true } : {}) }); }
+    try { back = await this.lockNoteSubtree(dest, rootId, readId(meta.prevSibling), { silent: true, leaveElsewhere: true, batch: opts.batch, blobFolder: resident, ...(meta.title === "" ? { hideTitle: true } : {}) }); }
     catch (e) { console.warn("[Stashpad] fold: lock-back threw", blobPath, e); }
     if (back) return { status: "left", reason: "re-locking in the destination failed, so it was locked back in the old folder" };
     // Both locks failed. The ORIGINAL ciphertext is still in memory: write it
@@ -14730,8 +14742,8 @@ export default class StashpadPlugin extends Plugin {
     // for every unlock, so the caller learns the id the root came back with.
     let rootBefore: StashpadId | null = null;
     let metaBefore: Awaited<ReturnType<typeof readLockedMeta>> = null;
-    try { metaBefore = await readLockedMeta(this.app, blobPath); rootBefore = readId(metaBefore?.rootId) as StashpadId | null; } catch { /* no sidecar */ }
-    rootBefore ??= (readId((this.settings.lockedSubtrees ?? []).find((e) => e.blob === blobPath)?.rootId) as StashpadId | null) ?? null;
+    try { metaBefore = await readLockedMeta(this.app, blobPath); rootBefore = readId(metaBefore?.rootId); } catch { /* no sidecar */ }
+    rootBefore ??= (readId((this.settings.lockedSubtrees ?? []).find((e) => e.blob === blobPath)?.rootId)) ?? null;
     try {
       const r = await this.unlockBundleCore(blobPath, dek, opts.destFolder, opts.allowMissing === true, rootBefore);
       // Blob is removed via raw adapter (no vault 'delete' event) — prune the
@@ -14811,7 +14823,7 @@ export default class StashpadPlugin extends Plugin {
     const roots = plan.roots;
     if (plan.away.length) {
       if (again) batch.leaves(cleaned, this.elsewhereNames([...plan.away, ...plan.held] as SubtreeNode[]), [], true); // said after, with what did stay
-      else notify(folderLockMessage(cleaned, this.elsewhereNames(plan.away as SubtreeNode[]), plan.held.length), 15000);
+      else notify(folderLockMessage(cleaned, this.elsewhereNames(plan.away), plan.held.length), 15000);
     }
     // 0.648.0 (review round 1): this folder's locked files that are still there
     // (the registry may still list one unlocked on another device since).
@@ -14984,7 +14996,7 @@ export default class StashpadPlugin extends Plugin {
     const leaf = this.app.workspace.getLeaf("tab");
     await leaf.setViewState({ type: TEXT_IMPORT_VIEW_TYPE, active: true });
     if (leaf.view instanceof TextImportView) leaf.view.setContext({ ...ctx, prevLeaf });
-    this.app.workspace.revealLeaf(leaf);
+    void this.app.workspace.revealLeaf(leaf);
   }
 
   /** 0.216.0: same pop-out for the Stashpad desktop-app importer, carrying the
@@ -14995,7 +15007,7 @@ export default class StashpadPlugin extends Plugin {
     const leaf = this.app.workspace.getLeaf("tab");
     await leaf.setViewState({ type: APP_IMPORT_VIEW_TYPE, active: true });
     if (leaf.view instanceof AppImportView) leaf.view.setContext({ ...ctx, prevLeaf });
-    this.app.workspace.revealLeaf(leaf);
+    void this.app.workspace.revealLeaf(leaf);
   }
 
   async openWorkbench(body: string, cbs: WorkbenchCommandCallbacks, init: Partial<WorkbenchState>): Promise<void> {
@@ -15005,7 +15017,7 @@ export default class StashpadPlugin extends Plugin {
     const leaf = this.app.workspace.getLeaf("tab");
     await leaf.setViewState({ type: WORKBENCH_VIEW_TYPE, active: true });
     if (leaf.view instanceof NoteWorkbenchView) leaf.view.setContext({ body, cbs, init, prevLeaf });
-    this.app.workspace.revealLeaf(leaf);
+    void this.app.workspace.revealLeaf(leaf);
   }
 
   /** Does `folder` contain (or sit within, or contain) Stashpad notes? This is the
@@ -15378,7 +15390,7 @@ export default class StashpadPlugin extends Plugin {
       if (meta?.rootId) {
         // 0.648.0 (review round 1): the id the root came back with (an id
         // clash renames it; the old id then names a different note).
-        const back = (r.idRemap[String(meta.rootId)] ?? meta.rootId) as StashpadId;
+        const back = (r.idRemap[String(meta.rootId)] ?? meta.rootId);
         this.watchReEncrypt({ folder: r.restoredTo, rootId: back, title: meta.title || "", count: meta.count ?? r.notesWritten, via: "restore" });
         await this.saveSettings();
       }
@@ -15921,7 +15933,7 @@ export default class StashpadPlugin extends Plugin {
         this.settings.folderEncPrefs = prefs;
       }
       lines.push(`"${folder}": ${moved} note${moved === 1 ? "" : "s"} → ${dest}/${failed ? ` (${failed} failed — left in place)` : ""}`);
-      void log.append({ type: "archive_migration", id: "", payload: { folder, dest, moved, failed } as Record<string, unknown> });
+      void log.append({ type: "archive_migration", id: "", payload: { folder, dest, moved, failed } });
     }
     // Only finalize when EVERY move landed. On any failure the legacy settings
     // stay put and the marker stays false, so the next launch retries the
@@ -15972,7 +15984,7 @@ export default class StashpadPlugin extends Plugin {
           journal.push({ from: blob, to, ok: false });
           // blob: copy → verify bytes → remove
           const bytes = new Uint8Array(await a.readBinary(blob));
-          await a.writeBinary(to, bytes.slice().buffer as ArrayBuffer);
+          await a.writeBinary(to, bytes.slice().buffer);
           // 0.140.1: FULL byte-compare before removing the only copy — a
           // same-length corruption (flaky network drive) passed the old
           // length-only check → AEAD-unrestorable blob, permanent loss.
@@ -16000,7 +16012,7 @@ export default class StashpadPlugin extends Plugin {
       }
       try { await a.write(journalPath, JSON.stringify({ ts: new Date().toISOString(), moves: journal }, null, 1)); } catch { /* best-effort */ }
     } catch (e) { console.error("[Stashpad] trash migration failed", e); return; }
-    void log.append({ type: "archive_migration", id: "", payload: { what: "trash-subfolders", moved, left, failed } as Record<string, unknown> });
+    void log.append({ type: "archive_migration", id: "", payload: { what: "trash-subfolders", moved, left, failed } });
     if (failed === 0) {
       this.settings.migratedTrashToSubfolders = true;
       await this.saveSettings();
@@ -16188,7 +16200,7 @@ export default class StashpadPlugin extends Plugin {
         const i = cursor++;
         if (i >= files.length) return;
         // 0.647.0 (review low): an id YAML turned into a number counts too (readId).
-        try { const id = readId(splitFrontmatter(await this.app.vault.read(files[i])).fm.id); if (id) out.add(id as StashpadId); } catch { /* skip unreadable */ }
+        try { const id = readId(splitFrontmatter(await this.app.vault.read(files[i])).fm.id); if (id) out.add(id); } catch { /* skip unreadable */ }
       }
     };
     await Promise.all(Array.from({ length: Math.min(8, files.length) }, worker));
@@ -16259,7 +16271,7 @@ export default class StashpadPlugin extends Plugin {
       const existingIds = new Set<string>();
       for (const f of this.app.vault.getMarkdownFiles()) {
         if (!f.path.startsWith(cleaned + "/")) continue;
-        const id = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
+        const id: unknown = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
         { const r = readId(id); if (r) existingIds.add(r); } // (n) r3 M1
       }
       const summary = await importStagedFolder(this.app, ptr.absPath, cleaned, existingIds, reparentRootsTo);
@@ -16479,7 +16491,7 @@ export default class StashpadPlugin extends Plugin {
       const src = srcFolder.replace(/\/+$/, "");
       this.notifications.show({
         message: `Nothing was ${mode === "cut" ? "moved" : "copied"}: “${name(clash.paths[0])}” and “${name(clash.paths[1])}” have the same id (${clash.id}), often a copy made by sync. Give one of them a new id (Review duplicates), then try again.`,
-        kind: "warning", category: "system", folder: src, duration: 0, affectedIds: [clash.id as StashpadId],
+        kind: "warning", category: "system", folder: src, duration: 0, affectedIds: [clash.id],
         actions: [{ label: "Review duplicates", onClick: () => { this.openDuplicatesModal([{ folder: src, groups: [] }]); } }],
       });
       return null;
@@ -17042,7 +17054,7 @@ export default class StashpadPlugin extends Plugin {
   async orderedSubtreeNodes(folder: string, rootIds: StashpadId[]): Promise<Array<{ file: TFile; created: string; depth: number }>> {
     const out: Array<{ file: TFile; created: string; depth: number }> = [];
     const seen = new Set<StashpadId>();
-    const posOf = (f: TFile): number => { const v = (this.app.metadataCache.getFileCache(f)?.frontmatter)?.position; return typeof v === "number" ? v : Number.MAX_SAFE_INTEGER; };
+    const posOf = (f: TFile): number => { const v: unknown = this.app.metadataCache.getFileCache(f)?.frontmatter?.position; return typeof v === "number" ? v : Number.MAX_SAFE_INTEGER; };
     type N = { id: StashpadId; file: TFile; created: string };
     // 0.517.9: one folder read for all roots (was one per root).
     let snap: SubtreeNode[] | undefined;
@@ -17157,7 +17169,7 @@ export default class StashpadPlugin extends Plugin {
   refreshOpenViewsForFolder(folder: string): void {
     const cleaned = folder.replace(/\/+$/, "");
     for (const leaf of this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE)) {
-      const v = leaf.view as any;
+      const v = leaf.view as TabView;
       if ((v?.noteFolder?.replace(/\/+$/, "") ?? "") !== cleaned) continue;
       try { v.tree?.rebuild?.(folder); v.render?.(); } catch (e) { console.warn("[Stashpad] refresh view failed", e); }
     }
@@ -17314,7 +17326,7 @@ export default class StashpadPlugin extends Plugin {
       active: true,
       state: { folderOverride: cleaned },
     });
-    this.app.workspace.revealLeaf(leaf);
+    void this.app.workspace.revealLeaf(leaf);
     // The user's own tab, already in front: nothing to background or return to.
     if (emptyTab) return leaf;
     // 0.199.0 background-tabs behavior; 0.535.0: folder switches are exempt
@@ -17431,7 +17443,7 @@ export default class StashpadPlugin extends Plugin {
       // 0.539.0: asked for from the New tab screen, but the folder is already
       // open — go there and close the empty tab rather than leave it behind.
       const emptyTab = this.claimEmptyTabTarget();
-      this.app.workspace.revealLeaf(existing);
+      void this.app.workspace.revealLeaf(existing);
       this.app.workspace.setActiveLeaf(existing, { focus: true });
       emptyTab?.detach();
       // 0.302.0: unify with the folder switcher — landing on a folder always
@@ -17539,12 +17551,12 @@ export default class StashpadPlugin extends Plugin {
   private async findStashpadLeafForFolder(folder: string): Promise<WorkspaceLeaf | null> {
     const cleaned = folder.replace(/\/+$/, "");
     const leaves = this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE);
-    const live = leaves.find((l) => !(l as any).isDeferred && (((l.view as any)?.noteFolder ?? "").replace(/\/+$/, "")) === cleaned);
+    const live = leaves.find((l) => !l.isDeferred && (((l.view as TabView)?.noteFolder ?? "").replace(/\/+$/, "")) === cleaned);
     if (live) return live;
-    const deferred = leaves.find((l) => (l as any).isDeferred
+    const deferred = leaves.find((l) => l.isDeferred
       && ((l.getViewState()?.state as { folderOverride?: string } | undefined)?.folderOverride ?? "").replace(/\/+$/, "") === cleaned);
     if (deferred) {
-      try { await (deferred as any).loadIfDeferred?.(); } catch { /* fall through — reveal still works */ }
+      try { await deferred.loadIfDeferred?.(); } catch { /* fall through — reveal still works */ }
       return deferred;
     }
     return null;
@@ -17615,7 +17627,7 @@ export default class StashpadPlugin extends Plugin {
       // later cleared, the "already had this file" guard was blind and the tab
       // got routed away and detached. Record first, decide after.
       let hadBefore = false;
-      if (pertains && isMarkdownLeaf) hadBefore = this.leafHadFileBefore(leaf, file as TFile);
+      if (pertains && isMarkdownLeaf) hadBefore = this.leafHadFileBefore(leaf, file);
 
       if (!this.settings.openNotesInStashpad) return;
       if (!(file instanceof TFile) || file.extension !== "md") return;
@@ -17797,7 +17809,7 @@ export default class StashpadPlugin extends Plugin {
     // title in the saved history. Nor one in a folder being converted.
     if (this.secureOrConvertingFolderOf(dir)) return;
 
-    const fm = this.app.metadataCache.getFileCache(cur)?.frontmatter as Record<string, unknown> | undefined;
+    const fm = this.app.metadataCache.getFileCache(cur)?.frontmatter;
     const noteId = readId(fm?.id);
     if (!fm || !noteId) {
       // The cache may still be parsing — one retry, then give up.
@@ -17888,7 +17900,7 @@ export default class StashpadPlugin extends Plugin {
   private isStashpadNoteFile(file: TFile): boolean {
     const dir = file.parent?.path?.replace(/\/+$/, "") ?? "";
     if (!this.discoverStashpadFolders().includes(dir)) return false;
-    const id = this.app.metadataCache.getFileCache(file)?.frontmatter?.id;
+    const id: unknown = this.app.metadataCache.getFileCache(file)?.frontmatter?.id;
     return !!readId(id);
   }
 
@@ -18059,7 +18071,7 @@ export default class StashpadPlugin extends Plugin {
     const clean = folder.replace(/\/+$/, "");
     const existing = await this.findStashpadLeafForFolder(clean);
     if (existing) {
-      this.app.workspace.revealLeaf(existing);
+      void this.app.workspace.revealLeaf(existing);
       // Focus follows the click — revealLeaf alone leaves the old tab active.
       this.app.workspace.setActiveLeaf(existing, { focus: true });
       this.navigateLeafTo(existing, clean, id);
@@ -18388,7 +18400,7 @@ export default class StashpadPlugin extends Plugin {
     const before = new Set(this.app.workspace.getLeavesOfType(viewType));
     try {
       switch (tab) {
-        case "showcase": await openShowcaseView(this, folder, (noteId || ROOT_ID) as StashpadId); break;
+        case "showcase": await openShowcaseView(this, folder, (noteId || ROOT_ID)); break;
         case "board": await openKanbanView(this, folder || null); break;
         case "trash": await openTrashView(this); break;
         case "log": await openStashpadLogView(this); break;
@@ -18407,7 +18419,7 @@ export default class StashpadPlugin extends Plugin {
       detail: opts.queued ? "arrived during startup" : undefined,
     });
     if (!opts.silent) {
-      this.notifications.show({ message: fresh ? `Opened **${what}** from a link.` : `**${what}** was already open — a link pointed here.`, kind: "success", category: "link", folder: folder || undefined, affectedIds: title ? [noteId as StashpadId] : [], duration: this.settings.deepLinkReceiptSticky ? 0 : 8000 });
+      this.notifications.show({ message: fresh ? `Opened **${what}** from a link.` : `**${what}** was already open — a link pointed here.`, kind: "success", category: "link", folder: folder || undefined, affectedIds: title ? [noteId] : [], duration: this.settings.deepLinkReceiptSticky ? 0 : 8000 });
     }
     return true;
   }
@@ -18420,7 +18432,7 @@ export default class StashpadPlugin extends Plugin {
     if (!leaf) return null;
     const vs = leaf.getViewState?.();
     const type = vs?.type;
-    const st = (vs?.state ?? {}) as Record<string, unknown>;
+    const st = (vs?.state ?? {});
     const vault = this.app.vault.getName();
     const str = (v: unknown): string => (typeof v === "string" ? v.replace(/\/+$/, "") : "");
     const tabLink = (tab: DeepLinkTab, folder?: string, note?: string, where?: string): { url: string; label: string } => ({
@@ -18469,7 +18481,7 @@ export default class StashpadPlugin extends Plugin {
     if (!link) { notify("This tab has nothing to link to yet."); return false; }
     if (!(await writeClipboardText(link.url))) { notify("Couldn't copy the link to the clipboard."); return false; }
     const parsed = parseStashpadLink(link.url);
-    notify(`Stashpad link copied: “${link.label}”.`, { folder: parsed?.folder || undefined, affectedIds: parsed?.note ? [parsed.note as StashpadId] : [] });
+    notify(`Stashpad link copied: “${link.label}”.`, { folder: parsed?.folder || undefined, affectedIds: parsed?.note ? [parsed.note] : [] });
     void this.recordLink({ kind: "shared", url: link.url, folder: parsed?.folder ?? "", noteId: parsed?.note ?? null, view: null, title: link.label, outcome: "copied" });
     return true;
   }
@@ -18494,7 +18506,7 @@ export default class StashpadPlugin extends Plugin {
           // Re-check liveness: the toast outlives the tab, and revealing a
           // closed leaf throws where doing nothing is the right answer.
           if (!this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE).includes(leaf)) { notify("That tab has been closed."); return; }
-          this.app.workspace.revealLeaf(leaf);
+          void this.app.workspace.revealLeaf(leaf);
           this.app.workspace.setActiveLeaf(leaf, { focus: true });
         },
       });
@@ -18663,7 +18675,7 @@ export default class StashpadPlugin extends Plugin {
       message: revealed
         ? `${what} was already open — that link was on your clipboard.`
         : `Opened ${what} — that link was on your clipboard.`,
-      kind: "success", category: "link", folder, affectedIds: parsed.note ? [parsed.note as StashpadId] : [],
+      kind: "success", category: "link", folder, affectedIds: parsed.note ? [parsed.note] : [],
       // The undo is the reason this toast exists, so it outlives an ordinary
       // one even when sticky receipts are off.
       duration: sticky ? 0 : 15000,
@@ -18780,7 +18792,7 @@ export default class StashpadPlugin extends Plugin {
       const mine = this.deepLinkTabs.get(key);
       if (mine && this.isLiveStashpadLeafFor(mine, clean)) {
         this.trace("link:open", { folder: clean, note: noteId, path: "own-tab" });
-        this.app.workspace.revealLeaf(mine);
+        void this.app.workspace.revealLeaf(mine);
         this.app.workspace.setActiveLeaf(mine, { focus: true });
         if (noteId) this.navigateLeafTo(mine, clean, noteId);
         return { leaf: mine, how: "own-tab" };
@@ -18789,7 +18801,7 @@ export default class StashpadPlugin extends Plugin {
       const showing = this.findLeafShowingTarget(clean, noteId);
       if (showing) {
         this.trace("link:open", { folder: clean, note: noteId, path: "already-showing" });
-        this.app.workspace.revealLeaf(showing);
+        void this.app.workspace.revealLeaf(showing);
         this.app.workspace.setActiveLeaf(showing, { focus: true });
         return { leaf: showing, how: "already-showing" };
       }
@@ -18962,11 +18974,11 @@ export default class StashpadPlugin extends Plugin {
     const stateOf = (l: WorkspaceLeaf) => (l.getViewState()?.state ?? {}) as { folderOverride?: string; focusId?: string };
     const folderOf = (l: WorkspaceLeaf): string => {
       const st = stateOf(l);
-      return ((l as any).isDeferred ? (st.folderOverride ?? "") : ((l.view as any)?.noteFolder ?? st.folderOverride ?? "")).replace(/\/+$/, "");
+      return (l.isDeferred ? (st.folderOverride ?? "") : ((l.view as TabView)?.noteFolder ?? st.folderOverride ?? "")).replace(/\/+$/, "");
     };
     const focusOf = (l: WorkspaceLeaf): string => {
       const st = stateOf(l);
-      return ((l as any).isDeferred ? st.focusId : ((l.view as any)?.focusId ?? st.focusId)) || ROOT_ID;
+      return (l.isDeferred ? st.focusId : ((l.view as TabView)?.focusId ?? st.focusId)) || ROOT_ID;
     };
     const healthy = (l: WorkspaceLeaf): boolean => {
       const v = l.view as { getViewType?: () => string; navigateTo?: unknown; noteFolder?: unknown } | undefined;
@@ -18991,7 +19003,7 @@ export default class StashpadPlugin extends Plugin {
       const folder = folderOf(l);
       const focus = focusOf(l);
       if (folder && focus && focus !== ROOT_ID) {
-        const loadedHas = !(l as any).isDeferred && !!(l.view as any)?.tree?.get?.(focus);
+        const loadedHas = !l.isDeferred && !!(l.view as TabView)?.tree?.get?.(focus);
         const cacheHas = idsByFolder.get(folder)?.has(focus) ?? false;
         if (!loadedHas && !cacheHas) { l.detach(); pruned++; continue; }
       }
@@ -19010,7 +19022,7 @@ export default class StashpadPlugin extends Plugin {
     for (const group of groups.values()) {
       if (group.length <= 1) continue;
       group.sort((a, b) => {
-        const score = (l: WorkspaceLeaf) => (l === active ? 2 : (!(l as any).isDeferred ? 1 : 0));
+        const score = (l: WorkspaceLeaf) => (l === active ? 2 : (!l.isDeferred ? 1 : 0));
         return score(b) - score(a);
       });
       // Wake candidates in rank order until one is a working Stashpad view.
@@ -19036,11 +19048,11 @@ export default class StashpadPlugin extends Plugin {
       // Multi-line summary tally, lingering a few seconds so it's readable.
       const remaining = this.app.workspace.getLeavesOfType(STASHPAD_VIEW_TYPE).length;
       // main-window fragment: Notice rejects one from a focused pop-out (0.575.1)
-      const frag = createFragment() as unknown as { createEl: (t: string, o?: { text?: string }) => HTMLElement };
-      frag.createEl("div", { text: changed ? "Stashpad tabs cleaned up:" : "Stashpad tabs - nothing to clean up:" });
-      frag.createEl("div", { text: `\u2022  ${closed} duplicate tab${closed === 1 ? "" : "s"} closed` });
-      frag.createEl("div", { text: `\u2022  ${pruned} orphaned tab${pruned === 1 ? "" : "s"} pruned (note no longer exists)` });
-      frag.createEl("div", { text: `\u2022  ${remaining} Stashpad tab${remaining === 1 ? "" : "s"} remaining` });
+      const frag = createFragment() as unknown as { createDiv: (o?: { text?: string }) => HTMLElement };
+      frag.createDiv({ text: changed ? "Stashpad tabs cleaned up:" : "Stashpad tabs - nothing to clean up:" });
+      frag.createDiv({ text: `\u2022  ${closed} duplicate tab${closed === 1 ? "" : "s"} closed` });
+      frag.createDiv({ text: `\u2022  ${pruned} orphaned tab${pruned === 1 ? "" : "s"} pruned (note no longer exists)` });
+      frag.createDiv({ text: `\u2022  ${remaining} Stashpad tab${remaining === 1 ? "" : "s"} remaining` });
       new Notice(frag as unknown as DocumentFragment, opts?.silent ? 5000 : 7000);
     }
     return closed + pruned;
@@ -19098,11 +19110,11 @@ export default class StashpadPlugin extends Plugin {
     const stashpads = this.discoverStashpadFolders();
     const map = new Map<string, { authored: number; contributed: number }>();
     for (const file of this.app.vault.getMarkdownFiles()) {
-      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as any;
+      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
       if (!fm) continue;
       const author = typeof fm.author === "string" ? fm.author : "";
       const contributors: string[] = Array.isArray(fm.contributors)
-        ? fm.contributors.filter((c: any) => typeof c === "string")
+        ? fm.contributors.filter((c: unknown): c is string => typeof c === "string")
         : [];
       const isAuthored = author.includes(idTag);
       const isContributor = contributors.some((c) => c.includes(idTag));
@@ -19180,7 +19192,7 @@ export default class StashpadPlugin extends Plugin {
    *  directly (no view undo stack — matches the panel snooze path it replaces). */
   async openFullDuePicker(file: TFile, folder: string, opts: { title?: string } = {}, onDone?: () => void): Promise<void> {
     const cleaned = folder.replace(/\/+$/, "");
-    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as any;
+    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
     const current = fm && (typeof fm.due === "string" || typeof fm.due === "number") ? String(fm.due) : null;
     const knownAuthors = this.collectKnownAuthors();
     const currentAssignees = parseAssignees(fm ?? {});
@@ -19192,14 +19204,14 @@ export default class StashpadPlugin extends Plugin {
       const profile = knownAuthors.find((k) => k.id === auth.id) ?? knownAuthors.find((k) => k.name.toLowerCase() === auth.name.toLowerCase());
       if (profile && !currentAssignees.some((a) => a.id === profile.id)) currentAssignees.push({ id: profile.id, name: profile.name });
     }
-    const rawTags = (fm ?? {}).tags;
+    const rawTags: unknown = (fm ?? {}).tags;
     const currentTags = Array.isArray(rawTags) ? rawTags.map(String)
       : typeof rawTags === "string" ? rawTags.split(/[,\s]+/).filter(Boolean) : [];
     new DueDatePickerModal(this.app, current, (result) => {
       const c = duePickChanges(result, currentTags, ownAssignees, undefined);
       if (noPickChanges(c)) { notify("Nothing changed."); return; }
       void this.applyDueResultToFile(file, cleaned, c).then(() => onDone?.())
-        .catch((e: any) => notify(`Couldn't update: ${(e as Error).message}`));
+        .catch((e: unknown) => notify(`Couldn't update: ${(e as Error).message}`));
     }, {
       title: opts.title,
       knownAuthors, currentAssignees, quickAdjusts: this.settings.dueQuickAdjusts, timePresets: this.settings.dueTimePresets,
@@ -19319,7 +19331,7 @@ export default class StashpadPlugin extends Plugin {
   private registerDueIndexEvents(): void {
     this.registerEvent(this.app.metadataCache.on("changed", (f, _data, cache) => {
       if (this.dueIndex == null || f.extension !== "md") return;
-      const dueMs = this.dueMsForCandidate(f.path, cache?.frontmatter as { id?: unknown; due?: unknown } | undefined);
+      const dueMs = this.dueMsForCandidate(f.path, cache?.frontmatter);
       if (dueMs == null) this.dueIndex.delete(f.path);
       else this.dueIndex.set(f.path, dueMs);
     }));
@@ -19418,7 +19430,7 @@ export default class StashpadPlugin extends Plugin {
       // would keep the title in the saved history), no auto-fail or
       // auto-complete edit, no next occurrence written there.
       if (this.secureOrConvertingFolderOf(f.path)) continue;
-      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as { id?: unknown; due?: unknown; completed?: unknown; repeat?: unknown; autoDoneAfter?: unknown; remindEvery?: unknown } | undefined;
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as { id?: unknown; due?: string | number; completed?: unknown; repeat?: unknown; autoDoneAfter?: unknown; remindEvery?: unknown } | undefined;
       if (!fm || fm.due == null) continue;
       const id = readId(fm.id);
       if (!id) continue;
@@ -19429,7 +19441,7 @@ export default class StashpadPlugin extends Plugin {
 
       // Closed by itself, WITHOUT reminding: failed, or completed after its grace.
       // Runs before assignee scoping, so it applies whoever would be reminded.
-      const verdict = sweepVerdict(fm as Record<string, unknown>, now);
+      const verdict = sweepVerdict(fm, now);
       if (verdict) {
         if (!mayWrite) continue;
         if (verdict === "fail") { if (await this.autoFailDueTask(f, now)) autoFailed++; }
@@ -19446,7 +19458,7 @@ export default class StashpadPlugin extends Plugin {
       // it out flagged as missed and spawn the next, so the list shows what was
       // skipped instead of one note quietly sliding forward.
       if (open) {
-        const windowEnd = intervalWindowEnd(fm as Record<string, unknown>);
+        const windowEnd = intervalWindowEnd(fm);
         const recI = windowEnd != null ? recurrenceFor(fm.repeat as string | undefined, fm, dueMs).rec : null;
         if (recI && windowEnd != null) {
           if (now >= windowEnd) {
@@ -19589,7 +19601,7 @@ export default class StashpadPlugin extends Plugin {
       if (!(f instanceof TFile)) continue;
       if (f.path.includes("/_authors/")) continue;
       if (this.secureOrConvertingFolderOf(f.path)) continue;   // round 58, as checkDueReminders
-      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as { id?: unknown; due?: unknown; completed?: unknown } | undefined;
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as { id?: unknown; due?: string | number; completed?: unknown } | undefined;
       if (!fm || fm.due == null) continue;
       const id = readId(fm.id);
       if (!id || fm.completed === true) continue;
@@ -19649,7 +19661,7 @@ export default class StashpadPlugin extends Plugin {
       if (!parsed || (parsed.id === myId && myName)) continue;
       const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as { aliases?: unknown; name?: unknown } | undefined;
       const aliasName = Array.isArray(fm?.aliases)
-        ? ((fm.aliases as unknown[]).find((x) => typeof x === "string") ?? "")
+        ? ((fm.aliases as unknown[]).find((x): x is string => typeof x === "string") ?? "")
         : (typeof fm?.aliases === "string" ? fm.aliases : "");
       const page = { name: String(aliasName || (typeof fm?.name === "string" ? fm.name : "") || parsed.name).trim(), mtime: f.stat.mtime };
       const of = pages.get(parsed.id);
@@ -19678,7 +19690,7 @@ export default class StashpadPlugin extends Plugin {
     // Pass 1: author wikilinks across all note frontmatter.
     let fromNotes = 0;
     for (const file of this.app.vault.getMarkdownFiles()) {
-      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as any;
+      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
       if (!fm) continue;
       const refs: string[] = [];
       if (typeof fm.author === "string") refs.push(fm.author);
@@ -19701,8 +19713,8 @@ export default class StashpadPlugin extends Plugin {
         if (!file.path.startsWith(dir + "/")) continue;
         const parsed = this.parseAuthorFilePath(file.path);
         if (!parsed) continue;
-        const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as any;
-        const aliasName = Array.isArray(fm?.aliases) ? (fm.aliases.find((a: any) => typeof a === "string") ?? "")
+        const fm: Fm | undefined = this.app.metadataCache.getFileCache(file)?.frontmatter;
+        const aliasName = Array.isArray(fm?.aliases) ? (fm.aliases.find((a: unknown): a is string => typeof a === "string") ?? "")
           : (typeof fm?.aliases === "string" ? fm.aliases : "");
         const name = (aliasName || (typeof fm?.name === "string" ? fm.name : "") || parsed.name).trim();
         const role = typeof fm?.role === "string" ? fm.role : undefined;
@@ -20082,9 +20094,9 @@ export default class StashpadPlugin extends Plugin {
         if (this.secureFolderOf(fdir)) continue;
         if (isInReservedSubfolder(f.path)) continue; // skip _archive/_attachments/…
         if (this.rebootstrapIgnores(f)) continue; // 0.604.0
-        const fm = this.app.metadataCache.getFileCache(f)?.frontmatter as any;
+        const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
         if (!fm || !readId(fm.id)) continue;
-        const att: any = fm.attachments;
+        const att: unknown = fm.attachments;
         const isArr = Array.isArray(att);
         const isScalar = typeof att === "string" && att.trim().length > 0;
         if (!isArr && !isScalar) continue;
@@ -20092,12 +20104,12 @@ export default class StashpadPlugin extends Plugin {
         // — normalize it to a one-item list of the canonical link form.
         const needs = isScalar
           ? !isLink(att)
-          : (att as any[]).some((a: any) => typeof a === "string" && a.trim() && !isLink(a));
+          : (att as unknown[]).some((a) => typeof a === "string" && a.trim() && !isLink(a));
         if (!needs) continue;
         try {
-          await writeOwnProps(this.app, f, (m: any) => {
+          await writeOwnProps(this.app, f, (m: Fm) => {
             if (Array.isArray(m.attachments)) {
-              m.attachments = m.attachments.map((a: any) => (typeof a === "string" && a.trim()) ? toAttachmentLink(a) : a);
+              m.attachments = m.attachments.map((a: unknown) => (typeof a === "string" && a.trim()) ? toAttachmentLink(a) : a);
             } else if (typeof m.attachments === "string" && m.attachments.trim()) {
               m.attachments = [toAttachmentLink(m.attachments)];
             }
@@ -20117,10 +20129,10 @@ export default class StashpadPlugin extends Plugin {
    *  which are undocumented; guarded in try/catch in case they change. */
   syncObsidianExcludedArchives(): void {
     try {
-      const vault = this.app.vault as any;
+      const vault = this.app.vault as Vault & { setConfig?: (key: string, value: unknown) => void };
       if (typeof vault.getConfig !== "function" || typeof vault.setConfig !== "function") return;
       const current: string[] = Array.isArray(vault.getConfig("userIgnoreFilters"))
-        ? vault.getConfig("userIgnoreFilters") : [];
+        ? vault.getConfig("userIgnoreFilters") as string[] : [];
       const set = new Set(current);
       let changed = false;
       for (const folder of this.discoverStashpadFolders()) {
@@ -20174,7 +20186,7 @@ export default class StashpadPlugin extends Plugin {
     // Refresh the active view if it's looking at this folder. New note files
     // also fire vault create → the view's metadata hook repaints, but an
     // explicit rebuild makes the result immediate on slow drives.
-    const view = this.lastActiveStashpadLeaf?.view as any;
+    const view = this.lastActiveStashpadLeaf?.view as TabView | undefined;
     if (total + adopted > 0 && view?.noteFolder === folder && view?.tree) {
       view.tree.rebuild(folder);
       view.render?.();
@@ -20204,7 +20216,7 @@ export default class StashpadPlugin extends Plugin {
   /** Refresh the active view if it's looking at `folder` (so per-step repairs
    *  show immediately, like the loose-import command does). */
   private refreshViewIfShowing(folder: string): void {
-    const view = this.lastActiveStashpadLeaf?.view as any;
+    const view = this.lastActiveStashpadLeaf?.view as TabView | undefined;
     if (view?.noteFolder === folder && view?.tree) { view.tree.rebuild(folder); view.render?.(); }
   }
 
@@ -20289,7 +20301,7 @@ export default class StashpadPlugin extends Plugin {
     }
     const total = files + folders + stashes;
     if (total > 0) {
-      const view = this.lastActiveStashpadLeaf?.view as any;
+      const view = this.lastActiveStashpadLeaf?.view as TabView | undefined;
       if (view?.tree && view?.noteFolder) { view.tree.rebuild(view.noteFolder); view.render?.(); }
       const parts: string[] = [];
       if (files) parts.push(`${files} file${files === 1 ? "" : "s"}`);
@@ -20332,7 +20344,7 @@ export default class StashpadPlugin extends Plugin {
   private async importPendingEncryptedNow(): Promise<void> {
     const { imported, rescheduled } = await this.importService.importPendingEncrypted();
     if (imported > 0) {
-      const view = this.lastActiveStashpadLeaf?.view as any;
+      const view = this.lastActiveStashpadLeaf?.view as TabView | undefined;
       if (view?.tree && view?.noteFolder) { view.tree.rebuild(view.noteFolder); view.render?.(); }
       this.notifications.show({
         message: `Imported ${imported} encrypted .stash bundle${imported === 1 ? "" : "s"}.`,
@@ -20411,7 +20423,7 @@ export default class StashpadPlugin extends Plugin {
     // 0.189.0: merges data.json + history.json into the historic settings shape and
     // performs the one-time split migration (backing data.json up first). Callers
     // downstream see exactly the object they always did.
-    const data = (await this.store.loadAll()) ?? {};
+    const data = ((await this.store.loadAll()) ?? {}) as Partial<StashpadPlugin["settings"]> & Record<string, unknown>;
     // 0.492.0: the collision guard's baseline must be WHAT DISK SAID, captured
     // before the migrations below rewrite `data`. Snapshotting it after them (from
     // the merged settings, as the load-time call used to) made every load-time
@@ -20524,7 +20536,7 @@ export default class StashpadPlugin extends Plugin {
       ...data,
       shortcuts: { ...DEFAULT_SETTINGS.shortcuts, ...(data?.shortcuts ?? {}) },
       mod: { ...DEFAULT_SETTINGS.mod, ...(data?.mod ?? {}) },
-      bindings: mergeBindings(COMMAND_META, buildDefaultBindings(), data?.bindings, data?.shortcuts, data?.mod),
+      bindings: mergeBindings(COMMAND_META, buildDefaultBindings(), data?.bindings, data?.shortcuts as Fm | undefined, data?.mod as Fm | undefined),
       customPalette: Array.isArray(data?.customPalette)
         ? data.customPalette.filter((c: unknown) => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c))
         : [],
@@ -20562,12 +20574,12 @@ export default class StashpadPlugin extends Plugin {
       // malformed entry means "run as always", which is the safe direction (a bad
       // data.json can never freeze key discovery).
       maintenanceWindowMode: (["always", "outside-hours", "idle-only", "manual"] as const)
-        .includes(data?.maintenanceWindowMode) ? data.maintenanceWindowMode : "always",
+        .includes(data?.maintenanceWindowMode as "always") ? data.maintenanceWindowMode as "always" : "always",
       maintenanceWindowSweeps: Object.fromEntries(
         MAINTENANCE_SWEEPS
-          .filter((m) => (data?.maintenanceWindowSweeps as Record<string, unknown> | undefined)?.[m.id] === true)
+          .filter((m) => (data?.maintenanceWindowSweeps)?.[m.id] === true)
           .map((m) => [m.id, true]),
-      ) as Partial<Record<MaintenanceSweepId, boolean>>,
+      ),
       // Length-7 boolean array, like obscureScheduleWeekdays. A short/garbled array
       // would make `wd[day]` undefined, which isWithinWorkingHours reads as a
       // WORKING day — correct but confusing, so normalise the shape here.
@@ -20608,20 +20620,20 @@ export default class StashpadPlugin extends Plugin {
         ? Object.fromEntries(Object.entries(data.keptFolderSettings as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === "string")) : {},
       // 0.545.0: collapsed-preview lines + measure/count mode, per platform.
       previewClamp: (() => {
-        const d = DEFAULT_SETTINGS.previewClamp; const r = data?.previewClamp ?? {};
+        const d = DEFAULT_SETTINGS.previewClamp; const r: Partial<StashpadPlugin["settings"]["previewClamp"]> = data?.previewClamp ?? {};
         const int = (x: unknown, def: number, min: number, max: number): number =>
           typeof x === "number" && Number.isFinite(x) ? Math.max(min, Math.min(max, Math.round(x))) : def;
-        const plat = (x: any, def: { lines: number; countLines: number; countChars: number }) => ({
+        const plat = (x: Partial<Record<"lines" | "countLines" | "countChars", unknown>> | undefined, def: { lines: number; countLines: number; countChars: number }) => ({
           lines: int(x?.lines, def.lines, 1, 50),
           countLines: int(x?.countLines, def.countLines, 1, 1000),
           countChars: int(x?.countChars, def.countChars, 1, 1_000_000),
         });
-        const mode = r.mode === "count" || r.mode === "measure" ? r.mode as "count" | "measure" : "classic" as const;
+        const mode = r.mode === "count" || r.mode === "measure" ? r.mode : "classic" as const;
         return { mode, desktop: plat(r.desktop, d.desktop), mobile: plat(r.mobile, d.mobile) };
       })(),
       editRouting: (() => {
-        const d = DEFAULT_SETTINGS.editRouting; const r = data?.editRouting ?? {};
-        const tri = (x: any, def: { composer: number; modal: number; tab: number }) => ({
+        const d = DEFAULT_SETTINGS.editRouting; const r: Partial<StashpadPlugin["settings"]["editRouting"]> = data?.editRouting ?? {};
+        const tri = (x: Partial<Record<"composer" | "modal" | "tab", unknown>> | undefined, def: { composer: number; modal: number; tab: number }) => ({
           composer: typeof x?.composer === "number" ? x.composer : def.composer,
           modal: typeof x?.modal === "number" ? x.modal : def.modal,
           tab: typeof x?.tab === "number" ? x.tab : def.tab,
@@ -20631,7 +20643,7 @@ export default class StashpadPlugin extends Plugin {
       // 0.320.0: note-action customization keys — validate shape so bad disk data
       // can't crash a render.
       commandIcons: (data?.commandIcons && typeof data.commandIcons === "object" && !Array.isArray(data.commandIcons))
-        ? Object.fromEntries(Object.entries(data.commandIcons).filter(([, v]) => typeof v === "string")) as Record<string, string>
+        ? Object.fromEntries(Object.entries(data.commandIcons).filter(([, v]) => typeof v === "string"))
         : {},
       // 0.492.0: a MISSING key falls back to the DEFAULTS, not to `[]`. An empty
       // list legitimately means "no row buttons", but *absent* means "never
@@ -20661,11 +20673,11 @@ export default class StashpadPlugin extends Plugin {
       phoneBars: cleanPhoneBars(data?.phoneBars),
       contextMenuOrder: Array.isArray(data?.contextMenuOrder) ? data.contextMenuOrder.filter((x: unknown): x is string => typeof x === "string") : [],
       customCommandIds: Array.isArray(data?.customCommandIds) ? data.customCommandIds.filter((x: unknown): x is string => typeof x === "string") : [],
-      savedSearches: Array.isArray(data?.savedSearches) ? data.savedSearches.filter((x: any) => x && typeof x.query === "string").map((x: any) => ({ name: typeof x.name === "string" && x.name ? x.name : x.query, query: x.query })) : [],
-      savedViews: Array.isArray(data?.savedViews) ? data.savedViews.filter((x: any) => x && typeof x.name === "string" && x.state && typeof x.state === "object").map((x: any) => ({ name: x.name, state: x.state })) : [],
-      snippets: Array.isArray(data?.snippets) ? data.snippets.map((x: any) => normalizeSnippet(x)).filter((x: any): x is import("./snippets").Snippet => !!x) : [],
+      savedSearches: Array.isArray(data?.savedSearches) ? data.savedSearches.filter((x) => x && typeof x.query === "string").map((x) => ({ name: typeof x.name === "string" && x.name ? x.name : x.query, query: x.query })) : [],
+      savedViews: Array.isArray(data?.savedViews) ? data.savedViews.filter((x) => x && typeof x.name === "string" && x.state && typeof x.state === "object").map((x) => ({ name: x.name, state: x.state })) : [],
+      snippets: Array.isArray(data?.snippets) ? data.snippets.map((x) => normalizeSnippet(x)).filter((x): x is import("./snippets").Snippet => !!x) : [],
       contextSubmenus: (data?.contextSubmenus && typeof data.contextSubmenus === "object" && !Array.isArray(data.contextSubmenus))
-        ? Object.fromEntries(Object.entries(data.contextSubmenus).filter(([, v]: [string, any]) => v && typeof v.name === "string").map(([k, v]: [string, any]) => [k, { name: String(v.name), icon: typeof v.icon === "string" ? v.icon : "folder", items: Array.isArray(v.items) ? v.items.filter((x: unknown): x is string => typeof x === "string") : [] }])) as Record<string, { name: string; icon: string; items: string[] }>
+        ? Object.fromEntries(Object.entries(data.contextSubmenus).filter(([, v]) => v && typeof v.name === "string").map(([k, v]) => [k, { name: String(v.name), icon: typeof v.icon === "string" ? v.icon : "folder", items: Array.isArray(v.items) ? v.items.filter((x: unknown): x is string => typeof x === "string") : [] }]))
         : {},
       // 0.320.0: legacy quickMenuCustom entries fold into quickMenuActions as
       // `cmd:<id>` (with their icon into commandIcons) — one ordered list now.
@@ -20690,7 +20702,7 @@ export default class StashpadPlugin extends Plugin {
         ? data.zapMenuOrder.filter((x: unknown): x is string => typeof x === "string")
         : [],
       zapSubmenus: (data?.zapSubmenus && typeof data.zapSubmenus === "object" && !Array.isArray(data.zapSubmenus))
-        ? Object.fromEntries(Object.entries(data.zapSubmenus).filter(([, v]: [string, any]) => v && typeof v.name === "string").map(([k, v]: [string, any]) => [k, { name: String(v.name), icon: typeof v.icon === "string" ? v.icon : "folder", items: Array.isArray(v.items) ? v.items.filter((x: unknown): x is string => typeof x === "string") : [] }])) as Record<string, { name: string; icon: string; items: string[] }>
+        ? Object.fromEntries(Object.entries(data.zapSubmenus).filter(([, v]) => v && typeof v.name === "string").map(([k, v]) => [k, { name: String(v.name), icon: typeof v.icon === "string" ? v.icon : "folder", items: Array.isArray(v.items) ? v.items.filter((x: unknown): x is string => typeof x === "string") : [] }]))
         : {},
       // 0.621.0: per-item device choices for the ⚡ / ⭐ menus, and the device-
       // limited actions forced back on.
@@ -21000,7 +21012,7 @@ export default class StashpadPlugin extends Plugin {
     try { parsed = JSON.parse(raw); } catch (e) { console.warn("[Stashpad] notification history is damaged", e); }
     if (!Array.isArray(parsed) && ++this.notifLoadTries < 3) return false;
     if (this.notifications.historyLoaded) return true; // another read was first
-    this.notifications.loadHistory(Array.isArray(parsed) ? parsed : []);
+    this.notifications.loadHistory(Array.isArray(parsed) ? parsed as Parameters<typeof this.notifications.loadHistory>[0] : []);
     return true;
   }
   private persistNotificationHistory(): Promise<void> {
@@ -21033,7 +21045,7 @@ export default class StashpadPlugin extends Plugin {
     try {
       const raw = window.localStorage.getItem(this.LAST_CURSOR_LS_KEY);
       if (!raw) return {};
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(raw) as unknown;
       return parsed && typeof parsed === "object" ? parsed as Record<string, Record<string, string>> : {};
     } catch {
       return {};
@@ -21068,7 +21080,7 @@ export default class StashpadPlugin extends Plugin {
     try {
       const raw = window.localStorage.getItem(this.LAST_SELECTION_LS_KEY);
       if (!raw) return {};
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(raw) as unknown;
       return parsed && typeof parsed === "object" ? parsed as Record<string, Record<string, string[]>> : {};
     } catch {
       return {};
@@ -21107,7 +21119,7 @@ export default class StashpadPlugin extends Plugin {
     try {
       const raw = window.localStorage.getItem(this.ACTIVE_VERSIONS_LS_KEY);
       if (!raw) return {};
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(raw) as unknown;
       return parsed && typeof parsed === "object" ? parsed as Record<string, Record<string, string>> : {};
     } catch {
       return {};
@@ -21143,11 +21155,11 @@ export default class StashpadPlugin extends Plugin {
       // or secure (a write mid-purge makes the run keep that note plain).
       const dir = f.parent?.path ?? "";
       if (isConverting(dir) || this.secureFolderOf(dir)) continue;
-      const sibs = this.app.metadataCache.getFileCache(f)?.frontmatter?.[SIBLINGS_KEY];
+      const sibs: unknown = this.app.metadataCache.getFileCache(f)?.frontmatter?.[SIBLINGS_KEY];
       if (!Array.isArray(sibs)) continue;
       if (!sibs.some((s) => names.has(wikilinkName(s) ?? ""))) continue;
       try {
-        await writeOwnProps(this.app, f, (m: any) => {
+        await writeOwnProps(this.app, f, (m: Fm) => {
           const arr = Array.isArray(m[SIBLINGS_KEY]) ? m[SIBLINGS_KEY] : [];
           const next = arr.filter((s: unknown) => !names.has(wikilinkName(s) ?? ""));
           if (next.length) m[SIBLINGS_KEY] = next;
@@ -21394,7 +21406,7 @@ export default class StashpadPlugin extends Plugin {
       if (rep.any) anyChanged = true;
     } catch { /* non-fatal: split files are device-local churn */ }
 
-    const diskRev = typeof disk?.settingsRev === "number" ? (disk.settingsRev as number) : 0;
+    const diskRev = typeof disk?.settingsRev === "number" ? (disk.settingsRev) : 0;
     // 0.607.0: folder icons merge folder by folder (folder-icon-merge.ts). This
     // is the path the reported bug took: the other device's stale copy landed,
     // our icons were "unchanged since load", so the old rule took the stale map.
@@ -22001,7 +22013,7 @@ export default class StashpadPlugin extends Plugin {
     // keep it over the other device's unrelated pref changes.
     const markerMerge = this.mergeSecureMarkers(disk ? { prefs: disk.folderEncPrefs, stamps: disk.secureMarkerStamps } : null);
     let markersHeldChanged = false;
-    const diskRev = typeof disk?.settingsRev === "number" ? (disk.settingsRev as number) : 0;
+    const diskRev = typeof disk?.settingsRev === "number" ? (disk.settingsRev) : 0;
     // 0.140.2: adopt on CONTENT change, not just a higher rev. Two instances
     // that both loaded rev N and write near-simultaneously both stamp N+1, so a
     // rev-gated check (`diskRev > lastSeen`) misses the collision and silently
@@ -22111,7 +22123,7 @@ export default class StashpadPlugin extends Plugin {
       // stale copy from another device landed on top of ours). Rewrite it, or a
       // reload reads the stale drafts back from it.
       if (diskNeedsDraftRewrite(disk.deletedDrafts, disk.composerDrafts, tombs, mergedDrafts, Date.now())) adoptedAny = true;
-      const protectedSet = new Set<string>(StashpadPlugin.COLLISION_PROTECTED_KEYS as readonly string[]);
+      const protectedSet = new Set<string>(StashpadPlugin.COLLISION_PROTECTED_KEYS);
       const critical = adopted.filter((k) => protectedSet.has(k.replace(" (merged)", "")));
       if (adopted.length) {
         adoptedAny = true;
@@ -22366,7 +22378,7 @@ export default class StashpadPlugin extends Plugin {
         let stampedId: string | undefined;
         let restoredTo: string | null = null;
         const lost = item.addId ? await this.recoverLostIdentity(item.file) : null;
-        await this.app.fileManager.processFrontMatter(item.file, (m) => {
+        await this.app.fileManager.processFrontMatter(item.file, (m: Fm) => {
           if (lost) restoredTo = this.stampRecovered(m, lost);
           if (lost && restoredTo !== null) { stampedId = lost.id; usedIds.add(lost.id); }
           if (item.addId) {
@@ -22480,7 +22492,7 @@ export default class StashpadPlugin extends Plugin {
     let kept: string[] = [];
     let noteId = "", lostParent: string | null = null;
     try {
-      await this.app.fileManager.processFrontMatter(file, (fm) => {
+      await this.app.fileManager.processFrontMatter(file, (fm: Fm & { parent?: string | null }) => {
         if (lost) lostParent = this.stampRecovered(fm, lost);
         if (lostParent !== null) added.push("its lost id");
         // id: must be a non-empty string, no whitespace.
@@ -22579,13 +22591,23 @@ export default class StashpadPlugin extends Plugin {
 /** 0.319.0: validate the id-keyed draft map and fold LEGACY per-folder strings
  *  in as `legacy:<folder>` entries (skipped when an entry with the same folder +
  *  text already exists, e.g. after a partial sync). */
+/** A stored draft before it's checked. */
+interface RawDraft {
+  folder?: unknown; text?: unknown; created?: unknown; modified?: unknown; device?: unknown;
+  kind?: unknown; kept?: unknown; readable?: unknown;
+  edit?: { id?: string; path?: string; title?: string; openMd?: string } | null;
+  replyTo?: { id?: string; title?: string; path?: unknown } | null;
+  origin?: { id?: string; title?: string } | null;
+  sealed?: { keyId?: unknown; data?: unknown } | null;
+}
+
 /** `missingTime` stands in for a missing created/modified. Load uses now; the
  *  0.586.0 sync merges pass 0, so a malformed or legacy draft with no time
  *  ranks OLDEST instead of beating every edit and deletion record each merge. */
-export function normalizeComposerDrafts(raw: any, legacy: Record<string, string>, missingTime?: number): Record<string, ComposerDraft> {
+export function normalizeComposerDrafts(raw: unknown, legacy: Record<string, string>, missingTime?: number): Record<string, ComposerDraft> {
   const out: Record<string, ComposerDraft> = {};
   if (raw && typeof raw === "object") {
-    for (const [id, v] of Object.entries(raw as Record<string, any>)) {
+    for (const [id, v] of Object.entries(raw as Record<string, RawDraft | null | undefined>)) {
       if (!v || typeof v !== "object" || typeof v.folder !== "string" || typeof v.text !== "string") continue;
       const kind: "new" | "edit" = v.kind === "edit" && v.edit && typeof v.edit.id === "string" ? "edit" : "new";
       out[id] = {
@@ -22594,7 +22616,7 @@ export function normalizeComposerDrafts(raw: any, legacy: Record<string, string>
         modified: typeof v.modified === "number" ? v.modified : (missingTime ?? Date.now()),
         device: typeof v.device === "string" ? v.device : "unknown",
         kind,
-        ...(kind === "edit" ? { edit: { id: String(v.edit.id), path: String(v.edit.path ?? ""), title: String(v.edit.title ?? ""), openMd: String(v.edit.openMd ?? "") } } : {}),
+        ...(kind === "edit" ? { edit: { id: String(v.edit!.id), path: String(v.edit!.path ?? ""), title: String(v.edit!.title ?? ""), openMd: String(v.edit!.openMd ?? "") } } : {}),
         replyTo: v.replyTo && typeof v.replyTo === "object" && typeof v.replyTo.path === "string"
           ? { id: String(v.replyTo.id ?? ""), title: String(v.replyTo.title ?? ""), path: v.replyTo.path } : null,
         // 0.573.3: keep where the draft was composed (0.484.2). It was dropped
@@ -22620,7 +22642,7 @@ export function normalizeComposerDrafts(raw: any, legacy: Record<string, string>
   return out;
 }
 
-function normalizeDrafts(raw: any): Record<string, string> {
+function normalizeDrafts(raw: unknown): Record<string, string> {
   const out: Record<string, string> = {};
   if (!raw || typeof raw !== "object") return out;
   for (const [folder, val] of Object.entries(raw)) {
@@ -22628,7 +22650,7 @@ function normalizeDrafts(raw: any): Record<string, string> {
       out[folder] = val;
     } else if (val && typeof val === "object") {
       // Old shape: collapse nested {focusId: text} → first non-empty text.
-      for (const v of Object.values(val as any)) {
+      for (const v of Object.values(val as Record<string, unknown>)) {
         if (typeof v === "string" && v.length > 0) { out[folder] = v; break; }
       }
     }
