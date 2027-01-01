@@ -1,5 +1,6 @@
 import { Modal, Setting, SuggestModal, type App, type TFile } from "obsidian";
 import type StashpadPlugin from "./main";
+import { EditHistoryRefusal, withEditHistory } from "./edit-history";
 import { notify } from "./notify";
 import { scrubRecentFiles } from "./secure-convert-run";
 import { importedFileOf, importedWords, nameOf } from "./secure-import";
@@ -20,6 +21,8 @@ export class SecurePlainEncrypter {
   private gaveUp = new Map<string, string>();
   /** By folder: what there was at the last run. */
   private lastRun = new Map<string, string>();
+  /** By folder: why Edit History didn't let them be encrypted, as said. */
+  private cant = new Map<string, string>();
   private static readonly SETTLE_MS = 10_000;
   private static readonly OPEN_IN_TAB_MS = 15_000;
 
@@ -129,7 +132,16 @@ export class SecurePlainEncrypter {
       const there = files.filter((f) => this.app.vault.getAbstractFileByPath(f.path) === f && this.plugin.secureFolderOf(f.path) === at);
       if (!session?.isOpen || session.isLocking || !there.length) return null;
       const went = this.plugin.replies.namesOf(there);
-      const r = await encryptPlainFiles(this.app, at, session, there, checks);
+      let r: ImportRun;
+      try { r = await withEditHistory(this.app, () => there.map((f) => f.path), () => encryptPlainFiles(this.app, at, session, there, checks)); }
+      catch (e) {
+        if (!(e instanceof EditHistoryRefusal)) throw e;
+        // It's tried again by itself; said once.
+        if (!byItself || this.cant.get(at) !== e.message) notify(`The files added to “${at.split("/").pop() || at}” can't be encrypted yet. ${e.message}`, 0);
+        this.cant.set(at, e.message);
+        return null;
+      }
+      this.cant.delete(at);
       this.plugin.replies.wentAway(went);   // 0.709.3: the ones still here are left alone
       await scrubRecentFiles(this.app, at);
       const quiet = !r.made.length && !r.changed && !r.stopped;

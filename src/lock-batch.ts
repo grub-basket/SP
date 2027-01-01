@@ -12,6 +12,7 @@ interface Left { folder: string; under: readonly NoteElsewhere[]; copies: readon
 export class LockBatch {
   private readers = new Map<string, FolderReader>();
   private left: Left[] = [];
+  private said = new Set<string>();
   constructor(private plugin: StashpadPlugin) {}
 
   reader(folder: string): FolderReader {
@@ -19,6 +20,13 @@ export class LockBatch {
     let r = this.readers.get(at);
     if (!r) this.readers.set(at, r = new FolderReader(this.plugin.app, at));
     return r;
+  }
+
+  /** False when `message` was said for an earlier one of them. */
+  first(message: string): boolean {
+    const isFirst = !this.said.has(message);
+    this.said.add(message);
+    return isFirst;
   }
 
   leaves(folder: string, under: readonly NoteElsewhere[], copies: readonly NoteElsewhere[], whole = false): void {

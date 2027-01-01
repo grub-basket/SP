@@ -6,6 +6,7 @@
  * anything is removed, and what is removed is first read again: if it isn't what was
  * copied, it stays. */
 import { TFile, TFolder, type App } from "obsidian";
+import { packedHistoryOwner, packedHistoryPath } from "./edit-history";
 import { KEY_COPY_NAME, isKeystoreFile } from "./folder-keystore";
 import { readId, newId } from "./id-service";
 import { secureHeaderFor, secureTypeForName } from "./secure-convert";
@@ -88,6 +89,18 @@ export async function encryptPlainFiles(app: App, at: string, session: SecureSes
     if (old) wasId.set(old, h.id);
   }
 
+  // The history Edit History has put next to each file goes in the same note.
+  const history = new Set<string>();
+  for (const [r, f] of [...byRel]) {
+    const h = app.vault.getAbstractFileByPath(packedHistoryPath(f.path));
+    if (!(h instanceof TFile)) continue;
+    if (h.stat.size > SECURE_FILE_MAX_BYTES) { out.tooBig++; refused.push(h); continue; }
+    history.add(rel(h)); byRel.set(rel(h), h);
+    for (const i of input) if (i.rel === r || i.attached?.includes(r)) i.attached = [...(i.attached ?? []), rel(h)];
+    if (!input.some((i) => i.rel === rel(h))) input.push({ rel: rel(h) });
+  }
+  const count = (rels: readonly string[]): number => rels.filter((r) => !history.has(r)).length;
+
   const ids = new Map<string, string>();
   /** What each plain file held when it was sealed, and whether every note it belongs to has it. */
   const sealed = new Map<string, string>(), missed = new Set<string>(), elsewhere = new Set<string>();
@@ -111,14 +124,16 @@ export async function encryptPlainFiles(app: App, at: string, session: SecureSes
       if (up && up !== ROOT_ID) parent = [up, wasId.get(up)].find((x) => x && session.header(x)) ?? parent;
     }
     const data: { name: string; bytes: Uint8Array; from: string; rel?: string }[] = [];
-    if (p.kind === "file") data.push({ name: nameOf(p.key), bytes: own, from: f!.path, rel: p.key });
-    else for (const r of p.files) data.push({ name: nameOf(r), bytes: await read(byRel.get(r)!), from: `${at}/${r}`, rel: r });
+    for (const r of p.files) data.push({ name: nameOf(r), bytes: r === p.key ? own : await read(byRel.get(r)!), from: `${at}/${r}`, rel: r });
     for (const a of outside.get(p.key) ?? []) { data.push({ name: a.name, bytes: await read(a), from: a.path }); if (!a.path.startsWith(`${at}/`)) elsewhere.add(a.path); }
 
     // Two attached files with one name: told apart, and the note's links with them.
     const taken = new Set<string>(), nameFor = new Map<string, string>();
-    if (p.kind === "note") for (const d of data) {
-      d.name = cleanSecureFileName(d.name);
+    const historyLast = [...data].sort((x, y) => Number(!!x.rel && history.has(x.rel)) - Number(!!y.rel && history.has(y.rel)));
+    if (p.kind === "note") for (const d of historyLast) {
+      // (A history is found by the name of its file, so it follows that one's.)
+      const of = d.rel && history.has(d.rel) ? nameFor.get(packedHistoryOwner(d.from) ?? "") : undefined;
+      d.name = cleanSecureFileName(of === undefined ? d.name : packedHistoryPath(of));
       const dot = d.name.lastIndexOf("."), [stem, ext] = dot > 0 ? [d.name.slice(0, dot), d.name.slice(dot)] : [d.name, ""];
       let name = d.name;
       for (let i = 2; taken.has(name.toLowerCase()); i++) name = `${stem} ${i}${ext}`;
@@ -133,27 +148,32 @@ export async function encryptPlainFiles(app: App, at: string, session: SecureSes
     // Never the id in its own frontmatter: two devices can hold two versions of it.
     // Its attached files count too: a device that doesn't have them all yet must
     // not make the same note without them (one of the two would replace the other).
-    const all = new TextEncoder().encode([await sumOf(own), ...await Promise.all(data.map(async (d) => `${d.name}\n${await sumOf(d.bytes)}`))].join("\n"));
+    // (Not their history, which is never quite the same on two devices.)
+    const main = data.filter((d) => !d.rel || !history.has(d.rel));
+    const all = new TextEncoder().encode([await sumOf(own), ...await Promise.all(main.map(async (d) => `${d.name}\n${await sumOf(d.bytes)}`))].join("\n"));
     const c = await session.importId(p.key, all), h = session.header(c);
     let id: string | null = null, there = false;
     if (h) {
       // Made before, here or on another device, and the plain file came (back) after it.
       const b = JSON.stringify(importedFileOf(h)) === JSON.stringify(kept) ? await session.bodyOnDisk(c) : null;
-      if (b === body && await holds(session, h.files ?? [], data)) { id = c; there = true; }
+      if (b === body && await holds(session, h.files ?? [], main)) { id = c; there = true; }
     } else if (!(await trashed(c)) && !(await app.vault.adapter.exists(`${at}/${secureNoteFileName(c)}`))) id = c;
     if (!id) do id = newId(8); while (session.header(id) || await trashed(id));
 
-    if (!there) {
+    // A note that's there already still gets the history it doesn't have.
+    const missing: typeof data = [];
+    for (const d of data) if (!there || (!main.includes(d) && !(await holds(session, h?.files ?? [], [d])))) missing.push(d);
+    if (!there || missing.length) {
       const refs: SecureFileRef[] = [];
       try {
-        for (const d of data) {
+        for (const d of missing) {
           const ref = await session.addFile({ name: d.name, type: secureTypeForName(d.name), data: d.bytes });
           refs.push(ref);
           const back = await session.readFile(ref.id);
           if (!back.ok || !sameBytes(back.value.data, d.bytes)) throw new Error("the encrypted copy isn't the same");
         }
         const time = (n?: number): string => new Date(n || Date.now()).toISOString();
-        const header = secureHeaderFor({
+        const header = there && h ? { ...h, files: [...h.files ?? [], ...refs] } : secureHeaderFor({
           fm: { ...fm, created: fm.created ?? time(f?.stat.ctime), ...(f ? { modified: fm.modified ?? time(f.stat.mtime) } : {}), imported: true, [IMPORTED_KEY]: kept },
           body, id, parent: parent && session.header(parent) ? parent : ROOT_ID, files: refs, now: new Date().toISOString(),
         });
@@ -198,25 +218,25 @@ export async function encryptPlainFiles(app: App, at: string, session: SecureSes
     const there = members.filter(isThere).sort((a, b) => Number(!/\.md$/i.test(a)) - Number(!/\.md$/i.test(b))); // (removed meanwhile: the encrypted one stays)
     if (members.some((r) => !sealed.has(r))) {
       // Not all in encrypted notes: one failed, or the folder was locked before it.
-      if (members.some((r) => missed.has(r))) { out.failed += there.length; refused.push(...there.map((r) => byRel.get(r)!)); }
+      if (members.some((r) => missed.has(r))) { out.failed += count(there); refused.push(...there.map((r) => byRel.get(r)!)); }
       continue;
     }
     try {
-      if (usedOutside(there.map((r) => byRel.get(r)!)).size) { out.used += there.length; refused.push(...there.map((r) => byRel.get(r)!)); continue; }
+      if (usedOutside(there.map((r) => byRel.get(r)!)).size) { out.used += count(there); refused.push(...there.map((r) => byRel.get(r)!)); continue; }
       let same = true;
       for (const r of there) if (!(same = await asSealed(r))) break;
-      if (!same) { out.changed += there.length; continue; }
-      out.encrypted += members.length - there.length;
+      if (!same) { out.changed += count(there); continue; }
+      out.encrypted += count(members) - count(there);
       for (const [i, r] of there.entries()) {
-        if (there.length > 1 && !(await asSealed(r))) { out.changed += there.length - i; break; }
+        if (there.length > 1 && !(await asSealed(r))) { out.changed += count(there.slice(i)); break; }
         // For good, like Lock: a readable copy in the trash would be one left behind.
         await app.vault.delete(byRel.get(r)!);
-        out.encrypted++; gone.push(r);
+        out.encrypted += count([r]); gone.push(r);
         if (keys.has(r)) out.made.push(ids.get(r)!);
       }
     } catch (e) {
       const left = there.filter((r) => isThere(r) && !gone.includes(r));
-      out.failed += left.length; refused.push(...left.map((r) => byRel.get(r)!));
+      out.failed += count(left); refused.push(...left.map((r) => byRel.get(r)!));
       console.warn("[Stashpad] an encrypted file's readable copy couldn't be removed", kindOf(e));
     }
   }
@@ -253,9 +273,11 @@ export interface MovedOut { moved: number; /** has notes under it that stay */ a
 export async function moveOutOfSecure(app: App, session: SecureSession, noteIds: readonly string[], dest: string): Promise<MovedOut> {
   const out: MovedOut = { moved: 0, above: 0, failed: 0, stopped: false, paths: [] };
   const depth = (id: string): number => { let n = 0; const seen = new Set<string>(); for (let h = session.header(id); h && !seen.has(h.id); h = session.header(h.parent)) { seen.add(h.id); n++; } return n; };
-  const free = async (dir: string, name: string): Promise<string> => {
+  /** A name nothing has; with a history, one whose history file is free too. */
+  const free = async (dir: string, name: string, history = false): Promise<string> => {
+    const isFree = async (p: string): Promise<boolean> => !app.vault.getAbstractFileByPath(p) && !(await app.vault.adapter.exists(p));
     const dot = name.lastIndexOf("."), [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
-    for (let i = 1; ; i++) { const p = `${dir ? `${dir}/` : ""}${i === 1 ? name : `${stem} ${i}${ext}`}`; if (!app.vault.getAbstractFileByPath(p) && !(await app.vault.adapter.exists(p))) return p; }
+    for (let i = 1; ; i++) { const p = `${dir ? `${dir}/` : ""}${i === 1 ? name : `${stem} ${i}${ext}`}`; if (await isFree(p) && (!history || await isFree(packedHistoryPath(p)))) return p; }
   };
   for (const id of [...noteIds].sort((a, b) => depth(b) - depth(a))) {
     if (!session.isOpen || session.isLocking) { out.stopped = true; break; }
@@ -272,10 +294,16 @@ export async function moveOutOfSecure(app: App, session: SecureSession, noteIds:
       const dirs = from.split("/").slice(0, -1).filter((d) => d !== "_attachments");
       let dir = [...(dest ? [dest] : []), ...(dirs.every((d) => /^[^.\\:*?"<>|][^\\:*?"<>|]*$/.test(d)) ? dirs : [])].join("/");
       const clean = (name: string): string => name.replace(/[\\/:*?"<>|#^[\]]/g, "-").replace(/^\.+/, "") || id;
-      const put = async (name: string, data: Uint8Array): Promise<string> => {
+      // The history of each file is found by its name, so it's written after it,
+      // with the name that one got.
+      const names = new Set((h.files ?? []).map((f) => f.name));
+      const ownerOf = (r: SecureFileRef): string | null => { const o = packedHistoryOwner(r.name); return o !== null && names.has(o) ? o : o !== null && isNote && /\.md$/i.test(o) ? "" : null; };
+      const histories = (h.files ?? []).filter((r) => ownerOf(r) !== null), files = (h.files ?? []).filter((r) => ownerOf(r) === null);
+      const hasHistory = (of: string): boolean => histories.some((r) => ownerOf(r) === of);
+      const put = async (name: string, data: Uint8Array, history = false): Promise<string> => {
         if (holdsNoPlain(dir || dest)) throw new Error("the folder is secure now");
         if (dir && !(await app.vault.adapter.exists(dir))) await app.vault.createFolder(dir);
-        const f = await app.vault.createBinary(await free(dir, clean(name)), data.slice().buffer);
+        const f = await app.vault.createBinary(await free(dir, clean(name), history), data.slice().buffer);
         written.push(f);
         if (!sameBytes(new Uint8Array(await app.vault.readBinary(f)), data)) throw new Error("not written intact");
         return f.name;
@@ -283,18 +311,18 @@ export async function moveOutOfSecure(app: App, session: SecureSession, noteIds:
       // An attached file can't get another name, or the note would show the one that
       // has it: the same file there already will do, else they get a folder of their own.
       const here = new Set<string>();
-      if (isNote) for (const r of h.files ?? []) {
+      if (isNote) for (const r of files) {
         const there = app.vault.getAbstractFileByPath(`${dir ? `${dir}/` : ""}${clean(r.name)}`), f = there ? await session.readFile(r.id) : null;
         if (!there || !f) continue;
         if (there instanceof TFile && f.ok && sameBytes(new Uint8Array(await app.vault.readBinary(there)), f.value.data)) here.add(r.id);
         else { dir = await free(dir, clean(nameOf(from).replace(/\.md$/i, ""))); here.clear(); break; }
       }
       const called = new Map<string, string>();
-      for (const r of h.files ?? []) {
+      for (const r of files) {
         if (here.has(r.id)) { called.set(r.name, clean(r.name)); continue; }
         const f = await session.readFile(r.id);
         if (!f.ok) throw new Error("unreadable");
-        called.set(r.name, await put(r.name, f.value.data));
+        called.set(r.name, await put(r.name, f.value.data, hasHistory(r.name)));
       }
       // A file's own note has only its name in it, unless something was written there.
       if (isNote || body.value.trim() !== nameOf(from)) {
@@ -302,7 +330,13 @@ export async function moveOutOfSecure(app: App, session: SecureSession, noteIds:
         const shown = new Map(Object.entries(importedFileOf(h)?.shown ?? {}));
         const text = pointLinks(textFromNote(h, body.value, { write: serializeNote, read: (b) => splitForImport(b).fm }),
           (t) => { const n = called.get(shown.get(t) ?? t); return n === undefined || n === t ? null : n; });
-        await put(isNote ? nameOf(from) : `${nameOf(from)}.md`, new TextEncoder().encode(text));
+        called.set("", await put(isNote ? nameOf(from) : `${nameOf(from)}.md`, new TextEncoder().encode(text), isNote && hasHistory("")));
+      }
+      // The last one added has the most, if there are several of one file.
+      for (const r of [...histories].reverse()) {
+        const f = await session.readFile(r.id);
+        if (!f.ok) throw new Error("unreadable");
+        await put(packedHistoryPath(called.get(ownerOf(r)!)!), f.value.data);
       }
       const v = session.saveIdOf(id), again = await session.readBody(id);
       if (!again.ok || again.value !== body.value || session.saveIdOf(id) !== v || session.header(id) !== h) throw new Error("changed meanwhile");

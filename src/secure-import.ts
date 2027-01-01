@@ -21,7 +21,7 @@ export interface PlainIn {
   rel: string;
   /** a Markdown file's id and parent as written; absent for any other file */
   note?: { id: string | null; parent: string | null };
-  /** files of this batch that it links to as attachments (rel paths) */
+  /** files of this batch that go with it: what it links to as attachments, and history files (rel paths) */
   attached?: readonly string[];
 }
 /** One note to make. `key`: the file's path, or a folder's with "/" at the end. */
@@ -36,7 +36,7 @@ export const stemOf = (p: string): string => nameOf(p).replace(/\.[^.]+$/, "") |
 export function planImport(files: readonly PlainIn[]): PlannedNote[] {
   const here = new Map(files.map((f) => [f.rel, f]));
   const attached = new Set<string>();
-  for (const f of files) if (f.note) for (const a of f.attached ?? []) if (here.has(a) && !here.get(a)?.note) attached.add(a);
+  for (const f of files) for (const a of f.attached ?? []) if (here.has(a) && !here.get(a)?.note) attached.add(a);
   const own = files.filter((f) => !attached.has(f.rel));
   const byId = new Map<string, string>();
   for (const f of own) if (f.note?.id && f.note.id !== ROOT_ID && !byId.has(f.note.id)) byId.set(f.note.id, f.rel);
@@ -66,7 +66,7 @@ export function planImport(files: readonly PlainIn[]): PlannedNote[] {
     for (const x of chain.reverse()) {
       done.add(x.rel);
       const up = cut.has(x.rel) ? null : noteParent(x);
-      const files = x.note ? [...new Set((x.attached ?? []).filter((a) => attached.has(a)))] : [x.rel];
+      const files = [...new Set([...(x.note ? [] : [x.rel]), ...(x.attached ?? []).filter((a) => attached.has(a))])];
       out.push({ key: x.rel, kind: x.note ? "note" : "file", parent: up ?? folder(dirOf(x.rel)), files });
     }
   };

@@ -52,6 +52,7 @@ import { DraftHistoryModal } from "./draft-history-modal";
 import { UNUSED_BY_SECURE, isAbout, joinKept, keptRank, openKept, putBack, sealKept, takeWords, type Kept, type KeptWaiting, type WordyKey } from "./kept-settings";
 import { DraftSealer, lockedDrafts, type DraftKey, type DraftMap } from "./sealed-drafts";
 import { lockSubtree, unlockBundle, readLockedMeta, STASHENC_EXT, type LockResult, deleteEncryptSubtree, restoreDeleted, listDeletedBlobs, readDeletedMeta, deletedRestoreDest, restoreRawTrash, purgeDeletedBlob, OBSIDIAN_TRASH_DIR, type DeletedMeta, collectSubtree, readFolderSubtreeNodes, type SubtreeNode, trashSubfolderOf, perFolderTrashDirOf, lockRawFolder, unlockRawFolder, rawFolderBlobIn, listRawFolderBlobs, deletePlaintextSubtree, restorePlaintextDeleted, listPlaintextTrashBundles, STASHPACK_EXT, lockLooseFile, FolderReader, NotesInSubfoldersError, stoppedBySubfolders } from "./encryption-ops";
+import { EDIT_HISTORY_FILE_EXT, EditHistoryRefusal, editHistoryRefusal, historyFolderRefusal } from "./edit-history";
 import { folderLockMessage, inSubfoldersMessage, isBundleVerb, notesElsewhere, notInCopyMessage, planFolderLock, reachIn, rightIn, stashpadFolderOf, staysReadableMessage, withoutShadowed, type BundleVerb, type MoveVerb } from "./stashpad-notes";
 import { parsePrefixes } from "./typed-settings";
 import { isTyping, saveTyped } from "./save-on-leave";
@@ -14162,6 +14163,8 @@ export default class StashpadPlugin extends Plugin {
       return out;
     };
     const beforeCount = orphanFilesNow().length;
+    const why = editHistoryRefusal(this.app);
+    if (why) { if (batch.first(why)) notify(why, 15000); return { folded: 0, standalone: 0, failed: beforeCount }; } // what's unlocked here couldn't be locked again
     let failed = 0;
     // Fold: cycle each blob (unlock -> relock the subtree) until no orphans remain.
     const blobs = this.app.vault.getFiles()
@@ -14411,6 +14414,8 @@ export default class StashpadPlugin extends Plugin {
       const why = this.inSubfoldersWords(e, folder, opts.blobFolder ? "archive" : "lock");
       if (why) { say(why); return null; }
       console.warn("[Stashpad] lock failed", e);
+      // The same for every note of the action.
+      if (e instanceof EditHistoryRefusal) { if (opts.batch?.first(e.message) ?? true) say(`Couldn't lock: ${e.message}`); return null; }
       notify(`Couldn't lock: ${(e as Error).message}`);
       return null;
     }
@@ -14569,6 +14574,8 @@ export default class StashpadPlugin extends Plugin {
     if (this.secureFolderOf(dest) || this.secureFolderOf(keyFolder)) return { status: "left", reason: "the destination is a secure folder" };
     const meta = await readLockedMeta(this.app, blobPath);
     if (!meta?.rootId) return { status: "left", reason: "its sidecar is missing" };
+    const why = editHistoryRefusal(this.app);
+    if (why) return { status: "left", reason: why };
     if (!(await this.encryption.recheckFolderKeyOnDisk(dest))) return { status: "left", reason: `“${dest.split("/").pop()}” has no encryption key` };
     const srcKey = await this.ensureFolderUnlocked(resident);
     if (!srcKey) return { status: "left", reason: "the old folder's key wasn't unlocked" };
@@ -14692,7 +14699,10 @@ export default class StashpadPlugin extends Plugin {
       for (const p of created) {
         try { await adapter.remove(p); } catch (e) { console.warn("[Stashpad] fold: couldn't remove a decrypted copy", p, e); }
       }
-      return { status: "left", reason: "re-locking failed twice, so the original locked copy was kept in the old folder" };
+      // Edit History has taken their history in again by then. It's never
+      // removed here: it could be more than the locked copy has.
+      const readable = this.app.vault.getFiles().some((f) => f.extension === EDIT_HISTORY_FILE_EXT);
+      return { status: "left", reason: `re-locking failed twice, so the original locked copy was kept in the old folder${readable ? ". Earlier versions of its notes may be readable in Edit History until you unlock and lock it again" : ""}` };
     }
     // Fix review (L2): name them where every device shows them, phones
     // included (no developer console there): the re-lock watchlist (the
@@ -15080,11 +15090,15 @@ export default class StashpadPlugin extends Plugin {
     // Gap 2: route on CONTENT, not key-presence. A folder previously raw-encrypted then
     // decrypted still owns a key, but it's not a Stashpad-notes folder, so it must route
     // back to the raw path — not the note-locker (which would silently no-op).
+    const why = editHistoryRefusal(this.app);
+    if (why) { notify(why, 15000); return; }   // before a new key
     if (!(await settleMissingKey(this, folder))) return;   // 0.684.3: before a new key
     if (this.folderHasStashpadNotes(folder)) { await this.encryptStashpadFolder(folder, name); return; }
 
     // Already a raw bundle in there? Don't re-bundle — point the user at Decrypt.
     if (await rawFolderBlobIn(this.app, folder)) { notify(`“${name}” is already encrypted as a Stashpad bundle. Use “Decrypt with Stashpad” to open it.`); return; }
+    const held = historyFolderRefusal(this.app, fClean);
+    if (held) { notify(held, 15000); return; }
     await this.encryptRawFolder(folder, name);
   }
 
@@ -15242,6 +15256,7 @@ export default class StashpadPlugin extends Plugin {
       const why = this.inSubfoldersWords(e, folder, "delete");
       if (why) { notify(why, 15000); return null; }
       console.warn("[Stashpad] encrypt-delete failed", e);
+      if (e instanceof EditHistoryRefusal && batch && !batch.first(e.message)) return null;
       notify(`Couldn't encrypt-delete: ${(e as Error).message}`, 0);
       return null;
     }

@@ -1,6 +1,7 @@
 /** Saved versions that are still readable: what the three kinds of them share. */
 import { Modal, Setting } from "obsidian";
 import type StashpadPlugin from "../main";
+import { editHistoryRefusal } from "../edit-history";
 import { readLockedMeta } from "../encryption-ops";
 import { readId } from "../id-service";
 import { readLockedEntries } from "../locked-group";
@@ -46,6 +47,8 @@ function sealVersions(plugin: StashpadPlugin, folder: string, ids: readonly stri
   return inLockBatch(plugin, (batch) => sealEach(plugin, folder, ids, files, look, batch));
 }
 async function sealEach(plugin: StashpadPlugin, folder: string, ids: readonly string[], files: readonly LockedFile[], look: Look, batch: LockBatch): Promise<Outcome> {
+  const why = editHistoryRefusal(plugin.app);
+  if (why) return why; // what's unlocked here couldn't be locked again
   const a = plugin.app.vault.adapter, left = new Set(ids), said: string[] = [];
   for (const l of files) {
     if (!left.size) break;

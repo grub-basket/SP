@@ -1,6 +1,7 @@
 import { App, Notice, TFile } from "obsidian";
 import { FolderKeystore, isKeystoreFile } from "./folder-keystore";
 import { trashVaultFile } from "./trash";
+import { historyFolderRefusal, lockCompanionExts, withEditHistory } from "./edit-history";
 import { buildStashZip, importStashZip, importFromFileMap, splitFrontmatter, resolveNoteAttachmentFiles, ownDocumentsShown } from "./stash-package";
 import { holdBackSet, writeGroup, readLockedEntries, removeGroupDir, removeIndexParts, groupDirOf, groupDirSharedWith, groupDirFor, partPath, sealRemainderIndex, splitTmpPath, sameBytes, isGroupIndex, groupIdOf, OLD_BUNDLES_DIR, STASHOLD_EXT, REMAINDER_ALWAYS, type GroupIndex } from "./locked-group";
 import { encryptWithKey, decryptWithKey, isEncryptedStash } from "./stash-crypto";
@@ -389,6 +390,20 @@ export function companionFilesFor(app: App, file: TFile, exts: string[]): TFile[
   return out;
 }
 
+/** The notes and every file they show: what has companions of its own. */
+export async function filesToEncrypt(app: App, notes: readonly { file: TFile }[]): Promise<string[]> {
+  const out = new Set(notes.map((n) => n.file.path));
+  for (const n of notes) for (const f of await resolveNoteAttachmentFiles(app, n.file)) out.add(f.path);
+  return [...out];
+}
+
+/** withHistory, with the history Edit History has of them next to them too. */
+async function withAllHistory<R extends { unpurged: string[]; blobPath: string }>(
+  app: App, notes: readonly { id: StashpadId; file: TFile }[], history: LockHistory | undefined, work: (byPath: Map<string, string>) => Promise<R>,
+): Promise<R> {
+  return withEditHistory(app, () => filesToEncrypt(app, notes), () => withHistory(app, notes, history, work));
+}
+
 /** 0.451.0: gather every plaintext companion the subtree owns (notes AND their
  *  attachments — incl. embedded canvas/base) plus mtime baselines, in ONE walk so
  *  the three bundle builders (lock / delete-encrypt / delete-plaintext) stay in
@@ -765,8 +780,9 @@ export async function lockSubtree(
 ): Promise<LockResult> {
   const sub = await collectForBundle(app, folder, rootId, lockOpts.reader, lockOpts.leaveElsewhere);
   if (!sub) throw new Error("Couldn't find that note to lock.");
-  const r = await withHistory(app, [sub.rootNote, ...sub.descendants], lockOpts.history, (historyByPath) =>
-    lockCollected(app, folder, rootId, dek, prevSibling, hideTitle, blobFolder, companionExts, lockOpts, sub, historyByPath));
+  const all = [sub.rootNote, ...sub.descendants];
+  const r = await withAllHistory(app, all, lockOpts.history, (historyByPath) =>
+    lockCollected(app, folder, rootId, dek, prevSibling, hideTitle, blobFolder, lockCompanionExts(app, companionExts), lockOpts, sub, historyByPath));
   return { ...r, left: sub.left };
 }
 async function lockCollected(
@@ -1522,8 +1538,9 @@ export async function deleteEncryptSubtree(
 ): Promise<TrashedSubtree> {
   const sub = await collectForBundle(app, folder, rootId, reader);
   if (!sub) throw new Error("Couldn't find that note to delete.");
-  return withHistory(app, [sub.rootNote, ...sub.descendants], history, (historyByPath) =>
-    deleteEncryptCollected(app, folder, rootId, dek, deletedAt, hideTitle, keyId, destDir, companionExts, sub, historyByPath));
+  const all = [sub.rootNote, ...sub.descendants];
+  return withAllHistory(app, all, history, (historyByPath) =>
+    deleteEncryptCollected(app, folder, rootId, dek, deletedAt, hideTitle, keyId, destDir, lockCompanionExts(app, companionExts), sub, historyByPath));
 }
 type TrashedSubtree = { blobPath: string; noteCount: number; rootId: StashpadId; originalFolder: string; title: string; unpurged: string[]; /** As LockResult.stillReadable. */ stillReadable: string[]; away: LockedAway; parentId: StashpadId | null };
 async function deleteEncryptCollected(
@@ -1998,6 +2015,12 @@ export async function lockRawFolder(app: App, folder: string, dek: Uint8Array, k
   // settings included, and then delete the originals.
   const config = app.vault.configDir.replace(/^\/+|\/+$/g, "");
   if (!cleaned || cleaned === config || cleaned.startsWith(`${config}/`)) throw new Error("That folder can't be encrypted as a whole.");
+  const why = historyFolderRefusal(app, cleaned);
+  if (why) throw new Error(why);
+  return withEditHistory(app, () => rawFilesIn(app, cleaned), () => lockRawFiles(app, cleaned, dek, keyId, stamp));
+}
+
+async function rawFilesIn(app: App, cleaned: string): Promise<string[]> {
   // 0.209.4 CRITICAL FIX: NEVER bundle (and therefore never purge) the folder's own
   // `.stashkey`. It lives INSIDE the folder, and listFilesRecursive walks
   // `adapter.list()` — the adapter, which returns dotfiles even though
@@ -2011,10 +2034,14 @@ export async function lockRawFolder(app: App, folder: string, dek: Uint8Array, k
   // its visible copy `_stashpad-key.stashkey`, and the `.tmp`/`.bak` staging and
   // rollback files of both. Encrypting any of them would wrap the key under itself
   // and make the folder unrecoverable, exactly as encrypting `.stashkey` would.
-  const files = (await listFilesRecursive(app, cleaned)).filter((f) =>
+  return (await listFilesRecursive(app, cleaned)).filter((f) =>
     !f.endsWith(`.${STASHENC_EXT}`)
     && !f.endsWith(`.${STASHMETA_EXT}`)
     && !isKeystoreFile(f));
+}
+
+async function lockRawFiles(app: App, cleaned: string, dek: Uint8Array, keyId: string | undefined, stamp: string): Promise<{ blobPath: string; fileCount: number; unpurged: string[]; away: LockedAway }> {
+  const files = await rawFilesIn(app, cleaned);
   if (files.length === 0) throw new Error("This folder has no files to encrypt.");
   // 0.648.0 (review round 2): never bundle (and purge) a file its own unlock
   // refuses to write (a `\` in a name, a `c:`-like segment: legal on macOS

@@ -169,6 +169,7 @@ const ENTRIES = [
   "scripts/tests/left-alone.test.ts",
   "scripts/tests/sweep-settle.test.ts",
   "scripts/tests/lock-history.test.ts",
+  "scripts/tests/lock-edit-history.test.ts",
   "scripts/tests/history-ids.test.ts",
   "scripts/tests/history-sweep.test.ts",
   "scripts/tests/readable-list.test.ts",

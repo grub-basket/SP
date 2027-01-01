@@ -13,6 +13,7 @@ import { inNoteTree, ROOT_ID, type StashpadId } from "./types";
 import { readFolderSubtreeNodes, readLockedMeta, sidecarPath, type LockedMeta } from "./encryption-ops";
 import { readId, sameId } from "./id-service";
 import { companionMoves, idsUnder, type LockedHere, lockedAt } from "./locked-along-rules";
+import { editHistoryRefusal } from "./edit-history";
 import { inLockBatch, type LockBatch } from "./lock-batch";
 import { ConfirmModal } from "./modals";
 import { notify } from "./notify";
@@ -186,6 +187,9 @@ export async function unlockAlong(
   let found = await lockedUnder(plugin, at, roots, opts.direct);
   if (busy.has(at)) return null; // pressed twice
   if (!found.length) return taken;
+  // They couldn't be locked again.
+  const why = editHistoryRefusal(plugin.app);
+  if (why) { notify(why, 15000); return null; }
   busy.add(at);
   try {
     if (opts.dest && !(await plugin.encryption.recheckFolderKeyOnDisk(clean(opts.dest))) && !(await confirmReadableThere(plugin, clean(opts.dest), found.length))) return null;

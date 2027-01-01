@@ -25,6 +25,7 @@
 // Notices and console lines carry counts only, never a title or a name.
 import { FuzzySuggestModal, Modal, Platform, TFile, type App, type TAbstractFile } from "obsidian";
 import type StashpadPlugin from "./main";
+import { EditHistoryRefusal, lockCompanionExts, packedHistoryPath, withEditHistory } from "./edit-history";
 import { ConfirmModal, TypeToConfirmModal } from "./modals";
 import { notify } from "./notify";
 import { forgetRecentFiles } from "./recent-files";
@@ -50,7 +51,7 @@ import {
   type ConvertAnalysis, type ConvertReport, type IdSpace, type LockedRootPlace, type SiblingKeys,
 } from "./secure-convert";
 import {
-  STASHENC_EXT, STASHMETA_EXT, STASHPACK_EXT, companionFilesFor, gatherSubtreeCompanions,
+  STASHENC_EXT, STASHMETA_EXT, STASHPACK_EXT, companionFilesFor, filesToEncrypt, gatherSubtreeCompanions,
   purgeBundledPlaintext, readDeletedMeta, readFolderSubtreeNodes, unlockRawFolderInto, StoredTwiceError, type SubtreeNode,
 } from "./encryption-ops";
 import {
@@ -264,7 +265,7 @@ export async function scanConvert(plugin: StashpadPlugin, folder: string): Promi
   }
   const nodes = all.filter((n) => n.id !== ROOT_ID);
   const notePaths = new Set(all.map((n) => n.file.path));
-  const exts = plugin.settings.encryptCompanionExts ?? [];
+  const exts = lockCompanionExts(app, plugin.settings.encryptCompanionExts);
   const companionPaths = new Set<string>();
   const attPaths = new Set<string>();
   // Round 12: the Home note's and the author pages' own companions (an Edit
@@ -272,8 +273,7 @@ export async function scanConvert(plugin: StashpadPlugin, folder: string): Promi
   // with the note history, then removed.
   const sideFiles = new Set<string>();
   if (home) for (const c of companionFilesFor(app, home, exts)) sideFiles.add(c.path);
-  const authorsDir = app.vault.getAbstractFileByPath(`${f}/_authors`) as { children?: TAbstractFile[] } | null;
-  for (const c of authorsDir?.children ?? []) if (c instanceof TFile && c.extension === "md") for (const x of companionFilesFor(app, c, exts)) sideFiles.add(x.path);
+  for (const c of authorPagesIn(app, f)) for (const x of companionFilesFor(app, c, exts)) sideFiles.add(x.path);
   let totalBytes = 0;
   /** Round 15: each note's own bytes and its attached files', for the size of
    *  its whole top-level group (held in memory whole while it's converted). */
@@ -1168,7 +1168,7 @@ async function convertWithKey(
     for (const d of desc) covered.add(d.file.path);
     groups.push({ root, descendants: desc });
   };
-  const exts = plugin.settings.encryptCompanionExts ?? [];
+  const exts = lockCompanionExts(app, plugin.settings.encryptCompanionExts);
   let gathered!: Awaited<ReturnType<typeof gatherSubtreeCompanions>>;
   const blobStats = new Map<string, string>(), blobHashes = new Map<string, string | null>();
   // Blind review round 4: the journal is already down, so a failure here
@@ -1581,6 +1581,17 @@ async function convertWithKey(
  *  the folder still uses comes from that index). The journal stays: "Finish
  *  converting" does it later. */
 class IndexNotReadyError extends Error {}
+/** The files whose history Edit History has to hand over before the tidy-up of
+ *  a run that was cut short: the ones it converted, there or not, and the plain
+ *  ones that keep their own text (the Home note and the author pages). */
+function historyPathsOf(app: App, f: string, plan: CleanupPlan): string[] {
+  const own = [...plan.notes, ...plan.bundled, ...(plan.home ? [plan.home] : [])].map((r) => absOf(f, r));
+  return [...own, ...authorPagesIn(app, f).map((p) => p.path)];
+}
+function authorPagesIn(app: App, f: string): TFile[] {
+  const dir = app.vault.getAbstractFileByPath(`${f}/_authors`) as { children?: TAbstractFile[] } | null;
+  return (dir?.children ?? []).filter((c): c is TFile => c instanceof TFile && c.extension === "md");
+}
 /** How long the tidy-up waits for Obsidian's link index before stopping. */
 const INDEX_WAIT_MS = 60_000;
 /** True once Obsidian's link index is in (at once when it already is), false
@@ -1630,6 +1641,7 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
   // minute anyway, and a file only a not-yet-indexed note outside the folder
   // embeds would look unused: removed for good). The journal stays.
   if (!(await vaultIndexedWithin(plugin, INDEX_WAIT_MS))) throw new IndexNotReadyError("Obsidian is still indexing the vault");
+  const exts = lockCompanionExts(app, plugin.settings.encryptCompanionExts);
   const A = (r: string): string => absOf(f, r);
   if (plan.home) {
     try {
@@ -1683,40 +1695,55 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
     const p = `${f}/${nm}`;
     if (!histSet.has(p) && await a.exists(p)) { hist.push(p); histSet.add(p); }
   }
+  // Cut short, Edit History took the notes' history back, and has put it next
+  // to them again (see historyPathsOf). What was sealed with each note may not
+  // have all of it, so it goes into the old copy.
+  // The notes' own only once they're gone, below: one that stays keeps its history.
+  if (finishing) {
+    const sealedAs = new Map(plan.mtimes.map(([r, m]) => [A(r), m] as [string, number]));
+    for (const owner of [...(plan.home ? [A(plan.home)] : []), ...authorPagesIn(app, f).map((p) => p.path)]) {
+      const p = packedHistoryPath(owner);
+      if (histSet.has(p) || !p.startsWith(`${f}/`)) continue;
+      try { const st = await a.stat(p); if (st && st.mtime !== sealedAs.get(p)) { hist.push(p); histSet.add(p); } } catch { /* said below, as any file left */ }
+    }
+  }
   // Round 17: in batches of at most 16 MB (a big folder's whole history in
   // one zip, sealed and read back, could run a phone out of memory, and a
   // retry would meet the same wall).
   const BATCH = 16 * 1024 * 1024;
-  const batches: string[][] = [];
-  let cur: string[] = [], curBytes = 0;
-  for (const p of hist) {
-    let size = 0;
-    try { size = (await a.stat(p))?.size ?? 0; } catch { /* counted as 0 */ }
-    if (cur.length && curBytes + size > BATCH) { batches.push(cur); cur = []; curBytes = 0; }
-    cur.push(p); curBytes += size;
-  }
-  if (cur.length) batches.push(cur);
-  for (const batch of batches) {
-    try {
-      const entries: { name: string; data: ArrayBuffer }[] = [];
-      for (const p of batch) entries.push({ name: p.slice(f.length + 1), data: await a.readBinary(p) });
-      const zip = await zipFiles(entries, 6);
-      entries.length = 0;
-      const sealed = await encryptWithKey(zip, dek);
-      const back = await decryptWithKey(sealed, dek);
-      if (back.length !== zip.length || back.some((b, i) => b !== zip[i])) throw new Error("the sealed history didn't open back");
-      await ensureDir(app, oldDir, f);
-      const dest = await freePath(a, `${oldDir}/${newId(12)}.${STASHENC_EXT}`);
-      await a.writeBinary(dest, sealed.buffer.slice(sealed.byteOffset, sealed.byteOffset + sealed.byteLength) as ArrayBuffer);
-      const onDisk = new Uint8Array(await a.readBinary(dest));
-      if (onDisk.length !== sealed.length || onDisk.some((b, i) => b !== sealed[i])) throw new Error("the sealed history didn't land intact");
-      for (const p of batch) if (!(await removeQuiet(a, p))) { stillThere.add(p); failed++; }
-    } catch {
-      console.warn("[Stashpad] convert: some of the note history couldn't be sealed; it's left as it is");
-      for (const p of batch) stillThere.add(p);
-      failed++;
+  const sealIntoOldCopy = async (paths: readonly string[]): Promise<void> => {
+    const batches: string[][] = [];
+    let cur: string[] = [], curBytes = 0;
+    for (const p of paths) {
+      let size = 0;
+      try { size = (await a.stat(p))?.size ?? 0; } catch { /* counted as 0 */ }
+      if (cur.length && curBytes + size > BATCH) { batches.push(cur); cur = []; curBytes = 0; }
+      cur.push(p); curBytes += size;
     }
-  }
+    if (cur.length) batches.push(cur);
+    for (const batch of batches) {
+      try {
+        const entries: { name: string; data: ArrayBuffer }[] = [];
+        for (const p of batch) entries.push({ name: p.slice(f.length + 1), data: await a.readBinary(p) });
+        const zip = await zipFiles(entries, 6);
+        entries.length = 0;
+        const sealed = await encryptWithKey(zip, dek);
+        const back = await decryptWithKey(sealed, dek);
+        if (back.length !== zip.length || back.some((b, i) => b !== zip[i])) throw new Error("the sealed history didn't open back");
+        await ensureDir(app, oldDir, f);
+        const dest = await freePath(a, `${oldDir}/${newId(12)}.${STASHENC_EXT}`);
+        await a.writeBinary(dest, sealed.buffer.slice(sealed.byteOffset, sealed.byteOffset + sealed.byteLength) as ArrayBuffer);
+        const onDisk = new Uint8Array(await a.readBinary(dest));
+        if (onDisk.length !== sealed.length || onDisk.some((b, i) => b !== sealed[i])) throw new Error("the sealed history didn't land intact");
+        for (const p of batch) if (!(await removeQuiet(a, p))) { stillThere.add(p); failed++; }
+      } catch {
+        console.warn("[Stashpad] convert: some of the note history couldn't be sealed; it's left as it is");
+        for (const p of batch) stillThere.add(p);
+        failed++;
+      }
+    }
+  };
+  await sealIntoOldCopy(hist);
 
   const fileOf = (r: string): TFile | null => { const t = app.vault.getAbstractFileByPath(A(r)); return t instanceof TFile ? t : null; };
   const all = plan.notes.map(fileOf).filter((x): x is TFile => !!x).map((file) => ({ file }));
@@ -1726,7 +1753,7 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
   const planCompanions = new Set(plan.noteCompanions.map(A));
   const companionOwner = new Map<string, string>();
   for (const { file } of all) {
-    for (const c of companionFilesFor(app, file, plugin.settings.encryptCompanionExts ?? [])) if (planCompanions.has(c.path)) companionOwner.set(c.path, file.path);
+    for (const c of companionFilesFor(app, file, exts)) if (planCompanions.has(c.path)) companionOwner.set(c.path, file.path);
   }
   // 0.709.2: replies elsewhere to these notes keep their titles and first lines.
   const went = plugin.replies.namesOf(all.map(({ file }) => file));
@@ -1801,6 +1828,20 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
     await sweep(A(r));
   }
   for (const r of plan.notes) if (await a.exists(A(r))) stillThere.add(A(r));
+  // The history Edit History put back next to what's gone now (see above). A
+  // file from outside the folder went to the trash, and so does its history.
+  if (finishing) {
+    const left: string[] = [];
+    for (const owner of [...plan.notes, ...plan.bundled].map(A)) {
+      const p = packedHistoryPath(owner);
+      if (await a.exists(owner) || !(await a.exists(p))) continue;
+      stillThere.delete(p); changedOutside.delete(p);
+      if (p.startsWith(`${f}/`)) left.push(p);
+      else if (!(await trashOwn(app, p))) fail(p);
+      else if (trashKeepsThem) trashedOutside++;
+    }
+    await sealIntoOldCopy(left);
+  }
   // Blind review round 3: a Home note whose own text came back (edited after
   // the check, or before a later "Finish") still holds plain text: said.
   if (plan.home) {
@@ -1812,7 +1853,7 @@ async function finishCleanup(plugin: StashpadPlugin, f: string, plan: CleanupPla
       // tidy-up changed it (it holds the Home's earlier text): said, but it
       // doesn't hold the journal (a retry would only set it off again).
       const hf = app.vault.getAbstractFileByPath(hp);
-      if (hf instanceof TFile) for (const c of companionFilesFor(app, hf, plugin.settings.encryptCompanionExts ?? [])) if (await a.exists(c.path)) stillThere.add(c.path);
+      if (hf instanceof TFile) for (const c of companionFilesFor(app, hf, exts)) if (await a.exists(c.path)) stillThere.add(c.path);
     } catch { /* unreadable: the next open's repair warns */ }
   }
   for (const [r, st, hash] of plan.trashPlain) {
@@ -2169,7 +2210,8 @@ export async function openFinishConvert(plugin: StashpadPlugin, folder: string, 
     // Round 62: moved during the steps above: the tidy-up would work on the
     // old path and find nothing (said as finished).
     if (sayMoved()) return;
-    const r = await finishCleanup(plugin, f, j.plan, key.dek, { switchedAt: Number.isFinite(at) ? at : undefined });
+    const plan = j.plan;
+    const r = await withEditHistory(plugin.app, () => historyPathsOf(plugin.app, f, plan), () => finishCleanup(plugin, f, plan, key.dek, { switchedAt: Number.isFinite(at) ? at : undefined }));
     if (sayMoved()) return;
     notify(convertOutcomeWords(name, { ...j.plan.counts, ...r }), 15000);
     // Round 17: something inside the folder still won't go (a read-only
@@ -2183,6 +2225,12 @@ export async function openFinishConvert(plugin: StashpadPlugin, folder: string, 
     // removed): a wait, not a failure, so no offer to clear the record.
     if (e instanceof IndexNotReadyError) {
       notify(`Didn't finish converting “${name}” yet: Obsidian is still indexing the vault. Try again in a minute (Encryption settings → the folder → Finish converting).`, 10000);
+      if (finishPlan) await scrubAfterCutShort(plugin, f, finishPlan);
+      return;
+    }
+    // Nothing was touched either: on, or updated, it can be finished.
+    if (e instanceof EditHistoryRefusal) {
+      notify(`Didn't finish converting “${name}” yet. ${e.message}`, 0);
       if (finishPlan) await scrubAfterCutShort(plugin, f, finishPlan);
       return;
     }
@@ -2324,91 +2372,104 @@ export async function runConvert(
       const v = leaf.view as { flushFrontmatterSync?: () => Promise<void> };
       if (typeof v.flushFrontmatterSync === "function") { try { await v.flushFrontmatterSync(); } catch { /* the check before the switch still catches a late write */ } }
     }
-    // Scanned again with the key in hand: the folder may have changed while
-    // the password was being typed.
-    const scan = await scanConvert(plugin, f);
-    if (!scan) throw new ConvertRefusal("It doesn't have a password of its own.");
-    if (scan.analysis.blockers.length) throw new ConvertRefusal(scan.analysis.blockers[0]);
-    if (plugin.encryption.convertKeyInfo(f)?.keyId !== scan.keyId) throw new ConvertRefusal("Its key changed meanwhile.");
-    // Round 20: the same for a hidden-title delete, whose origin is sealed.
-    if ((await oldDeletedFrom(plugin, f, dek, scan.keyId)).length) throw new ConvertRefusal("Some of its deleted notes are in the vault's older Deleted notes (from before each folder had its own). Restore them, or delete them for good, first. Nothing was changed.");
-    const a = plugin.app.vault.adapter;
-    // Blind review round 1: sealed files already here are removed only when
-    // THIS device's journal says a run of its own left them. Otherwise they
-    // may be another device's finished conversion (its switch not here yet).
-    let j = await readJournal(a, f, dek);
-    // Blind review round 63: a store's own hidden temp copies (`.….tmp`, left
-    // by a run cut short while writing, on any device) aren't sealed files a
-    // run left: they don't count below (they're dot files, so a person
-    // following Help can't see them to move them out).
-    const sealedLeftovers = scan.leftovers.filter((p) => !isSecureNoteStagingFile(p) && !isSecureFileStagingFile(p));
-    // Blind review round 4: a record that won't open, with no sealed file in
-    // the folder: there's nothing it could vouch for, so it's dropped (it
-    // would otherwise block the folder for good). With sealed files, it stays.
-    if (j === "damaged" && !sealedLeftovers.length) { await dropJournal(a, f); j = null; }
-    if (j === "damaged") throw new ConvertRefusal("Stashpad can't read the record an earlier conversion of this folder left (it's damaged, or was written with another key), so it can't tell whose encrypted notes are in it. Nothing was changed.");
-    // Blind review round 9: another device's run with nothing of it left
-    // here (cut short, and its files moved out as Help says): this device
-    // starts over. Another device still running it would find this run's
-    // files and stop before its switch, and this one stops on its files the
-    // same way: nothing plain goes before a switch. Round 12: whatever its
-    // phase (a device that died after its plan, before its switch reached
-    // here, left one in "cleanup" that nothing could ever clear otherwise;
-    // its switch, if it ever arrives, finds this folder secure). Round 19: but
-    // a record in its tidy-up phase may have synced ahead of that device's
-    // switch and sealed files (a sync that carries hidden files): set aside
-    // only once it's over a week old (that device died).
-    if (j && j.device !== plugin.deviceId() && !sealedLeftovers.length) {
-      const age = Date.now() - Date.parse(j.at ?? "");
-      if (j.phase === "writing" || (Number.isFinite(age) && age > 7 * 24 * 60 * 60 * 1000)) j = null;
-    }
-    const mine = !!j && j.device === plugin.deviceId();
-    const helpWay = "If you can't use that device any more, Settings → the “Help & Getting started” tab → Secure folders says how to start over here.";
-    if (j && !mine) {
-      throw new ConvertRefusal(j.phase === "cleanup"
-        ? "Another device has converted this folder and its change hasn't fully reached this device yet: wait for it to sync. Nothing was changed. (If that device is gone for good, this device can start over a week after it converted.)"
-        : `Another device is converting this folder, or was and was cut short. Finish it on that device; Stashpad here leaves it alone. ${helpWay}`);
-    }
-    const notMine = `It already holds encrypted notes this device didn't write. It may have been converted on another device whose change hasn't reached this one yet: wait for it to sync. Nothing was changed. ${helpWay}`;
-    if (sealedLeftovers.length) {
-      if (!j || !mine) throw new ConvertRefusal(notMine);
-      // Blind review round 2: only files this device's journal lists, with
-      // their bytes unchanged (an attached file planned with no hash yet: the
-      // run was cut short while writing it, and its id is random, so it's this
-      // run's). Anything else: not this run's, so nothing is removed.
-      const listed = new Map((j.written ?? []).map(([r, h]) => [absOf(f, r), h] as [string, string | null]));
-      for (const p of scan.leftovers) {
-        if (isSecureNoteStagingFile(p) || isSecureFileStagingFile(p)) continue;   // a store's own hidden temp copy
-        if (!listed.has(p)) throw new ConvertRefusal(notMine);
-        const h = listed.get(p);
-        // Blind review round 9: a note's hash is recorded before it's put in
-        // place, so a NOTE listed without one (its id may be the same on
-        // another device) isn't this run's. Only an attached file, whose id
-        // is random, can be listed without a hash and still be this run's.
-        if (!h && extOf(p) !== SECURE_FILE_EXT) throw new ConvertRefusal(notMine);
-        if (h && (await hashOf(a, p)) !== h) throw new ConvertRefusal(notMine);
-      }
-      // Blind review round 3: all of them, or stop with the journal as it is
-      // (a fresh one wouldn't list what's still here, and the run would then
-      // meet it at a path it writes).
-      let stuck = 0;
-      // Round 14: into the trash (trashOwn), never deleted outright.
-      for (const p of scan.leftovers) if (!(await trashOwn(plugin.app, p))) stuck++;
-      if (stuck) throw new ConvertRefusal("Stashpad couldn't clear the encrypted files an earlier conversion here left. Nothing was changed; try again.");
-    }
-    // Round 63: hidden temp copies a cut-short run left (never a finished
-    // file, still encrypted) go to the trash too; best effort (one that
-    // stays is harmless: a store writing the same note replaces it).
-    for (const p of scan.leftovers) {
-      if (!isSecureNoteStagingFile(p) && !isSecureFileStagingFile(p)) continue;
-      try { if (await a.exists(p)) await trashOwn(plugin.app, p); } catch { /* stays */ }
-    }
-    // The journal goes down BEFORE the first sealed file. Round 12: an earlier
-    // run's list of files goes first (its files were cleared above).
-    if (!(await removeQuiet(a, journalLog(f)))) throw new ConvertRefusal("Stashpad couldn't clear the record an earlier conversion here left. Nothing was changed; try again.");
-    await writeJournal(a, f, dek, { v: 1, device: plugin.deviceId(), phase: "writing", at: new Date().toISOString() });
-    return await convertWithKey(plugin, f, { keyId: scan.keyId, dek }, scan, opts);
+    // For the whole run, its tidy-up included: until the plain notes are gone
+    // their history has to stay out of Edit History's own files.
+    const filesOf = async (): Promise<string[]> => {
+      const notes = (await readFolderSubtreeNodes(plugin.app, f, "folder")).map((n) => ({ file: n.file }));
+      return [...await filesToEncrypt(plugin.app, notes), ...authorPagesIn(plugin.app, f).map((p) => p.path)];
+    };
+    return await withEditHistory(plugin.app, filesOf, () => convertUnlocked(plugin, f, dek, opts))
+      .catch((e: unknown) => { throw e instanceof EditHistoryRefusal ? new ConvertRefusal(e.message) : e; });
   } finally { dek.fill(0); }
+}
+async function convertUnlocked(
+  plugin: StashpadPlugin, f: string, dek: Uint8Array,
+  opts: { onProgress?: (p: ConvertProgress) => void; shouldStop?: () => boolean },
+): Promise<ConvertReport | null> {
+  // Scanned again with the key in hand: the folder may have changed while
+  // the password was being typed.
+  const scan = await scanConvert(plugin, f);
+  if (!scan) throw new ConvertRefusal("It doesn't have a password of its own.");
+  if (scan.analysis.blockers.length) throw new ConvertRefusal(scan.analysis.blockers[0]);
+  if (plugin.encryption.convertKeyInfo(f)?.keyId !== scan.keyId) throw new ConvertRefusal("Its key changed meanwhile.");
+  // Round 20: the same for a hidden-title delete, whose origin is sealed.
+  if ((await oldDeletedFrom(plugin, f, dek, scan.keyId)).length) throw new ConvertRefusal("Some of its deleted notes are in the vault's older Deleted notes (from before each folder had its own). Restore them, or delete them for good, first. Nothing was changed.");
+  const a = plugin.app.vault.adapter;
+  // Blind review round 1: sealed files already here are removed only when
+  // THIS device's journal says a run of its own left them. Otherwise they
+  // may be another device's finished conversion (its switch not here yet).
+  let j = await readJournal(a, f, dek);
+  // Blind review round 63: a store's own hidden temp copies (`.….tmp`, left
+  // by a run cut short while writing, on any device) aren't sealed files a
+  // run left: they don't count below (they're dot files, so a person
+  // following Help can't see them to move them out).
+  const sealedLeftovers = scan.leftovers.filter((p) => !isSecureNoteStagingFile(p) && !isSecureFileStagingFile(p));
+  // Blind review round 4: a record that won't open, with no sealed file in
+  // the folder: there's nothing it could vouch for, so it's dropped (it
+  // would otherwise block the folder for good). With sealed files, it stays.
+  if (j === "damaged" && !sealedLeftovers.length) { await dropJournal(a, f); j = null; }
+  if (j === "damaged") throw new ConvertRefusal("Stashpad can't read the record an earlier conversion of this folder left (it's damaged, or was written with another key), so it can't tell whose encrypted notes are in it. Nothing was changed.");
+  // Blind review round 9: another device's run with nothing of it left
+  // here (cut short, and its files moved out as Help says): this device
+  // starts over. Another device still running it would find this run's
+  // files and stop before its switch, and this one stops on its files the
+  // same way: nothing plain goes before a switch. Round 12: whatever its
+  // phase (a device that died after its plan, before its switch reached
+  // here, left one in "cleanup" that nothing could ever clear otherwise;
+  // its switch, if it ever arrives, finds this folder secure). Round 19: but
+  // a record in its tidy-up phase may have synced ahead of that device's
+  // switch and sealed files (a sync that carries hidden files): set aside
+  // only once it's over a week old (that device died).
+  if (j && j.device !== plugin.deviceId() && !sealedLeftovers.length) {
+    const age = Date.now() - Date.parse(j.at ?? "");
+    if (j.phase === "writing" || (Number.isFinite(age) && age > 7 * 24 * 60 * 60 * 1000)) j = null;
+  }
+  const mine = !!j && j.device === plugin.deviceId();
+  const helpWay = "If you can't use that device any more, Settings → the “Help & Getting started” tab → Secure folders says how to start over here.";
+  if (j && !mine) {
+    throw new ConvertRefusal(j.phase === "cleanup"
+      ? "Another device has converted this folder and its change hasn't fully reached this device yet: wait for it to sync. Nothing was changed. (If that device is gone for good, this device can start over a week after it converted.)"
+      : `Another device is converting this folder, or was and was cut short. Finish it on that device; Stashpad here leaves it alone. ${helpWay}`);
+  }
+  const notMine = `It already holds encrypted notes this device didn't write. It may have been converted on another device whose change hasn't reached this one yet: wait for it to sync. Nothing was changed. ${helpWay}`;
+  if (sealedLeftovers.length) {
+    if (!j || !mine) throw new ConvertRefusal(notMine);
+    // Blind review round 2: only files this device's journal lists, with
+    // their bytes unchanged (an attached file planned with no hash yet: the
+    // run was cut short while writing it, and its id is random, so it's this
+    // run's). Anything else: not this run's, so nothing is removed.
+    const listed = new Map((j.written ?? []).map(([r, h]) => [absOf(f, r), h] as [string, string | null]));
+    for (const p of scan.leftovers) {
+      if (isSecureNoteStagingFile(p) || isSecureFileStagingFile(p)) continue;   // a store's own hidden temp copy
+      if (!listed.has(p)) throw new ConvertRefusal(notMine);
+      const h = listed.get(p);
+      // Blind review round 9: a note's hash is recorded before it's put in
+      // place, so a NOTE listed without one (its id may be the same on
+      // another device) isn't this run's. Only an attached file, whose id
+      // is random, can be listed without a hash and still be this run's.
+      if (!h && extOf(p) !== SECURE_FILE_EXT) throw new ConvertRefusal(notMine);
+      if (h && (await hashOf(a, p)) !== h) throw new ConvertRefusal(notMine);
+    }
+    // Blind review round 3: all of them, or stop with the journal as it is
+    // (a fresh one wouldn't list what's still here, and the run would then
+    // meet it at a path it writes).
+    let stuck = 0;
+    // Round 14: into the trash (trashOwn), never deleted outright.
+    for (const p of scan.leftovers) if (!(await trashOwn(plugin.app, p))) stuck++;
+    if (stuck) throw new ConvertRefusal("Stashpad couldn't clear the encrypted files an earlier conversion here left. Nothing was changed; try again.");
+  }
+  // Round 63: hidden temp copies a cut-short run left (never a finished
+  // file, still encrypted) go to the trash too; best effort (one that
+  // stays is harmless: a store writing the same note replaces it).
+  for (const p of scan.leftovers) {
+    if (!isSecureNoteStagingFile(p) && !isSecureFileStagingFile(p)) continue;
+    try { if (await a.exists(p)) await trashOwn(plugin.app, p); } catch { /* stays */ }
+  }
+  // The journal goes down BEFORE the first sealed file. Round 12: an earlier
+  // run's list of files goes first (its files were cleared above).
+  if (!(await removeQuiet(a, journalLog(f)))) throw new ConvertRefusal("Stashpad couldn't clear the record an earlier conversion here left. Nothing was changed; try again.");
+  await writeJournal(a, f, dek, { v: 1, device: plugin.deviceId(), phase: "writing", at: new Date().toISOString() });
+  return await convertWithKey(plugin, f, { keyId: scan.keyId, dek }, scan, opts);
 }
 
 // ------------------------------------------------------------------ windows ----
